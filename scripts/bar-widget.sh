@@ -59,10 +59,12 @@ cp "$here/bar-widget/qs/Ui/"*.qml "$work/shell/Ui/"
 cp "$here/bar-widget/qs/Commons/"*.qml "$work/shell/Commons/"
 
 # A Quickshell built with GTK (Omarchy's, from 0.3.2.r7) exits where GTK finds no display, offscreen or not: it
-# gets a broadway display of its own, which nothing shows.
+# gets a broadway display of its own, which nothing shows. The display's socket is under this run's runtime
+# directory, and so is the one its web page would be served on, in place of a port: two runs at once, as two
+# checks on one computer are, would both want the same port, and the second's display would not start.
 gdk=()
 if command -v broadwayd >/dev/null; then
-  XDG_RUNTIME_DIR="$work/run" broadwayd :47 >/dev/null 2>&1 &
+  XDG_RUNTIME_DIR="$work/run" broadwayd --unixsocket "$work/run/web" :47 >/dev/null 2>&1 &
   broadway=$!
   gdk=(GDK_BACKEND=broadway BROADWAY_DISPLAY=:47)
 fi
