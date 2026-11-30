@@ -43,6 +43,8 @@ fi
 [[ $run =~ ^[0-9]+$ ]] || { echo "No CI run started for master; run this command again." >&2; exit 1; }
 echo "Waiting for CI run $run"
 gh run watch "$run" --repo "$repository" --exit-status >/dev/null || true
+# Only a run started this way will do: a push's run checks what the push changed (bin/check --changed) and builds
+# no packages, and this one runs every check.
 run_info=$(retry 60 gh run view "$run" --repo "$repository" --json event,headBranch,headSha,status,conclusion --jq '[.event,.headBranch,.headSha,.status,.conclusion] | @tsv')
 [[ $run_info == $'workflow_dispatch\tmaster\t'"$source_commit"$'\tcompleted\tsuccess' ]] \
   || { echo "The run must be a successful CI build of the current master commit." >&2; exit 1; }

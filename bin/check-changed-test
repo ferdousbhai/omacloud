@@ -1,0 +1,235 @@
+#!/bin/bash
+# The rules of `bin/check --changed` (bin/check-changed): what each kind of change runs, that whatever can't be
+# told is everything, and that the rules still say what the code does: which crate is built from which, and which
+# files a crate takes in from outside itself. bin/check runs this first, whatever changed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"
+# Run from a hook, git names its repository in the environment; the scratch repository below is another.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null) 2>/dev/null || true
+
+failed=0
+all="rust app sync connector bar server packaging"
+# The groups a decision runs, in order; `everything` for all of them.
+ran() {
+  if grep -q '^everything: ' <<<"$1"; then
+    echo everything
+  else
+    sed -n 's/^run \([a-z]*\): .*/\1/p' <<<"$1" | xargs
+  fi
+}
+of() { ran "$(printf '%s\n' "$@" | bin/check-changed --paths)"; }
+expect() { # what should run, then the changed paths
+  local want=$1 got
+  shift
+  got=$(of "$@")
+  [[ $got == "$want" ]] || { echo "changed: $*: runs '$got', not '$want'" >&2; failed=1; }
+}
+
+# Every rule.
+for path in Cargo.toml Cargo.lock rustfmt.toml bin/check bin/check-changed bin/check-changed-test \
+  bin/check-shared-support .github/workflows/ci.yml .github/workflows/release-verification.yml .githooks/pre-push \
+  .gitignore .gitattributes vendor/rustic_core/src/lib.rs vendor/upstream-patches/x.patch server/package-lock.json \
+  scripts/fake-s3.py; do
+  expect everything "$path"
+done
+expect "rust sync connector" crates/omacloud-core/src/sync.rs
+expect "rust sync connector" "crates/omacloud-core/tests/fixtures/chromium/Local State"
+expect "rust sync connector" crates/omacloud-web/src/link.rs
+expect "rust sync connector" crates/omacloud/src/main.rs
+expect "rust sync connector" crates/omacloud/tests/cli.rs
+expect "rust app" crates/omacloud-app/src/main.rs
+expect "rust app" crates/omacloud-app/dev/qa/account.jsonl crates/omacloud-app/dev/fake-omacloud
+expect "rust app" crates/omacloud-app/src/i18n/en.json
+expect "server" server/src/index.ts
+expect "server" server/README.md
+expect "server" web/app.js web/style.css web/index.html
+expect "packaging" install.sh
+expect "packaging" scripts/tests/installer.py
+expect "packaging" scripts/release.sh
+expect "packaging" scripts/release-ci.sh
+expect "packaging" scripts/omarchy-pkgs.sh
+expect "packaging" scripts/verify-release.sh
+expect "sync" scripts/restic-compat.sh
+expect "sync" scripts/s3-sync.sh scripts/s3-choices.sh
+expect "connector" scripts/connector.sh
+expect "connector" scripts/connector/run.mjs scripts/build-connector.sh
+expect "bar" scripts/bar-widget.sh scripts/bar-widget/qs/Ui/Bar.qml
+expect "" docs/design.md docs/overview.png AGENTS.md CLAUDE.md CONTRIBUTING.md CHANGELOG.md LICENSE \
+  THIRD_PARTY_NOTICES.md SHARED_SUPPORT.md shared-support.json .claude-plugin/marketplace.json .git-blame-ignore-revs
+expect "" .agents/skills/faster-ci/SKILL.md .agents/skills/faster-ci/scripts/repeat .claude/skills/faster-ci
+expect "" scripts/build-package.sh scripts/dropbox-sync.sh scripts/web-files.sh
+# Several at once run what each would.
+expect "rust app server" docs/design.md crates/omacloud-app/src/main.rs server/src/paid.ts
+expect everything docs/design.md crates/omacloud-app/src/main.rs Cargo.lock
+
+# The links the folders don't show.
+expect "rust sync connector server" connector/mcp.js              # in the CLI, and in the Worker's tests
+expect "rust sync connector server" web/reader.js                 # in the CLI with the connector
+expect "rust sync connector server" web/s3.js
+expect "rust sync connector server" web/dropbox.js
+expect "server" web/paste.js                                      # server/test/paste.test.ts
+expect "rust sync connector" plugin/skills/omacloud/SKILL.md      # in the CLI
+expect "rust sync connector bar" contrib/omarchy-plugin/i18n/en.json   # the widget's words, and a test in bar.rs
+expect "rust sync connector bar" contrib/omarchy-plugin/Widget.qml
+expect "rust sync connector bar" crates/omacloud/src/bar.rs       # the line the widget follows
+expect "rust" contrib/omacloud.desktop                            # the app's test one_name_everywhere
+expect "rust" contrib/omacloud.service
+expect "rust" README.md                                           # the app's test of the shortcuts table
+expect "rust packaging" pkgbuild/PKGBUILD                         # one_name_everywhere, and the recipes' tests
+expect "rust packaging" packaging/omarchy-pkgs/omacloud/PKGBUILD
+expect "rust packaging" scripts/check-links.sh                    # on the debug builds, and its own test
+
+# What no rule covers is everything, wherever it is; a rule's `*` doesn't reach into folders.
+expect everything somewhere/new.txt
+expect everything docs/design.md somewhere/new.txt
+expect everything scripts/new-check.sh
+expect everything crates/new-crate/src/lib.rs
+expect everything notes.txt
+expect everything somewhere/README.md
+expect everything "a path/with spaces.md"
+# Nothing changed: nothing beyond what always runs, and every group is named as skipped.
+nothing=$(bin/check-changed --paths </dev/null)
+[[ $(ran "$nothing") == "" && $(grep -c '^skip ' <<<"$nothing") == 7 ]] \
+  || { echo "changed: no path at all: $nothing" >&2; failed=1; }
+
+# The rules against the code. A crate built from another runs at least what the other's own files run...
+pairs=$(cargo metadata --locked --offline --no-deps --format-version 1 | python3 -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+root = meta["workspace_root"]
+folder = {p["name"]: os.path.relpath(os.path.dirname(p["manifest_path"]), root) for p in meta["packages"]}
+for p in meta["packages"]:
+    for d in p["dependencies"]:
+        if d["name"] in folder:
+            print(folder[d["name"]], folder[p["name"]])
+print("crates", len(folder))
+')
+[[ $(tail -n 1 <<<"$pairs") == "crates 4" ]] || { echo "changed: the workspace isn't the four crates the rules know" >&2; failed=1; }
+within() { # every group of $2 is among those of $1
+  local group
+  [[ $1 == everything ]] && return
+  [[ $2 != everything ]] || return 1
+  for group in $2; do [[ " $1 " == *" $group "* ]] || return 1; done
+}
+while read -r from into; do
+  [[ $from == crates ]] && continue
+  within "$(of "$from/src/lib.rs")" "$(of "$into/src/lib.rs")" \
+    || { echo "changed: $into is built from $from, whose rule runs less: '$(of "$from/src/lib.rs")'" >&2; failed=1; }
+done <<<"$pairs"
+# ...and so does a file one takes in with include_str! from outside its crate.
+found=0
+while IFS=: read -r file included; do
+  included=$(sed 's/.*"\(.*\)"/\1/' <<<"$included")
+  path=$(realpath -m --relative-to=. "$(dirname "$file")/$included")
+  [[ $path == "$(cut -d/ -f1-2 <<<"$file")"/* ]] && continue
+  found=$((found + 1))
+  # A test's alone, below the file's last #[cfg(test)], is in no program: the tests are all it reaches.
+  if [[ $path == README.md ]]; then
+    tests=$(grep -n '^#\[cfg(test)\]' "$file" | tail -n 1 | cut -d: -f1)
+    line=$(grep -n -m1 'include_str!("../../../README.md")' "$file" | cut -d: -f1)
+    [[ $(of "$path") == rust* && $(grep -c 'README.md")' "$file") == 1 && -n $tests && $line -gt $tests ]] \
+      || { echo "changed: $file takes in README.md outside its tests, or README.md's rule doesn't run them" >&2; failed=1; }
+    continue
+  fi
+  within "$(of "$path")" "$(of "$file")" \
+    || { echo "changed: $file takes in $path, whose rule runs less: '$(of "$path")'" >&2; failed=1; }
+done < <(grep -rnoE --include='*.rs' 'include_(str|bytes)!\(\s*"[^"]+"' crates | sed 's/:[0-9]*:/:/')
+((found >= 10)) || { echo "changed: only $found files found taken in from outside a crate; has the search stopped working?" >&2; failed=1; }
+
+# A release publishes only what a run started by hand built (scripts/release-ci.sh), and such a run is a full one:
+# the workflow hands --changed to bin/check for a push alone.
+grep -qF 'workflow_dispatch\tmaster' scripts/release-ci.sh \
+  || { echo "changed: scripts/release-ci.sh no longer asks for a run started by workflow_dispatch" >&2; failed=1; }
+passes=$(grep -v '^ *#' .github/workflows/ci.yml | grep -- '--changed' || true)
+[[ -n $passes ]] \
+  || { echo "changed: .github/workflows/ci.yml no longer passes --changed" >&2; failed=1; }
+if grep -v "github.event_name == 'push' && " <<<"$passes"; then
+  echo "changed: .github/workflows/ci.yml passes --changed where the run isn't known to be a push" >&2
+  failed=1
+fi
+
+# With git, in a repository of its own, through bin/check as the hook and CI call it.
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+g() { git -C "$work" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+listed() { (cd "$work" && bin/check --changed --list "$@" 2>&1) || echo "exit $?"; }
+since() { # what should run, what this case is, then bin/check's arguments after --changed --list
+  local want=$1 what=$2 said got
+  shift 2
+  said=$(listed "$@")
+  got=$(ran "$said")
+  [[ $got == "$want" && $said != *"exit "* ]] || { echo "changed: $what: runs '$got', not '$want': $said" >&2; failed=1; }
+}
+git init -q -b master "$work"
+mkdir -p "$work/bin" "$work/docs" "$work/server"
+cp bin/check bin/check-changed "$work/bin/"
+echo one >"$work/docs/a.md"
+g add -A
+g commit -qm one
+first=$(g rev-parse HEAD)
+
+since everything "no remote to find a base in"
+since "" "nothing since the base" "$first"
+echo two >"$work/docs/a.md"
+since "" "prose, not committed" "$first"
+g commit -qam two
+second=$(g rev-parse HEAD)
+since "" "prose, committed" "$first"
+echo x >"$work/server/new.ts"
+since server "a file git doesn't know yet" "$first"
+g add -A
+since server "a file only staged" "$first"
+g commit -qm three
+since server "a commit under server/" "$first"
+since server "the same, from the commit before it" "$second"
+CHECK_ALL=1 since everything "CHECK_ALL=1" "$first"
+# The base is by default where the branch left the remote's.
+g update-ref refs/remotes/origin/master "$second"
+since server "the remote's branch as the base"
+g update-ref -d refs/remotes/origin/master
+# A base that isn't here, as in a shallow clone or a branch pushed for the first time.
+since everything "a base of zeros" 0000000000000000000000000000000000000000
+since everything "a base this clone doesn't have" 1234567890123456789012345678901234567890
+# A base that isn't behind HEAD, as after a forced push.
+g checkout -q -b aside "$first"
+echo aside >"$work/docs/b.md"
+g add -A
+g commit -qm aside
+aside=$(g rev-parse HEAD)
+g checkout -q master
+since everything "a base on another branch" "$aside"
+# Commits that leave nothing changed don't read as nothing to check.
+g revert --no-edit HEAD >/dev/null
+since everything "a commit and its revert" "$(g rev-parse HEAD~2)"
+# A file moved is checked where it was and where it is.
+mkdir "$work/elsewhere"
+g mv docs/a.md elsewhere/a.md
+since everything "a file moved to where no rule covers" "$(g rev-parse HEAD)"
+g reset -q --hard
+# A selector that fails, or whose answer can't be gone by, is everything.
+for answer in 'exit 1' 'echo nonsense' 'echo "changed: 1 file"; echo "run rust: x"' \
+  'echo "changed: 1 file"; for g in rust app sync connector bar server packaging packaging; do echo "skip $g: x"; done' \
+  'echo "changed: 1 file"; for g in rust app sync connector bar server packaging; do echo "skip $g: x"; done; exit 3' \
+  'true'; do
+  printf '#!/bin/bash\n%s\n' "$answer" >"$work/bin/check-changed"
+  since everything "bin/check-changed answering with: $answer" "$first"
+done
+g checkout -q -- bin/check-changed
+# git failing.
+mv "$work/.git" "$work/git"
+since everything "no repository" "$first"
+since everything "no repository and no base"
+mv "$work/git" "$work/.git"
+# Only --changed takes a base, and nothing else is taken for one.
+for arguments in "$first" "--list $first" "--changed --all" "--changed --list --upload-pack=x" "--everything"; do
+  # shellcheck disable=SC2086
+  if (cd "$work" && bin/check $arguments >/dev/null 2>&1); then
+    echo "changed: bin/check $arguments was taken" >&2
+    failed=1
+  fi
+done
+
+[[ $failed == 0 ]] || exit 1
+echo "bin/check --changed runs what its rules say, and everything where it can't tell"

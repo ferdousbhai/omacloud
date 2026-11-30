@@ -6,8 +6,12 @@ and the work ahead in the issues.
 ## Before a commit
 
 `bin/check` runs everything below and the end to end and packaging
-checks; the pre-push hook runs it (`git config core.hooksPath .githooks`
-once per clone).
+checks. The pre-push hook (`git config core.hooksPath .githooks` once per
+clone) runs `bin/check --changed`: the groups of checks that the files changed
+since what the remote has can reach, named first as `run` or `skip` with the
+reason. The rules are a table in `bin/check-changed`; a path it has no rule
+for, a base it can't find, or `CHECK_ALL=1` runs everything.
+`bin/check --changed --list [BASE]` only says what would run.
 
 ```sh
 cargo fmt --all                                        # CI checks it
@@ -142,8 +146,11 @@ the two programs the package installs and `bin/check` on the debug builds: the
 package is built once against the newest libraries and installed where they
 are older, so a program may link only the libraries that script names and need
 no glibc above 2.39. `bin/check` runs these checks locally before every push, and GitHub CI
-runs `bin/check` on every push, in an Arch container. When a release starts CI,
-it also tests on a native ARM runner and builds the packages.
+runs it in an Arch container: for a push to master the checks its changes reach
+(the run's summary says which were left out), and everything each night and
+when the workflow is started by hand. A release starts CI itself, so what it
+publishes has passed everything; then CI also tests on a native ARM runner and
+builds the packages.
 
 ## Releases
 

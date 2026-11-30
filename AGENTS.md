@@ -24,7 +24,8 @@ build, test and release: CONTRIBUTING.md.
 ## Commands
 
 ```sh
-bin/check                                # every check below; .githooks/pre-push runs it before a push
+bin/check                                # every check below
+bin/check --changed [BASE]               # only the checks the files changed since BASE can reach; --list says which
 git config core.hooksPath .githooks      # once per clone (NO_CHECK=1 skips the hook)
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -34,7 +35,11 @@ cd server && npm ci && npm run check     # Worker types + unit tests (node --tes
 
 The app crate needs `libgtk-4-dev` (Arch: `gtk4`);
 `cargo build -p omacloud` builds the CLI alone. Packaging checks:
-`python3 scripts/tests/<name>.py` (all run by `bin/check`, which GitHub CI runs on every push, on Arch).
+`python3 scripts/tests/<name>.py` (all run by `bin/check`, which GitHub CI runs, on Arch).
+`.githooks/pre-push` and CI on a push to master run `bin/check --changed`, against what the remote had; everything
+runs each night and for a release. The groups and which paths reach them are one table in `bin/check-changed`:
+a path with no rule there runs everything, so give a new folder, script or `include_str!` its rule
+(`bin/check-changed-test` checks them, and runs first in every check). `CHECK_ALL=1` runs everything.
 `scripts/s3-sync.sh [path/to/omacloud]` (in `bin/check`) runs accounts through a
 stand-in S3; with `S3_*` set it proves a real provider. `scripts/restic-compat.sh` needs restic
 (or a docker wrapper; `NO_RESTIC=1 bin/check` leaves it out), and `scripts/bar-widget.sh` quickshell and

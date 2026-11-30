@@ -1,0 +1,179 @@
+#!/bin/bash
+# What `bin/check --changed` runs: the groups of checks that the files changed since a commit can reach. It prints
+# the decision and runs nothing; bin/check reads it, and bin/check-changed-test checks it.
+#
+#   bin/check-changed [BASE]    the files that differ between BASE and the working tree, committed or not; BASE is
+#                               by default where this branch left the remote's default one
+#   bin/check-changed --paths   the changed paths are read from stdin, one a line (for the test)
+#
+# The first line is `everything: <why>`, or `changed: <how many, since what>` followed by one line for each group,
+# `run <group>: <a path that reaches it>` or `skip <group>: <where nothing changed>`. Whatever it can't tell is
+# everything: a base that isn't here or isn't behind HEAD, git failing, a path no rule covers. bin/check takes
+# any failure here for everything too.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The groups, as bin/check runs them:
+#   rust       clippy, cargo test for the workspace, and what the two programs link (scripts/check-links.sh)
+#   app        the app's scripted QA (crates/omacloud-app/dev/qa)
+#   sync       the CLI on storage: scripts/restic-compat.sh, s3-sync.sh, s3-choices.sh
+#   connector  scripts/connector.sh
+#   bar        scripts/bar-widget.sh
+#   server     server/'s npm run check
+#   packaging  scripts/tests/*.py
+# rustfmt, bin/check-shared-support, the scripts' syntax and this file's test run whatever changed.
+groups=(rust app sync connector bar server packaging)
+
+# The rules: a pattern, then the groups a change to a path it matches runs. `*` stays inside a folder and `**`
+# crosses them. A path runs the groups of every rule it matches; `all` is everything, and `none` nothing beyond
+# what always runs. A path no rule matches is everything, so a new folder or script is checked in full until
+# it has a rule. bin/check-changed-test holds these to the code: what cargo says the crates depend on, and each
+# file an include_str! takes from outside its crate.
+rules() {
+  cat <<'RULES'
+# Everything: what every check stands on.
+Cargo.toml                         all        # the workspace: versions, profiles, the patched crates
+Cargo.lock                         all        # every dependency, omui's revision among them
+rustfmt.toml                       all
+bin/**                             all        # the check, and these rules
+.github/**                         all
+.githooks/**                       all
+.gitignore                         all
+.gitattributes                     all
+vendor/**                          all        # patched rustic and OpenDAL, built into omacloud-core
+server/package-lock.json           all        # a lockfile
+scripts/fake-s3.py                 all        # the stand-in bucket the checks on storage share
+
+# The crates. The CLI is built from omacloud-core and omacloud-web; the app from neither, and it runs the
+# CLI only as dev/fake-omacloud in its QA, so a change to one doesn't reach the other's checks.
+crates/omacloud-core/**            rust,sync,connector
+crates/omacloud-web/**             rust,sync,connector   # in the CLI, and scripts/connector.sh builds it to WebAssembly
+crates/omacloud/**                 rust,sync,connector
+crates/omacloud/src/bar.rs         bar        # writes the line the bar widget follows
+crates/omacloud-app/**             rust,app
+
+# Files a crate takes in from outside itself.
+connector/**                       rust,sync,connector,server   # include_str! in the CLI's main.rs; server/test/connector.test.ts imports it
+web/reader.js                      rust,sync,connector   # include_str! in the CLI's main.rs, with the connector
+web/s3.js                          rust,sync,connector   # the same
+web/dropbox.js                     rust,sync,connector   # the same
+web/**                             server     # server/test imports web/paste.js and, through connector/, the three above
+plugin/**                          rust,sync,connector   # SKILL.md is include_str! in the CLI's main.rs (agent_skill.rs installs it)
+contrib/omarchy-plugin/**          rust,sync,connector,bar   # the widget; i18n/en.json is include_str! in a test in the CLI's bar.rs
+contrib/**                         rust       # the app's test one_name_everywhere reads the desktop entry, the icon and Widget.qml
+README.md                          rust       # include_str! in the app's test of the shortcuts table: a test's alone, so not in the QA's build
+
+# The two recipes change together (scripts/tests/omarchy-recipe.py); the app's test one_name_everywhere reads both.
+pkgbuild/**                        rust,packaging
+packaging/**                       rust,packaging
+install.sh                         packaging  # scripts/tests/installer.py; the release scripts' tests copy it
+
+# Each script with the check that runs it. A script that isn't listed is everything.
+scripts/restic-compat.sh           sync
+scripts/s3-sync.sh                 sync
+scripts/s3-choices.sh              sync
+scripts/connector.sh               connector
+scripts/connector/**               connector
+scripts/build-connector.sh         connector  # scripts/connector.sh builds the connector with it
+scripts/bar-widget.sh              bar
+scripts/bar-widget/**              bar
+scripts/check-links.sh             rust,packaging   # run on the debug builds, and by scripts/tests/check-links.py
+scripts/tests/**                   packaging
+scripts/release.sh                 packaging  # scripts/tests/release.py
+scripts/release-ci.sh              packaging  # scripts/tests/release-ci.py
+scripts/omarchy-pkgs.sh            packaging  # scripts/tests/omarchy-pkgs.py, release-ci.py
+scripts/verify-release.sh          packaging  # scripts/tests/verify-release.py
+scripts/build-package.sh           none       # run by CI when a release starts it; its syntax is always checked
+scripts/dropbox-sync.sh            none       # needs someone at a browser
+scripts/web-files.sh               none       # run by hand
+
+server/**                          server
+
+# Prose and what no check reads.
+docs/**                            none
+*.md                               none       # at the top only; README.md has a rule above
+LICENSE                            none
+shared-support.json                none       # bin/check-shared-support reads it, and always runs
+.claude-plugin/**                  none
+.agents/**                         none       # skills for agents working here; nothing builds, tests or ships them
+.claude/**                         none       # the same (the skill Omacloud installs is plugin/skills/omacloud, above)
+.git-blame-ignore-revs             none
+RULES
+}
+
+patterns=() regexes=() runs=()
+while read -r pattern run _; do
+  [[ -n $pattern && $pattern != '#'* ]] || continue
+  [[ $pattern =~ ^[A-Za-z0-9_./*-]+$ ]] || { echo "everything: a rule's pattern can't be read: $pattern"; exit 0; }
+  [[ -n $run && $run != '#'* ]] || { echo "everything: the rule for $pattern names no group"; exit 0; }
+  for group in ${run//,/ }; do
+    [[ " ${groups[*]} all none " == *" $group "* ]] \
+      || { echo "everything: the rule for $pattern names no group: $group"; exit 0; }
+  done
+  regex=${pattern//./\\.}
+  regex=${regex//\*\*/@}
+  regex=${regex//\*/[^/]*}
+  patterns+=("$pattern") regexes+=("^${regex//@/.*}\$") runs+=("${run//,/ }")
+done < <(rules)
+
+paths=()
+if [[ ${1:-} == --paths ]]; then
+  mapfile -t paths < <(sed '/^$/d')
+  since="given"
+else
+  base=${1:-}
+  if [[ -z $base ]]; then
+    for ref in origin/HEAD origin/main origin/master; do
+      if base=$(git merge-base HEAD "$ref" 2>/dev/null) && [[ -n $base ]]; then break; fi
+      base=
+    done
+    [[ -n $base ]] || { echo "everything: the remote's default branch isn't here to compare with"; exit 0; }
+  fi
+  [[ $base != -* ]] && sha=$(git rev-parse -q --verify "$base^{commit}" 2>/dev/null) \
+    || { echo "everything: the base $base isn't a commit in this clone"; exit 0; }
+  git merge-base --is-ancestor "$sha" HEAD 2>/dev/null \
+    || { echo "everything: the base ${sha:0:7} isn't behind HEAD"; exit 0; }
+  # Renames as a removal and an addition, so both paths meet the rules; and files git doesn't know yet.
+  listed=$(git -c core.quotePath=false diff --name-only --no-renames "$sha" --) \
+    && unknown=$(git -c core.quotePath=false ls-files --others --exclude-standard) \
+    || { echo "everything: git couldn't list what changed"; exit 0; }
+  mapfile -t paths < <(printf '%s\n%s\n' "$listed" "$unknown" | sed '/^$/d' | sort -u)
+  since="since ${sha:0:7}"
+  if ((${#paths[@]} == 0)) && [[ $(git rev-parse HEAD) != "$sha" ]]; then
+    echo "everything: nothing differs from ${sha:0:7}, though HEAD isn't it"
+    exit 0
+  fi
+fi
+
+declare -A why=()
+for path in "${paths[@]}"; do
+  matched=0
+  for i in "${!regexes[@]}"; do
+    [[ $path =~ ${regexes[$i]} ]] || continue
+    matched=1
+    for group in ${runs[$i]}; do
+      case $group in
+        all) echo "everything: $path changed"; exit 0 ;;
+        none) ;;
+        *) [[ -n ${why[$group]:-} ]] || why[$group]=$path ;;
+      esac
+    done
+  done
+  ((matched)) || { echo "everything: no rule covers $path"; exit 0; }
+done
+
+echo "changed: ${#paths[@]} $( ((${#paths[@]} == 1)) && echo file || echo files) $since"
+for group in "${groups[@]}"; do
+  if [[ -n ${why[$group]:-} ]]; then
+    echo "run $group: ${why[$group]} changed"
+  else
+    under= more=0
+    for i in "${!patterns[@]}"; do
+      [[ " ${runs[$i]} " == *" $group "* ]] || continue
+      if ((more < 4)); then under+=", ${patterns[$i]}"; fi
+      more=$((more + 1))
+    done
+    ((more <= 4)) || under+=" and $((more - 4)) more in bin/check-changed"
+    echo "skip $group: no change under ${under#, }"
+  fi
+done

@@ -1,10 +1,14 @@
 name: ci
 
-# Every push runs bin/check, the same checks a change passes locally. A release (scripts/release-ci.sh) starts the
-# workflow itself, and then it also tests on a native ARM runner and builds the packages.
+# A push to master runs the checks its changes reach (bin/check --changed, against the push before it; what that
+# can't tell is everything), and the summary says which were left out. Everything runs each night, on any other
+# push, and when the workflow is started by hand: a release (scripts/release-ci.sh) starts it itself and takes no
+# other run, and then it also tests on a native ARM runner and builds the packages.
 on:
   push:
   workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *"
 
 permissions:
   contents: read
@@ -25,16 +29,29 @@ jobs:
       - run: >
           pacman -Syu --noconfirm --needed base-devel git rust rust-wasm gtk4 ttf-dejavu jq restic quickshell qt6-declarative
           python nodejs npm curl util-linux libarchive unzip fuse3
+      # All of history, so that the push before this one is there to compare with.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       # The checks run as an ordinary user, as the app does: the container's root ignores file permissions, which the
       # tests of files that can't be deleted rely on. The checkout, and the target the cache restored, become its own.
       - run: |
           useradd -m tester
           chown -R tester .
-      - run: su tester -c bin/check
+      # What ran and what didn't goes in the summary, as bin/check says it first; root writes it there, the checks
+      # being another user's.
+      - run: |
+          if [ -n "$CHANGED" ]; then
+            decision=$(su tester -c "bin/check $CHANGED --list")
+          else
+            decision="everything: a full run ($GITHUB_EVENT_NAME)"
+          fi
+          printf '### bin/check\n```\n%s\n```\n' "$decision" >> "$GITHUB_STEP_SUMMARY"
+          su tester -c "bin/check $CHANGED"
         env:
           CF_SEND_TELEMETRY: "false"
+          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
 
   arm:
     if: github.event_name == 'workflow_dispatch'

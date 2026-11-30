@@ -2,51 +2,114 @@
 # Every check a change must pass, run on this machine: lint, the tests and the app's QA one after another, then the end
 # to end checks side by side. .githooks/pre-push runs it before a push
 # (NO_CHECK=1 skips it); enable the hook once per clone with `git config core.hooksPath .githooks`.
+#
+#   bin/check                          everything
+#   bin/check --changed [BASE]         only the groups of checks that the files changed since BASE can reach
+#   bin/check --changed --list [BASE]  say which those are, and run nothing
+#
+# bin/check-changed holds the groups and the rules, and says what BASE is when none is given. What it can't tell
+# is everything, and so is CHECK_ALL=1. The hook runs --changed against what the remote has, and CI against the
+# push before; a release, and CI each night, run everything.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+
+changed=0 list=0 base=()
+for arg; do
+  case $arg in
+    --changed) changed=1 ;;
+    --list) list=1 ;;
+    -*) echo "usage: bin/check [--changed [--list] [BASE]]" >&2; exit 2 ;;
+    *) base=("$arg") ;;
+  esac
+done
+((changed)) || [[ ${#base[@]} == 0 ]] || { echo "usage: bin/check [--changed [--list] [BASE]]" >&2; exit 2; }
+groups="rust app sync connector bar server packaging"
+run=$groups decision=
+if ((changed)) && [[ ${CHECK_ALL:-} == 1 ]]; then
+  decision="everything: CHECK_ALL=1"
+elif ((changed)); then
+  # Its own process, so that anything going wrong in it is seen here, and is everything.
+  decision=$(bin/check-changed "${base[@]}" 2>&1) || decision="everything: bin/check-changed failed: $decision"
+  if [[ $decision == changed:* ]]; then
+    # Each group has to be there once, to run or to skip, or the answer isn't one to go by.
+    run=
+    for group in $groups; do
+      case $(grep -cE "^(run|skip) $group: " <<<"$decision"),$(grep -cE "^run $group: " <<<"$decision") in
+        1,1) run+=" $group" ;;
+        1,0) ;;
+        *) decision+=$'\n'"everything: bin/check-changed doesn't say what to do with $group" run=$groups; break ;;
+      esac
+    done
+  elif [[ $decision != everything:* ]]; then
+    decision="everything: bin/check-changed's answer can't be read: $decision"
+  fi
+elif ((list)); then
+  decision="everything: a full run"
+fi
+[[ -z $decision ]] || printf '%s\n' "$decision"
+((list)) && exit 0
+want() { [[ " $run " == *" $1 "* ]]; }
+skipped=
+for group in $groups; do want "$group" || skipped+=" $group"; done
 
 # Validate vendored support before the more expensive product checks.
 python3 bin/check-shared-support
 
 step() { printf '\n==> %s\n' "$*"; }
 
+step "the rules of --changed (bin/check-changed-test)"
+bin/check-changed-test
 step "rustfmt (fix with: cargo fmt --all)"
 cargo fmt --all -- --check
-step "clippy"
-cargo clippy --locked --workspace --all-targets -- -D warnings
-step "cargo test"
-cargo test --locked --workspace
+if want rust; then
+  step "clippy"
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+  step "cargo test"
+  cargo test --locked --workspace
+fi
 
-step "the app, driven through its scripted QA (needs gtk4-broadwayd)"
-cargo build --locked -q -p omacloud-app --features qa
-for script in crates/omacloud-app/dev/qa/*.jsonl; do
-  echo "$script"
-  # Each command with its answer, shown only when one fails.
-  if ! transcript=$(crates/omacloud-app/dev/qa.sh target/debug/omacloud-app "$script" 2>&1); then
-    printf '%s\n' "$transcript"
-    exit 1
-  fi
-done
+# The app is built for its QA, and that build is the one whose links are checked.
+if want app || want rust; then
+  cargo build --locked -q -p omacloud-app --features qa
+fi
+if want app; then
+  step "the app, driven through its scripted QA (needs gtk4-broadwayd)"
+  for script in crates/omacloud-app/dev/qa/*.jsonl; do
+    echo "$script"
+    # Each command with its answer, shown only when one fails.
+    if ! transcript=$(crates/omacloud-app/dev/qa.sh target/debug/omacloud-app "$script" 2>&1); then
+      printf '%s\n' "$transcript"
+      exit 1
+    fi
+  done
+fi
 
-cargo build --locked -q -p omacloud
-step "the programs link only what every Omarchy computer has (scripts/check-links.sh)"
-scripts/check-links.sh 2.39 target/debug/omacloud target/debug/omacloud-app
+if want rust || want sync || want connector; then
+  cargo build --locked -q -p omacloud
+fi
+if want rust; then
+  step "the programs link only what every Omarchy computer has (scripts/check-links.sh)"
+  scripts/check-links.sh 2.39 target/debug/omacloud target/debug/omacloud-app
+fi
 # A check that is skipped where its tool is missing proves nothing when it passes, so without restic this fails:
 # NO_RESTIC=1 says the restore was left out on purpose, on a machine that has none. CI installs restic.
 if [[ ${NO_RESTIC:-} == 1 ]]; then
   echo "note: skipping the plain-restic restore (NO_RESTIC=1)" >&2
-else
+elif want sync; then
   command -v "${RESTIC:-restic}" >/dev/null \
     || { echo "restic is required (Arch: restic); NO_RESTIC=1 leaves the restore out" >&2; exit 1; }
 fi
 
-packaging() {
+syntax() {
   # bash -n reads one script (the rest are its arguments), so one at a time
   for f in install.sh pkgbuild/PKGBUILD packaging/omarchy-pkgs/omacloud/PKGBUILD scripts/*.sh .githooks/pre-push \
     server/deploy.sh server/build-files.sh server/set-secret.sh; do
     bash -n "$f"
   done
+}
+packaging() {
+  syntax
   for t in scripts/tests/*.py; do python3 "$t"; done
 }
 server() { cd server && { [[ -d node_modules ]] || npm ci; } && npm run check; }
@@ -62,14 +125,21 @@ beside() {
   ( "$@" ) >"$logs/${#names[@]}" 2>&1 &
   names+=("$name") pids+=($!)
 }
-beside "the bar widget, linted and run on the daemon's line (needs quickshell and qmllint)" scripts/bar-widget.sh
-[[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh target/debug/omacloud
-beside "an account in a bucket" scripts/s3-sync.sh target/debug/omacloud
-beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh target/debug/omacloud
-beside "the connector for agents, on stand-ins for the storage and for Cloudflare (needs node and Rust's wasm32 target)" \
-  scripts/connector.sh target/debug/omacloud
-beside "server" server
-beside "packaging" packaging
+if want bar; then
+  beside "the bar widget, linted and run on the daemon's line (needs quickshell and qmllint)" scripts/bar-widget.sh
+fi
+if want sync; then
+  [[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh target/debug/omacloud
+  beside "an account in a bucket" scripts/s3-sync.sh target/debug/omacloud
+  beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh target/debug/omacloud
+fi
+if want connector; then
+  beside "the connector for agents, on stand-ins for the storage and for Cloudflare (needs node and Rust's wasm32 target)" \
+    scripts/connector.sh target/debug/omacloud
+fi
+if want server; then beside "server" server; fi
+# The scripts' syntax is checked whatever changed.
+if want packaging; then beside "packaging" packaging; else beside "the scripts' syntax" syntax; fi
 failed=0
 for i in "${!names[@]}"; do
   wait "${pids[$i]}" && ok=1 || ok=0
@@ -82,4 +152,9 @@ for i in "${!names[@]}"; do
 done
 [[ $failed == 0 ]] || exit 1
 
-printf '\nAll checks passed.\n'
+if [[ -n $skipped ]]; then
+  # Not the same as passing: these did not run.
+  printf '\nThe checks this change reaches passed. Not run:%s (bin/check runs everything).\n' "$skipped"
+else
+  printf '\nAll checks passed.\n'
+fi
