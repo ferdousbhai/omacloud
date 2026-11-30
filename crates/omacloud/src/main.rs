@@ -4331,7 +4331,7 @@ fn choose(paths: &Paths, what: Option<String>, choice: Option<Choice>) -> Out {
     let chosen = chosen(paths, &config, &what)?;
     if choice == Choice::Backup && !matches!(chosen, Chosen::File(_)) {
         return Err(fail::usage("only a settings file can be backed up only")
-            .hint("folders and groups sync or are off; for a file: `omacloud choose ~/.claude/CLAUDE.md backup`")
+            .hint("folders and groups sync or are off; for a file: `omacloud choose ~/.gitconfig backup`")
             .into());
     }
     let on = choice == Choice::Sync;

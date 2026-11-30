@@ -240,14 +240,14 @@ impl Manifest {
             .any(|(t, p)| *t == Tier::Shared && matches(p, rel))
     }
 
-    /// Links among what Omacloud's additions would share (a file, or a
-    /// directory on the way to one): left as they are, never read or
-    /// written through.
+    /// Links among what Omacloud's additions would share or keep for one
+    /// computer (a file, or a directory on the way to one): left as they
+    /// are, never read or written through.
     #[must_use]
     pub fn linked(&self, home: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for (tier, pattern) in &self.entries[self.omarchy..] {
-            if *tier != Tier::Shared {
+            if *tier == Tier::Local {
                 continue;
             }
             let mut parts = components(pattern);
@@ -962,8 +962,10 @@ mod tests {
         assert!(has(".config/herdr/config.toml"));
         assert!(has(".claude/projects/x/memory/MEMORY.md"));
         assert!(has(".claude/projects/x/memory/mine.md"));
+        // instructions for every project are each computer's own
+        assert!(!has(".gemini/AGENTS.md") && m.is_machine(Path::new(".gemini/AGENTS.md")));
+        assert!(m.is_machine(Path::new(".claude/CLAUDE.md")) && m.is_machine(Path::new(".agents/AGENTS.md")));
         for p in [
-            ".gemini/AGENTS.md",
             ".gemini/config/skills/mine/SKILL.md",
             ".gemini/config/workflows/release.md",
             ".gemini/config/global_workflows/review.md",

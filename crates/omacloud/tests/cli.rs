@@ -758,18 +758,26 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(s["data"]["skipped"], serde_json::json!([]), "{s}");
 
     // choosing, one thing at a time
-    let claude = h.path("home/.claude/CLAUDE.md");
+    let claude = h.path("home/.claude/keybindings.json");
     std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
     std::fs::write(&claude, "only here\n").unwrap();
     let claude = claude.to_string_lossy();
     let s = json(&h.run("b", &["choose", &claude, "backup"]));
     assert_eq!(s["data"]["choice"], "backup", "{s}");
     let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["own"], serde_json::json!([".claude/CLAUDE.md"]), "{s}");
+    assert_eq!(s["data"]["own"], serde_json::json!([".claude/keybindings.json"]), "{s}");
     let monitors = h.path("home/.config/hypr/monitors.lua");
     let monitors = monitors.to_string_lossy();
     // about the computer: backed up or off, never synced
     machine_error(&h.run("b", &["choose", &monitors, "sync"]), "usage", "usage");
+    // and so are an agent's instructions for every project
+    let instructions = h.path("home/.claude/CLAUDE.md");
+    std::fs::write(&instructions, "on this computer, use its own tools\n").unwrap();
+    machine_error(
+        &h.run("b", &["choose", &instructions.to_string_lossy(), "sync"]),
+        "usage",
+        "usage",
+    );
     assert_eq!(
         json(&h.run("b", &["choose", &monitors, "off"]))["data"]["choice"],
         "off"
@@ -820,7 +828,7 @@ fn versions_find_a_folder_another_computer_added() {
             .find(|i| i["name"] == name)
             .unwrap_or_else(|| panic!("{name}: {all}"))
     };
-    assert_eq!(find("~/.claude/CLAUDE.md")["choices"]["b"], "backup", "{all}");
+    assert_eq!(find("~/.claude/keybindings.json")["choices"]["b"], "backup", "{all}");
     assert_eq!(find("~/.config/hypr/monitors.lua")["choices"]["b"], "off", "{all}");
     assert_eq!(find("agents")["choices"]["a"], "sync", "{all}");
     assert_eq!(find("Work")["choices"]["b"], "sync", "{all}");
@@ -830,8 +838,9 @@ fn versions_find_a_folder_another_computer_added() {
         json(&h.run("b", &["choose", &claude, "sync"]))["data"]["choice"],
         "sync"
     );
+    // the instructions stay this computer's own, unasked
     let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["own"], serde_json::json!([]), "{s}");
+    assert_eq!(s["data"]["own"], serde_json::json!([".claude/CLAUDE.md"]), "{s}");
 }
 
 #[test]

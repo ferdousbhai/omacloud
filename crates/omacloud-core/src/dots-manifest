@@ -75,8 +75,14 @@ shared .local/share/icons/hicolor/256x256/apps/*
 # when every hook in it does. Codex's config.toml and
 # pi's settings.json sync without their machine-only parts (project trust,
 # version notes, the device's id): see agents.rs.
+# An agent's standing instructions for every project are each computer's own:
+# what one is told (its tools, its paths, how to work there) is often wrong on
+# another, and a person who never meant to share them found a laptop's
+# replaced. Backed up from each computer, so one taking its place gets them.
+# Omarchy keeps one file, ~/.agents/AGENTS.md, and links each agent's to it.
+machine .agents/AGENTS.md
 shared .agents/skills/**
-shared .claude/CLAUDE.md
+machine .claude/CLAUDE.md
 shared .claude/keybindings.json
 shared .claude/agents/**
 shared .claude/commands/**
@@ -90,25 +96,25 @@ shared .claude/themes/**
 shared .claude/projects/*/memory/**
 machine .claude/settings.local.json
 local .claude/.credentials.json
-shared .codex/AGENTS.md
+machine .codex/AGENTS.md
 shared .codex/rules/**
 shared .codex/prompts/**
 shared .codex/skills/**
 local .codex/skills/.system/**
 local .codex/auth.json
-shared .gemini/GEMINI.md
+machine .gemini/GEMINI.md
 shared .gemini/commands/**
 shared .gemini/skills/**
 # Antigravity (agy): its instructions, skills, workflows, hook scripts and MCP
 # servers, never its brain, conversations or databases
-shared .gemini/AGENTS.md
+machine .gemini/AGENTS.md
 shared .gemini/config/skills/**
 shared .gemini/config/workflows/**
 shared .gemini/config/global_workflows/**
 shared .gemini/config/hooks/**
 shared .gemini/config/mcp_config.json
 shared .config/opencode/opencode.json
-shared .config/opencode/AGENTS.md
+machine .config/opencode/AGENTS.md
 shared .config/opencode/tui.json
 shared .config/opencode/tui.jsonc
 shared .config/opencode/agent/**
@@ -117,7 +123,7 @@ shared .config/opencode/command/**
 shared .config/opencode/commands/**
 shared .config/opencode/skills/**
 shared .config/opencode/plugins/**
-shared .pi/agent/AGENTS.md
+machine .pi/agent/AGENTS.md
 shared .pi/agent/keybindings.json
 shared .pi/agent/models.json
 shared .pi/agent/prompts/**

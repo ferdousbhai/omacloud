@@ -547,7 +547,11 @@ impl Nmcli {
         }
         c.push_str(&format!("set 802-11-wireless.ssid {}\n", clean(&n.ssid)));
         c.push_str(&format!("set 802-11-wireless.hidden {}\n", yes_no(n.hidden)));
-        c.push_str(&format!("set connection.autoconnect {}\n", yes_no(n.autoconnect)));
+        // one already saved gets this afterwards ([`Nmcli::change`]): the
+        // editor asks before it saves a network newly joined by itself
+        if new {
+            c.push_str(&format!("set connection.autoconnect {}\n", yes_no(n.autoconnect)));
+        }
         c.push_str(&format!("set connection.autoconnect-priority {}\n", n.priority));
         match n.security.as_str() {
             "open" => {
@@ -563,7 +567,16 @@ impl Nmcli {
                 }
             }
         }
-        c.push_str("save persistent\nquit\n");
+        c.push_str("save persistent\n");
+        // "Saving the connection with 'autoconnect=yes'. That might result
+        // in an immediate activation of the connection. Do you still want to
+        // save?", which it asks of every new network joined by itself.
+        // Unanswered, it took `quit` for a no and saved nothing: no network
+        // from another computer was ever added
+        if new && n.autoconnect {
+            c.push_str("yes\n");
+        }
+        c.push_str("quit\n");
         c
     }
 }
@@ -709,6 +722,18 @@ impl Manager for Nmcli {
         Self::run(
             &["connection", "edit", "uuid", uuid],
             Some(&self.commands(n, false, system)),
+        )?;
+        // outside the editor, which would ask (see `commands`)
+        Self::run(
+            &[
+                "connection",
+                "modify",
+                "uuid",
+                uuid,
+                "connection.autoconnect",
+                yes_no(n.autoconnect),
+            ],
+            None,
         )
         .map(|_| ())
     }
@@ -768,7 +793,16 @@ mod tests {
         let c = nm.commands(&n, true, false);
         assert!(c.contains("set 802-11-wireless-security.psk k\n"));
         assert!(c.contains("set connection.permissions user:me\n"));
-        assert!(c.ends_with("save persistent\nquit\n"));
+        // the editor asks before saving a new network that joins by itself
+        assert!(c.ends_with("save persistent\nyes\nquit\n"));
         assert!(!nm.commands(&n, true, true).contains("permissions"));
+        let quiet = Network {
+            autoconnect: false,
+            ..n.clone()
+        };
+        assert!(nm.commands(&quiet, true, true).ends_with("save persistent\nquit\n"));
+        // one already saved is asked nothing: its joining is set outside
+        let c = nm.commands(&n, false, true);
+        assert!(!c.contains("autoconnect ") && c.ends_with("save persistent\nquit\n"));
     }
 }

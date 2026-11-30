@@ -9,6 +9,15 @@
   conflict copies of files neither had changed. It now waits for the other.
 - The bar widget is asked for again when Omarchy's shell doesn't know it yet, and a start that
   couldn't show it no longer counts as shown.
+- An agent's instructions for every project (`~/.claude/CLAUDE.md`, Codex's, Gemini's,
+  Antigravity's, opencode's and pi's `AGENTS.md` or `GEMINI.md`, and Omarchy's
+  `~/.agents/AGENTS.md`, which wasn't kept at all) are each computer's own: backed up from it,
+  never written on another. They synced before, so one computer's instructions replaced
+  another's. Each computer keeps the file it has; `omacloud restore-machine --from <computer>
+  --replacing` brings one to the computer taking its place.
+- Saved Wi-Fi networks from another computer are added. None ever was: NetworkManager's editor
+  asks before saving a new network that joins by itself, the question went unanswered, and
+  nothing was saved ("NetworkManager refused N change(s)").
 - `init --folders` says what it decides: the usual folders of home. Any other folder the account
   syncs comes to a new computer too.
 

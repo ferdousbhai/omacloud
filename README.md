@@ -244,10 +244,14 @@ project of their own ([docs/providers.md](docs/providers.md)).
   programs' launchers stay.
 - **Theme:** the Omarchy theme you chose. Changed on one computer, it's set on
   the others, as choosing it in the menu does; one not installed there waits.
-- **AI agents:** what you wrote or chose for them: the settings, instructions
-  (`CLAUDE.md`, `AGENTS.md`), skills (theirs and `~/.agents/skills`), commands
+- **AI agents:** what you wrote or chose for them: the settings, skills
+  (theirs and `~/.agents/skills`), commands
   and themes of Claude Code, Codex, Gemini, Antigravity, opencode, pi, Grok and Copilot,
-  and what Claude Code remembers of each project (its memory files).
+  and what Claude Code remembers of each project (its memory files). Their
+  instructions for every project (`~/.claude/CLAUDE.md`, an `AGENTS.md` or
+  `GEMINI.md` beside it, Omarchy's `~/.agents/AGENTS.md`) are each computer's
+  own: backed up, so a computer taking its place gets them, and never written
+  on another, where its tools and paths may not be.
   Never their sign-ins, sessions, history, caches or databases: any credential,
   auth or token file is refused by name. API keys written into these settings
   files (a provider's `apiKey`, an MCP server's env or headers) sync with them,
@@ -325,15 +329,14 @@ every folder, group of settings and settings file:
 omacloud choose                                # what syncs on every computer
 omacloud choose Pictures off                   # a folder
 omacloud choose wifi off                       # a group of settings
-omacloud choose ~/.claude/CLAUDE.md backup     # a file only this computer uses
+omacloud choose ~/.gitconfig backup            # a file only this computer uses
 ```
 
 The app shows the same under Devices > What each computer keeps: a row per computer that opens to its folders and settings, each marked synced, backed up only or off. Files about
 the machine (`monitors.lua`, `hyprland.lua`, `autostart.lua`, `input.lua`, the
-bar's `shell.json`, Claude Code's `settings.local.json`) are backed up only, or
-off; they never sync. Where only a few lines of a file differ, keep it synced
-and put those lines in a file that's backed up only, which the synced one
-includes (`@~/.claude/CLAUDE.thinkpad.md` in a `CLAUDE.md`). A computer taking
+bar's `shell.json`, Claude Code's `settings.local.json`) and an agent's
+instructions for every project (`CLAUDE.md`, `AGENTS.md`) are backed up only, or
+off; they never sync. A computer taking
 another's place gets the other's backed-up files with
 `omacloud restore-machine --from thinkpad --replacing`, for 30 days after the
 old one was removed too.
