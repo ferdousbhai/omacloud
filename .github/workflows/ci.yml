@@ -33,7 +33,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # Whether this run builds everything, known before the cache is restored, since only such a run may save it.
+      # Root asks, the checkout being its own until the step below.
+      - id: scope
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          full=true
+          if [ -n "$CHANGED" ]; then
+            bin/check $CHANGED --list | grep -q '^everything' || full=false
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+        env:
+          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
+      # The dependencies as debug builds have them, optimised (Cargo.toml's [profile.dev.package."*"]): the key says
+      # so because the action's own key does not follow a profile, and a cache from before that setting was restored
+      # on every run and never replaced, so each run built all 460 crates twice over, for clippy and for the tests.
+      # Saved by a run that builds everything alone: one that skipped the crates would save a cache without them.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: deps-opt2
+          save-if: ${{ steps.scope.outputs.full == 'true' }}
       # The checks run as an ordinary user, as the app does: the container's root ignores file permissions, which the
       # tests of files that can't be deleted rely on. The checkout, and the target the cache restored, become its own.
       - run: |
@@ -61,6 +80,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: deps-opt2
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - run: cargo build --locked -p omacloud -p omacloud-app
       - run: cargo test --locked --workspace
