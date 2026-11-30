@@ -277,6 +277,28 @@ fn sync_reports_what_it_did() {
     assert_eq!(stdout(&ids), format!("{}\n", v["data"][0]["seq"]));
 }
 
+/// The daemon and a `sync` run by hand, pulling at once, kept each other's
+/// files as conflict copies: a sync waits for the one before it.
+#[test]
+fn a_sync_waits_for_another_on_the_same_computer() {
+    let h = Home::new();
+    h.create();
+    let lock = File::create(h.path("a.d/state.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut second = h
+        .cmd("a", &["sync"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert!(second.try_wait().unwrap().is_none(), "it didn't wait");
+    lock.unlock().unwrap();
+    let out = second.wait_with_output().unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["data"]["conflicts"], 0);
+}
+
 #[test]
 fn a_machine_error_is_one_json_document_and_text_goes_to_stderr() {
     let h = Home::new();

@@ -136,10 +136,12 @@ enum Cmd {
         /// a shared directory (with --repo)
         #[arg(long)]
         coordinator: Option<String>,
-        /// Folders of home to sync on this computer, comma separated [default:
-        /// Desktop,Documents,Pictures]. The usual folders left out (Music,
-        /// Videos, Downloads, ...) are skipped here even if another computer
-        /// syncs them
+        /// Which of the usual folders of home sync on this computer, comma
+        /// separated [default: Desktop,Documents,Pictures]. The usual ones
+        /// left out (Music, Videos, Downloads, ...) are skipped here even if
+        /// another computer syncs them. Any other folder the account syncs
+        /// (say `Work`) comes here too: `omacloud choose <folder> off`
+        /// leaves one out
         #[arg(long, value_delimiter = ',')]
         folders: Option<Vec<String>>,
         /// Also sync Omarchy settings (`omacloud settings on`)
@@ -1913,11 +1915,14 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let mut uploads = uploads::Uploads::new(&config.repo);
     let mut bar = bar::Bar::new(&paths.data, paths.is_default());
     // in Omarchy's bar from the first run on, as its other sync shows there;
-    // once only, so taking it out stays taken out
+    // once only, so taking it out stays taken out. One that failed isn't
+    // decided: the shell may not have been up yet, and the next start asks
     if paths.is_default() && !paths.bar_decided().exists() {
-        _ = fs::write(paths.bar_decided(), "");
         match bar::show(&Paths::config_home()) {
-            Ok(()) => info!("Omacloud is in the bar; `omacloud bar off` takes it out"),
+            Ok(()) => {
+                _ = fs::write(paths.bar_decided(), "");
+                info!("Omacloud is in the bar; `omacloud bar off` takes it out");
+            }
             Err(e) => info!("not in the bar: {e:#}"),
         }
     }

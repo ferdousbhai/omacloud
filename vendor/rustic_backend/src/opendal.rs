@@ -13,7 +13,7 @@ use log::{error, trace, warn};
 use opendal::{
     Entry, Metadata,
     blocking::{Operator, StdReader},
-    layers::{ConcurrentLimitLayer, LoggingLayer, RetryLayer, ThrottleLayer},
+    layers::{ConcurrentLimitLayer, LoggingLayer, RetryLayer, ThrottleLayer, TimeoutLayer},
     options::{ListOptions, ReadOptions},
 };
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -160,6 +160,14 @@ impl OpenDALBackend {
                 .attach_context("path", path.as_ref().to_string())
                 .attach_context("schema", scheme.to_string())
             })?
+            // Omacloud: a request on a connection that died is given up and
+            // tried again, not waited on forever. Ten minutes, as a pack on
+            // a slow line goes up in one call.
+            .layer(
+                TimeoutLayer::new()
+                    .with_timeout(std::time::Duration::from_secs(60))
+                    .with_io_timeout(std::time::Duration::from_secs(600)),
+            )
             .layer(RetryLayer::new().with_max_times(max_retries).with_jitter());
 
         if let Some(Throttle { bandwidth, burst }) = throttle {

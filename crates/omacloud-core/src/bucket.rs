@@ -22,7 +22,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use opendal::{ErrorKind, blocking::Operator, layers::RetryLayer, options};
+use opendal::{
+    ErrorKind,
+    blocking::Operator,
+    layers::{RetryLayer, TimeoutLayer},
+    options,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -42,6 +47,17 @@ fn runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("a tokio runtime")
     })
+}
+
+/// A deadline for every request: OpenDAL's HTTP client has none, so one on a
+/// connection that died (a laptop that changed networks, a router that
+/// dropped it) would be waited on forever, and the daemon with it. These
+/// records are small, so a minute is long. It goes under the retries, which
+/// then try a request that ran out of time again.
+fn deadline() -> TimeoutLayer {
+    TimeoutLayer::new()
+        .with_timeout(Duration::from_secs(60))
+        .with_io_timeout(Duration::from_secs(60))
 }
 
 /// Rewritten on every write others need; see the module docs.
@@ -83,6 +99,7 @@ impl Links {
         let _guard = runtime().enter();
         let op = opendal::Operator::via_iter(scheme, options)
             .with_context(|| format!("opening the {scheme} location for a web link"))?
+            .layer(deadline())
             .layer(RetryLayer::new().with_jitter());
         Ok(Self { op, root })
     }
@@ -199,6 +216,7 @@ impl Inbox {
         let _guard = runtime().enter();
         let op = opendal::Operator::via_iter(scheme, options)
             .with_context(|| format!("opening the {scheme} location for the inbox"))?
+            .layer(deadline())
             .layer(RetryLayer::new().with_jitter());
         Ok(Self { op, prefix })
     }
@@ -293,6 +311,7 @@ impl Browsers {
         let _guard = runtime().enter();
         let op = opendal::Operator::via_iter(scheme, options)
             .with_context(|| format!("opening the {scheme} location for browsers"))?
+            .layer(deadline())
             .layer(RetryLayer::new().with_jitter());
         Ok(Self { op, prefix })
     }
@@ -379,8 +398,13 @@ pub fn key_refused(err: &anyhow::Error) -> bool {
 #[must_use]
 pub fn unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
-        e.downcast_ref::<opendal::Error>()
-            .is_some_and(|e| e.is_temporary() || e.kind() == ErrorKind::RateLimited)
+        e.downcast_ref::<opendal::Error>().is_some_and(|e| {
+            e.is_temporary()
+                || e.kind() == ErrorKind::RateLimited
+                // a request that ran out of time ([`deadline`]), once the
+                // retries gave up on it: OpenDAL gives that no kind of its own
+                || e.to_string().contains("timeout reached")
+        })
     })
 }
 
@@ -413,7 +437,8 @@ impl BucketCoordinator {
     pub fn new(scheme: &str, options: &BTreeMap<String, String>) -> Result<Self> {
         let _guard = runtime().enter();
         let once = opendal::Operator::via_iter(scheme, options.clone())
-            .with_context(|| format!("opening the {scheme} location for coordination"))?;
+            .with_context(|| format!("opening the {scheme} location for coordination"))?
+            .layer(deadline());
         let op = once.clone().layer(RetryLayer::new().with_jitter());
         Ok(Self {
             op: Operator::new(op)?,
@@ -730,6 +755,16 @@ impl Coordinator for BucketCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that ran out of time is the storage out of reach, as the
+    /// daemon and the CLI word it, even after the retries gave it up.
+    #[test]
+    fn a_request_out_of_time_is_the_storage_out_of_reach() {
+        let gave_up = opendal::Error::new(ErrorKind::Unexpected, "io operation timeout reached").set_persistent();
+        assert!(unreachable(&anyhow::Error::new(gave_up).context("listing devices")));
+        let other = opendal::Error::new(ErrorKind::Unexpected, "something else").set_persistent();
+        assert!(!unreachable(&anyhow::Error::new(other)));
+    }
 
     #[test]
     fn refused_and_unreachable_by_kind() {

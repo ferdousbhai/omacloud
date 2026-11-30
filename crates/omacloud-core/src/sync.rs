@@ -2085,6 +2085,7 @@ impl Engine {
     /// On I/O and repository errors, and when the coordinator serves a
     /// history this device can't verify (see [`crate::head::HeadError`]).
     pub fn sync(&mut self) -> Result<Stats> {
+        let _alone = self.alone()?;
         self.clean_leftovers();
         self.refresh_dormant();
         // asked once, before this sync's look makes the answer no
@@ -2103,6 +2104,39 @@ impl Engine {
         self.apply_merged();
         self.tell_synced();
         Ok(stats)
+    }
+
+    /// One sync at a time on a computer, by a lock beside its state, held
+    /// until the sync returns. The daemon and a command run by hand, both
+    /// pulling into the same folder, each took the files the other had just
+    /// written for changes made here and kept them as conflict copies. One
+    /// that waited starts from the state the other left.
+    fn alone(&mut self) -> Result<Option<fs::File>> {
+        let Some(path) = self.state_path.clone() else {
+            return Ok(None);
+        };
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                info!("waiting for another sync on this computer to finish");
+                lock.lock()?;
+                if let Ok(bytes) = fs::read(&path) {
+                    let state: State = serde_json::from_slice(&bytes).context("reading sync state")?;
+                    anyhow::ensure!(
+                        state.devices.root == self.state.devices.root,
+                        "sync state belongs to another account root"
+                    );
+                    self.state = state;
+                }
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        Ok(Some(lock))
     }
 
     /// Tell the coordinator the head this device stands on, when it moved,

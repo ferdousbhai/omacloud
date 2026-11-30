@@ -155,7 +155,18 @@ pub fn show(config_home: &Path) -> Result<()> {
         Err(_) => std::os::unix::fs::symlink(&from, &link)?,
     }
     omarchy(&["omarchy-shell", "shell", "rescanPlugins"])?;
-    omarchy(&["omarchy", "plugin", "enable", PLUGIN])
+    // the shell answers before it has looked: a plugin it doesn't know yet
+    // is asked for again, for a few seconds
+    let mut tries = 0;
+    loop {
+        match omarchy(&["omarchy", "plugin", "enable", PLUGIN]) {
+            Err(e) if tries < 10 && e.to_string().contains("is not known") => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Take the widget out of the bar and from among the plugins.

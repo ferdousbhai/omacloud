@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Every request to the storage has a deadline. None had one, so a request on a connection that
+  died (a laptop changing networks) was waited on forever: the daemon stopped syncing until it
+  was restarted, and a command hung.
+- One sync at a time on a computer: `omacloud sync` run while the daemon was pulling made
+  conflict copies of files neither had changed. It now waits for the other.
+- The bar widget is asked for again when Omarchy's shell doesn't know it yet, and a start that
+  couldn't show it no longer counts as shown.
+- `init --folders` says what it decides: the usual folders of home. Any other folder the account
+  syncs comes to a new computer too.
+
 ## 0.0.36 (2026-11-28)
 
 - A computer speaks to omacloud.computer only for someone who asked: 0.0.35 asked it whether you

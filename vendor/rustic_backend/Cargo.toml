@@ -217,12 +217,12 @@ version = "1.0.3"
 
 [target."cfg(not(windows))".dependencies.opendal]
 version = "0.58.1"
-features = ["blocking", "layers-throttle"]
+features = ["blocking", "layers-throttle", "layers-timeout"]
 optional = true
 
 [target."cfg(windows)".dependencies.opendal]
 version = "0.58.1"
-features = ["blocking", "layers-throttle"]
+features = ["blocking", "layers-throttle", "layers-timeout"]
 optional = true
 
 [lints.clippy]
