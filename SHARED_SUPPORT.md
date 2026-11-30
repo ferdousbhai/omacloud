@@ -15,6 +15,17 @@ changed there, so `bin/check-shared-support` has nothing to compare for it.
 | --- | --- |
 | `icloud-for-omarchy/sessiond/src/agent_skill.rs` | `cloud-mail/crates/cloudmail/src/`, `cloud-calendar/crates/cloud-calendar/src/`, `omacloud/crates/omacloud/src/`, `cloud-contacts/crates/cloud-contacts/src/` |
 | `icloud-for-omarchy/photos/src/recall_client.rs` | `cloud-mail/crates/cloudmail-gtk/src/`, `cloud-calendar/crates/cloud-calendar-gtk/src/` |
+| `icloud-for-omarchy/bin/check-changed` | `cloud-mail/bin/`, `cloud-calendar/bin/`, `cloud-contacts/bin/` |
+| `icloud-for-omarchy/bin/test-check-changed` | `cloud-mail/bin/`, `cloud-calendar/bin/`, `cloud-contacts/bin/` |
+| `icloud-for-omarchy/.githooks/pre-push` | `cloud-calendar/.githooks/`, `cloud-contacts/.githooks/` |
+
+The last three are what `bin/check --changed` stands on: the selector, its test
+and the push hook that asks for it. Each repository's rules stay its own
+(`bin/check-changed.rules` and `.cases`). Cloud Mail's hook also releases a
+pushed version tag, and Omacloud has a selector and a hook of its own design, so
+those are not copies. lastbook-for-omarchy has the selector and its test as
+they are here but keeps no record, so nothing checks its copies: copy them there
+by hand when they change.
 
 `bin/check-shared-support` is itself identical in all five repositories; its
 canonical copy is in icloud-for-omarchy. `bin/check` runs it before product checks.
