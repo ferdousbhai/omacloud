@@ -76,4 +76,7 @@ package() {
   ln -s ../omacloud.service "$pkgdir/usr/lib/systemd/user/default.target.wants/omacloud.service"
   install -Dm644 README.md docs/design.md -t "$pkgdir/usr/share/doc/$pkgname"
   install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t "$pkgdir/usr/share/licenses/$pkgname"
+  # Built against the newest libraries, installed where they are older: only
+  # libraries named the same everywhere, and no glibc newer than this.
+  scripts/check-links.sh 2.39 "$pkgdir/usr/bin/omacloud" "$pkgdir/usr/lib/omacloud/omacloud-app"
 }

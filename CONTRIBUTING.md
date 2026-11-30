@@ -137,7 +137,11 @@ commands, including wrong runtime/package architectures and embedded builder
 paths. `python3 scripts/tests/omarchy-recipe.py` checks that the Omarchy
 recipe builds the same package as `pkgbuild/PKGBUILD`, and
 `python3 scripts/tests/omarchy-pkgs.py` how a release reaches omarchy-pkgs
-(below). `bin/check` runs these checks locally before every push, and GitHub CI
+(below). `python3 scripts/tests/check-links.py` checks `scripts/check-links.sh`, which both recipes run on
+the two programs the package installs and `bin/check` on the debug builds: the
+package is built once against the newest libraries and installed where they
+are older, so a program may link only the libraries that script names and need
+no glibc above 2.39. `bin/check` runs these checks locally before every push, and GitHub CI
 runs `bin/check` on every push, in an Arch container. When a release starts CI,
 it also tests on a native ARM runner and builds the packages.
 

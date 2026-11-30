@@ -30,6 +30,8 @@ for script in crates/omacloud-app/dev/qa/*.jsonl; do
 done
 
 cargo build --locked -q -p omacloud
+step "the programs link only what every Omarchy computer has (scripts/check-links.sh)"
+scripts/check-links.sh 2.39 target/debug/omacloud target/debug/omacloud-app
 # A check that is skipped where its tool is missing proves nothing when it passes, so without restic this fails:
 # NO_RESTIC=1 says the restore was left out on purpose, on a machine that has none. CI installs restic.
 if [[ ${NO_RESTIC:-} == 1 ]]; then
