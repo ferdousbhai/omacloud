@@ -1235,6 +1235,54 @@ fn a_settings_group_back_among_others_loses_nothing() -> Result<()> {
 /// other computer; a shared file can become one computer's own, and the
 /// computer that takes its place gets them all.
 #[test]
+fn instructions_are_each_computers_own_until_it_shares_them() -> Result<()> {
+    use omacloud_core::settings::{MACHINES, Manifest};
+    let w = World::new(&["a", "b", "c"])?;
+    let (ha, hb, hc) = (w.home("a"), w.home("b"), w.home("c"));
+    let claude = ".claude/CLAUDE.md";
+    let m = format!("own {claude}\n");
+    let sharing = || -> Result<Manifest> {
+        Ok(Manifest::parse(&m)?.sharing(&std::collections::BTreeSet::from([PathBuf::from(claude)])))
+    };
+    write(&ha, claude, "a's\n");
+    write(&hb, claude, "b's\n");
+    let (mut a, mut b) = (w.engine_with_manifest("a", &m)?, w.engine_with_manifest("b", &m)?);
+    a.sync()?;
+    b.sync()?;
+    a.sync()?;
+    // neither is asked anything, and each one's is backed up
+    assert_eq!(fs::read_to_string(ha.join(claude))?, "a's\n");
+    assert_eq!(fs::read_to_string(hb.join(claude))?, "b's\n");
+    assert!(a.settings_status().held.is_empty() && b.settings_status().held.is_empty());
+    assert_eq!(b.settings_status().own, [PathBuf::from(claude)]);
+    assert_eq!(
+        a.versions(&Path::new(MACHINES).join(w.public("b")).join(claude))?.len(),
+        1
+    );
+
+    // a shares its file: b, which didn't choose to, keeps its own
+    drop(a);
+    let mut a = w.engine_with_parsed("a", sharing()?)?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(hb.join(claude))?, "b's\n");
+    assert!(b.settings_status().held.is_empty());
+
+    // c shares it too, and has a's
+    let mut c = w.engine_with_parsed("c", sharing()?)?;
+    c.sync()?;
+    assert_eq!(fs::read_to_string(hc.join(claude))?, "a's\n");
+    write(&hc, claude, "a's, edited on c\n");
+    c.notice([hc.join(claude)]);
+    c.sync()?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(ha.join(claude))?, "a's, edited on c\n");
+    assert_eq!(fs::read_to_string(hb.join(claude))?, "b's\n");
+    Ok(())
+}
+
+#[test]
 fn each_computers_own_settings_are_kept_apart_and_follow_its_replacement() -> Result<()> {
     use omacloud_core::settings::{MACHINES, Manifest};
     let w = World::new(&["a", "b", "c"])?;

@@ -770,13 +770,27 @@ fn versions_find_a_folder_another_computer_added() {
     let monitors = monitors.to_string_lossy();
     // about the computer: backed up or off, never synced
     machine_error(&h.run("b", &["choose", &monitors, "sync"]), "usage", "usage");
-    // and so are an agent's instructions for every project
+    // an agent's instructions for every project are backed up only until chosen
     let instructions = h.path("home/.claude/CLAUDE.md");
     std::fs::write(&instructions, "on this computer, use its own tools\n").unwrap();
-    machine_error(
-        &h.run("b", &["choose", &instructions.to_string_lossy(), "sync"]),
-        "usage",
-        "usage",
+    let instructions = instructions.to_string_lossy();
+    let s = json(&h.run("b", &["settings", "status"]));
+    assert!(
+        s["data"]["own"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(".claude/CLAUDE.md")),
+        "{s}"
+    );
+    assert_eq!(
+        json(&h.run("b", &["choose", &instructions, "sync"]))["data"]["choice"],
+        "sync"
+    );
+    let s = json(&h.run("b", &["settings", "status"]));
+    assert_eq!(s["data"]["own"], serde_json::json!([".claude/keybindings.json"]), "{s}");
+    assert_eq!(
+        json(&h.run("b", &["choose", &instructions, "backup"]))["data"]["choice"],
+        "backup"
     );
     assert_eq!(
         json(&h.run("b", &["choose", &monitors, "off"]))["data"]["choice"],

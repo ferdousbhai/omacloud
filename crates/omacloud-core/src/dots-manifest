@@ -1,6 +1,8 @@
 # tier path (relative to home). Only audited regular files are ever stored.
 # Local files are never stored; machine files (Omacloud's additions) are
-# stored under each computer's name and never applied on another.
+# stored under each computer's name and never applied on another. An own file
+# (Omacloud's too) is kept the same way on each computer until it chooses to
+# share it, and is shared among those that do.
 shared .bashrc
 shared .XCompose
 shared .config/hypr/bindings.lua
@@ -75,14 +77,15 @@ shared .local/share/icons/hicolor/256x256/apps/*
 # when every hook in it does. Codex's config.toml and
 # pi's settings.json sync without their machine-only parts (project trust,
 # version notes, the device's id): see agents.rs.
-# An agent's standing instructions for every project are each computer's own:
+# An agent's standing instructions for every project are each computer's own
+# unless it chooses to share them (`omacloud choose <file> sync`):
 # what one is told (its tools, its paths, how to work there) is often wrong on
 # another, and a person who never meant to share them found a laptop's
 # replaced. Backed up from each computer, so one taking its place gets them.
 # Omarchy keeps one file, ~/.agents/AGENTS.md, and links each agent's to it.
-machine .agents/AGENTS.md
+own .agents/AGENTS.md
 shared .agents/skills/**
-machine .claude/CLAUDE.md
+own .claude/CLAUDE.md
 shared .claude/keybindings.json
 shared .claude/agents/**
 shared .claude/commands/**
@@ -96,25 +99,25 @@ shared .claude/themes/**
 shared .claude/projects/*/memory/**
 machine .claude/settings.local.json
 local .claude/.credentials.json
-machine .codex/AGENTS.md
+own .codex/AGENTS.md
 shared .codex/rules/**
 shared .codex/prompts/**
 shared .codex/skills/**
 local .codex/skills/.system/**
 local .codex/auth.json
-machine .gemini/GEMINI.md
+own .gemini/GEMINI.md
 shared .gemini/commands/**
 shared .gemini/skills/**
 # Antigravity (agy): its instructions, skills, workflows, hook scripts and MCP
 # servers, never its brain, conversations or databases
-machine .gemini/AGENTS.md
+own .gemini/AGENTS.md
 shared .gemini/config/skills/**
 shared .gemini/config/workflows/**
 shared .gemini/config/global_workflows/**
 shared .gemini/config/hooks/**
 shared .gemini/config/mcp_config.json
 shared .config/opencode/opencode.json
-machine .config/opencode/AGENTS.md
+own .config/opencode/AGENTS.md
 shared .config/opencode/tui.json
 shared .config/opencode/tui.jsonc
 shared .config/opencode/agent/**
@@ -123,7 +126,7 @@ shared .config/opencode/command/**
 shared .config/opencode/commands/**
 shared .config/opencode/skills/**
 shared .config/opencode/plugins/**
-machine .pi/agent/AGENTS.md
+own .pi/agent/AGENTS.md
 shared .pi/agent/keybindings.json
 shared .pi/agent/models.json
 shared .pi/agent/prompts/**

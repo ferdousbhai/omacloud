@@ -11,10 +11,12 @@
   couldn't show it no longer counts as shown.
 - An agent's instructions for every project (`~/.claude/CLAUDE.md`, Codex's, Gemini's,
   Antigravity's, opencode's and pi's `AGENTS.md` or `GEMINI.md`, and Omarchy's
-  `~/.agents/AGENTS.md`, which wasn't kept at all) are each computer's own: backed up from it,
-  never written on another. They synced before, so one computer's instructions replaced
-  another's. Each computer keeps the file it has; `omacloud restore-machine --from <computer>
-  --replacing` brings one to the computer taking its place.
+  `~/.agents/AGENTS.md`, which wasn't kept at all) are each computer's own unless you say
+  otherwise: backed up from it, not written on another. They synced before, so one computer's
+  instructions replaced another's. Each computer keeps the file it has; `omacloud
+  restore-machine --from <computer> --replacing` brings one to the computer taking its place.
+  To share one, `omacloud choose ~/.claude/CLAUDE.md sync` on each computer that should have
+  the same.
 - Saved Wi-Fi networks from another computer are added. None ever was: NetworkManager's editor
   asks before saving a new network that joins by itself, the question went unanswered, and
   nothing was saved ("NetworkManager refused N change(s)").

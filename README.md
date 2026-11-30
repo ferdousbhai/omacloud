@@ -250,8 +250,10 @@ project of their own ([docs/providers.md](docs/providers.md)).
   and what Claude Code remembers of each project (its memory files). Their
   instructions for every project (`~/.claude/CLAUDE.md`, an `AGENTS.md` or
   `GEMINI.md` beside it, Omarchy's `~/.agents/AGENTS.md`) are each computer's
-  own: backed up, so a computer taking its place gets them, and never written
-  on another, where its tools and paths may not be.
+  own to begin with: backed up, so a computer taking its place gets them, and not
+  written on another, where its tools and paths may not be. `omacloud choose
+  ~/.claude/CLAUDE.md sync` on the computers that should share one makes it the
+  same on them.
   Never their sign-ins, sessions, history, caches or databases: any credential,
   auth or token file is refused by name. API keys written into these settings
   files (a provider's `apiKey`, an MCP server's env or headers) sync with them,
@@ -334,9 +336,9 @@ omacloud choose ~/.gitconfig backup            # a file only this computer uses
 
 The app shows the same under Devices > What each computer keeps: a row per computer that opens to its folders and settings, each marked synced, backed up only or off. Files about
 the machine (`monitors.lua`, `hyprland.lua`, `autostart.lua`, `input.lua`, the
-bar's `shell.json`, Claude Code's `settings.local.json`) and an agent's
-instructions for every project (`CLAUDE.md`, `AGENTS.md`) are backed up only, or
-off; they never sync. A computer taking
+bar's `shell.json`, Claude Code's `settings.local.json`) are backed up only, or
+off; they never sync. An agent's instructions for every project (`CLAUDE.md`,
+`AGENTS.md`) are backed up only until you choose sync for them. A computer taking
 another's place gets the other's backed-up files with
 `omacloud restore-machine --from thinkpad --replacing`, for 30 days after the
 old one was removed too.

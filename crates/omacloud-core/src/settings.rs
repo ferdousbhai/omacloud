@@ -11,7 +11,9 @@
 //! (its monitors, what it starts) that is kept, with its versions, under
 //! that computer's key ([`MACHINES`]) and never written on another. A
 //! person can make any shared file their computer's own too (see
-//! [`Manifest::keeping`]). People see this tier as "backed up only".
+//! [`Manifest::keeping`]), and an `own` line is a shared file that starts
+//! that way on every computer, until one shares it ([`Manifest::sharing`]).
+//! People see this tier as "backed up only".
 //!
 //! As dots does, settings sync stands down ("dormant") when manifest paths
 //! are symlinks or another dotfile manager is in use: those users already
@@ -64,16 +66,22 @@ pub struct Manifest {
     keep: BTreeSet<PathBuf>,
     /// Files this computer leaves out: neither shared nor kept as its own.
     off: BTreeSet<PathBuf>,
+    /// Files each computer keeps as its own unless it chooses to share them
+    /// (`own` lines): shared entries otherwise.
+    own: BTreeSet<PathBuf>,
+    /// The `own` files this computer shares.
+    share: BTreeSet<PathBuf>,
 }
 
 impl Manifest {
     /// # Errors
     ///
-    /// On a line that isn't `shared`, `local` or `machine` and a path, or a path
-    /// that isn't plainly relative.
+    /// On a line that isn't `shared`, `own`, `local` or `machine` and a path, or
+    /// a path that isn't plainly relative.
     pub fn parse(text: &str) -> Result<Self> {
         let mut entries = Vec::new();
         let mut omarchy = None;
+        let mut own = BTreeSet::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.starts_with(ADDITIONS) && omarchy.is_none() {
@@ -86,11 +94,12 @@ impl Manifest {
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| anyhow::anyhow!("manifest line {}: expected `tier path`", n + 1))?;
             let tier = match tier {
-                "shared" => Tier::Shared,
+                "shared" | "own" => Tier::Shared,
                 "local" => Tier::Local,
                 "machine" => Tier::Machine,
                 other => anyhow::bail!("manifest line {}: unknown tier `{other}`", n + 1),
             };
+            let by_default = tier == Tier::Shared && line.starts_with("own");
             let path = path.trim();
             anyhow::ensure!(
                 !path.contains("**") || (path.ends_with("/**") && path.matches("**").count() == 1),
@@ -102,6 +111,14 @@ impl Manifest {
                 "manifest line {}: `{path}` must be a plain relative path",
                 n + 1
             );
+            if by_default {
+                anyhow::ensure!(
+                    !path.contains('*'),
+                    "manifest line {}: an `own` line names one file",
+                    n + 1
+                );
+                _ = own.insert(PathBuf::from(path));
+            }
             entries.push((tier, path.to_string()));
         }
         let omarchy = omarchy.unwrap_or(entries.len());
@@ -111,6 +128,8 @@ impl Manifest {
             skip: BTreeSet::new(),
             keep: BTreeSet::new(),
             off: BTreeSet::new(),
+            own,
+            share: BTreeSet::new(),
         })
     }
 
@@ -167,10 +186,33 @@ impl Manifest {
         self
     }
 
-    /// The files this computer chose apart from the rest: backed up only,
-    /// or off.
+    /// The same manifest, with these of the files a computer keeps as its
+    /// own unless it says otherwise shared from this one.
+    #[must_use]
+    pub fn sharing(mut self, files: &BTreeSet<PathBuf>) -> Self {
+        self.share.clone_from(files);
+        self
+    }
+
+    /// The files this computer doesn't share though the manifest could:
+    /// backed up only (chosen so, or left that way), or off.
     pub fn chosen(&self) -> impl Iterator<Item = &PathBuf> {
-        self.keep.iter().chain(&self.off)
+        self.keep
+            .iter()
+            .chain(&self.off)
+            .chain(self.own.difference(&self.share))
+    }
+
+    /// Whether `rel` is a file each computer keeps as its own until it
+    /// chooses to share it.
+    #[must_use]
+    pub fn own_by_default(&self, rel: &Path) -> bool {
+        self.own.contains(rel)
+    }
+
+    /// Whether this computer keeps `rel`, which could be shared, as its own.
+    fn kept(&self, rel: &Path) -> bool {
+        self.keep.contains(rel) || (self.own.contains(rel) && !self.share.contains(rel))
     }
 
     /// Whether `rel` is a settings file the manifest names, shared or a
@@ -190,7 +232,7 @@ impl Manifest {
     /// file this computer keeps. Sign-ins and tokens never are.
     #[must_use]
     pub fn is_machine(&self, rel: &Path) -> bool {
-        (self.matching(Tier::Machine, rel) || self.keep.contains(rel))
+        (self.matching(Tier::Machine, rel) || self.kept(rel))
             && !self.off.contains(rel)
             && !secret_name(rel)
             && !self.skip.contains(group_of(rel))
@@ -216,7 +258,7 @@ impl Manifest {
                 expand(home, Path::new(""), &components(pattern), &mut out);
             }
         }
-        out.extend(self.keep.iter().cloned());
+        out.extend(self.keep.iter().chain(&self.own).cloned());
         out.retain(|p| {
             self.is_machine(p) && !via_link(home, p) && fs::symlink_metadata(home.join(p)).is_ok_and(|m| m.is_file())
         });
@@ -230,7 +272,7 @@ impl Manifest {
     /// Sign-ins and tokens never are, whatever matches (see [`secret_name`]).
     #[must_use]
     pub fn is_shared(&self, rel: &Path) -> bool {
-        self.can_keep(rel) && !self.keep.contains(rel) && !self.off.contains(rel) && !self.skip.contains(group_of(rel))
+        self.can_keep(rel) && !self.kept(rel) && !self.off.contains(rel) && !self.skip.contains(group_of(rel))
     }
 
     /// Whether `rel` is shared only by Omacloud's additions.
@@ -965,6 +1007,17 @@ mod tests {
         // instructions for every project are each computer's own
         assert!(!has(".gemini/AGENTS.md") && m.is_machine(Path::new(".gemini/AGENTS.md")));
         assert!(m.is_machine(Path::new(".claude/CLAUDE.md")) && m.is_machine(Path::new(".agents/AGENTS.md")));
+        // until a computer chooses to share one
+        let claude = PathBuf::from(".claude/CLAUDE.md");
+        assert!(m.chosen().any(|p| *p == claude));
+        fs::write(h.join(&claude), "be brief\n")?;
+        assert!(m.machine_files(h).contains(&claude) && !m.shared_files(h).contains(&claude));
+        let sharing = m.clone().sharing(&BTreeSet::from([claude.clone()]));
+        assert!(sharing.is_shared(&claude) && !sharing.is_machine(&claude));
+        assert!(sharing.shared_files(h).contains(&claude) && !sharing.machine_files(h).contains(&claude));
+        assert!(!sharing.chosen().any(|p| *p == claude));
+        assert!(sharing.is_machine(Path::new(".agents/AGENTS.md")));
+        assert!(Manifest::parse("own .claude/*.md\n").is_err());
         for p in [
             ".gemini/config/skills/mine/SKILL.md",
             ".gemini/config/workflows/release.md",

@@ -1532,6 +1532,7 @@ fn engine(paths: &Paths, config: &Config) -> Result<Engine> {
             let manifest = Manifest::load()?
                 .skipping(&config.settings_skip)
                 .keeping(&config.files_chosen(Choice::Backup))
+                .sharing(&config.files_chosen(Choice::Sync))
                 .leaving_out(&config.files_chosen(Choice::Off));
             groups.push(Arc::new(
                 omacloud_core::agents::Agents::new(&home).with_manifest(manifest.clone()),
@@ -4260,7 +4261,8 @@ fn set_file_choice(config: &mut Config, rel: &Path, choice: Choice) -> Result<bo
             .into());
     }
     // about this computer whatever is chosen: backed up only, or off
-    let its_own = manifest.is_machine(rel);
+    let by_default = manifest.own_by_default(rel);
+    let its_own = !by_default && manifest.is_machine(rel);
     if its_own && choice == Choice::Sync {
         return Err(
             fail::usage(format!("{shown} is about this computer, so it doesn't sync"))
@@ -4268,7 +4270,7 @@ fn set_file_choice(config: &mut Config, rel: &Path, choice: Choice) -> Result<bo
                 .into(),
         );
     }
-    if choice != Choice::Sync {
+    if choice != Choice::Sync || by_default {
         settings_here(config)?;
         let group = omacloud_core::settings::group_of(rel);
         if config.settings_skip.contains(group) {
@@ -4285,9 +4287,15 @@ fn set_file_choice(config: &mut Config, rel: &Path, choice: Choice) -> Result<bo
                 .into());
         }
     }
-    // synced is the default, and so is backed up only for a file about
-    // this computer: neither is written down
-    let new = (choice != Choice::Sync && !(its_own && choice == Choice::Backup)).then_some(choice);
+    // synced is the default, and backed up only for a file about this
+    // computer or one each computer keeps until it shares it: neither is
+    // written down
+    let default = if its_own || by_default {
+        Choice::Backup
+    } else {
+        Choice::Sync
+    };
+    let new = (choice != default).then_some(choice);
     let was = match new {
         Some(c) => config.settings_files.insert(rel.to_path_buf(), c),
         None => config.settings_files.remove(rel),
