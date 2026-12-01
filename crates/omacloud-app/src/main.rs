@@ -1461,8 +1461,9 @@ const STORAGE_PLANS: [&str; 2] = ["100gb", "500gb"];
 
 fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
+    // the page's title says what it is
     let storage = group(
-        &tr("Storage at Omacloud"),
+        "",
         &tr(
             "Nothing to set up at a provider. Your files are encrypted here first, so Omacloud can't read them. It's a \
              subscription that renews each month until you end it; when it ends, what is stored there is deleted.",
