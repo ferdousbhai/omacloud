@@ -193,8 +193,8 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<AgentsCmd>,
     },
-    /// Start a subscription ($5 a month, what Cloudflare charges for the
-    /// plan a connector needs): Omacloud runs your connector for agents.
+    /// Start a subscription ($4 a month, a dollar under the Cloudflare
+    /// plan a connector of your own needs): Omacloud runs your connector for agents.
     /// With Workers Paid of your own you don't need it. Shows the address
     /// where you pay; no account, no email kept here
     Subscribe,
@@ -2625,8 +2625,8 @@ fn run(cli: Cli) -> Out {
             Ok(
                 Response::new(json!({ "url": url }), "open the address to subscribe").human(format!(
                     "Already on Cloudflare's Workers Paid plan? You don't need this: `omacloud agents connect \
-                 <folder>` puts your connector in your own account, free.\n\nOtherwise, open this to subscribe: $5 a \
-                 month, what Cloudflare would charge for that plan, paid through Stripe.\n\n     {url}\n\nThen \
+                 <folder>` puts your connector in your own account, free.\n\nOtherwise, open this to subscribe: $4 a \
+                 month, a dollar under that plan, paid through Stripe.\n\n     {url}\n\nThen \
                  `omacloud agents connect <folder>` has Omacloud run your connector. End it any time with `omacloud \
                  subscription manage`; `omacloud agents connect --own-cloudflare` moves a connector to your own \
                  account."

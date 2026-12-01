@@ -44,9 +44,9 @@ ours: Omacloud talks only to your own storage, and omacloud.computer serves
 the installer and the browser page. `omacloud export` gives you the plain
 restic command that restores everything without Omacloud.
 
-A subscription ($5 a month, `omacloud subscribe`) is for one thing:
+A subscription ($4 a month, `omacloud subscribe`) is for one thing:
 Omacloud runs your connector for agents, so you need no Cloudflare account.
-A connector needs Cloudflare's Workers Paid plan, which costs the same: if
+A connector of your own needs Cloudflare's Workers Paid plan, $5 a month: if
 you have that already, put the connector in your own account, free, and
 skip the subscription. You can end it any time, and `omacloud agents
 connect --own-cloudflare` moves a connector to your own account. The

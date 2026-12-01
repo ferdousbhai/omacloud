@@ -35,13 +35,13 @@ or asked for). The plan is needed because
 the free plan's ten milliseconds of processor time per request don't decrypt
 an account.
 
-**With a subscription** (`omacloud subscribe`, $5 a month) it needs neither:
+**With a subscription** (`omacloud subscribe`, $4 a month) it needs neither:
 the same command sends the connector's settings to omacloud.computer, which
 runs the same Worker, one per connector, in Omacloud's Cloudflare account
 (`server/src/hosting.ts`). `--own-cloudflare` uses yours anyway. When the
 subscription ends, the Worker is deleted.
 
-The two cost the same, $5 a month, to Cloudflare or to Omacloud: the
+Cloudflare's plan is $5 a month and the subscription $4: the
 subscription is for not having a Cloudflare account and a plan to look
 after. With Workers Paid already, your own account is the one to use.
 

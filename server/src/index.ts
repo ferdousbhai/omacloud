@@ -24,13 +24,13 @@ const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><pat
 // it's all there: a deploy without Stripe's keys or the database serves the
 // pages and nothing else.
 function accounts(env: Env): Paid | null {
-	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRICE || !env.PASSKEY_SECRET || !env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT) return null;
+	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT || !env.PASSKEY_SECRET || !env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT) return null;
 	return {
 		store: d1Store(env.DB),
 		site: env.PUBLIC_URL.replace(/\/$/, ""),
 		stripeKey: env.STRIPE_SECRET_KEY,
 		stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET,
-		stripePrice: env.STRIPE_PRICE,
+		stripeProduct: env.STRIPE_PRODUCT,
 		secret: env.PASSKEY_SECRET,
 		cloud: {
 			token: env.CLOUDFLARE_API_TOKEN,

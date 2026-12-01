@@ -48,7 +48,7 @@ function tier() {
 		site,
 		stripeKey: "sk_test",
 		stripeWebhookSecret: "whsec",
-		stripePrice: "price_one",
+		stripeProduct: "prod_one",
 		secret: "challenge secret",
 		cloud: { token: "cf", account: "acct", module: async (name) => new TextEncoder().encode(`// ${name}`).buffer as ArrayBuffer },
 		fetch: net,
@@ -78,7 +78,11 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.equal(sent.headers.get("location"), "https://checkout.stripe.com/c/pay/one");
 	const checkout = asked[0].body as URLSearchParams;
 	assert.equal(checkout.get("client_reference_id"), id);
-	assert.equal(checkout.get("line_items[0][price]"), "price_one");
+	assert.equal(checkout.get("line_items[0][price_data][product]"), "prod_one");
+	// $4 a month
+	assert.equal(checkout.get("line_items[0][price_data][unit_amount]"), "400");
+	assert.equal(checkout.get("line_items[0][price_data][currency]"), "usd");
+	assert.equal(checkout.get("line_items[0][price_data][recurring][interval]"), "month");
 	assert.equal(checkout.get("subscription_data[metadata][subscriber]"), id);
 	// the payment page itself says who needn't pay
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /Workers Paid plan\? You don't need this/);

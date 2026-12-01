@@ -55,7 +55,7 @@ export interface Paid {
 	site: string;
 	stripeKey: string;
 	stripeWebhookSecret: string;
-	stripePrice: string;
+	stripeProduct: string;
 	// signs passkey challenges
 	secret: string;
 	cloud: Cloud;
@@ -65,6 +65,8 @@ export interface Paid {
 
 const NOT_NEEDED =
 	"Already on Cloudflare's Workers Paid plan? You don't need this: `omacloud agents connect` runs your connector in your own account, free. This is for having Omacloud run it for you.";
+// $4 a month: a dollar under the Cloudflare plan a connector of one's own needs
+const MONTHLY_CENTS = 400;
 const MOST_CONNECTORS = 5;
 // few: nothing is paid for these, and a person has only so many devices
 const MOST_PASSKEYS = 5;
@@ -213,7 +215,11 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		if (active(await p.store.subscriber(id))) return Response.redirect(`${p.site}/subscribed`, 303);
 		const session = await stripe(p, "checkout/sessions", {
 			mode: "subscription",
-			"line_items[0][price]": p.stripePrice,
+			// the price is said here, not kept at Stripe: one place to change it
+			"line_items[0][price_data][product]": p.stripeProduct,
+			"line_items[0][price_data][currency]": "usd",
+			"line_items[0][price_data][unit_amount]": String(MONTHLY_CENTS),
+			"line_items[0][price_data][recurring][interval]": "month",
 			"line_items[0][quantity]": "1",
 			client_reference_id: id,
 			"subscription_data[metadata][subscriber]": id,

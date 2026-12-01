@@ -111,13 +111,13 @@ browser in which you open your files, and to a connector for agents if you set o
 code and all your computers, no person can get your files back. That includes Omacloud. Keep the code offline, in
 a safe place.</p>
 <h2>The subscription</h2>
-<p>Omacloud is a product of SummonGhost, Inc., which sells the subscription. The price is $5 a month. Stripe
+<p>Omacloud is a product of SummonGhost, Inc., which sells the subscription. The price is $4 a month. Stripe
 charges you each month until you end the subscription. You can end it at any time with
 <code>omacloud subscription manage</code>. The subscription then continues to the end of the month that you paid
 for.</p>
-<p>With a subscription, Omacloud runs your connector for agents. The price is the same as the price of
-Cloudflare's Workers Paid plan. If you have that plan, you can run the connector in your own account, and you do
-not need the subscription. When the subscription ends, the connector is deleted. Your files stay in your own
+<p>With a subscription, Omacloud runs your connector for agents. To run the connector yourself, you
+need Cloudflare's Workers Paid plan, which costs $5 a month. If you have that plan, you can run the connector in
+your own account, and you do not need the subscription. When the subscription ends, the connector is deleted. Your files stay in your own
 storage, unchanged.</p>
 <p>The service comes as it is, and it can be unavailable at times. It is not a backup of your data.</p>
 <h2>Contact</h2>
@@ -173,7 +173,7 @@ Omacloud, \`omarchy pkg add omacloud\` installs it too.
 
 - [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`invite\`, \`web-code\`, \`web-link\`, \`export\`, \`recovery split\`, \`recovery combine\`, \`agents connect\` (the passphrase of the connector) and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_CLOUDFLARE_TOKEN
 
-- [Agents that are not on a person's computers](${repo}/blob/master/docs/cloud-agents.md): \`omacloud agents connect <folder>\` starts an MCP connector for the named folders, for agents such as claude.ai or an agent on a phone. The connector runs in the person's own Cloudflare account (free with the Workers Paid plan), or Omacloud runs it with a subscription (\`omacloud subscribe\`, $5 a month). The document explains the trade-off
+- [Agents that are not on a person's computers](${repo}/blob/master/docs/cloud-agents.md): \`omacloud agents connect <folder>\` starts an MCP connector for the named folders, for agents such as claude.ai or an agent on a phone. The connector runs in the person's own Cloudflare account (free with the Workers Paid plan), or Omacloud runs it with a subscription (\`omacloud subscribe\`, $4 a month). The document explains the trade-off
 
 ## Site
 

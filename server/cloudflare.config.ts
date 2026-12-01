@@ -25,8 +25,8 @@ export default defineConfig({
 			DB: bindings.d1({ name: "omacloud" }),
 			STRIPE_SECRET_KEY: bindings.secret(),
 			STRIPE_WEBHOOK_SECRET: bindings.secret(),
-			// Omacloud, $5 a month, in SummonGhost's Stripe account
-			STRIPE_PRICE: bindings.text("price_1UgbwBCz3TLXJEZ40b9KLuWT"),
+			// Omacloud, in SummonGhost's Stripe account; paid.ts says the price
+			STRIPE_PRODUCT: bindings.text("prod_Vi20BYhmowpUXP"),
 			PASSKEY_SECRET: bindings.secret(),
 			CLOUDFLARE_API_TOKEN: bindings.secret(),
 			CLOUDFLARE_ACCOUNT: bindings.secret(),
