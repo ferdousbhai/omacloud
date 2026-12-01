@@ -34,6 +34,8 @@ OMACLOUD_SITE=http://127.0.0.1:$(cat "$work/site-port")
 export OMACLOUD_SITE
 # nothing here may fall back on a key in the environment: the site gives it
 unset OMACLOUD_SECRET_ACCESS_KEY OMACLOUD_RECOVERY_CODE OMACLOUD_JOIN_CODE
+# and no browser is opened on the stand-in's payment page
+unset WAYLAND_DISPLAY DISPLAY
 
 oc() { local dev=$1; shift; "$OMACLOUD" --config "$work/$dev/config.toml" --styled "$@"; }
 # what prints a secret prints only to a terminal: give it one

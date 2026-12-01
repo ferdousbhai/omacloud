@@ -1801,6 +1801,10 @@ fn hosted(
              itself:\n\n     {}\n",
             plan.subscribe_url_for(name)
         );
+        // the window runs this too, with nobody reading the terminal
+        if loopback::on_desktop() {
+            loopback::open_browser(&plan.subscribe_url_for(name));
+        }
         let asked = Instant::now();
         while plan.storage_paid() == 0 {
             if asked.elapsed() > Duration::from_secs(30 * 60) {

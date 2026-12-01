@@ -1341,7 +1341,12 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     );
     welcome.set_child(Some(first.upcast_ref()));
     let nav = Nav::new(&step(None, "Omacloud", &welcome.widget, None));
-    let pages: [(&str, SetupPage); 3] = [("dropbox", dropbox_step), ("join", join_step), ("bucket", bucket_step)];
+    let pages: [(&str, SetupPage); 4] = [
+        ("hosted", hosted_step),
+        ("dropbox", dropbox_step),
+        ("join", join_step),
+        ("bucket", bucket_step),
+    ];
     let open = {
         // weak: the pages hold the buttons that open them
         let (ui, weak) = (ui.clone(), nav.downgrade());
@@ -1366,6 +1371,10 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         b.connect_clicked(move |_| open(tag));
         first.append(&b);
     };
+    // storage Omacloud runs, once the site sells it (OMACLOUD_APP_HOSTED=1 shows it before)
+    if HOSTED_STORAGE || std::env::var_os("OMACLOUD_APP_HOSTED").is_some() {
+        choice(&tr("Use Omacloud's Storage"), None, "hosted");
+    }
     choice(&tr("Set Up With Dropbox"), Some("suggested-action"), "dropbox");
     choice(&tr("I Already Use Omacloud"), None, "join");
     choice(&tr("Use My Own Storage"), Some("flat"), "bucket");
@@ -1442,6 +1451,50 @@ fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         });
     });
     step(Some(nav), &tr("What to Sync"), &page, Some(&connect))
+}
+
+/// Whether setup offers storage Omacloud runs: not until omacloud.computer sells it.
+const HOSTED_STORAGE: bool = false;
+
+/// The plans with storage, as `init --plan` names them.
+const STORAGE_PLANS: [&str; 2] = ["100gb", "500gb"];
+
+fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
+    let (page, column) = page();
+    let storage = group(
+        &tr("Storage at Omacloud"),
+        &tr(
+            "Nothing to set up at a provider. Your files are encrypted here first, so Omacloud can't read them. It's a \
+             subscription that renews each month until you end it; when it ends, what is stored there is deleted.",
+        ),
+    );
+    let sizes = [tr("100 GB, $3.99 a month"), tr("500 GB, $9.99 a month")];
+    let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
+    let (plan_row, plan) = omui::combo_row(&tr("Plan"), "", &gtk::StringList::new(&sizes), 0);
+    storage.add(&plan_row.widget);
+    column.append(&storage.widget);
+    let (what, sync_args) = choose_what_syncs(ui);
+    column.append(&what.widget);
+    let (rescue_group, rescue) = recovery_group();
+    column.append(&rescue_group.widget);
+    let connect = button(&tr("Continue"), Some("suggested-action"));
+    let ui = ui.clone();
+    connect.connect_clicked(move |_| {
+        let Some(env) = recovery_env(&ui, &rescue) else {
+            return;
+        };
+        let chosen = STORAGE_PLANS[usize::try_from(plan.selected())
+            .unwrap_or(0)
+            .min(STORAGE_PLANS.len() - 1)];
+        let mut args: Vec<String> = ["--provider", "omacloud", "--plan", chosen]
+            .map(str::to_string)
+            .to_vec();
+        args.extend(sync_args());
+        run_init(&ui, args, env, || {
+            tr("Pay for the subscription in your browser. Setting up goes on by itself once it's paid for.")
+        });
+    });
+    step(Some(nav), &tr("Storage at Omacloud"), &page, Some(&connect))
 }
 
 fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
