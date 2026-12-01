@@ -68,6 +68,45 @@ export async function makeKey(b: Buckets, net: typeof fetch, name: string): Prom
 	return { id: token.id, secret: hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token.value))) };
 }
 
+/**
+ * How much the bucket `name` holds, in bytes, and how many requests it took
+ * in the last 30 days, as Cloudflare's analytics have them (which run some
+ * minutes behind). A bucket too new to be in them holds nothing yet.
+ */
+export async function usage(b: Buckets, net: typeof fetch, name: string, now: number): Promise<{ bytes: number; requests: number }> {
+	const day = 24 * 3600;
+	const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+	const response = await net(`${API}/graphql`, {
+		method: "POST",
+		headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" },
+		body: JSON.stringify({
+			query: `query ($account: string!, $bucket: string, $recent: Time, $month: Time, $now: Time) {
+	viewer {
+		accounts(filter: { accountTag: $account }) {
+			stored: r2StorageAdaptiveGroups(limit: 1, filter: { datetime_geq: $recent, datetime_leq: $now, bucketName: $bucket }, orderBy: [datetime_DESC]) {
+				max { payloadSize metadataSize }
+			}
+			asked: r2OperationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $month, datetime_leq: $now, bucketName: $bucket }) {
+				sum { requests }
+			}
+		}
+	}
+}`,
+			variables: { account: b.account, bucket: name, recent: at(now - 2 * day), month: at(now - 30 * day), now: at(now) },
+		}),
+	});
+	const said = (await response.json().catch(() => null)) as { data?: { viewer?: { accounts?: { stored?: any[]; asked?: any[] }[] } }; errors?: { message: string }[] } | null;
+	const account = said?.data?.viewer?.accounts?.[0];
+	if (!response.ok || said?.errors?.length || !account) {
+		throw new Error(`Cloudflare refused saying how much the bucket holds: ${said?.errors?.map((e) => e.message).join("; ") || `it answered ${response.status}`}`);
+	}
+	const stored = account.stored?.[0]?.max;
+	return {
+		bytes: Number(stored?.payloadSize ?? 0) + Number(stored?.metadataSize ?? 0),
+		requests: (account.asked ?? []).reduce((all: number, group: any) => all + Number(group.sum?.requests ?? 0), 0),
+	};
+}
+
 /** Take a key back: what holds it is refused from then on. One already gone is gone. */
 export async function dropKey(b: Buckets, net: typeof fetch, id: string): Promise<void> {
 	const dropped = await call(b, net, "taking the bucket's key back", `tokens/${id}`, "DELETE");

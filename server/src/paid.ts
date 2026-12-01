@@ -20,7 +20,7 @@
 // No email, name or cookie: Stripe holds who paid, this holds that an id did.
 
 import { type Cloud, deployConnector, removeConnector } from "./hosting.ts";
-import { type Buckets, dropBucket, dropKey, emptyBucket, endpoint, makeBucket, makeKey } from "./storage.ts";
+import { type Buckets, dropBucket, dropKey, emptyBucket, endpoint, makeBucket, makeKey, usage } from "./storage.ts";
 
 export interface Subscriber {
 	id: string;
@@ -354,7 +354,13 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		const quota = planOf(subscriber).bytes;
 		if (!active(subscriber) || !quota) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
 		const kept = await p.store.storage(id);
-		if (req.method === "GET") return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), quota });
+		if (req.method === "GET") {
+			// how full it is, for the computers to stop at the plan's size
+			// (they are trusted to: the key itself has no limit), and how
+			// many requests it took this month, to see what an account costs
+			const held = kept && !kept.ended ? await usage(p.buckets, p.fetch, kept.bucket, p.now()) : { bytes: 0, requests: 0 };
+			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), quota, used: held.bytes, requests: held.requests });
+		}
 		if (req.method === "POST") {
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
 			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
