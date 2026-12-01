@@ -55,6 +55,14 @@ fi
 grep -q "^version = \"$version\"" Cargo.toml || { echo "Cargo.toml's version isn't $version." >&2; exit 1; }
 grep -q "^## $version" CHANGELOG.md || { echo "CHANGELOG.md has no $version section." >&2; exit 1; }
 
+# The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
+# holds that to the tree's file). The release it names is this one, or an earlier one that published this same file.
+pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' README.md | sort -u)
+if [[ $pinned != "$version" ]]; then
+  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git show "v$pinned:install.sh" 2>/dev/null | cmp -s - install.sh \
+    || { echo "The README installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256), then release." >&2; exit 1; }
+fi
+
 # install.sh pins the fingerprint users trust; the key that signs must be it.
 fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' install.sh)
 gpg --batch --list-secret-keys "$fingerprint" >/dev/null 2>&1 \
@@ -100,7 +108,9 @@ cp "$other_package" dist/ || { undo_tag; exit 1; }
 git push -q origin "$tag"
 notes=$(awk -v v="## $version" '$0 ~ "^"v {on=1; next} /^## / && on {exit} on' CHANGELOG.md)
 notes+=$'\n\nInstall on Omarchy, then updates arrive through `omarchy update`:\n\n'
-notes+='```'$'\n''curl -fsSL https://github.com/ferdousbhai/omacloud/releases/latest/download/install.sh | sudo bash'$'\n''```'
+# The install command checks the installer before running it as root: this release's file, by its SHA-256.
+notes+='```'$'\n'"curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/$tag/install.sh"$'\n'
+notes+="echo \"$(sha256sum install.sh | cut -d' ' -f1)  install.sh\" | sha256sum -c && sudo bash install.sh"$'\n''```'
 notes_file=$(mktemp)
 trap 'rm -f "$notes_file"' EXIT
 printf '%s\n' "$notes" > "$notes_file"

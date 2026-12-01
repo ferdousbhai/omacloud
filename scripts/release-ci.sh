@@ -54,7 +54,7 @@ staging=$(mktemp -d "$PWD/dist/release-$version.XXXXXX")
 assets=$staging/assets
 mkdir "$assets"
 echo "Preparing release assets in $assets"
-for path in Cargo.toml CHANGELOG.md install.sh; do
+for path in Cargo.toml CHANGELOG.md install.sh README.md; do
   content=$(retry 60 gh api "repos/$repository/contents/$path?ref=$source_commit" --jq .content)
   base64 --decode <<< "$content" > "$staging/$path"
 done
@@ -62,6 +62,14 @@ grep -qxF "version = \"$version\"" "$staging/Cargo.toml" \
   || { echo "The requested version does not match master." >&2; exit 1; }
 grep -q "^## $version\([ (]\|$\)" "$staging/CHANGELOG.md" \
   || { echo "The changelog does not contain $version." >&2; exit 1; }
+# The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
+# holds that to the tree's file). The release it names is this one, or an earlier one that published this same file.
+pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$staging/README.md" | sort -u)
+if [[ $pinned != "$version" ]]; then
+  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    && retry 60 gh api "repos/$repository/contents/install.sh?ref=v$pinned" --jq .content | base64 --decode | cmp -s - "$staging/install.sh" \
+    || { echo "The README installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256), then release." >&2; exit 1; }
+fi
 fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' "$staging/install.sh")
 [[ $fingerprint =~ ^[0-9A-F]{40}$ ]] || { echo "Invalid pinned fingerprint." >&2; exit 1; }
 gpg --batch --list-secret-keys "$fingerprint" >/dev/null 2>&1 \
@@ -132,13 +140,15 @@ PY
 done
 cp "$staging/install.sh" "$assets/install.sh"
 awk -v v="## $version" '$0 ~ "^"v"([ (]|$)" {on=1; next} /^## / && on {exit} on' "$staging/CHANGELOG.md" > "$staging/notes.md"
-cat >> "$staging/notes.md" <<'NOTES'
+# The install command checks the installer before running it as root: this release's file, by its SHA-256.
+cat >> "$staging/notes.md" <<NOTES
 
 Install on x86_64 or aarch64 Omarchy:
 
-```sh
-curl -fsSL https://github.com/ferdousbhai/omacloud/releases/latest/download/install.sh | sudo bash
-```
+\`\`\`sh
+curl -fsSLO https://github.com/$repository/releases/download/v$version/install.sh
+echo "$(sha256sum "$staging/install.sh" | cut -d' ' -f1)  install.sh" | sha256sum -c && sudo bash install.sh
+\`\`\`
 NOTES
 # Recheck master after download/signing so a concurrent change cannot be
 # mistaken for the tested source. No release exists until this point.

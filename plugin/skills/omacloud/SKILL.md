@@ -17,8 +17,11 @@ when available, otherwise adds Omacloud's signed repo, then install within that
 scope (Omarchy x86_64/aarch64):
 
 ```bash
-curl -fsSL https://omacloud.computer/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh
+echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh" | sha256sum -c && sudo bash install.sh
 ```
+
+The second line runs the installer only if its SHA-256 is the one written here: never pipe a download into a shell.
 
 If sudo needs a password, have the owner run it in a terminal. Installation does
 not authorize joining an account, syncing files, or restoring settings.

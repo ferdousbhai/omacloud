@@ -172,6 +172,13 @@ An existing successful CI run of master's commit can be named with a second argu
 `python3 scripts/tests/release-ci.py` checks provenance, signing failures,
 and master changing while the release is being prepared.
 
+The install command in the README, the skill, the site's pages and each release's notes downloads a
+release's `install.sh` by its version and runs it only if its SHA-256 is the one written beside it;
+nothing pipes a download into a shell (`bin/check-install-command`, in every check). The pinned
+SHA-256 is the tree's `install.sh`, so a change to `install.sh` moves the pin, on every page, to the
+version about to be released; the release scripts refuse a README that names a release whose
+installer was another file.
+
 Omarchy's `[omarchy]` repository builds Omacloud from the recipe in
 `packaging/omarchy-pkgs/omacloud`, which downloads the tag's source tarball;
 change it together with `pkgbuild/PKGBUILD`. After publishing,

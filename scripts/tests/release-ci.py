@@ -20,6 +20,11 @@ def check(failure=''):
         (root / 'Cargo.toml').write_text('version = "1.2.3"\n')
         (root / 'CHANGELOG.md').write_text('## 1.2.3 (2026-10-08)\nTest release.\n')
         (root / 'install.sh').write_text((ROOT / 'install.sh').read_text())
+        # The README's install command names the release whose install.sh it checks: this one, or an earlier one
+        # that published the same file ('pinned-same'); never one whose installer was another ('readme-pin').
+        pin = '1.2.3' if failure not in ('readme-pin', 'pinned-same') else '1.2.2'
+        (root / 'README.md').write_text(
+            f'curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v{pin}/install.sh\n')
         script = root / 'scripts/release-ci.sh'
         script.write_text((ROOT / 'scripts/release-ci.sh').read_text())
         # Its Omarchy recipe step fails here (no recipe at the tag), which must only warn.
@@ -65,7 +70,10 @@ if args[0] == 'api':
         print(('b' if os.environ['FAILURE'] == 'master-moved' and value else 'a') * 40)
     else:
         path = args[1].split('/contents/')[1].split('?')[0]
-        print(base64.b64encode((root / path).read_bytes()).decode())
+        data = (root / path).read_bytes()
+        # an earlier release's installer, which was another file
+        if os.environ['FAILURE'] == 'readme-pin' and args[1].endswith('?ref=v1.2.2'): data += b'# older'
+        print(base64.b64encode(data).decode())
 elif args[:2] == ['workflow', 'run']: (root / 'dispatched').touch()
 # an earlier run for the same commit, then the one just dispatched
 elif args[:2] == ['run', 'list']: print('123' if (root / 'dispatched').exists() else '122')
@@ -125,12 +133,15 @@ done
             **os.environ, 'PATH': f'{root / "bin"}:/usr/bin:/bin',
             'FIXTURE': str(root), 'FAILURE': failure,
         }, capture_output=True, text=True)
+        assert (root / 'calls').exists(), result.stderr
         calls = (root / 'calls').read_text()
-        if failure and failure != 'flaky':
+        if failure and failure not in ('flaky', 'pinned-same'):
             assert result.returncode != 0, result
             assert 'gh release create' not in calls, calls
-            if failure in ('ci', 'manifest', 'metadata'):
+            if failure in ('ci', 'manifest', 'metadata', 'readme-pin'):
                 assert '--detach-sign' not in calls, calls
+            if failure == 'readme-pin':
+                assert 'The README installs from v1.2.2' in result.stderr, result.stderr
         else:
             assert result.returncode == 0, result.stderr
             assert 'gh release create v1.2.3' in calls
@@ -151,5 +162,6 @@ done
         print(f'{failure or "success"}: passed')
 
 
-for failure in ('', 'flaky', 'ci', 'manifest', 'metadata', 'signing', 'signature', 'database', 'master-moved', 'no-uid'):
+for failure in ('', 'flaky', 'ci', 'manifest', 'metadata', 'signing', 'signature', 'database', 'master-moved', 'no-uid',
+                'readme-pin', 'pinned-same'):
     check(failure)

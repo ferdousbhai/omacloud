@@ -58,8 +58,12 @@ can't read by itself. `omacloud subscription` shows where it stands, and
 On Omarchy (x86_64 or aarch64):
 
 ```sh
-curl -fsSL https://omacloud.computer/install.sh | sudo bash
+curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh
+echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh" | sha256sum -c && sudo bash install.sh
 ```
+
+The second line runs the installer only if it is the file this page was
+written for (its SHA-256), so nothing unchecked runs as root.
 
 Where Omarchy's own `[omarchy]` package repository carries Omacloud, the
 installer installs it from there, as do Install > Service > Omacloud in the

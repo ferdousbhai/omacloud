@@ -126,7 +126,8 @@ export const llms = (env: Env) => {
 Everything is encrypted on the computer before it is stored: whoever holds the data can't read
 it. Omacloud runs on Omarchy (Arch Linux, x86_64 and aarch64), as a GTK app and the
 \`omacloud\` command line tool that drives it. Install with
-\`curl -fsSL ${site}/install.sh | sudo bash\` (or, where Omarchy's own repository carries it, \`omarchy pkg add omacloud\`).
+\`curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh && echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh" | sha256sum -c && sudo bash install.sh\`
+(the installer is run only if its SHA-256 is the one named; or, where Omarchy's own repository carries it, \`omarchy pkg add omacloud\`).
 
 ## Docs
 
