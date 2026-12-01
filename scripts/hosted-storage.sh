@@ -74,6 +74,11 @@ assert re.fullmatch(r"[0-9a-f]{64}", left["account"]), left
 assert left["sealed"] and key not in json.dumps(left), "the key at the site was left unsealed"
 PY
 
+# had the site not taken it then, asking after the subscription leaves it
+rm "$work/site/recovery.json" "$work/a/config.d/recovery-left"
+oc a subscription >/dev/null 2>&1
+[ -s "$work/site/recovery.json" ] || fail "what the recovery code needs wasn't left again"
+
 mkdir -p "$work/A/docs"
 echo "kept at omacloud" >"$work/A/docs/a.txt"
 oc a sync >/dev/null

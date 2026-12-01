@@ -1124,6 +1124,11 @@ impl Paths {
     fn hosted(&self) -> PathBuf {
         self.data.join("hosted")
     }
+    /// There once the site took what the recovery code needs to reach that
+    /// storage (`leave_for_recovery`).
+    fn recovery_left(&self) -> PathBuf {
+        self.data.join("recovery-left")
+    }
     /// The browsers that stay signed in, as last listed: what `status` shows
     /// without asking the storage each time.
     fn browsers(&self) -> PathBuf {
@@ -1827,6 +1832,16 @@ fn hosted(
         said("secret_access_key")?,
         plan,
     ))
+}
+
+/// Leave this account's key at the site with the site, sealed so only the
+/// account's recovery code opens it; noted once it's there.
+fn leave_for_recovery(paths: &Paths, plan: &plan::Plan) -> Result<()> {
+    let root = load(paths)?.root;
+    let sealed = omacloud_core::epoch::seal(&root, &plan.key().to_string())?;
+    plan.leave_for_recovery(&root, &sealed)?;
+    fs::write(paths.recovery_left(), "")?;
+    Ok(())
 }
 
 /// `account`: the account a join code named, which the bucket must hold.
@@ -2870,17 +2885,13 @@ fn run(cli: Cli) -> Out {
             // a new account in storage at Omacloud: its key there is left
             // with the site, sealed for the recovery code, or that code
             // alone couldn't get back into the storage
-            if let (Some(plan), Ok(_), false) = (&hosted_plan, &done, recovering) {
-                let left = load(&paths).and_then(|config| {
-                    let sealed = omacloud_core::epoch::seal(&config.root, &plan.key().to_string())?;
-                    plan.leave_for_recovery(&config.root, &sealed)
-                });
-                if let Err(e) = left {
-                    eprintln!(
-                        "warning: omacloud.computer didn't take what the recovery code needs to reach this \
-                         storage ({e:#}); until `omacloud subscription` has left it there, keep this computer"
-                    );
-                }
+            if let (Some(plan), Ok(_), false) = (&hosted_plan, &done, recovering)
+                && let Err(e) = leave_for_recovery(&paths, plan)
+            {
+                eprintln!(
+                    "warning: omacloud.computer didn't take what the recovery code needs to reach this \
+                     storage ({e:#}); `omacloud subscription` tries again. Until then, keep this computer"
+                );
             }
             // the package can't write into a home, so the agent skill comes
             // with the first setup, as this person; a test account's never
@@ -3000,6 +3011,19 @@ fn run(cli: Cli) -> Out {
                     )))
                 }
                 None => {
+                    // what the recovery code needs, if the site didn't take
+                    // it when the account was made
+                    if paths.hosted().exists() && !paths.recovery_left().exists() {
+                        match leave_for_recovery(&paths, &plan) {
+                            Ok(()) => eprintln!(
+                                "omacloud.computer now has what your recovery code needs to reach your storage."
+                            ),
+                            Err(e) => eprintln!(
+                                "warning: omacloud.computer still hasn't what your recovery code needs to reach your \
+                                 storage ({e:#})"
+                            ),
+                        }
+                    }
                     let said = plan.status()?;
                     let connectors: Vec<String> = said["connectors"]
                         .as_array()
