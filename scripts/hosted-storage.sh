@@ -78,6 +78,10 @@ mkdir -p "$work/A/docs"
 echo "kept at omacloud" >"$work/A/docs/a.txt"
 oc a sync >/dev/null
 
+# ending the subscription is said to delete the storage, before the page that ends it
+oc a subscription manage | grep -q "that storage is deleted" || fail "ending a subscription with storage doesn't say what goes: $(oc a subscription manage)"
+oc a subscription manage | grep -q "omacloud export --to" || fail "ending a subscription with storage doesn't say how to keep the files"
+
 # every computer gone: the recovery code alone finds the storage again
 if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --provider omacloud --folder "$work/X" --device x 2>"$work/err"; then
   fail "a recovery code that's nobody's got into storage"

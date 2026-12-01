@@ -2917,8 +2917,23 @@ fn run(cli: Cli) -> Out {
             match action {
                 Some(SubscriptionCmd::Manage) => {
                     let url = plan.portal()?;
-                    Ok(Response::new(json!({ "url": url }), "open the address to manage it")
-                        .human(format!("Change the card or end the subscription here:\n\n     {url}")))
+                    // said before the page that ends it: what ends with it
+                    let stored = plan.storage_paid() > 0;
+                    let warning = if stored {
+                        "Your files are kept in storage at Omacloud. If you end the subscription, that storage is \
+                         deleted when the month you paid for is over, and the files in it can't be brought back. \
+                         The files on your computers stay. To keep the versions and deleted files too, copy \
+                         everything to storage of your own first: `omacloud export --to`.\n\n"
+                    } else {
+                        ""
+                    };
+                    Ok(Response::new(
+                        json!({ "url": url, "storage_ends_with_it": stored }),
+                        "open the address to manage it",
+                    )
+                    .human(format!(
+                        "{warning}Change the card or end the subscription here:\n\n     {url}"
+                    )))
                 }
                 None => {
                     let said = plan.status()?;

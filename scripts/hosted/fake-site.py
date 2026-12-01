@@ -57,6 +57,8 @@ class Handler(BaseHTTPRequestHandler):
                 "connectors": [],
                 "passkeys": 0,
             })
+        if method == "POST" and path == "/api/portal":
+            return self.answer(200, {"url": "https://billing.stripe.com/p/test"})
         if path in ("/api/storage", "/api/recovery") and not paid:
             return self.answer(402, {"error": {"code": "no_storage", "message": "this needs a plan with storage"}})
         if method == "POST" and path == "/api/storage":
