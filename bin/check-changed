@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.."
 # The groups, as bin/check runs them:
 #   rust       clippy, cargo test for the workspace, and what the two programs link (scripts/check-links.sh)
 #   app        the app's scripted QA (crates/omacloud-app/dev/qa)
-#   sync       the CLI on storage: scripts/restic-compat.sh, s3-sync.sh, s3-choices.sh
+#   sync       the CLI on storage: scripts/restic-compat.sh, s3-sync.sh, s3-choices.sh, hosted-storage.sh
 #   connector  scripts/connector.sh
 #   bar        scripts/bar-widget.sh
 #   server     server/'s npm run check
@@ -72,6 +72,8 @@ install.sh                         packaging  # scripts/tests/installer.py; the 
 scripts/restic-compat.sh           sync
 scripts/s3-sync.sh                 sync
 scripts/s3-choices.sh              sync
+scripts/hosted-storage.sh          sync
+scripts/hosted/**                  sync
 scripts/connector.sh               connector
 scripts/connector/**               connector
 scripts/build-connector.sh         connector  # scripts/connector.sh builds the connector with it

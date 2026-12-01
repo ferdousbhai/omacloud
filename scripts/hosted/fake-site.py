@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""A stand-in for what omacloud.computer does for an account with storage
+there (server/src/paid.ts: /api/storage, /api/recovery), for
+scripts/hosted-storage.sh. The bucket and key it hands out are the ones it
+is started with, on scripts/fake-s3.py.
+
+  fake-site.py <port file> <log folder> <s3 endpoint> <bucket> <key id> <key secret>
+
+A subscription with storage counts as paid for while the file `paid` is in
+the log folder. What a computer leaves for its recovery code is written to
+`recovery.json` there.
+"""
+import json, re, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+log = Path(sys.argv[2])
+log.mkdir(parents=True, exist_ok=True)
+endpoint, bucket, key_id, key_secret = sys.argv[3:7]
+QUOTA = 100_000_000_000
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, body):
+        body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_any(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        path, method = self.path, self.command
+        kept = log / "recovery.json"
+        # asked for with no key: by the account the recovery code names
+        lost = re.fullmatch(r"/api/recovery/([0-9a-f]{64})", path)
+        if lost and method == "GET":
+            left = json.loads(kept.read_text()) if kept.exists() else {}
+            if left.get("account") == lost[1]:
+                return self.answer(200, {"sealed": left["sealed"]})
+            return self.answer(404, {"error": {"code": "not_found", "message": "no storage here is that account's"}})
+        given = re.fullmatch(r"Bearer ([0-9a-f]{64})", self.headers.get("Authorization") or "")
+        if not given:
+            return self.answer(401, {"error": {"code": "no_key", "message": "this needs the account's key"}})
+        paid = (log / "paid").exists()
+        if method == "GET" and path == "/api/subscription":
+            return self.answer(200, {
+                "active": paid,
+                "status": "active" if paid else "none",
+                "until": 0,
+                "plan": "100gb" if paid else "none",
+                "storage": QUOTA if paid else 0,
+                "connectors": [],
+                "passkeys": 0,
+            })
+        if path in ("/api/storage", "/api/recovery") and not paid:
+            return self.answer(402, {"error": {"code": "no_storage", "message": "this needs a plan with storage"}})
+        if method == "POST" and path == "/api/storage":
+            with (log / "keys-asked").open("a") as f:
+                f.write(given[1] + "\n")
+            return self.answer(200, {
+                "bucket": bucket,
+                "endpoint": endpoint,
+                "region": "us-east-1",
+                "access_key_id": key_id,
+                "secret_access_key": key_secret,
+                "quota": QUOTA,
+            })
+        if method == "PUT" and path == "/api/recovery":
+            kept.write_bytes(body)
+            return self.answer(200, {"kept": True})
+        self.answer(404, {"error": {"code": "not_found", "message": "nothing is here"}})
+
+    do_GET = do_PUT = do_POST = do_DELETE = handle_any
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+Path(sys.argv[1]).write_text(str(server.server_address[1]))
+server.serve_forever()

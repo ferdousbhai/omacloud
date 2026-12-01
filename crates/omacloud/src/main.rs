@@ -128,6 +128,10 @@ enum Cmd {
         folder: Option<PathBuf>,
         #[command(flatten)]
         bucket: BucketArgs,
+        /// With `--provider omacloud`: how much storage, `100gb` ($3.99 a
+        /// month) or `500gb` ($9.99) [default: 100gb]
+        #[arg(long, hide = true)]
+        plan: Option<String>,
         /// For development, without a bucket: where the files live, a path
         /// (with --coordinator)
         #[arg(long)]
@@ -197,7 +201,12 @@ enum Cmd {
     /// plan a connector of your own needs): Omacloud runs your connector for agents.
     /// With Workers Paid of your own you don't need it. Shows the address
     /// where you pay; no account, no email kept here
-    Subscribe,
+    Subscribe {
+        /// A plan with storage at Omacloud too: `100gb` ($3.99 a month) or
+        /// `500gb` ($9.99). `omacloud init --provider omacloud` sets up on it
+        #[arg(long, hide = true)]
+        plan: Option<String>,
+    },
     /// Where your subscription stands; `manage` changes the card or ends it
     Subscription {
         #[command(subcommand)]
@@ -502,6 +511,11 @@ enum BrowsersCmd {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
+    /// Storage Omacloud runs for you, with a subscription: nothing to set
+    /// up at a provider (`init` only). Not said in the help until the site
+    /// sells it
+    #[value(hide = true)]
+    Omacloud,
     Dropbox,
     R2,
     Hetzner,
@@ -585,6 +599,11 @@ impl BucketArgs {
             Provider::Folder => {
                 return Err(fail::usage("a folder holds the account of the one who set it up").hint(
                     "the other person sets up their own: `omacloud init --provider folder --path <their folder>`",
+                ));
+            }
+            Provider::Omacloud => {
+                return Err(fail::usage(
+                    "storage at Omacloud is for your own account: `omacloud init --provider omacloud`",
                 ));
             }
             Provider::Dropbox => {
@@ -1619,6 +1638,8 @@ fn init_target(
     bucket: &BucketArgs,
     join_code: Option<&str>,
     recovering: bool,
+    // the key's secret, when the site made the key (`hosted`)
+    key_secret: Option<String>,
 ) -> Result<InitTarget> {
     if let Some(dir) = coordinator {
         if join_code.is_some() {
@@ -1677,7 +1698,11 @@ fn init_target(
         let refresh = dropbox::authorize()?;
         _ = repo.options.insert("refresh_token".into(), refresh);
     } else {
-        _ = repo.options.insert("secret_access_key".into(), read_key_secret()?);
+        let secret = match key_secret {
+            Some(secret) => secret,
+            None => read_key_secret()?,
+        };
+        _ = repo.options.insert("secret_access_key".into(), secret);
     }
     Ok(InitTarget {
         coordinator: BUCKET.to_string(),
@@ -1685,6 +1710,107 @@ fn init_target(
         coordination_bucket: bucket.coordination_bucket.clone(),
         account: None,
     })
+}
+
+/// The plans with storage at Omacloud, and what the site's payment page
+/// charges for each.
+const STORAGE_PLANS: [(&str, &str, &str); 2] = [("100gb", "100 GB", "$3.99"), ("500gb", "500 GB", "$9.99")];
+
+fn storage_plan(name: Option<&str>) -> Result<(&'static str, &'static str, &'static str), CliError> {
+    let name = name.unwrap_or(STORAGE_PLANS[0].0);
+    STORAGE_PLANS
+        .into_iter()
+        .find(|(plan, ..)| *plan == name)
+        .ok_or_else(|| fail::usage(format!("no plan is called {name}")).hint("`--plan 100gb` or `--plan 500gb`"))
+}
+
+/// Storage Omacloud runs (`--provider omacloud`): the site makes a bucket
+/// for this account and a key to it alone, once the subscription is paid
+/// for, which this waits for. From there it's a bucket like any other: the
+/// arguments naming it, its key's secret, and this account's key at the
+/// site. With a recovery code, that key is the one the account left sealed
+/// at the site when it was made, and the bucket the one it had.
+fn hosted(
+    paths: &Paths,
+    given: &BucketArgs,
+    plan_name: Option<&str>,
+    recovery: Option<&str>,
+) -> Result<(BucketArgs, String, plan::Plan)> {
+    if given.bucket.is_some()
+        || given.access_key_id.is_some()
+        || given.endpoint.is_some()
+        || given.account.is_some()
+        || given.root.is_some()
+        || given.coordination_bucket.is_some()
+    {
+        return Err(fail::usage("storage at Omacloud takes no bucket or key: the site makes them").into());
+    }
+    let (name, size, price) = storage_plan(plan_name)?;
+    let plan = match recovery {
+        Some(code) => {
+            let root =
+                omacloud_core::devices::root_key(code).map_err(|e| fail::recovery_code_rejected(format!("{e:#}")))?;
+            let sealed = plan::Plan::left_for_recovery(&public_hex(&root))?.ok_or_else(|| {
+                fail::setup(
+                    "no_account",
+                    "omacloud.computer keeps no storage for that recovery code",
+                )
+                .hint("a subscription that ended took its storage with it")
+            })?;
+            let key: String = omacloud_core::epoch::open(&root, &sealed)
+                .map_err(|e| fail::recovery_code_rejected(format!("{e:#}")))?;
+            plan::Plan::adopt(&paths.subscription(), &key)?
+        }
+        None => plan::Plan::make(&paths.subscription())?,
+    };
+    fs::write(paths.subscribing(), "")?;
+    if plan.storage_paid() == 0 {
+        if recovery.is_some() {
+            return Err(
+                fail::setup("not_subscribed", "that account's subscription isn't paid for")
+                    .hint("`omacloud subscribe --plan 100gb` starts one again; what was stored is gone")
+                    .into(),
+            );
+        }
+        need_terminal_for_recovery_code()?;
+        eprintln!(
+            "Storage at Omacloud is a subscription: {price} a month for {size}, paid through Stripe. It renews \
+             each month until you end it. When it ends, what is stored there is deleted: `omacloud export --to` \
+             copies it to storage of your own first.\n\nOpen this to subscribe, and setting up goes on by \
+             itself:\n\n     {}\n",
+            plan.subscribe_url_for(name)
+        );
+        let asked = Instant::now();
+        while plan.storage_paid() == 0 {
+            if asked.elapsed() > Duration::from_secs(30 * 60) {
+                return Err(
+                    fail::setup("not_subscribed", "the subscription wasn't paid for in half an hour")
+                        .hint("run this again once it is")
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+    let made = plan.storage()?;
+    let said = |name: &str| {
+        made[name]
+            .as_str()
+            .map(str::to_string)
+            .with_context(|| format!("omacloud.computer gave no {name}"))
+    };
+    Ok((
+        BucketArgs {
+            provider: Some(Provider::S3),
+            endpoint: Some(said("endpoint")?),
+            region: Some(said("region")?),
+            bucket: Some(said("bucket")?),
+            access_key_id: Some(said("access_key_id")?),
+            ..BucketArgs::default()
+        },
+        said("secret_access_key")?,
+        plan,
+    ))
 }
 
 /// `account`: the account a join code named, which the bucket must hold.
@@ -2573,6 +2699,7 @@ fn run(cli: Cli) -> Out {
         Cmd::Init {
             folder,
             bucket,
+            plan: plan_name,
             repo,
             coordinator,
             folders: chosen,
@@ -2605,13 +2732,20 @@ fn run(cli: Cli) -> Out {
                         .collect()
                 })
                 .transpose()?;
-            let target = init_target(
-                coordinator,
-                repo,
-                &bucket,
-                join_code.as_deref(),
-                recovery_code.is_some(),
-            )?;
+            // storage at Omacloud: the site makes the bucket and its key
+            // (a join code names them already)
+            let recovering = recovery_code.is_some();
+            let (bucket, key_secret, hosted_plan) = if bucket.provider == Some(Provider::Omacloud)
+                && join_code.is_none()
+            {
+                let (bucket, secret, plan) = hosted(&paths, &bucket, plan_name.as_deref(), recovery_code.as_deref())?;
+                (bucket, Some(secret), Some(plan))
+            } else if plan_name.is_some() {
+                return Err(fail::usage("--plan goes with --provider omacloud").into());
+            } else {
+                (bucket, None, None)
+            };
+            let target = init_target(coordinator, repo, &bucket, join_code.as_deref(), recovering, key_secret)?;
             let (folder, folders) = match folder {
                 Some(f) => (absolute(&f)?, None),
                 None => {
@@ -2669,6 +2803,21 @@ fn run(cli: Cli) -> Out {
                 bucket_key_seq: 0,
             };
             let done = init(&paths, config, recovery_code, target.account);
+            // a new account in storage at Omacloud: its key there is left
+            // with the site, sealed for the recovery code, or that code
+            // alone couldn't get back into the storage
+            if let (Some(plan), Ok(_), false) = (&hosted_plan, &done, recovering) {
+                let left = load(&paths).and_then(|config| {
+                    let sealed = omacloud_core::epoch::seal(&config.root, &plan.key().to_string())?;
+                    plan.leave_for_recovery(&config.root, &sealed)
+                });
+                if let Err(e) = left {
+                    eprintln!(
+                        "warning: omacloud.computer didn't take what the recovery code needs to reach this \
+                         storage ({e:#}); until `omacloud subscription` has left it there, keep this computer"
+                    );
+                }
+            }
             // the package can't write into a home, so the agent skill comes
             // with the first setup, as this person; a test account's never
             // reaches the real home. It's best effort, as refresh is
@@ -2721,12 +2870,25 @@ fn run(cli: Cli) -> Out {
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Browsers { action } => browsers(&paths, action.unwrap_or(BrowsersCmd::List)),
         Cmd::Agents { action } => agents(&paths, action.unwrap_or(AgentsCmd::List)),
-        Cmd::Subscribe => {
+        Cmd::Subscribe { plan: plan_name } => {
+            let storage = plan_name.as_deref().map(|name| storage_plan(Some(name))).transpose()?;
             let plan = plan::Plan::make(&paths.subscription())?;
             fs::write(paths.subscribing(), "")?;
             if plan.active() {
                 return Ok(Response::new(json!({ "active": true }), "already subscribed")
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));
+            }
+            if let Some((name, size, price)) = storage {
+                let url = plan.subscribe_url_for(name);
+                return Ok(
+                    Response::new(json!({ "url": url }), "open the address to subscribe").human(format!(
+                        "Storage at Omacloud: {size} for {price} a month, paid through Stripe, and Omacloud runs \
+                     your connector for agents too. It renews each month until you end it (`omacloud subscription \
+                     manage`). When it ends, what is stored there is deleted: `omacloud export --to` copies it to \
+                     storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets this \
+                     computer up on it."
+                    )),
+                );
             }
             let url = plan.subscribe_url();
             Ok(

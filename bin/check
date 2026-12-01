@@ -137,6 +137,7 @@ if want sync; then
   [[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh target/debug/omacloud
   beside "an account in a bucket" scripts/s3-sync.sh target/debug/omacloud
   beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh target/debug/omacloud
+  beside "an account in storage Omacloud runs, and back into it with the recovery code" scripts/hosted-storage.sh target/debug/omacloud
 fi
 if want connector; then
   beside "the connector for agents, on stand-ins for the storage and for Cloudflare (needs node and Rust's wasm32 target)" \

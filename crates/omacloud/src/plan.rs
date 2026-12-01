@@ -72,6 +72,31 @@ impl Plan {
         Self::with(key).context("making a client for omacloud.computer")
     }
 
+    /// Take `key` as this computer's key at the site: the one the account
+    /// made on another computer, got back with the recovery code.
+    ///
+    /// # Errors
+    ///
+    /// If it isn't one, or can't be written.
+    pub fn adopt(path: &Path, key: &str) -> Result<Self> {
+        anyhow::ensure!(
+            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "that isn't a key of omacloud.computer's"
+        );
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(key.as_bytes()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        Self::with(key.to_string()).context("making a client for omacloud.computer")
+    }
+
     /// The key itself: what a browser needs to keep a passkey with the site.
     pub fn key(&self) -> &str {
         &self.key
@@ -84,6 +109,64 @@ impl Plan {
             self.site,
             hex::encode(Sha256::digest(self.key.as_bytes()))
         )
+    }
+
+    /// The same for a plan with storage, `100gb` or `500gb`.
+    pub fn subscribe_url_for(&self, plan: &str) -> String {
+        format!("{}?plan={plan}", self.subscribe_url())
+    }
+
+    /// How much storage the plan paid for holds at the site, in bytes: 0 on
+    /// the connector's plan, with none, or when the site can't say.
+    pub fn storage_paid(&self) -> u64 {
+        self.status()
+            .ok()
+            .and_then(|s| s["storage"].as_f64())
+            .map_or(0, |bytes| bytes as u64)
+    }
+
+    /// Have the site make this account's bucket, if it hasn't, and a key to
+    /// it: `bucket`, `endpoint`, `region`, `access_key_id` and
+    /// `secret_access_key`. The secret is given this once.
+    ///
+    /// # Errors
+    ///
+    /// If the plan has no storage, or the site refuses or can't be reached.
+    pub fn storage(&self) -> Result<Value> {
+        self.call(reqwest::Method::POST, "/api/storage", None)
+    }
+
+    /// Leave this key with the site, `sealed` so only the recovery code of
+    /// `account` (its root's public key) opens it: what gets someone with
+    /// the code and no computer back into their storage.
+    ///
+    /// # Errors
+    ///
+    /// If the site refuses or can't be reached.
+    pub fn leave_for_recovery(&self, account: &str, sealed: &str) -> Result<()> {
+        let body = serde_json::json!({ "account": account, "sealed": sealed }).to_string();
+        self.call(reqwest::Method::PUT, "/api/recovery", Some(body)).map(|_| ())
+    }
+
+    /// What [`Self::leave_for_recovery`] left for `account`, if anything.
+    ///
+    /// # Errors
+    ///
+    /// If the site can't be reached.
+    pub fn left_for_recovery(account: &str) -> Result<Option<String>> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let response = client
+            .get(format!("{}/api/recovery/{account}", site()))
+            .send()
+            .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e}")))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let said: Value = serde_json::from_str(&response.error_for_status()?.text()?)?;
+        Ok(said["sealed"].as_str().map(str::to_string))
     }
 
     fn call(&self, method: reqwest::Method, path: &str, body: Option<String>) -> Result<Value> {
