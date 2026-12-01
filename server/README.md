@@ -2,7 +2,7 @@
 
 A Cloudflare Worker: Omacloud in a browser at `/files/` (where `/` sends), a
 page of static files that reads a person's storage from their browser; the
-public pages (privacy, terms, `/subscribed`, `/llms.txt`, `/health`,
+public pages (privacy, terms, `/subscribed`, `/llms.txt`, `/robots.txt`, `/sitemap.xml`, `/health`,
 `/logo.svg`, and `/install.sh`, a redirect to the latest release's
 installer); `/cloudflare/callback`, where Cloudflare returns someone who
 allowed Omacloud in their account (`omacloud agents connect`), which only

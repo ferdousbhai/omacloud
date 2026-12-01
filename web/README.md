@@ -6,7 +6,7 @@ Omacloud's sees a file or a key it can open; if the person chooses, the site
 keeps what a passkey sealed (`server/src/paid.ts`).
 
 - `index.html`, `style.css`, `app.js`: the page, laid out as iCloud is on the
-  web: the first screen (a code, a passkey, the install command), a home of tiles (Files, Photos, Recents, Recently
+  web: the first screen (a code, a passkey, the install command, and under them what Omacloud is, for a newcomer and a search engine), a home of tiles (Files, Photos, Recents, Recently
   Deleted), then a bar on top, places and the account's folders on the left,
   the open folder as icons or a list (search, sort), and a look at a file over
   it (pictures, PDFs, text, audio and video) with a download. Photos and

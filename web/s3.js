@@ -68,7 +68,7 @@ export class Bucket {
 		} catch {
 			// a browser hides why: no answer at all, or one it may not show the page
 			throw new Error(
-				"The bucket didn't answer this page. Check the endpoint, and that the bucket allows this site to read it (its CORS rule).",
+				"The bucket did not answer. Check the endpoint. Make sure that the CORS rule of the bucket lets this site read it.",
 			);
 		}
 		if (response.status === 401 || response.status === 403) throw new Error("The bucket refused this key.");

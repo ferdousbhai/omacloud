@@ -1,6 +1,7 @@
 # Omacloud
 
-Your files and settings on every Omarchy computer, end to end encrypted.
+iCloud-style sync for [Omarchy](https://omarchy.org): your files and settings
+on every Omarchy computer, end to end encrypted, in storage you own.
 The folders you choose (Desktop, Documents, Pictures, Music, any other in
 home) sync in place, as iCloud does; Omarchy settings, AI agent settings,
 Chromium's bookmarks and extensions, Wi-Fi networks, package lists and ssh

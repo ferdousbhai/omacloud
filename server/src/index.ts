@@ -67,6 +67,9 @@ export default {
 			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed());
 			if (url.pathname === "/llms.txt") return pages.llms(env);
 			if (url.pathname === "/health") return new Response("ok");
+			// for search engines: everything may be read, and where the pages are
+			if (url.pathname === "/robots.txt") return pages.robots(env);
+			if (url.pathname === "/sitemap.xml") return pages.sitemap(env);
 			if (url.pathname === "/logo.svg") return new Response(LOGO, { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" } });
 			// Cloudflare sends a person back here after they allow Omacloud to
 			// put a connector in their account (`omacloud agents connect`):

@@ -88,7 +88,7 @@ async function ask(credential, salt) {
 		},
 	});
 	const secret = got?.getClientExtensionResults().prf?.results?.first;
-	if (!secret) throw new Error("This device's passkey didn't give its key.");
+	if (!secret) throw new Error("The passkey of this device did not give its key.");
 	return new Uint8Array(secret);
 }
 
@@ -153,13 +153,13 @@ export async function keep(account, name) {
 // key at the site (a web link brings it). Their choice, and only then.
 export async function share(key) {
 	const record = await store("readonly", (s) => s.get(RECORD));
-	if (!record?.publicKey || !key) throw new Error("This device's passkey can't be used elsewhere. Open it with a new link from a computer, then Stay Signed In.");
+	if (!record?.publicKey || !key) throw new Error("You cannot use the passkey of this device on other devices. Open your files with a new link from a computer, then press Stay Signed In.");
 	const kept = await site("/api/passkeys", {
 		method: "POST",
 		headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
 		body: JSON.stringify({ credential: b64(record.credential), public_key: b64(record.publicKey), alg: record.alg, sealed: b64(new Uint8Array([...record.iv, ...record.sealed])) }),
 	});
-	if (!kept.ok) throw new Error("omacloud.computer didn't take it. Try again in a while.");
+	if (!kept.ok) throw new Error("omacloud.computer did not save it. Try again later.");
 	record.anywhere = true;
 	await store("readwrite", (s) => s.put(record, RECORD));
 }
@@ -182,7 +182,7 @@ export const anywhereAble = () => !!globalThis.PublicKeyCredential && !!globalTh
 // site sees the passkey's proof and hands back what only its key opens.
 export async function anywhere() {
 	const asked = await site("/api/passkeys/challenge", { method: "POST" });
-	if (!asked.ok) throw new Error("Signing in with a passkey isn't available here now.");
+	if (!asked.ok) throw new Error("Passkey sign-in is not available now.");
 	const got = await navigator.credentials.get({
 		publicKey: {
 			challenge: bytesOf((await asked.json()).challenge),
@@ -191,7 +191,7 @@ export async function anywhere() {
 		},
 	});
 	const secret = got?.getClientExtensionResults().prf?.results?.first;
-	if (!secret) throw new Error("This device's passkey didn't give its key.");
+	if (!secret) throw new Error("The passkey of this device did not give its key.");
 	const opened = await site("/api/passkeys/open", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
@@ -202,7 +202,7 @@ export async function anywhere() {
 			signature: b64(got.response.signature),
 		}),
 	});
-	if (!opened.ok) throw new Error("That passkey doesn't open an account here. Use a code from one of your computers.");
+	if (!opened.ok) throw new Error("That passkey does not open an account here. Use a code from one of your computers.");
 	const sealed = bytesOf((await opened.json()).sealed);
 	const key = await fromPasskey(new Uint8Array(secret));
 	const words = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12));

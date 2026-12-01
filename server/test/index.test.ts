@@ -19,6 +19,10 @@ const get = (path: string, method = "GET") =>
 
 test("the pages are served, and nothing else", async () => {
 	for (const path of ["/privacy", "/terms", "/subscribed", "/llms.txt", "/health"]) assert.equal((await get(path)).status, 200, path);
+	// search engines are told they may read it all, and where the pages are
+	assert.match(await (await get("/robots.txt")).text(), /^User-agent: \*\nAllow: \/\n\nSitemap: https:\/\/omacloud\.computer\/sitemap\.xml\n$/);
+	const sitemap = await (await get("/sitemap.xml")).text();
+	for (const path of ["/files/", "/privacy", "/terms"]) assert.ok(sitemap.includes(`<loc>https://omacloud.computer${path}</loc>`), path);
 	// the site opens on a person's files
 	const home = await get("/");
 	assert.equal(home.status, 302);

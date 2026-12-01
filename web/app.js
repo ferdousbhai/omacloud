@@ -165,7 +165,7 @@ async function unlock(form) {
 	if (plan) current.plan = plan;
 	await reader.load("omacloud_web.wasm");
 	const keys = await bucket.list("keys");
-	if (!keys.length) throw new Error(dropbox ? "No Omacloud files in this Dropbox." : "No Omacloud files here: check the bucket and its folder.");
+	if (!keys.length) throw new Error(dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
 	let opened = false;
 	for (const key of keys) {
 		try {
@@ -174,7 +174,7 @@ async function unlock(form) {
 			break;
 		} catch {}
 	}
-	if (!opened) throw new Error("The password doesn't open these files.");
+	if (!opened) throw new Error("The password does not open these files.");
 }
 
 async function connect(form) {
@@ -194,7 +194,7 @@ async function connect(form) {
 	// last of those are read too, since the listing can't order them.)
 	status("Finding your files…");
 	const latest = await newest();
-	if (!latest) throw new Error("Nothing has been synced yet.");
+	if (!latest) throw new Error("No files are synced yet.");
 	trail = [{ name: "Files", tree: latest.tree }];
 	form.reset();
 	$("pasted").value = "";
@@ -215,7 +215,7 @@ async function stayOffer() {
 	// offered, never done unasked: it's the one thing here that leaves a note at this site
 	$("home-anywhere").hidden = !(keptHere?.shareable && current?.plan);
 	// said once it's open, where a phone's owner will see it
-	if (!$("home-stay").hidden) $("home-status").textContent = "Away from your computers a lot? Stay Signed In keeps this device open to your files, with no new code.";
+	if (!$("home-stay").hidden) $("home-status").textContent = "Stay Signed In keeps this device signed in. You do not need a new code each time.";
 }
 // A browser that stays signed in says so in the account's bucket, sealed with
 // the repository's key, so the person's computers can list it; forgetting
@@ -235,8 +235,8 @@ async function stay() {
 	await stayOffer();
 	$("home-status").textContent =
 		kept.lock === "passkey"
-			? "This device stays signed in. Opening your files here asks for its fingerprint or face."
-			: "This device stays signed in. Anyone who can unlock it can open your files here.";
+			? "This device stays signed in. It asks for your fingerprint or face before it opens your files."
+			: "This device stays signed in. Any person who can unlock this device can open your files here.";
 }
 // This device's passkey for the person's other devices too: what it sealed
 // goes to this site, which can't open it (remember.js, `share`).
@@ -244,7 +244,7 @@ async function share() {
 	await remember.share(current?.plan);
 	await stayOffer();
 	await record(keptHere, false);
-	$("home-status").textContent = "Done. On your other devices, Sign In With a Passkey at omacloud.computer opens your files. This site keeps what the passkey sealed, and can't open it.";
+	$("home-status").textContent = "Done. On your other devices, go to omacloud.computer and press Sign In With a Passkey. This site keeps the data that the passkey encrypted, and cannot decrypt it.";
 }
 // Stop: the note that it's gone needs the account open, so on the sign-in
 // page it's opened first, as far as that takes; either way nothing stays here.
@@ -257,11 +257,11 @@ async function forget() {
 	} catch {}
 	// what this site keeps for its passkey goes too, which takes the account
 	// open: without it nothing here could ever ask for that again
-	if (kept.anywhere && !current?.plan) throw new Error("Open your files here first, then press Forget This Device: its passkey's note at omacloud.computer has to be removed too.");
+	if (kept.anywhere && !current?.plan) throw new Error("First open your files here. Then press Forget This Device. This also deletes the passkey data that omacloud.computer keeps.");
 	await remember.forget(current?.plan);
 	if ($("signin").hidden) {
 		await stayOffer();
-		$("home-status").textContent = "This device no longer stays signed in.";
+		$("home-status").textContent = "This device is no longer signed in.";
 	} else location.reload();
 }
 // What opens an account (a code's, a link's, or what's kept) into the form
@@ -289,7 +289,7 @@ async function openKept() {
 	try {
 		await connect($("connect"));
 	} catch (e) {
-		throw new Error(`${e.message} If the account's keys changed since this device was paired, pair it again: Open on a Phone in Omacloud, on one of your computers.`);
+		throw new Error(`${e.message} If the keys of the account changed, connect this device again. On one of your computers, use Open on a Phone in Omacloud.`);
 	}
 }
 
@@ -347,12 +347,12 @@ const UPLOAD_LIMIT = 100e6;
 // person's computers takes it in and syncs it, and then it shows here as
 // any file does.
 async function send(files, where = folderPath()) {
-	if (!uploader || !where) throw new Error("Open one of your folders to upload into it.");
+	if (!uploader || !where) throw new Error("Open one of your folders first. Then upload.");
 	const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 	const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 	let sent = 0;
 	for (const file of files) {
-		if (file.size > UPLOAD_LIMIT) throw new Error(`${file.name} is over ${human(UPLOAD_LIMIT)}: too big to send from a browser.`);
+		if (file.size > UPLOAD_LIMIT) throw new Error(`${file.name} is larger than ${human(UPLOAD_LIMIT)}. A browser cannot upload a file of this size.`);
 		say(`Uploading ${file.name}…`);
 		const content = new Uint8Array(await file.arrayBuffer());
 		const sealed = reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, random(16), content);
@@ -363,7 +363,7 @@ async function send(files, where = folderPath()) {
 	// one read tells a computer something is waiting
 	await bucket.put(`${uploader.inbox}/changed`, random(16));
 	show();
-	say(`Sent ${sent} ${sent === 1 ? "file" : "files"}. ${sent === 1 ? "It shows" : "They show"} here once one of your computers has taken ${sent === 1 ? "it" : "them"} in.`);
+	say(`Uploaded ${sent} ${sent === 1 ? "file" : "files"}. ${sent === 1 ? "It shows" : "They show"} here after one of your computers receives ${sent === 1 ? "it" : "them"}.`);
 	watchForVersion();
 }
 
@@ -386,12 +386,12 @@ function watchForVersion() {
 // A deleted file goes back where it was the same way: its last version is
 // read here and sent as an upload.
 async function putBack(node) {
-	if ((node.size || 0) > UPLOAD_LIMIT) throw new Error(`${node.name} is over ${human(UPLOAD_LIMIT)}: put it back from one of your computers.`);
+	if ((node.size || 0) > UPLOAD_LIMIT) throw new Error(`${node.name} is larger than ${human(UPLOAD_LIMIT)}. Restore it from one of your computers.`);
 	say(`Reading ${node.name}…`);
 	const blob = await readFile(node);
 	const file = new File([blob], node.name, { lastModified: node.mtime ? Date.parse(node.mtime) : Date.now() });
 	await send([file], node.where);
-	say(`Sent ${node.name} back to ${node.where}. It's there once one of your computers has taken it in.`);
+	say(`Sent ${node.name} back to ${node.where}. It is there after one of your computers receives it.`);
 }
 $("putback").addEventListener("click", () => selected && act(() => putBack(selected)));
 
@@ -498,13 +498,13 @@ function allDeleted() {
 }
 
 const PLACES = {
-	recents: { title: "Recents", empty: "Nothing here yet.", files: async () => (await allFiles()).toSorted(orders.date).slice(0, 200) },
+	recents: { title: "Recents", empty: "No files yet.", files: async () => (await allFiles()).toSorted(orders.date).slice(0, 200) },
 	photos: {
 		title: "Photos",
 		empty: "No pictures in your synced folders.",
 		files: async () => (await allFiles()).filter((n) => kindOf(n.name).kind === "image"),
 	},
-	deleted: { title: "Recently Deleted", empty: "Nothing was deleted in the last 30 days.", files: allDeleted },
+	deleted: { title: "Recently Deleted", empty: "No files were deleted in the last 30 days.", files: allDeleted },
 };
 
 async function openPlace(name) {
@@ -682,7 +682,7 @@ function show() {
 	);
 	if (!shown.length) {
 		const nothing = place ? PLACES[place].empty : "This folder is empty.";
-		items.append(el("p", { className: "empty", textContent: find ? "Nothing here by that name." : nothing }));
+		items.append(el("p", { className: "empty", textContent: find ? "No item has that name." : nothing }));
 	}
 	$("download").disabled = !selected || selected.type !== "file";
 	say(`${shown.length} ${shown.length === 1 ? "item" : "items"}`);
@@ -772,16 +772,16 @@ const fill = (form, found) => {
 // what opens it. Nothing is typed, and the address alone opens nothing later.
 async function follow({ seed, address }) {
 	const status = (words) => ($("signin-status").textContent = words);
-	const again = "Make a new one on your computer: Open on a Phone in Omacloud, or omacloud web-link.";
+	const again = "Make a new link on your computer. Use Open on a Phone in Omacloud, or run omacloud web-link.";
 	status("Opening your link…");
 	await reader.load("omacloud_web.wasm");
 	let response;
 	try {
 		response = await fetch(address, { cache: "no-store" });
 	} catch {
-		throw new Error("The bucket didn't answer this page. Check that it allows this site to read it (its CORS rule).");
+		throw new Error("The bucket did not answer. Make sure that its CORS rule lets this site read it.");
 	}
-	if (!response.ok) throw new Error(`This link has run out, or was closed. ${again}`);
+	if (!response.ok) throw new Error(`This link expired or was closed. ${again}`);
 	let found;
 	try {
 		found = account(reader.unseal(seed, new Uint8Array(await response.arrayBuffer())));
@@ -797,16 +797,16 @@ $("pasted").addEventListener("input", (event) => {
 	const form = $("connect");
 	const status = (words) => ($("signin-status").textContent = words);
 	if (!found) {
-		status(text ? "That doesn't read as a web code. Paste all of what omacloud web-code prints, or enter it by hand." : "");
+		status(text ? "This is not a web code. Paste all the text that omacloud web-code prints, or enter the values by hand." : "");
 		return;
 	}
 	take(found);
 	// a Dropbox has nothing more to enter: open it
-	if (dropbox) return found.password ? act(() => connect(form)) : status("Found your Dropbox, but not the password: paste the whole code.");
+	if (dropbox) return found.password ? act(() => connect(form)) : status("Found your Dropbox, but the password is missing. Paste the full code.");
 	const missing = !found.key || !found.secret || !found.password;
 	status(
 		missing
-			? `Found ${found.bucket}, but not its key or the password: paste the whole code.`
+			? `Found ${found.bucket}, but its key or the password is missing. Paste the full code.`
 			: `Found ${found.bucket} at ${new URL(found.endpoint).host}. Press Open.`,
 	);
 });
@@ -862,7 +862,7 @@ else {
 		$("kept").hidden = false;
 		$("fresh").hidden = true;
 		$("kept-words").textContent =
-			here.lock === "passkey" ? "This device stays signed in. Open your files with its fingerprint or face." : "This device stays signed in.";
+			here.lock === "passkey" ? "This device stays signed in. Use your fingerprint or face to open your files." : "This device stays signed in.";
 		if (here.lock === "device") act(openKept);
 	}
 }

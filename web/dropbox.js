@@ -21,7 +21,7 @@ export class Dropbox {
 		try {
 			response = await fetch(url, init);
 		} catch {
-			throw new Error("Dropbox didn't answer this page.");
+			throw new Error("Dropbox did not answer.");
 		}
 		return response;
 	}

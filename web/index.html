@@ -5,7 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src blob:; media-src blob:; frame-src blob:; connect-src *; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>Omacloud</title>
+<title>Omacloud: encrypted file and settings sync for Omarchy</title>
+<meta name="description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.">
+<link rel="canonical" href="https://omacloud.computer/files/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Omacloud">
+<meta property="og:title" content="Omacloud: encrypted file and settings sync for Omarchy">
+<meta property="og:description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.">
+<meta property="og:url" content="https://omacloud.computer/files/">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Omacloud", "description": "Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.", "url": "https://omacloud.computer/files/", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Omarchy (Arch Linux), x86_64 and aarch64", "license": "https://opensource.org/licenses/MIT", "isAccessibleForFree": true, "codeRepository": "https://github.com/ferdousbhai/omacloud", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "publisher": {"@type": "Organization", "name": "SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -24,7 +32,7 @@
 <label><span>Code from one of your computers</span>
 <textarea id="pasted" rows="2" spellcheck="false" placeholder="omacloud web-code"></textarea></label>
 <details id="byhand">
-<summary>Or enter it by hand</summary>
+<summary>Or enter the values by hand</summary>
 <label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
 <label>Bucket <input name="bucket" required></label>
 <label>Folder in the bucket, if any <input name="root"></label>
@@ -42,6 +50,31 @@
 </div>
 <p id="signin-status" class="note" role="status"></p>
 </form>
+<section id="about">
+<h2>Sync for Omarchy computers</h2>
+<p>Omacloud keeps your files and your setup the same on each of your Omarchy computers. Your computer encrypts all data before it sends the data. The data stays in storage that you own.</p>
+<h3>What it syncs</h3>
+<ul>
+<li>The folders that you choose in your home folder, such as Documents and Pictures.</li>
+<li>Omarchy settings, Chromium bookmarks and extensions, Wi-Fi networks and package lists.</li>
+<li>SSH and GPG keys.</li>
+<li>The instructions, skills and settings of your AI agents: Claude Code, Codex, pi, opencode and Antigravity.</li>
+</ul>
+<h3>How it works</h3>
+<ul>
+<li>Encryption is end to end. The storage provider cannot read your files or their names.</li>
+<li>You use your own storage: Dropbox, an S3 bucket (Cloudflare R2, Hetzner or a different provider), or a drive or NAS.</li>
+<li>Earlier versions and deleted files stay for 30 days.</li>
+<li>The storage format is plain restic. You can restore all your data without Omacloud.</li>
+<li>To add a computer, install Omacloud and enter a join code from one of your other computers.</li>
+<li>Omacloud is open source under the MIT license. It has no accounts and no analytics.</li>
+</ul>
+<h3>Made for AI agents</h3>
+<p>Tell your coding agent what you want, for example &ldquo;restore the draft that I deleted last week&rdquo;. The agent does the work with the <code>omacloud</code> command. A connector can also give an agent that is not on your computers, such as claude.ai, access to the folders that you name.</p>
+<h3>Price</h3>
+<p>Omacloud is free. You pay only your storage provider. An optional subscription, $5 a month, lets Omacloud run your connector for agents. If you have Cloudflare&rsquo;s Workers Paid plan, you can run the connector in your own account at no cost.</p>
+<p><a href="https://github.com/ferdousbhai/omacloud#readme">Read the documentation</a> <a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">How the encryption works</a></p>
+</section>
 <footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 </main>
 
@@ -50,17 +83,17 @@
 <svg class="mark" viewBox="0 0 64 44" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
 <strong>Omacloud</strong>
 <span class="grow"></span>
-<button id="home-stay" type="button" hidden title="Keep this device signed in, behind its fingerprint or face where it has one">Stay Signed In</button>
-<button id="home-anywhere" type="button" hidden title="Let this device's passkey open your files on your other devices: omacloud.computer keeps what it sealed, and can't open it">Use on My Other Devices</button>
-<button id="home-forget" type="button" hidden title="Stop keeping this device signed in">Forget This Device</button>
+<button id="home-stay" type="button" hidden title="Keep this device signed in. It uses fingerprint or face unlock if the device has one.">Stay Signed In</button>
+<button id="home-anywhere" type="button" hidden title="Use the passkey of this device to open your files on your other devices. omacloud.computer keeps the data that the passkey encrypted, and cannot decrypt it.">Use on My Other Devices</button>
+<button id="home-forget" type="button" hidden title="Sign this device out">Forget This Device</button>
 <button id="home-lock" type="button" title="Close your files">Lock</button>
 </header>
 <p id="home-status" class="note" role="status"></p>
 <div id="tiles">
-<button id="home-files" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg><strong>Files</strong><span>Every folder you sync</span></button>
-<button id="home-photos" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile-photo" x="8" y="12" width="48" height="40" rx="5"/><circle class="tile-sun" cx="23" cy="26" r="5"/><path class="tile-hill" d="M8 46l14-13 10 9 9-8 15 13v0a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5z"/></svg><strong>Photos</strong><span>The pictures in them</span></button>
-<button id="home-recents" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><circle class="tile-face" cx="32" cy="32" r="23"/><path class="tile-hands" d="M32 18v15l10 6"/></svg><strong>Recents</strong><span>What changed last</span></button>
-<button id="home-deleted" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="tile-bin" d="M17 20h30l-3 34H20z"/><path class="tile-lid" d="M13 20h38M26 20v-7h12v7"/></svg><strong>Recently Deleted</strong><span>Kept for 30 days</span></button>
+<button id="home-files" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg><strong>Files</strong><span>All the folders that you sync</span></button>
+<button id="home-photos" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile-photo" x="8" y="12" width="48" height="40" rx="5"/><circle class="tile-sun" cx="23" cy="26" r="5"/><path class="tile-hill" d="M8 46l14-13 10 9 9-8 15 13v0a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5z"/></svg><strong>Photos</strong><span>The pictures in your folders</span></button>
+<button id="home-recents" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><circle class="tile-face" cx="32" cy="32" r="23"/><path class="tile-hands" d="M32 18v15l10 6"/></svg><strong>Recents</strong><span>The latest changes</span></button>
+<button id="home-deleted" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="tile-bin" d="M17 20h30l-3 34H20z"/><path class="tile-lid" d="M13 20h38M26 20v-7h12v7"/></svg><strong>Recently Deleted</strong><span>Deleted files, kept for 30 days</span></button>
 </div>
 </main>
 
