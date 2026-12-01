@@ -525,8 +525,24 @@ repository = "opendal:s3"
 asking to join, a setting that needs a choice, a new folder in your home to sync,
 files arriving from another computer, this computer removed, your storage refusing its key).
 
+## Bar widget
+
 On Omarchy, a cloud in the bar shows how sync stands (in step, syncing, paused, or needing
-you), and a click opens Omacloud. `omacloud bar off` takes it out; `omacloud bar on` puts it back.
+you), and a click opens Omacloud. The Omacloud package puts it there by itself:
+`omacloud bar off` takes it out, and `omacloud bar on` puts it back.
+
+The widget is also an Omarchy plugin of its own (`ferdousbhai.omacloud`, `manifest.json` here),
+for adding it by hand or from Omarchy's plugin marketplace:
+
+```sh
+omarchy plugin add https://github.com/ferdousbhai/omacloud --enable   # add it
+omarchy plugin remove ferdousbhai.omacloud                            # remove it
+```
+
+It needs the `omacloud` package ([Install](#install)), whose daemon writes the line the widget
+shows, and `omacloud open` for the click; with no daemon it shows that sync is stopped. It reads
+that one file and changes nothing: no settings, no configuration of yours. A copy added this way
+is yours to update (`omarchy plugin update`); `omacloud bar on` leaves it alone.
 
 Ignore rules use gitignore syntax, from three places: built-in defaults
 (editor swap files, desktop junk), `~/.config/omacloud/ignore` for this

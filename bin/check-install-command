@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The install commands Omacloud gives run the installer only after checking it.
 
-A page that says `curl ... | sudo bash` has root run a script before anything says it is the right one. Every
+A page that pipes a download into a root shell has root run a script before anything says it is the right one. Every
 page here instead downloads a release's install.sh by its version and runs it only if its SHA-256 is the one
 written beside it. This holds, for the README, the docs, the skill agents are given, the site's pages and the
 release scripts' notes: nothing pipes a download into a shell, and every pinned SHA-256 is this tree's install.sh

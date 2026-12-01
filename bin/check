@@ -63,6 +63,8 @@ bin/check-changed-test
 # Whatever changed: it reads the README, the docs, the skill, the site's pages and the release scripts, in no time.
 step "the install commands check the installer (bin/check-install-command)"
 bin/check-install-command
+step "the bar widget as a plugin of its own (bin/check-plugin-listing)"
+bin/check-plugin-listing
 step "rustfmt (fix with: cargo fmt --all)"
 cargo fmt --all -- --check
 if want rust; then

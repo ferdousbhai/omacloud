@@ -93,6 +93,7 @@ server/**                          server
 docs/**                            none
 *.md                               none       # at the top only; README.md has a rule above
 LICENSE                            none
+manifest.json                      none       # the widget as a plugin of its own; bin/check-plugin-listing reads it, and always runs
 shared-support.json                none       # bin/check-shared-support reads it, and always runs
 .claude-plugin/**                  none
 .agents/**                         none       # skills for agents working here; nothing builds, tests or ships them
