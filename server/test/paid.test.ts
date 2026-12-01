@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Connector, type Paid, type Passkey, type Store, type Subscriber, paid } from "../src/paid.ts";
+import { type Connector, type Paid, type Passkey, type Storage, type Store, type Subscriber, paid } from "../src/paid.ts";
 
 // What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare.
 
@@ -15,7 +15,12 @@ function memory(): Store {
 	const subscribers = new Map<string, Subscriber>();
 	const connectors = new Map<string, Connector>();
 	const passkeys = new Map<string, Passkey>();
+	const storage = new Map<string, Storage>();
 	return {
+		storage: async (i) => storage.get(i) ?? null,
+		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
+		putStorage: async (s) => void storage.set(s.subscriber, s),
+		dropStorage: async (i) => void storage.delete(i),
 		subscriber: async (i) => subscribers.get(i) ?? null,
 		bySubscription: async (s) => [...subscribers.values()].find((x) => x.subscription === s) ?? null,
 		putSubscriber: async (s) => void subscribers.set(s.id, s),
@@ -34,6 +39,10 @@ function memory(): Store {
 // What was asked of Stripe and Cloudflare, and plausible answers.
 function tier() {
 	const asked: { url: string; method: string; body: unknown }[] = [];
+	let keys = 0;
+	let bucketMade = 0;
+	// whether R2 has finished emptying an ended bucket
+	const emptied = { value: false };
 	const net = (async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
 		asked.push({ url, method: init?.method ?? "GET", body: init?.body });
@@ -41,6 +50,13 @@ function tier() {
 		if (url.endsWith("/billing_portal/sessions")) return Response.json({ url: "https://billing.stripe.com/p/one" });
 		if (url.endsWith("/workers/subdomain")) return Response.json({ success: true, result: { subdomain: "omacloud" } });
 		if (url.includes("/workers/scripts/")) return Response.json({ success: true, result: {} });
+		// R2 and its keys, as storage.ts asks for them
+		if (url.includes("/tokens/permission_groups")) return Response.json({ success: true, result: [{ id: "group-rw", name: "Workers R2 Storage Bucket Item Write" }] });
+		if (url.endsWith("/tokens") && init?.method === "POST") return Response.json({ success: true, result: { id: `key-${++keys}`, value: "token value" } });
+		if (url.includes("/tokens/") && init?.method === "DELETE") return Response.json({ success: true, result: {} });
+		if (url.endsWith("/r2/buckets") && init?.method === "POST") return bucketMade++ ? Response.json({ success: false, errors: [{ message: "exists" }] }, { status: 409 }) : Response.json({ success: true, result: {} });
+		if (/\/r2\/buckets\/[^/]+$/.test(url) && init?.method === "DELETE") return emptied.value ? Response.json({ success: true, result: {} }) : Response.json({ success: false, errors: [{ message: "not empty" }] }, { status: 409 });
+		if (url.includes("/r2/buckets/")) return Response.json({ success: true, result: {} });
 		return new Response("{}", { status: 404 });
 	}) as typeof fetch;
 	const p: Paid = {
@@ -54,7 +70,7 @@ function tier() {
 		fetch: net,
 		now: () => 1_800_000_000,
 	};
-	return { p, asked };
+	return { p, asked, emptied };
 }
 
 const said = async (r: Response) => (await r.json()) as any;
@@ -92,7 +108,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	// an address that isn't one is that, subscribed or not
 	assert.equal((await call(p, "/api/nothing", { key })).status, 404);
 
-	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, connectors: [], passkeys: 0 });
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, plan: "none", storage: 0, connectors: [], passkeys: 0 });
 	assert.equal((await call(p, "/api/subscription")).status, 401);
 	// a notice anyone could send does nothing
 	assert.equal((await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "c", subscription: "s" }, "guess")).status, 400);
@@ -199,4 +215,71 @@ test("a passkey gets back what it sealed, and nothing else does; it needs no sub
 	// only so many are kept for one account
 	for (const n of [1, 2, 3, 4, 5]) await p.store.putPasskey({ credential: `c${n}`, subscriber: id, public_key: mine.public_key, alg: -7, sealed: "eA" });
 	assert.equal((await keep()).status, 409);
+});
+
+test("a plan with storage gets a bucket of its own and its key, once, until the subscription ends", async () => {
+	// without the means to make buckets, no such plan is sold and nothing answers
+	const bare = tier().p;
+	assert.equal((await call(bare, `/subscribe/${id}?plan=100gb`)).status, 404);
+	await fromStripe(bare, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	assert.equal((await call(bare, "/api/storage", { method: "POST", key })).status, 404);
+
+	const { p, asked, emptied } = tier();
+	p.buckets = { token: "r2", account: "acct" };
+	assert.equal((await call(p, `/subscribe/${id}?plan=2tb`)).status, 404);
+	assert.equal((await call(p, `/subscribe/${id}?plan=100gb`)).status, 303);
+	const checkout = asked[0].body as URLSearchParams;
+	assert.equal(checkout.get("line_items[0][price_data][unit_amount]"), "399");
+	assert.equal(checkout.get("metadata[plan]"), "100gb");
+	// the payment page says what ends with the subscription
+	assert.match(checkout.get("custom_text[submit][message]") ?? "", /storage is deleted.*omacloud export --to/);
+	assert.equal((await call(p, `/subscribe/${id}?plan=500gb`)).status, 303);
+	assert.equal((asked[1].body as URLSearchParams).get("line_items[0][price_data][unit_amount]"), "999");
+
+	// the connector's plan has no storage
+	await subscribe(p);
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "connector");
+	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);
+
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	const standing = await said(await call(p, "/api/subscription", { key }));
+	assert.equal(standing.plan, "100gb");
+	assert.equal(standing.storage, 100e9);
+	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", quota: 100e9 });
+
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	const made = await said(await call(p, "/api/storage", { method: "POST", key }));
+	assert.deepEqual(made, {
+		bucket,
+		endpoint: "https://acct.r2.cloudflarestorage.com",
+		region: "auto",
+		access_key_id: "key-1",
+		secret_access_key: (await sha("token value")).toString("hex"),
+		quota: 100e9,
+	});
+	// its key reaches that bucket and no other, and the browser page may read it
+	const token = JSON.parse(asked.find((a) => a.url.endsWith("/tokens") && a.method === "POST")?.body as string);
+	assert.deepEqual(token.policies, [{ effect: "allow", permission_groups: [{ id: "group-rw" }], resources: { [`com.cloudflare.edge.r2.bucket.acct_default_${bucket}`]: "*" } }]);
+	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
+	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
+	// the key's id is kept, to take it back by; its secret isn't
+	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", ended: 0 });
+
+	// asked again (set up anew from the recovery code): a new key, and the old one taken back
+	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-2");
+	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	// another account's key gets nothing of it
+	assert.equal((await call(p, "/api/storage", { method: "POST", key: "b".repeat(64) })).status, 402);
+
+	// the subscription ends: the key is taken back and R2 told to empty the bucket
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
+	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-2") && a.method === "DELETE"));
+	const emptying = asked.filter((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`)).at(-1);
+	assert.equal(JSON.parse(emptying?.body as string).rules[0].deleteObjectsTransition.condition.type, "Age");
+	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);
+	// the bucket goes once it's empty, the next time Stripe says anything
+	assert.equal((await p.store.storage(id))?.ended, p.now());
+	emptied.value = true;
+	await fromStripe(p, "customer.subscription.updated", { id: "sub_none", status: "active" });
+	assert.equal(await p.store.storage(id), null);
 });

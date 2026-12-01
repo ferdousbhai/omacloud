@@ -37,6 +37,8 @@ function accounts(env: Env): Paid | null {
 			account: env.CLOUDFLARE_ACCOUNT,
 			module: async (name) => (await env.ASSETS.fetch(new Request(`https://assets.invalid/connector/${name}`))).arrayBuffer(),
 		},
+		// plans with storage, once there's a token that may make buckets
+		buckets: env.CLOUDFLARE_STORAGE_TOKEN ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
 		fetch: (input, init) => fetch(input, init),
 		now: () => Math.floor(Date.now() / 1000),
 	};

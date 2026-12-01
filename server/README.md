@@ -24,8 +24,9 @@ sealed under a passphrase it never sees. It needs, as secrets of the Worker:
 | `PASSKEY_SECRET` | any long random string: signs passkey challenges |
 | `CLOUDFLARE_API_TOKEN` | a token with Workers Scripts: Edit on the account below |
 | `CLOUDFLARE_ACCOUNT` | the id of the account the connectors run in, which needs Workers Paid |
+| `CLOUDFLARE_STORAGE_TOKEN` | optional: a token with Workers R2 Storage: Edit and API Tokens: Edit on that account. With it, plans with storage are sold: each subscriber gets a bucket there and a key to it alone (`src/storage.ts`) |
 
-`./set-secret.sh NAME` sets one, asking for it with no echo. The Stripe product's id is in `cloudflare.config.ts` (`STRIPE_PRODUCT`), and the monthly price in `src/paid.ts` (`MONTHLY_CENTS`). Until
+`./set-secret.sh NAME` sets one, asking for it with no echo. The Stripe product's id is in `cloudflare.config.ts` (`STRIPE_PRODUCT`), and the plans and their monthly prices in `src/paid.ts` (`PLANS`). Until
 all of them and the database are there, `/api/` and `/subscribe/` answer
 404 and the rest of the site works as it did.
 

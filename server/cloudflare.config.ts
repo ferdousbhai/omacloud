@@ -30,6 +30,9 @@ export default defineConfig({
 			PASSKEY_SECRET: bindings.secret(),
 			CLOUDFLARE_API_TOKEN: bindings.secret(),
 			CLOUDFLARE_ACCOUNT: bindings.secret(),
+			// optional: a token that may make R2 buckets and the tokens that
+			// are their keys. With it, plans with storage are sold (storage.ts)
+			CLOUDFLARE_STORAGE_TOKEN: bindings.secret(),
 		},
 	},
 });
