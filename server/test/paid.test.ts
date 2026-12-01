@@ -18,6 +18,7 @@ function memory(): Store {
 	const storage = new Map<string, Storage>();
 	return {
 		storage: async (i) => storage.get(i) ?? null,
+		storageOf: async (a) => [...storage.values()].find((s) => s.account === a) ?? null,
 		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
 		putStorage: async (s) => void storage.set(s.subscriber, s),
 		dropStorage: async (i) => void storage.delete(i),
@@ -263,17 +264,30 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
 	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
 	// the key's id is kept, to take it back by; its secret isn't
-	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", ended: 0 });
+	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null });
 
-	// asked again (set up anew from the recovery code): a new key, and the old one taken back
+	// the computer leaves this account's key here sealed, under the account in the bucket: what the recovery code gets back in with
+	const account = "c".repeat(64);
+	const leave = (k: string, body: object) => call(p, "/api/recovery", { method: "PUT", key: k, body: JSON.stringify(body) });
+	assert.equal((await call(p, `/api/recovery/${account}`)).status, 404);
+	assert.equal((await leave(key, { account, sealed: "not base64 url!" })).status, 400);
+	assert.equal((await leave(key, { account, sealed: "c2VhbGVkLWtleQ" })).status, 200);
+	assert.deepEqual(await said(await call(p, `/api/recovery/${account}`)), { sealed: "c2VhbGVkLWtleQ" });
+	assert.equal((await call(p, `/api/recovery/${"d".repeat(64)}`)).status, 404);
+
+	// asked again (set up anew from the recovery code): a new key. The one before still works, for the computers that hold it; the one before that goes
 	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-2");
+	assert.ok(!asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-3");
 	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	assert.deepEqual(await said(await call(p, `/api/recovery/${account}`)), { sealed: "c2VhbGVkLWtleQ" });
 	// another account's key gets nothing of it
 	assert.equal((await call(p, "/api/storage", { method: "POST", key: "b".repeat(64) })).status, 402);
 
 	// the subscription ends: the key is taken back and R2 told to empty the bucket
 	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
-	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-2") && a.method === "DELETE"));
+	for (const k of ["key-2", "key-3"]) assert.ok(asked.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
+	assert.equal((await call(p, `/api/recovery/${account}`)).status, 404);
 	const emptying = asked.filter((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`)).at(-1);
 	assert.equal(JSON.parse(emptying?.body as string).rules[0].deleteObjectsTransition.condition.type, "Age");
 	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);

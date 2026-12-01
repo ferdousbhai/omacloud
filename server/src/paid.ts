@@ -38,7 +38,15 @@ export interface Storage {
 	subscriber: string;
 	bucket: string;
 	key: string;
+	// the key before this one, which still works: computers that hold it
+	// aren't cut off by one set up again from the recovery code
+	previous?: string | null;
 	ended: number;
+	// the account in the bucket (its root's public key) and this account's
+	// key here, sealed so only the recovery code opens it: what someone with
+	// that code and no computer left gets back in with
+	account?: string | null;
+	sealed?: string | null;
 }
 export interface Connector {
 	subscriber: string;
@@ -67,6 +75,7 @@ export interface Store {
 	putPasskey(p: Passkey): Promise<void>;
 	dropPasskeys(id: string, credential?: string): Promise<void>;
 	storage(id: string): Promise<Storage | null>;
+	storageOf(account: string): Promise<Storage | null>;
 	endedStorage(): Promise<Storage[]>;
 	putStorage(s: Storage): Promise<void>;
 	dropStorage(id: string): Promise<void>;
@@ -168,8 +177,9 @@ async function end(p: Paid, id: string): Promise<void> {
 	const kept = await p.store.storage(id);
 	if (kept && !kept.ended && p.buckets) {
 		await dropKey(p.buckets, p.fetch, kept.key);
+		if (kept.previous) await dropKey(p.buckets, p.fetch, kept.previous);
 		await emptyBucket(p.buckets, p.fetch, kept.bucket);
-		await p.store.putStorage({ ...kept, ended: p.now() });
+		await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
 	}
 }
 
@@ -308,6 +318,15 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		return json({ sealed: key.sealed });
 	}
 
+	// what a recovery code gets back in with: this account's key here, as
+	// its computer sealed it. Asked for by the account in the bucket, which
+	// the code gives; only the code opens it.
+	const lost = path.match(/^\/api\/recovery\/([0-9a-f]{64})$/);
+	if (lost && req.method === "GET") {
+		const kept = await p.store.storageOf(lost[1]);
+		return kept?.sealed && !kept.ended ? json({ sealed: kept.sealed }) : refuse(404, "not_found", "no storage here is that account's");
+	}
+
 	const id = await who(req);
 	if (!id) return refuse(401, "no_key", "this needs the account's key");
 	const subscriber = await p.store.subscriber(id);
@@ -340,11 +359,25 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
 			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
 			const key = await makeKey(p.buckets, p.fetch, bucket);
-			await p.store.putStorage({ subscriber: id, bucket, key: key.id, ended: 0 });
-			// (one that ended had its key taken back then)
-			if (kept && !kept.ended) await dropKey(p.buckets, p.fetch, kept.key);
+			const live = kept && !kept.ended ? kept : null;
+			await p.store.putStorage({ subscriber: id, bucket, key: key.id, previous: live?.key ?? null, ended: 0, account: live?.account ?? null, sealed: live?.sealed ?? null });
+			// the key before the last goes; the last still works (one that
+			// ended had its keys taken back then)
+			if (live?.previous) await dropKey(p.buckets, p.fetch, live.previous);
 			return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, quota });
 		}
+	}
+	if (path === "/api/recovery" && req.method === "PUT" && p.buckets) {
+		const kept = await p.store.storage(id);
+		if (!active(subscriber) || !kept || kept.ended) return refuse(402, "no_storage", "this needs storage here: `omacloud init --provider omacloud`");
+		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+		if (typeof asked.account !== "string" || !/^[0-9a-f]{64}$/.test(asked.account) || !b64url(asked.sealed, 2048)) {
+			return refuse(400, "bad_recovery", "the account's id and this key, sealed");
+		}
+		const other = await p.store.storageOf(asked.account);
+		if (other && other.subscriber !== id) return refuse(409, "taken", "that account's storage is another subscription's");
+		await p.store.putStorage({ ...kept, account: asked.account, sealed: asked.sealed });
+		return json({ kept: true });
 	}
 	// taking things away needs no subscription: what ended may still be there
 	const connector = path.match(/^\/api\/connectors\/([a-z0-9-]{1,40})$/);
@@ -406,7 +439,8 @@ export function d1Store(db: D1Database): Store {
 			db.prepare("CREATE TABLE IF NOT EXISTS connectors (subscriber TEXT NOT NULL, name TEXT NOT NULL, script TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (subscriber, name))"),
 			db.prepare("CREATE TABLE IF NOT EXISTS passkeys (credential TEXT PRIMARY KEY, subscriber TEXT NOT NULL, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sealed TEXT NOT NULL)"),
 			db.prepare("CREATE INDEX IF NOT EXISTS passkeys_subscriber ON passkeys (subscriber)"),
-			db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, ended INTEGER NOT NULL)"),
+			db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
+			db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
 		]).then(() =>
 			// added after the table was: one that has it already says so
 			db
@@ -431,7 +465,18 @@ export function d1Store(db: D1Database): Store {
 			credential ? run("DELETE FROM passkeys WHERE subscriber = ? AND credential = ?", id, credential) : run("DELETE FROM passkeys WHERE subscriber = ?", id),
 		storage: (id) => one<Storage>("SELECT * FROM storage WHERE subscriber = ?", id),
 		endedStorage: () => all<Storage>("SELECT * FROM storage WHERE ended > 0"),
-		putStorage: (s) => run("INSERT OR REPLACE INTO storage (subscriber, bucket, key, ended) VALUES (?, ?, ?, ?)", s.subscriber, s.bucket, s.key, s.ended),
+		storageOf: (account) => one<Storage>("SELECT * FROM storage WHERE account = ?", account),
+		putStorage: (s) =>
+			run(
+				"INSERT OR REPLACE INTO storage (subscriber, bucket, key, previous, ended, account, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				s.subscriber,
+				s.bucket,
+				s.key,
+				s.previous ?? null,
+				s.ended,
+				s.account ?? null,
+				s.sealed ?? null,
+			),
 		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ?", id),
 	};
 }
