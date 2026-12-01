@@ -2076,6 +2076,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let mut pace = Pace::new(Instant::now());
     // storage at Omacloud that's full: asked hourly, and pushes wait for room
     let mut over = false;
+    let (mut quota_at, mut adding): (Option<Instant>, bool) = (None, false);
     let (mut paused, mut waiting) = (false, false);
     let mut packages_at: Option<Instant> = None;
     let mut tidied_at: Option<Instant> = None;
@@ -2184,35 +2185,45 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             {
                 warn!("listing the browsers that stay signed in: {e:#}");
             }
-            if paths.hosted().exists()
-                && let Some(plan) = plan::Plan::read(&paths.subscription())
-            {
-                match plan.storage_standing() {
-                    Ok(said) => {
-                        let (used, quota) = (
-                            said["used"].as_f64().unwrap_or(0.0),
-                            said["quota"].as_f64().unwrap_or(0.0),
-                        );
-                        let now = quota > 0.0 && used >= quota;
-                        if now != over {
-                            over = now;
-                            engine.set_full(over);
-                            if over {
-                                warn!(
-                                    "the storage at Omacloud is full ({:.0} of {:.0} GB): changes made here wait; \
-                                     others' still come in. `omacloud subscribe --plan 500gb` makes room",
-                                    used / 1e9,
-                                    quota / 1e9
-                                );
-                            } else {
-                                info!("the storage at Omacloud has room again");
-                            }
+            packages_at = Some(Instant::now());
+        }
+        // how full storage at Omacloud is: asked hourly, and every ten
+        // minutes while this computer is adding to it, so a long upload
+        // stops near the plan's size and not an hour past it
+        let quota_due =
+            quota_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(if adding { 600 } else { 3600 }));
+        if quota_due {
+            quota_at = Some(Instant::now());
+            adding = false;
+        }
+        if quota_due
+            && paths.hosted().exists()
+            && let Some(plan) = plan::Plan::read(&paths.subscription())
+        {
+            match plan.storage_standing() {
+                Ok(said) => {
+                    let (used, quota) = (
+                        said["used"].as_f64().unwrap_or(0.0),
+                        said["quota"].as_f64().unwrap_or(0.0),
+                    );
+                    let now = quota > 0.0 && used >= quota;
+                    if now != over {
+                        over = now;
+                        engine.set_full(over);
+                        if over {
+                            warn!(
+                                "the storage at Omacloud is full ({:.0} of {:.0} GB): changes made here wait; \
+                                 others' still come in. `omacloud subscribe --plan 500gb` makes room",
+                                used / 1e9,
+                                quota / 1e9
+                            );
+                        } else {
+                            info!("the storage at Omacloud has room again");
                         }
                     }
-                    Err(e) => debug!("asking how full the storage is: {e:#}"),
                 }
+                Err(e) => debug!("asking how full the storage is: {e:#}"),
             }
-            packages_at = Some(Instant::now());
         }
         // changes noticed while paused stay pending and go out on resume
         let pause = power::should_pause(power::battery(), config.limits.pause_on_battery_below);
@@ -2295,6 +2306,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             }
             if moved.pushed > 0 {
                 pace.spend(Instant::now());
+                adding = true;
             }
             if let Some(bell) = &doorbell {
                 bell.set_secret(password(&engine));

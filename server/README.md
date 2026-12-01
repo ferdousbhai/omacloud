@@ -15,7 +15,7 @@ who chooses it in the page: a passkey's public key with what it sealed, under
 the hash of a key their computer made. For subscribers: Stripe's ids and
 standing, and the names of their connectors for agents. It runs each subscriber's connector as a Worker of its own in
 this Cloudflare account (`src/hosting.ts`), with settings whose keys are
-sealed under a passphrase it never sees. It needs, as secrets of the Worker:
+sealed under a passphrase it never sees. On a plan with storage (`PLANS` in `src/paid.ts`; sold only with `CLOUDFLARE_STORAGE_TOKEN` set) it also makes the subscriber a bucket in R2 and a key to it alone, handed over once (`src/storage.ts`): it keeps the bucket's name, the key's id, and the account's key here sealed for its recovery code, and deletes the bucket when the subscription ends. It needs, as secrets of the Worker:
 
 | secret | what |
 |---|---|
