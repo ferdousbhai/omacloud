@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.37 (2026-12-01)
 
 - Every request to the storage has a deadline. None had one, so a request on a connection that
   died (a laptop changing networks) was waited on forever: the daemon stopped syncing until it
