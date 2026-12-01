@@ -57,6 +57,9 @@ class Handler(BaseHTTPRequestHandler):
                 "connectors": [],
                 "passkeys": 0,
             })
+        if method == "POST" and path == "/api/plan":
+            (log / "plan").write_text(json.loads(body)["plan"])
+            return self.answer(200, {"plan": json.loads(body)["plan"], "changed": True})
         if method == "POST" and path == "/api/portal":
             return self.answer(200, {"url": "https://billing.stripe.com/p/test"})
         if path in ("/api/storage", "/api/recovery") and not paid:

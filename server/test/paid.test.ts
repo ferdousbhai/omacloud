@@ -49,6 +49,7 @@ function tier() {
 		asked.push({ url, method: init?.method ?? "GET", body: init?.body });
 		if (url.endsWith("/checkout/sessions")) return Response.json({ url: "https://checkout.stripe.com/c/pay/one" });
 		if (url.endsWith("/billing_portal/sessions")) return Response.json({ url: "https://billing.stripe.com/p/one" });
+		if (url.includes("/v1/subscriptions/")) return Response.json({ id: "sub_1", items: { data: [{ id: "si_1" }] } });
 		if (url.endsWith("/workers/subdomain")) return Response.json({ success: true, result: { subdomain: "omacloud" } });
 		if (url.includes("/workers/scripts/")) return Response.json({ success: true, result: {} });
 		// R2 and its keys, as storage.ts asks for them
@@ -280,6 +281,24 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await leave(key, { account, sealed: "c2VhbGVkLWtleQ" })).status, 200);
 	assert.deepEqual(await said(await call(p, `/api/recovery/${account}`)), { sealed: "c2VhbGVkLWtleQ" });
 	assert.equal((await call(p, `/api/recovery/${"d".repeat(64)}`)).status, 404);
+
+	// a bigger plan, on the same subscription: Stripe is told the new price for its one item
+	const change = (plan: string) => call(p, "/api/plan", { method: "POST", key, body: JSON.stringify({ plan }) });
+	assert.equal((await change("2tb")).status, 404);
+	assert.deepEqual(await said(await change("100gb")), { plan: "100gb", changed: false });
+	assert.deepEqual(await said(await change("500gb")), { plan: "500gb", changed: true, cents: 999, storage: 500e9 });
+	const told = asked.filter((a) => a.url.endsWith("/v1/subscriptions/sub_1") && a.method === "POST").at(-1)?.body as URLSearchParams;
+	assert.equal(told.get("items[0][id]"), "si_1");
+	assert.equal(told.get("items[0][price_data][unit_amount]"), "999");
+	assert.equal(told.get("metadata[plan]"), "500gb");
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).storage, 500e9);
+	// what Stripe then says about the subscription leaves the plan as it is
+	await fromStripe(p, "customer.subscription.updated", { id: "sub_1", status: "active", items: { data: [{ current_period_end: 1_802_000_000 }] } });
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "500gb");
+	// not down to less than is stored (42 GB here), and never off storage that holds something
+	assert.equal((await change("100gb")).status, 200);
+	assert.equal((await change("connector")).status, 409);
+	assert.equal((await call(p, "/api/plan", { method: "POST", key: "b".repeat(64), body: JSON.stringify({ plan: "100gb" }) })).status, 402);
 
 	// asked again (set up anew from the recovery code): a new key. The one before still works, for the computers that hold it; the one before that goes
 	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-2");

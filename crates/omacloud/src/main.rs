@@ -203,9 +203,13 @@ enum Cmd {
     /// where you pay; no account, no email kept here
     Subscribe {
         /// A plan with storage at Omacloud too: `100gb` ($3.99 a month) or
-        /// `500gb` ($9.99). `omacloud init --provider omacloud` sets up on it
+        /// `500gb` ($9.99). `omacloud init --provider omacloud` sets up on it.
+        /// With a subscription already, it moves to that plan
         #[arg(long, hide = true)]
         plan: Option<String>,
+        /// Move to the plan without asking
+        #[arg(long, hide = true)]
+        yes: bool,
     },
     /// Where your subscription stands; `manage` changes the card or ends it
     Subscription {
@@ -2196,7 +2200,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                             if over {
                                 warn!(
                                     "the storage at Omacloud is full ({:.0} of {:.0} GB): changes made here wait; \
-                                     others' still come in. `omacloud subscription manage` changes the plan",
+                                     others' still come in. `omacloud subscribe --plan 500gb` makes room",
                                     used / 1e9,
                                     quota / 1e9
                                 );
@@ -2949,10 +2953,31 @@ fn run(cli: Cli) -> Out {
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Browsers { action } => browsers(&paths, action.unwrap_or(BrowsersCmd::List)),
         Cmd::Agents { action } => agents(&paths, action.unwrap_or(AgentsCmd::List)),
-        Cmd::Subscribe { plan: plan_name } => {
+        Cmd::Subscribe { plan: plan_name, yes } => {
             let storage = plan_name.as_deref().map(|name| storage_plan(Some(name))).transpose()?;
             let plan = plan::Plan::make(&paths.subscription())?;
             fs::write(paths.subscribing(), "")?;
+            // subscribed already, and another plan named: move to it
+            if let (Some((name, size, price)), true) = (storage, plan.active()) {
+                if plan.status()?["plan"] == json!(name) {
+                    return Ok(
+                        Response::new(json!({ "plan": name, "changed": false }), "already on that plan")
+                            .human(format!("You're on the {size} plan already.")),
+                    );
+                }
+                confirm(
+                    yes,
+                    "changing the plan",
+                    &format!(
+                        "Move your subscription to {size} of storage at {price} a month? Stripe charges or credits \
+                         the difference for the rest of this month."
+                    ),
+                )?;
+                let said = plan.change(name)?;
+                return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
+                    "Your subscription is now {size} of storage at {price} a month."
+                )));
+            }
             if plan.active() {
                 return Ok(Response::new(json!({ "active": true }), "already subscribed")
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));

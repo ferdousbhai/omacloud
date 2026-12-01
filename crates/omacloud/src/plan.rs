@@ -136,6 +136,19 @@ impl Plan {
         self.call(reqwest::Method::POST, "/api/storage", None)
     }
 
+    /// Move the subscription to another plan: Stripe charges or credits the
+    /// difference for the rest of the month. What the site says of it
+    /// (`changed`, and the plan's `storage`).
+    ///
+    /// # Errors
+    ///
+    /// If there's no subscription or no such plan, the storage holds more
+    /// than the plan's, or the site can't be reached.
+    pub fn change(&self, plan: &str) -> Result<Value> {
+        let body = serde_json::json!({ "plan": plan }).to_string();
+        self.call(reqwest::Method::POST, "/api/plan", Some(body))
+    }
+
     /// How full the account's storage at the site is: `used` and `quota`
     /// in bytes, and the `bucket` it is.
     ///

@@ -119,6 +119,13 @@ oc b sync >/dev/null
 oc a sync >/dev/null
 [ "$(cat "$work/A/docs/held.txt")" = "made while full" ] || fail "what waited for room never went"
 
+# a bigger plan is a command away, and asks first
+if oc a subscribe --plan 500gb </dev/null >/dev/null 2>"$work/err"; then fail "the plan was changed without being asked"; fi
+[ ! -e "$work/site/plan" ] || fail "the site was told to change the plan before anyone agreed"
+oc a subscribe --plan 500gb --yes | grep -q "now 500 GB of storage at \$9.99 a month" || fail "changing the plan isn't said"
+[ "$(cat "$work/site/plan")" = 500gb ] || fail "the site wasn't told the new plan"
+oc a subscribe --plan 100gb | grep -q "on the 100 GB plan already" || fail "the plan one is on isn't said"
+
 # every computer gone: the recovery code alone finds the storage again
 if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --provider omacloud --folder "$work/X" --device x 2>"$work/err"; then
   fail "a recovery code that's nobody's got into storage"

@@ -154,11 +154,12 @@ async function who(req: Request): Promise<string | null> {
 	return key ? hex(await sha256(utf8.encode(key))) : null;
 }
 
-async function stripe(p: Paid, path: string, params: Record<string, string>): Promise<Record<string, unknown>> {
+// Ask Stripe: with `params` it's told something (POST), without it's asked (GET).
+async function stripe(p: Paid, path: string, params?: Record<string, string>): Promise<Record<string, any>> {
 	const response = await p.fetch(`https://api.stripe.com/v1/${path}`, {
-		method: "POST",
-		headers: { authorization: `Bearer ${p.stripeKey}`, "content-type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams(params),
+		method: params ? "POST" : "GET",
+		headers: { authorization: `Bearer ${p.stripeKey}`, ...(params ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
+		body: params ? new URLSearchParams(params) : undefined,
 	});
 	const said = (await response.json()) as Record<string, unknown>;
 	if (!response.ok) throw new Error(`Stripe refused ${path}: ${(said.error as { message?: string })?.message ?? response.status}`);
@@ -340,6 +341,38 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			connectors: (await p.store.connectors(id)).map((c) => ({ name: c.name, url: c.url })),
 			passkeys: (await p.store.passkeys(id)).length,
 		});
+	}
+	// another plan, on the subscription there is: Stripe charges or credits
+	// the difference for the rest of the month (its proration), and the new
+	// price from the next. Never to less storage than is in use, and never
+	// off storage that holds something: that's ending it, which says what goes.
+	if (path === "/api/plan" && req.method === "POST") {
+		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
+		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+		const plan = typeof asked.plan === "string" && asked.plan in PLANS ? asked.plan : null;
+		if (!plan || (PLANS[plan].bytes > 0 && !p.buckets)) return refuse(404, "no_plan", "there's no such plan");
+		if (plan === (subscriber.plan ?? "connector")) return json({ plan, changed: false });
+		const kept = await p.store.storage(id);
+		if (kept && !kept.ended && p.buckets) {
+			const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
+			if (held.bytes > PLANS[plan].bytes) {
+				return refuse(409, "too_full", `the storage holds ${Math.ceil(held.bytes / 1e9)} GB, more than that plan's`);
+			}
+		}
+		const now = await stripe(p, `subscriptions/${subscriber.subscription}`);
+		const item = now.items?.data?.[0]?.id;
+		if (typeof item !== "string") throw new Error("Stripe named no item on the subscription");
+		await stripe(p, `subscriptions/${subscriber.subscription}`, {
+			"items[0][id]": item,
+			"items[0][price_data][product]": p.stripeProduct,
+			"items[0][price_data][currency]": "usd",
+			"items[0][price_data][unit_amount]": String(PLANS[plan].cents),
+			"items[0][price_data][recurring][interval]": "month",
+			"metadata[subscriber]": id,
+			"metadata[plan]": plan,
+		});
+		await p.store.putSubscriber({ ...subscriber, plan });
+		return json({ plan, changed: true, cents: PLANS[plan].cents, storage: PLANS[plan].bytes });
 	}
 	if (path === "/api/portal" && req.method === "POST") {
 		if (!subscriber) return refuse(402, "not_subscribed", "there's no subscription to manage");
