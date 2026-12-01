@@ -97,6 +97,10 @@ in the last ten minutes, then every minute, and after half an hour every fifteen
 minutes, with the full sync backing off from ten minutes to an hour; waking from
 sleep counts as something moving. A computer that hears every other one's doorbell
 (below) reads it only twice a day and on waking: the bell tells it when to look.
+A computer that wrote the marker itself knows it, and doesn't sync to hear its own
+news. Local changes are pushed after a second of quiet, and a folder that never goes
+quiet in batches: five pushes at once, then one every three minutes, since each push
+is a dozen requests to the storage and a sync on every other computer.
 
 A computer that pushed also rings the others' doorbells (`doorbell.rs`), so they
 look at once instead of at their next read: a UDP packet to each online Tailscale

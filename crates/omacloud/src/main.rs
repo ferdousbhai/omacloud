@@ -1907,6 +1907,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
 
     // wait for a second of quiet before pushing, but no longer than ten
     let (quiet, longest) = (Duration::from_secs(1), Duration::from_secs(10));
+    // and a folder that never goes quiet goes up in batches
+    let mut pace = Pace::new(Instant::now());
     let (mut paused, mut waiting) = (false, false);
     let mut packages_at: Option<Instant> = None;
     let mut tidied_at: Option<Instant> = None;
@@ -2059,7 +2061,12 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             && marker == seen_marker
             // and the full sync backs off with the polling
             && full_at.is_some_and(|t: Instant| t.elapsed() < full_every(wait(active_at, heard), heard));
-        if !paused && !refused && !idle {
+        // changes that keep coming wait for their turn, unless there's
+        // news to bring in anyway
+        let held = pace.wait(Instant::now()).filter(|_| {
+            engine.has_pending() && !folders_changed && marker.is_some() && marker == seen_marker && full_at.is_some()
+        });
+        if !paused && !refused && !idle && held.is_none() {
             folders_changed = false;
             // now and then, look at everything: a watcher can miss changes
             if rescan_at.is_none_or(|t| t.elapsed() >= FULL_SYNC) {
@@ -2074,6 +2081,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             let synced = run_sync(&mut engine, &mut waiting, alerts.as_mut(), &mut moved);
             if moved != omacloud_core::Stats::default() || marker != seen_marker {
                 active_at = Instant::now();
+            }
+            if moved.pushed > 0 {
+                pace.spend(Instant::now());
             }
             if let Some(bell) = &doorbell {
                 bell.set_secret(password(&engine));
@@ -2107,9 +2117,16 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
                         a.arrived(&config.folder, &arrived);
                     }
-                    // the marker read before syncing: anything written
-                    // since moves it again
-                    seen_marker = marker;
+                    // the marker as this sync left it, or else as read
+                    // before syncing: anything written since moves it
+                    // again, and this computer's own news isn't news to it
+                    seen_marker = match engine.take_own_marker() {
+                        Some(own) => {
+                            last_marker = Some(own.clone());
+                            Some(own)
+                        }
+                        None => marker,
+                    };
                     full_at = Some(Instant::now());
                     // daily: versions past the window go (one computer of
                     // the account does it)
@@ -2157,7 +2174,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             let synced: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
             a.new_folders(&config.folder, &paths.data, &home_folders(&config.folder), &synced);
         }
-        let until = wait(active_at, heard);
+        let until = held.map_or(wait(active_at, heard), |turn| turn.min(wait(active_at, heard)));
         let mut notice = |changed: Option<Vec<PathBuf>>| match changed {
             // what matters is pending now; the rest needs nothing
             Some(paths) => _ = engine.notice(paths),
@@ -2187,6 +2204,46 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => return Err(e.into()),
         }
+    }
+}
+
+/// How often a folder that keeps changing is pushed: five pushes at once,
+/// and one more every three minutes after. Each push costs the storage a
+/// dozen requests and every other computer a sync of its own, so a file
+/// written every second (a log, a build) would otherwise be thousands of
+/// versions a day that nobody wants.
+struct Pace {
+    turns: f64,
+    at: Instant,
+}
+
+impl Pace {
+    const MOST: f64 = 5.0;
+    const EVERY: Duration = Duration::from_secs(180);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            turns: Self::MOST,
+            at: now,
+        }
+    }
+
+    fn earned(&mut self, now: Instant) {
+        let more = now.saturating_duration_since(self.at).as_secs_f64() / Self::EVERY.as_secs_f64();
+        self.turns = (self.turns + more).min(Self::MOST);
+        self.at = now;
+    }
+
+    /// How long until a push may go; `None` when one may now.
+    fn wait(&mut self, now: Instant) -> Option<Duration> {
+        self.earned(now);
+        (self.turns < 1.0).then(|| Self::EVERY.mul_f64(1.0 - self.turns))
+    }
+
+    /// A push went.
+    fn spend(&mut self, now: Instant) {
+        self.earned(now);
+        self.turns = (self.turns - 1.0).max(0.0);
     }
 }
 
@@ -5533,6 +5590,33 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_keeps_changing_is_pushed_in_batches() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        // five pushes go at once
+        for _ in 0..5 {
+            assert_eq!(pace.wait(start), None);
+            pace.spend(start);
+        }
+        // the sixth waits its three minutes, and no longer
+        assert_eq!(pace.wait(start), Some(Duration::from_secs(180)));
+        assert_eq!(
+            pace.wait(start + Duration::from_secs(60)),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(pace.wait(start + Duration::from_secs(180)), None);
+        pace.spend(start + Duration::from_secs(180));
+        assert!(pace.wait(start + Duration::from_secs(181)).is_some());
+        // a quiet hour earns the five back, and no more
+        let later = start + Duration::from_secs(3600);
+        for _ in 0..5 {
+            assert_eq!(pace.wait(later), None);
+            pace.spend(later);
+        }
+        assert!(pace.wait(later).is_some());
+    }
 
     #[test]
     fn absolute_resolves_dotdot_in_parts_that_do_not_exist_and_creates_nothing() {

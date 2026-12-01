@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.38
+
+- A folder that keeps changing is pushed in batches: five pushes go at once, then one every
+  three minutes while the changes keep coming. A file written every second (a log, a build)
+  made a version every few seconds, each a dozen requests to the storage and a sync on every
+  other computer.
+- A computer no longer syncs again to hear its own push: it knows the change marker it wrote.
+- The subscription is $4 a month.
+
 ## 0.0.37 (2026-12-01)
 
 - Every request to the storage has a deadline. None had one, so a request on a connection that

@@ -951,6 +951,13 @@ impl Engine {
         self.coord.marker()
     }
 
+    /// The change marker as this computer's last sync left it, told once:
+    /// while the storage's still reads so, nobody else wrote since.
+    #[must_use]
+    pub fn take_own_marker(&mut self) -> Option<String> {
+        self.coord.own_marker()
+    }
+
     /// Local changes noticed and not pushed yet.
     #[must_use]
     pub fn has_pending(&self) -> bool {

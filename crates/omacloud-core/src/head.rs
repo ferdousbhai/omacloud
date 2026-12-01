@@ -214,6 +214,13 @@ pub trait Coordinator: Send + Sync {
     fn marker(&self) -> Result<Option<String>> {
         Ok(None)
     }
+
+    /// The marker as this coordinator last wrote it, told once: a device
+    /// that finds the marker still so knows the news is its own, and needn't
+    /// sync to hear it. None: it wrote none since last asked.
+    fn own_marker(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything as files in a directory: `heads/`, `devices/`, `epochs/`,

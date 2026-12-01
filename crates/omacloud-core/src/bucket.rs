@@ -425,6 +425,8 @@ pub struct BucketCoordinator {
     /// The last seq seen per log; appends only add at the end, so finding
     /// the latest is probing forward from here.
     last: Mutex<HashMap<&'static str, u64>>,
+    /// The change marker as last written here, until asked for.
+    touched: Mutex<Option<String>>,
 }
 
 impl BucketCoordinator {
@@ -444,6 +446,7 @@ impl BucketCoordinator {
             op: Operator::new(op)?,
             once: Operator::new(once)?,
             last: Mutex::new(HashMap::new()),
+            touched: Mutex::new(None),
         })
     }
 
@@ -536,8 +539,10 @@ impl BucketCoordinator {
     /// Something was written: rewrite `changed` so idle devices look. A
     /// failure only delays them until their next full sync.
     fn touch(&self) {
-        if let Err(e) = self.op.write(CHANGED, nonce()) {
-            log::warn!("marking a change: {e}");
+        let mark = nonce();
+        match self.op.write(CHANGED, mark.clone()) {
+            Ok(_) => *self.touched.lock().unwrap() = String::from_utf8(mark).ok(),
+            Err(e) => log::warn!("marking a change: {e}"),
         }
     }
 
@@ -739,6 +744,9 @@ impl Coordinator for BucketCoordinator {
             }
         }
         Ok(out)
+    }
+    fn own_marker(&self) -> Option<String> {
+        self.touched.lock().unwrap().take()
     }
     fn marker(&self) -> Result<Option<String>> {
         // its contents, random on every write: an ETag or a modification
