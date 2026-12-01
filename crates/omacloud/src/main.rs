@@ -2063,6 +2063,17 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             && full_at.is_some_and(|t: Instant| t.elapsed() < full_every(wait(active_at, heard), heard));
         // changes that keep coming wait for their turn, unless there's
         // news to bring in anyway
+        if let Some(every) = pace.saw(Instant::now(), version(&engine)) {
+            info!(
+                "pushing changes that keep coming every {} minutes: {}",
+                every.as_secs() / 60,
+                if every > Pace::EVERY {
+                    "the account made hundreds of versions today"
+                } else {
+                    "the day's versions are few again"
+                }
+            );
+        }
         let held = pace.wait(Instant::now()).filter(|_| {
             engine.has_pending() && !folders_changed && marker.is_some() && marker == seen_marker && full_at.is_some()
         });
@@ -2212,32 +2223,71 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
 /// dozen requests and every other computer a sync of its own, so a file
 /// written every second (a log, a build) would otherwise be thousands of
 /// versions a day that nobody wants.
+///
+/// And the account has a day's worth: past 200 versions in a day, from all
+/// its computers, a push waits fifteen minutes, and past 400 an hour, so a
+/// day stays under about 500 however many computers keep at it. The count
+/// is the version number's climb as this daemon saw it, which costs no
+/// request.
 struct Pace {
     turns: f64,
     at: Instant,
+    every: Duration,
+    /// the account's version number, as it stood at moments in the last day
+    seen: std::collections::VecDeque<(Instant, u64)>,
 }
 
 impl Pace {
     const MOST: f64 = 5.0;
     const EVERY: Duration = Duration::from_secs(180);
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+    /// versions in a day after which pushes slow, and how far
+    const BUSY: [(u64, Duration); 2] = [(400, Duration::from_secs(3600)), (200, Duration::from_secs(900))];
 
     fn new(now: Instant) -> Self {
         Self {
             turns: Self::MOST,
             at: now,
+            every: Self::EVERY,
+            seen: std::collections::VecDeque::new(),
         }
     }
 
     fn earned(&mut self, now: Instant) {
-        let more = now.saturating_duration_since(self.at).as_secs_f64() / Self::EVERY.as_secs_f64();
+        let more = now.saturating_duration_since(self.at).as_secs_f64() / self.every.as_secs_f64();
         self.turns = (self.turns + more).min(Self::MOST);
         self.at = now;
+    }
+
+    /// The account stands at version `seq`: slow down when the day was
+    /// busy. Says so when the pace changes.
+    fn saw(&mut self, now: Instant, seq: u64) -> Option<Duration> {
+        self.earned(now);
+        if self.seen.back().is_none_or(|&(_, last)| last != seq) {
+            self.seen.push_back((now, seq));
+        }
+        // keep one from before the day began, to count from
+        while self.seen.len() > 1 && now.saturating_duration_since(self.seen[1].0) >= Self::DAY {
+            _ = self.seen.pop_front();
+        }
+        let today = seq.saturating_sub(self.seen.front().map_or(seq, |&(_, first)| first));
+        let every = Self::BUSY
+            .iter()
+            .find(|(most, _)| today >= *most)
+            .map_or(Self::EVERY, |&(_, every)| every);
+        let changed = every != self.every;
+        if every > self.every {
+            // the turns saved up were for a quieter day
+            self.turns = self.turns.min(1.0);
+        }
+        self.every = every;
+        changed.then_some(every)
     }
 
     /// How long until a push may go; `None` when one may now.
     fn wait(&mut self, now: Instant) -> Option<Duration> {
         self.earned(now);
-        (self.turns < 1.0).then(|| Self::EVERY.mul_f64(1.0 - self.turns))
+        (self.turns < 1.0).then(|| self.every.mul_f64(1.0 - self.turns))
     }
 
     /// A push went.
@@ -5616,6 +5666,27 @@ mod tests {
             pace.spend(later);
         }
         assert!(pace.wait(later).is_some());
+    }
+
+    #[test]
+    fn an_account_that_made_hundreds_of_versions_today_is_pushed_more_slowly() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        assert_eq!(pace.saw(start, 1000), None);
+        // 199 versions in the day, whoever made them: as before
+        assert_eq!(pace.saw(at(60), 1199), None);
+        // the 200th slows it to a push every fifteen minutes, with one turn in hand
+        assert_eq!(pace.saw(at(61), 1200), Some(Duration::from_secs(900)));
+        assert_eq!(pace.wait(at(61)), None);
+        pace.spend(at(61));
+        assert_eq!(pace.wait(at(61)), Some(Duration::from_secs(900)));
+        assert_eq!(pace.wait(at(76)), None);
+        // the 400th to one an hour
+        assert_eq!(pace.saw(at(120), 1400), Some(Duration::from_secs(3600)));
+        // a day on, those versions are yesterday's
+        assert_eq!(pace.saw(at(120 + 24 * 60), 1400), Some(Duration::from_secs(180)));
+        assert_eq!(pace.saw(at(121 + 24 * 60), 1401), None);
     }
 
     #[test]

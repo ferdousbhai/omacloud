@@ -100,7 +100,9 @@ sleep counts as something moving. A computer that hears every other one's doorbe
 A computer that wrote the marker itself knows it, and doesn't sync to hear its own
 news. Local changes are pushed after a second of quiet, and a folder that never goes
 quiet in batches: five pushes at once, then one every three minutes, since each push
-is a dozen requests to the storage and a sync on every other computer.
+is a dozen requests to the storage and a sync on every other computer. Past 200
+versions in a day, from all the account's computers, a push waits fifteen minutes,
+and past 400 an hour: a day stays under about 500.
 
 A computer that pushed also rings the others' doorbells (`doorbell.rs`), so they
 look at once instead of at their next read: a UDP packet to each online Tailscale

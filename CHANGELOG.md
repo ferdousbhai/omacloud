@@ -6,6 +6,7 @@
   three minutes while the changes keep coming. A file written every second (a log, a build)
   made a version every few seconds, each a dozen requests to the storage and a sync on every
   other computer.
+  An account past 200 versions in a day pushes every fifteen minutes, and past 400 every hour.
 - A computer no longer syncs again to hear its own push: it knows the change marker it wrote.
 - The subscription is $4 a month.
 
