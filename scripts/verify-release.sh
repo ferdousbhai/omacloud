@@ -36,8 +36,13 @@ for attempt in 1 2 3; do
     fi
     pacman -Syu --noconfirm --needed curl gnupg
     installer=$(mktemp)
-    # The installer this release published, by its address in this repository.
-    curl -fsSL "https://github.com/ferdousbhai/omacloud/releases/download/v$EXPECTED_VERSION/install.sh" -o "$installer"
+    published=$(mktemp)
+    # The installer as this repository has it at the release tag, and the one the release published: the same
+    # file, or the release is not what was tagged.
+    curl -fsSL "https://raw.githubusercontent.com/ferdousbhai/omacloud/v$EXPECTED_VERSION/install.sh" -o "$installer"
+    curl -fsSL "$RELEASE/install.sh" -o "$published"
+    cmp -s "$installer" "$published"
+    rm -f "$published"
     # Pin both the installer and its repository assets to the triggering tag.
     grep -q "^RELEASES=" "$installer"
     sed -i "s|^RELEASES=.*|RELEASES=$RELEASE|" "$installer"

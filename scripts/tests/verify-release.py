@@ -25,7 +25,13 @@ def check(architecture, failure=''):
 -Q) echo "omacloud 1.2.3-1" ;;
 esac''',
             'curl': """[[ $FAILURE != download ]] || exit 22
-[[ $1 == -fsSL && $2 == https://github.com/ferdousbhai/omacloud/releases/download/v1.2.3/install.sh ]]
+# the tag's installer, then the one the release published: the same file unless the release is not the tag's
+[[ $1 == -fsSL ]]
+case $2 in
+  https://raw.githubusercontent.com/ferdousbhai/omacloud/v1.2.3/install.sh) ;;
+  https://github.com/ferdousbhai/omacloud/releases/download/v1.2.3/install.sh) [[ $FAILURE != other-installer ]] || { echo other > "$4"; exit 0; } ;;
+  *) exit 1 ;;
+esac
 cat > "$4" <<'INSTALLER'
 RELEASES=https://github.com/ferdousbhai/omacloud/releases/latest/download
 [[ $RELEASES == "$RELEASE" ]] || exit 1
@@ -83,5 +89,5 @@ sys.exit(result.returncode)
 
 for architecture in ('x86_64', 'aarch64'):
     check(architecture)
-for failure in ('machine', 'package', 'paths', 'download', 'install', 'docker', 'runtime'):
+for failure in ('machine', 'package', 'paths', 'download', 'install', 'other-installer', 'docker', 'runtime'):
     check('aarch64', failure)
