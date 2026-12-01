@@ -388,6 +388,9 @@ pub struct Engine {
     state_path: Option<PathBuf>,
     pending: BTreeSet<PathBuf>,
     rescan: bool,
+    /// The storage is full: others' changes still come in, this computer's
+    /// wait.
+    full: bool,
     ignore_rules: Vec<String>,
     ignores: Ignores,
     /// Conflict copy names claimed during the current pull.
@@ -497,6 +500,7 @@ impl Engine {
             state_path,
             pending: BTreeSet::new(),
             rescan: true,
+            full: false,
             ignore_rules: Vec::new(),
             ignores: Ignores::defaults(),
             reserved: BTreeSet::new(),
@@ -949,6 +953,13 @@ impl Engine {
     /// If the coordinator can't be reached.
     pub fn remote_marker(&self) -> Result<Option<String>> {
         self.coord.marker()
+    }
+
+    /// The storage is full, or has room again: while it's full a sync brings
+    /// in what the other computers changed and pushes nothing, and what
+    /// changed here stays pending.
+    pub fn set_full(&mut self, full: bool) {
+        self.full = full;
     }
 
     /// The change marker as this computer's last sync left it, told once:
@@ -2221,6 +2232,11 @@ impl Engine {
                 self.pending.clear();
                 self.state.synced_at = unix_now();
                 // the device chain may have moved even when no files did
+                self.save_state()?;
+                return Ok(stats);
+            }
+            if self.full {
+                // what changed here waits for room
                 self.save_state()?;
                 return Ok(stats);
             }

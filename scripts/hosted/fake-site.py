@@ -61,6 +61,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(200, {"url": "https://billing.stripe.com/p/test"})
         if path in ("/api/storage", "/api/recovery") and not paid:
             return self.answer(402, {"error": {"code": "no_storage", "message": "this needs a plan with storage"}})
+        if method == "GET" and path == "/api/storage":
+            # as full as the file `used` says, in bytes
+            used = int((log / "used").read_text()) if (log / "used").exists() else 0
+            return self.answer(200, {"bucket": bucket, "endpoint": endpoint, "quota": QUOTA, "used": used, "requests": 0})
         if method == "POST" and path == "/api/storage":
             with (log / "keys-asked").open("a") as f:
                 f.write(given[1] + "\n")

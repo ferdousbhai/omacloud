@@ -136,6 +136,16 @@ impl Plan {
         self.call(reqwest::Method::POST, "/api/storage", None)
     }
 
+    /// How full the account's storage at the site is: `used` and `quota`
+    /// in bytes, and the `bucket` it is.
+    ///
+    /// # Errors
+    ///
+    /// If the plan has no storage, or the site can't be reached.
+    pub fn storage_standing(&self) -> Result<Value> {
+        self.call(reqwest::Method::GET, "/api/storage", None)
+    }
+
     /// Leave this key with the site, `sealed` so only the recovery code of
     /// `account` (its root's public key) opens it: what gets someone with
     /// the code and no computer back into their storage.

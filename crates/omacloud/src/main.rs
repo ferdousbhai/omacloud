@@ -30,7 +30,7 @@ mod uploads;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use log::{info, warn};
+use log::{debug, info, warn};
 use notify::{RecursiveMode, Watcher};
 use omacloud_core::{
     BucketCoordinator, Coordinator, DirCoordinator, Engine, KeyChange, Links, Membership, RepoSpec, SettingsSetup,
@@ -1118,6 +1118,12 @@ impl Paths {
     fn subscribing(&self) -> PathBuf {
         self.data.join("subscribing")
     }
+    /// There when this account's storage is the one Omacloud runs: the key
+    /// above then goes to the account's other computers in a join code, and
+    /// the daemon asks the site how full the storage is.
+    fn hosted(&self) -> PathBuf {
+        self.data.join("hosted")
+    }
     /// The browsers that stay signed in, as last listed: what `status` shows
     /// without asking the storage each time.
     fn browsers(&self) -> PathBuf {
@@ -1281,6 +1287,10 @@ struct JoinCode {
     coordination_bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    /// The account's key at omacloud.computer, when its storage is there:
+    /// every computer of the account is the same subscriber
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    site_key: Option<String>,
 }
 
 impl JoinCode {
@@ -1629,6 +1639,8 @@ struct InitTarget {
     coordination_bucket: Option<String>,
     /// The account a join code named, which the bucket must hold.
     account: Option<String>,
+    /// The account's key at omacloud.computer, when a join code carried it.
+    site_key: Option<String>,
 }
 
 /// A bucket, unless a shared directory is given (development).
@@ -1656,6 +1668,7 @@ fn init_target(
             },
             coordination_bucket: None,
             account: None,
+            site_key: None,
         });
     }
     if repo.is_some() {
@@ -1673,6 +1686,7 @@ fn init_target(
             },
             coordination_bucket: None,
             account: None,
+            site_key: None,
         });
     }
     if let Some(code) = join_code {
@@ -1688,6 +1702,7 @@ fn init_target(
             repo: joined.repo,
             coordination_bucket: joined.coordination_bucket,
             account: joined.account,
+            site_key: joined.site_key,
         });
     }
     let mut repo = bucket.repo()?;
@@ -1709,6 +1724,7 @@ fn init_target(
         repo,
         coordination_bucket: bucket.coordination_bucket.clone(),
         account: None,
+        site_key: None,
     })
 }
 
@@ -2035,6 +2051,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let (quiet, longest) = (Duration::from_secs(1), Duration::from_secs(10));
     // and a folder that never goes quiet goes up in batches
     let mut pace = Pace::new(Instant::now());
+    // storage at Omacloud that's full: asked hourly, and pushes wait for room
+    let mut over = false;
     let (mut paused, mut waiting) = (false, false);
     let mut packages_at: Option<Instant> = None;
     let mut tidied_at: Option<Instant> = None;
@@ -2143,6 +2161,34 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             {
                 warn!("listing the browsers that stay signed in: {e:#}");
             }
+            if paths.hosted().exists()
+                && let Some(plan) = plan::Plan::read(&paths.subscription())
+            {
+                match plan.storage_standing() {
+                    Ok(said) => {
+                        let (used, quota) = (
+                            said["used"].as_f64().unwrap_or(0.0),
+                            said["quota"].as_f64().unwrap_or(0.0),
+                        );
+                        let now = quota > 0.0 && used >= quota;
+                        if now != over {
+                            over = now;
+                            engine.set_full(over);
+                            if over {
+                                warn!(
+                                    "the storage at Omacloud is full ({:.0} of {:.0} GB): changes made here wait; \
+                                     others' still come in. `omacloud subscription manage` changes the plan",
+                                    used / 1e9,
+                                    quota / 1e9
+                                );
+                            } else {
+                                info!("the storage at Omacloud has room again");
+                            }
+                        }
+                    }
+                    Err(e) => debug!("asking how full the storage is: {e:#}"),
+                }
+            }
             packages_at = Some(Instant::now());
         }
         // changes noticed while paused stay pending and go out on resume
@@ -2200,7 +2246,12 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 }
             );
         }
-        let held = pace.wait(Instant::now()).filter(|_| {
+        let turn = if over {
+            Some(Duration::from_secs(3600))
+        } else {
+            pace.wait(Instant::now())
+        };
+        let held = turn.filter(|_| {
             engine.has_pending() && !folders_changed && marker.is_some() && marker == seen_marker && full_at.is_some()
         });
         if !paused && !refused && !idle && held.is_none() {
@@ -2236,6 +2287,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 bell.set_published(published);
             }
             match &synced {
+                Synced::Ok if over => bar.say(bar::Standing::Attention, "storage is full: changes here wait"),
                 Synced::Ok => bar.say(bar::Standing::Synced, "up to date"),
                 Synced::Failed if waiting => {
                     bar.say(bar::Standing::Attention, "waiting to be approved on another computer");
@@ -2787,6 +2839,7 @@ fn run(cli: Cli) -> Out {
                     .hint("give one: `--device <name>`")
                     .into());
             }
+            let site_key = target.site_key.clone();
             let config = Config {
                 device,
                 folder,
@@ -2803,6 +2856,17 @@ fn run(cli: Cli) -> Out {
                 bucket_key_seq: 0,
             };
             let done = init(&paths, config, recovery_code, target.account);
+            // storage at Omacloud, set up here or named by a join code: this
+            // computer is the account's subscriber too, and asks how full it is
+            if done.is_ok() {
+                if let Some(key) = &site_key {
+                    _ = plan::Plan::adopt(&paths.subscription(), key);
+                    _ = fs::write(paths.subscribing(), "");
+                }
+                if hosted_plan.is_some() || site_key.is_some() {
+                    _ = fs::write(paths.hosted(), "");
+                }
+            }
             // a new account in storage at Omacloud: its key there is left
             // with the site, sealed for the recovery code, or that code
             // alone couldn't get back into the storage
@@ -3167,6 +3231,12 @@ fn run(cli: Cli) -> Out {
                 repo: config.repo.clone(),
                 coordination_bucket: config.coordination_bucket.clone(),
                 account: Some(config.root.clone()),
+                // storage at Omacloud: the new computer is the same subscriber
+                site_key: paths
+                    .hosted()
+                    .exists()
+                    .then(|| plan::Plan::read(&paths.subscription()).map(|plan| plan.key().to_string()))
+                    .flatten(),
             }
             .encode()?;
             eprintln!(
@@ -3202,6 +3272,7 @@ fn run(cli: Cli) -> Out {
                 repo,
                 coordination_bucket: bucket.coordination_bucket.clone(),
                 account: None,
+                site_key: None,
             }
             .encode()?;
             eprintln!(

@@ -82,6 +82,36 @@ oc a sync >/dev/null
 oc a subscription manage | grep -q "that storage is deleted" || fail "ending a subscription with storage doesn't say what goes: $(oc a subscription manage)"
 oc a subscription manage | grep -q "omacloud export --to" || fail "ending a subscription with storage doesn't say how to keep the files"
 
+# a second computer joins with a code, which makes it the same subscriber at the site
+join=$(oc_tty a join-code | grep '^omacloud-join-')
+fp=$(OMACLOUD_JOIN_CODE=$join oc b init --folder "$work/B" --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
+oc a devices approve "$fp" >/dev/null
+oc b sync >/dev/null
+[ "$(cat "$work/B/docs/a.txt")" = "kept at omacloud" ] || fail "the second computer didn't get the files"
+cmp -s "$work/a/config.d/subscription.key" "$work/b/config.d/subscription.key" || fail "the second computer isn't the same subscriber at the site"
+oc b subscription manage | grep -q "that storage is deleted" || fail "the second computer can't see to the subscription"
+
+# full: the daemon stops pushing what changes here, and still brings in what the others changed
+echo 100000000000 >"$work/site/used"
+"$OMACLOUD" --config "$work/b/config.toml" watch >"$work/b.log" 2>&1 &
+daemon=$!
+pids+=("$daemon")
+for _ in $(seq 100); do grep -q "the storage at Omacloud is full" "$work/b.log" && break; sleep 0.2; done
+grep -q "the storage at Omacloud is full" "$work/b.log" || fail "a full storage isn't said: $(cat "$work/b.log")"
+echo "made while full" >"$work/B/docs/held.txt"
+echo "from a, while b is full" >"$work/A/docs/in.txt"
+oc a sync >/dev/null
+for _ in $(seq 150); do [ -e "$work/B/docs/in.txt" ] && break; sleep 0.2; done
+[ -e "$work/B/docs/in.txt" ] || fail "a computer whose storage is full stopped bringing in the others' changes"
+oc a sync >/dev/null
+[ ! -e "$work/A/docs/held.txt" ] || fail "a computer pushed into storage that's full"
+kill "$daemon"; wait "$daemon" 2>/dev/null || true
+# with room again, what waited goes
+rm "$work/site/used"
+oc b sync >/dev/null
+oc a sync >/dev/null
+[ "$(cat "$work/A/docs/held.txt")" = "made while full" ] || fail "what waited for room never went"
+
 # every computer gone: the recovery code alone finds the storage again
 if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --provider omacloud --folder "$work/X" --device x 2>"$work/err"; then
   fail "a recovery code that's nobody's got into storage"
