@@ -30,8 +30,8 @@ last week" or "set up my new laptop like this one", and it does it through the
 you too: their instructions, skills and settings, and Claude Code's memory.
 
 An agent that isn't on your computers (claude.ai, one on your phone) can
-reach the folders you name too, through a connector:
-`omacloud agents connect Documents/Notes`. It's there only if you set it
+reach your folders too, through a connector: `omacloud agents connect`
+(every folder you sync, or only those you name). It's there only if you set it
 up, and it's the one thing here that reads your files without you at it:
 once an agent you gave its passphrase to signs in, the connector opens
 them. It runs in your own Cloudflare account, or with a

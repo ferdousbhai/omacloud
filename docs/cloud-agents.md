@@ -8,7 +8,7 @@ somewhere else (claude.ai, ChatGPT, one on a phone) has neither. For those
 there's a connector, which nobody has unless they set it up:
 
 ```sh
-omacloud agents connect Documents/Notes
+omacloud agents connect
 ```
 
 It puts a small program (`connector/`, a Cloudflare Worker) up, in **your own
@@ -16,7 +16,8 @@ Cloudflare account** or, with a subscription, in Omacloud's, and shows its
 address and a passphrase, once. Add the
 address to your agent as a connector (in claude.ai: Settings > Connectors >
 Add custom connector), and when it asks, allow it with the passphrase. The
-agent can then list, search and read the folders you named, look at earlier
+agent can then list, search and read the folders that sync (or only those you
+name: `omacloud agents connect Documents/Notes`), look at earlier
 versions, and write files there. `--read-only` leaves the writing out;
 `omacloud agents` lists what this computer set up, and `omacloud agents
 disconnect` takes it out again.

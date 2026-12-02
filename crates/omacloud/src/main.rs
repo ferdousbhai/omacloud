@@ -469,8 +469,9 @@ enum AgentsCmd {
     /// replaces it, and ends every sign-in to the one before
     Connect {
         /// The folders agents may reach, like `Documents/Notes`; nothing
-        /// outside these is shown or written
-        #[arg(required = true, value_name = "FOLDER")]
+        /// outside these is shown or written [default: every folder that
+        /// syncs here]
+        #[arg(value_name = "FOLDER")]
         folders: Vec<String>,
         /// Agents read, and write nothing
         #[arg(long)]
@@ -1828,18 +1829,35 @@ fn hosted(
             .map(str::to_string)
             .with_context(|| format!("omacloud.computer gave no {name}"))
     };
-    Ok((
-        BucketArgs {
-            provider: Some(Provider::S3),
-            endpoint: Some(said("endpoint")?),
-            region: Some(said("region")?),
-            bucket: Some(said("bucket")?),
-            access_key_id: Some(said("access_key_id")?),
-            ..BucketArgs::default()
-        },
-        said("secret_access_key")?,
-        plan,
-    ))
+    let args = BucketArgs {
+        provider: Some(Provider::S3),
+        endpoint: Some(said("endpoint")?),
+        region: Some(said("region")?),
+        bucket: Some(said("bucket")?),
+        access_key_id: Some(said("access_key_id")?),
+        ..BucketArgs::default()
+    };
+    let secret = said("secret_access_key")?;
+    // a key Cloudflare just made is refused for a while: wait until the
+    // storage takes it, rather than fail the setup on it
+    let mut repo = args.repo()?;
+    _ = repo.options.insert("secret_access_key".into(), secret.clone());
+    let coord = BucketCoordinator::beside(&repo, None)?;
+    let made_at = Instant::now();
+    let mut said_so = false;
+    loop {
+        match coord.anchor() {
+            Ok(_) => break,
+            Err(e) if key_refused(&e) && made_at.elapsed() < Duration::from_secs(300) => {
+                if !std::mem::replace(&mut said_so, true) {
+                    eprintln!("Waiting for the new storage to be ready, which takes a minute or two...");
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => return Err(given_key_refused(e)),
+        }
+    }
+    Ok((args, secret, plan))
 }
 
 /// Leave this account's key at the site with the site, sealed so only the
@@ -4010,7 +4028,33 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
                 return Err(fail::usage("a connector's name is lowercase letters, digits and dashes").into());
             }
             let (config, e, code) = WebCode::read(paths)?;
-            let folders = folders
+            // none named: every folder that syncs here (Desktop, Documents,
+            // ...), or what's in the one folder that syncs whole; nothing
+            // else of home, and no settings
+            let named = if folders.is_empty() {
+                let all: Vec<String> = if config.folders.is_some() {
+                    e.folder_list().into_iter().map(|(name, _)| name).collect()
+                } else {
+                    let mut inside: Vec<String> = fs::read_dir(&config.folder)?
+                        .filter_map(Result::ok)
+                        .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
+                        .map(|d| d.file_name().to_string_lossy().into_owned())
+                        .filter(|n| !n.starts_with('.'))
+                        .collect();
+                    inside.sort();
+                    inside
+                };
+                let here: Vec<String> = all.into_iter().filter(|n| config.folder.join(n).is_dir()).collect();
+                if here.is_empty() {
+                    return Err(fail::usage("no folder syncs here to give an agent")
+                        .hint("name one: `omacloud agents connect Documents`")
+                        .into());
+                }
+                here
+            } else {
+                folders
+            };
+            let folders = named
                 .iter()
                 .map(|f| granted_folder(&config, f))
                 .collect::<Result<Vec<_>>>()?;

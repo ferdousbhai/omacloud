@@ -292,7 +292,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			client_reference_id: id,
 			"subscription_data[metadata][subscriber]": id,
 			"metadata[plan]": plan,
-			success_url: `${p.site}/subscribed`,
+			success_url: `${p.site}/subscribed${plan === "connector" ? "" : `?plan=${plan}`}`,
 			cancel_url: `${p.site}/`,
 			// said where the paying is done: nobody should pay who needn't
 			"custom_text[submit][message]": PLANS[plan].bytes > 0 ? WITH_STORAGE : NOT_NEEDED,

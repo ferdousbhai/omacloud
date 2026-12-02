@@ -66,7 +66,7 @@ export default {
 			if (url.pathname === "/") return Response.redirect(`${url.origin}/files/`, 302);
 			if (url.pathname === "/privacy") return secureDocument(pages.privacy());
 			if (url.pathname === "/terms") return secureDocument(pages.terms());
-			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed());
+			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(["100gb", "500gb"].includes(url.searchParams.get("plan") ?? "")));
 			if (url.pathname === "/llms.txt") return pages.llms(env);
 			if (url.pathname === "/health") return new Response("ok");
 			// for search engines: everything may be read, and where the pages are

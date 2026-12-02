@@ -236,6 +236,8 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const checkout = asked[0].body as URLSearchParams;
 	assert.equal(checkout.get("line_items[0][price_data][unit_amount]"), "399");
 	assert.equal(checkout.get("metadata[plan]"), "100gb");
+	// after paying, the page says setting up goes on by itself
+	assert.equal(checkout.get("success_url"), `${site}/subscribed?plan=100gb`);
 	// the payment page says what ends with the subscription
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /storage is deleted.*omacloud export --to/);
 	assert.equal((await call(p, `/subscribe/${id}?plan=500gb`)).status, 303);

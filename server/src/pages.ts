@@ -44,14 +44,21 @@ ${body}
 	);
 }
 
-export const subscribed = () =>
+// After paying. With storage, the computer that asked goes on setting up by
+// itself; the connector for agents is there for the asking either way.
+export const subscribed = (storage: boolean) =>
 	layout(
 		"Subscribed · Omacloud",
-		`<h1>You are subscribed</h1>
+		storage
+			? `<h1>You are subscribed</h1>
+<p class="lead">Go back to your computer. Setting up continues by itself.</p>
+<p>To give an AI agent that isn't on your computers (claude.ai, an agent on your phone) your files, run
+<code>omacloud agents connect</code>. To see the status of your subscription, run <code>omacloud subscription</code>.</p>`
+			: `<h1>You are subscribed</h1>
 <p class="lead">Go back to your computer and run this command:</p>
-<pre>omacloud agents connect Documents/Notes</pre>
-<p>The command gives your agent access to the folder that you name. To see the status of your subscription, run
-<code>omacloud subscription</code>. To end it, run <code>omacloud subscription manage</code>.</p>`,
+<pre>omacloud agents connect</pre>
+<p>It gives your agent the folders that you sync. To give it fewer, name them: <code>omacloud agents connect Documents</code>.
+To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	);
 
 export const privacy = () =>

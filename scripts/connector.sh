@@ -198,6 +198,10 @@ PASSPHRASE=$(passphrase "$shown") node scripts/connector/run.mjs "$work/bundle" 
 oc subscription | grep -q "^hosted  https://oc-test-hosted.omacloud.workers.dev/mcp" || fail "the subscription doesn't list its connector: $(oc subscription)"
 oc subscription manage | grep -q "https://billing.stripe.com/p/test" || fail "no address to manage the subscription at"
 connect Notes/Shared --name own --own-cloudflare | grep -q "in your Cloudflare account" || fail "--own-cloudflare went to Omacloud"
+# none named: every folder that syncs (here one folder syncs whole: what's in it)
+connect --name all >/dev/null
+python3 -c 'import json, sys; f = json.load(open(sys.argv[1]))["folders"]; assert f == ["Notes", "Private"], f' "$work/paid-site/hosted-all.json" \
+	|| fail "a connector with no folder named didn't get every folder that syncs"
 oc agents disconnect hosted >/dev/null
 [ "$(cat "$work/paid-site/removed")" = hosted ] || fail "the hosted connector wasn't taken down"
 
