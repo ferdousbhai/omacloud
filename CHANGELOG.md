@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.40
+## 0.0.40 (2026-12-04)
 
 - A computer keeps the history of versions it has checked, and fetches only the newer ones. It
   read the whole history, a request for each version, every time the daemon started (waking,
