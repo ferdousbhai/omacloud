@@ -2456,18 +2456,17 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
 }
 
 /// How often a folder that keeps changing is pushed: five pushes at once,
-/// and one more every five minutes after. Each push costs the storage a
+/// and one more every three minutes after. Each push costs the storage a
 /// dozen requests and every other computer a sync of its own, so a file
 /// written every second (a log, a build) would otherwise be thousands of
 /// versions a day that nobody wants.
 ///
-/// And the account has a day's worth: past 100 versions in a day, from all
-/// its computers, a push waits half an hour, and past 200 two hours, so a
-/// day stays near 150 however many computers keep at it (an ordinary busy
-/// day is a few dozen). Changes made meanwhile aren't lost: they go up
-/// together at the next turn. Before these limits, one computer with a
-/// file that never stopped changing made 3,000 versions a day. The day's
-/// count is kept on disk, so a restart doesn't start it again. The count
+/// And the account has a day's worth, a backstop against something gone
+/// wrong (one noisy file is held back on its own: `Engine::noisy`): past
+/// 200 versions in a day, from all its computers, a push waits fifteen
+/// minutes, and past 400 an hour. An ordinary busy day is a few dozen.
+/// Changes made meanwhile aren't lost: they go up together at the next
+/// turn. The day's count is kept on disk, so a restart doesn't reset it. The count
 /// is the version number's climb as this daemon saw it, which costs no
 /// request.
 struct Pace {
@@ -2481,10 +2480,10 @@ struct Pace {
 
 impl Pace {
     const MOST: f64 = 5.0;
-    const EVERY: Duration = Duration::from_secs(300);
+    const EVERY: Duration = Duration::from_secs(180);
     const DAY: u64 = 24 * 3600;
     /// versions in a day after which pushes slow, and how far
-    const BUSY: [(u64, Duration); 2] = [(200, Duration::from_secs(7200)), (100, Duration::from_secs(1800))];
+    const BUSY: [(u64, Duration); 2] = [(400, Duration::from_secs(3600)), (200, Duration::from_secs(900))];
 
     fn new(now: Instant) -> Self {
         Self {
@@ -6037,15 +6036,15 @@ mod tests {
             assert_eq!(pace.wait(start), None);
             pace.spend(start);
         }
-        // the sixth waits its five minutes, and no longer
-        assert_eq!(pace.wait(start), Some(Duration::from_secs(300)));
+        // the sixth waits its three minutes, and no longer
+        assert_eq!(pace.wait(start), Some(Duration::from_secs(180)));
         assert_eq!(
             pace.wait(start + Duration::from_secs(60)),
-            Some(Duration::from_secs(240))
+            Some(Duration::from_secs(120))
         );
-        assert_eq!(pace.wait(start + Duration::from_secs(300)), None);
-        pace.spend(start + Duration::from_secs(300));
-        assert!(pace.wait(start + Duration::from_secs(301)).is_some());
+        assert_eq!(pace.wait(start + Duration::from_secs(180)), None);
+        pace.spend(start + Duration::from_secs(180));
+        assert!(pace.wait(start + Duration::from_secs(181)).is_some());
         // a quiet hour earns the five back, and no more
         let later = start + Duration::from_secs(3600);
         for _ in 0..5 {
@@ -6056,7 +6055,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_that_made_a_hundred_versions_today_is_pushed_more_slowly() {
+    fn an_account_that_made_hundreds_of_versions_today_is_pushed_more_slowly() {
         let start = Instant::now();
         let mut pace = Pace::new(start);
         let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
@@ -6065,19 +6064,19 @@ mod tests {
             pace.saw(at(minutes), 1_800_000_000 + 60 * minutes, seq, &mut moved)
         };
         assert_eq!(saw(&mut pace, 0, 1000), None);
-        // 99 versions in the day, whoever made them: as before
-        assert_eq!(saw(&mut pace, 60, 1099), None);
-        // the 100th slows it to a push every half hour, with one turn in hand
-        assert_eq!(saw(&mut pace, 61, 1100), Some(Duration::from_secs(1800)));
+        // 199 versions in the day, whoever made them: as before
+        assert_eq!(saw(&mut pace, 60, 1199), None);
+        // the 200th slows it to a push every fifteen minutes, with one turn in hand
+        assert_eq!(saw(&mut pace, 61, 1200), Some(Duration::from_secs(900)));
         assert_eq!(pace.wait(at(61)), None);
         pace.spend(at(61));
-        assert_eq!(pace.wait(at(61)), Some(Duration::from_secs(1800)));
-        assert_eq!(pace.wait(at(91)), None);
-        // the 200th to one every two hours
-        assert_eq!(saw(&mut pace, 120, 1200), Some(Duration::from_secs(7200)));
+        assert_eq!(pace.wait(at(61)), Some(Duration::from_secs(900)));
+        assert_eq!(pace.wait(at(76)), None);
+        // the 400th to one an hour
+        assert_eq!(saw(&mut pace, 120, 1400), Some(Duration::from_secs(3600)));
         // a day on, those versions are yesterday's
-        assert_eq!(saw(&mut pace, 120 + 24 * 60, 1200), Some(Duration::from_secs(300)));
-        assert_eq!(saw(&mut pace, 121 + 24 * 60, 1201), None);
+        assert_eq!(saw(&mut pace, 120 + 24 * 60, 1400), Some(Duration::from_secs(180)));
+        assert_eq!(saw(&mut pace, 121 + 24 * 60, 1401), None);
 
         // the count kept on disk carries over a restart: a busy day stays busy
         let tmp = tempfile::tempdir().unwrap();
@@ -6090,13 +6089,13 @@ mod tests {
         let mut restarted = Pace::new(start);
         restarted.load(&file);
         assert_eq!(
-            restarted.saw(start, 1_800_000_600, 5150, &mut moved),
-            Some(Duration::from_secs(1800))
+            restarted.saw(start, 1_800_000_600, 5250, &mut moved),
+            Some(Duration::from_secs(900))
         );
         // a lower version number is another count: it begins again
         assert_eq!(
             restarted.saw(start, 1_800_000_700, 10, &mut moved),
-            Some(Duration::from_secs(300))
+            Some(Duration::from_secs(180))
         );
     }
 
