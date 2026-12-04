@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.38
+## 0.0.38 (2026-12-04)
 
 - A folder that keeps changing is pushed in batches: five pushes go at once, then one every
   three minutes while the changes keep coming. A file written every second (a log, a build)
