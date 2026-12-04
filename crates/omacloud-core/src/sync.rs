@@ -391,6 +391,12 @@ pub struct Engine {
     /// The storage is full: others' changes still come in, this computer's
     /// wait.
     full: bool,
+    /// The chain of heads as last verified here, from the first. Heads are
+    /// written once and never change, so only what came after is fetched:
+    /// read whole, a long history cost a request per head each time the
+    /// daemon started or tidied. Kept beside the state, so a restart needs
+    /// it no more than a sync does.
+    history: Vec<Head>,
     ignore_rules: Vec<String>,
     ignores: Ignores,
     /// Conflict copy names claimed during the current pull.
@@ -501,6 +507,7 @@ impl Engine {
             pending: BTreeSet::new(),
             rescan: true,
             full: false,
+            history: Vec::new(),
             ignore_rules: Vec::new(),
             ignores: Ignores::defaults(),
             reserved: BTreeSet::new(),
@@ -2536,26 +2543,90 @@ impl Engine {
         self.state.epochs.map(&head.snapshot, head.epoch, now)
     }
 
-    /// The whole chain, checked from the first head.
+    /// The whole chain, checked from the first head: what was verified
+    /// here before, and what came after it, fetched. All of it is checked
+    /// again, which costs no request.
     fn verified_history(&mut self) -> Result<Vec<Head>> {
         self.state.devices.advance(self.coord.as_ref())?;
         self.ensure_key()?;
         self.state.heads.advance(self.coord.as_ref(), &self.state.devices)?;
-        let heads = self.coord.since(0)?;
+        if self.history.is_empty() {
+            self.history = self.read_history();
+        }
+        let mut heads = std::mem::take(&mut self.history);
+        let from = heads.last().map_or(0, |h| h.seq);
+        let checked = self.coord.since(from).and_then(|new| {
+            heads.extend(new);
+            self.check_history(&heads)
+        });
+        // what was kept here isn't this chain (another account at this
+        // path, or a file gone wrong): read it whole, as before
+        if checked.is_err() && from > 0 {
+            heads = self.coord.since(0)?;
+            self.check_history(&heads)?;
+        } else {
+            checked?;
+        }
+        if heads.len() as u64 > from {
+            self.write_history(&heads);
+        }
+        self.history.clone_from(&heads);
+        Ok(heads)
+    }
+
+    /// That `heads` is the chain from its first head, signed by members,
+    /// and ends on the head this device verified as the latest, or later.
+    fn check_history(&self, heads: &[Head]) -> Result<()> {
         let mut prev: Option<&Head> = None;
-        for h in &heads {
+        for h in heads {
             crate::head::check(prev, h, &self.state.devices)?;
             prev = Some(h);
         }
-        // must end where this device already verified it, or later
-        let known = self.state.heads.known.as_ref().map_or(0, |k| k.seq);
-        if prev.map_or(0, |p| p.seq) < known {
-            bail!(crate::head::HeadError::Rollback {
-                known,
+        let known = self.state.heads.known.as_ref();
+        match (known, prev) {
+            (None, _) => Ok(()),
+            // the chain this device follows: its latest head is in it
+            (Some(k), Some(last)) if last.seq >= k.seq => {
+                let at = heads.get(usize::try_from(k.seq - 1).unwrap_or(usize::MAX));
+                anyhow::ensure!(
+                    at.is_some_and(|h| h.hash() == k.hash()),
+                    "the history isn't this account's chain"
+                );
+                Ok(())
+            }
+            (Some(k), _) => bail!(crate::head::HeadError::Rollback {
+                known: k.seq,
                 served: prev.map(|p| p.seq),
-            });
+            }),
         }
-        Ok(heads)
+    }
+
+    fn history_path(&self) -> Option<PathBuf> {
+        self.state_path.as_ref().map(|p| p.with_extension("heads.json"))
+    }
+
+    /// The chain as kept beside the state; empty if there's none, or it
+    /// doesn't read.
+    fn read_history(&self) -> Vec<Head> {
+        self.history_path()
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Keep the chain beside the state. Failing only costs the next look
+    /// the requests it saves.
+    fn write_history(&self, heads: &[Head]) {
+        if let Some(path) = self.history_path() {
+            match serde_json::to_vec(heads) {
+                Ok(bytes) => {
+                    if let Err(e) = write_private(&path, &bytes) {
+                        debug!("keeping the history here: {e:#}");
+                    }
+                }
+                Err(e) => debug!("keeping the history here: {e:#}"),
+            }
+        }
     }
 
     fn save_state(&self) -> Result<()> {

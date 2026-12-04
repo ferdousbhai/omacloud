@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.40
+
+- A computer keeps the history of versions it has checked, and fetches only the newer ones. It
+  read the whole history, a request for each version, every time the daemon started (waking,
+  upgrading) and once a day, on every computer: about 23,000 requests each time on an account
+  with 23,000 versions, most of what an idle account cost.
+- Storage at Omacloud: the site now reads how full the storage is. The query was refused by
+  Cloudflare, so a full storage was never noticed.
+
 ## 0.0.39 (2026-12-04)
 
 - Storage at Omacloud: 100 GB for $3.99 a month, or 500 GB for $9.99, with nothing to set up at a

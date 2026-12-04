@@ -3280,3 +3280,48 @@ fn nmcli_not_answering_isnt_a_refusal() -> Result<()> {
     assert_eq!(nb.psk("Home").as_deref(), Some("new"));
     Ok(())
 }
+
+#[test]
+fn the_history_is_kept_here_and_only_what_came_after_is_fetched() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let mut a = w.engine("a")?;
+    let mut b = w.engine("b")?;
+    for n in 1..=3 {
+        let f = write(&w.dir("a"), "f.txt", &"x".repeat(n));
+        a.notice([f]);
+        a.sync()?;
+    }
+    assert_eq!(a.versions(Path::new("f.txt"))?.len(), 3);
+    // kept beside the state, the chain as verified
+    let kept = w.tmp.path().join("a.state.heads.json");
+    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
+    assert_eq!(heads.len(), 3);
+
+    // another computer moves the chain on; a fresh start here (the daemon
+    // restarted) takes the kept chain and adds to it
+    b.sync()?;
+    let f = write(&w.dir("b"), "f.txt", "from b");
+    b.notice([f]);
+    b.sync()?;
+    let mut again = w.engine("a")?;
+    assert_eq!(again.versions(Path::new("f.txt"))?.len(), 4);
+    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
+    assert_eq!(heads.len(), 4);
+
+    // what's kept isn't to be trusted over the account: a chain that isn't
+    // this one (here, one cut short and with a head changed) is read again
+    let mut wrong = heads.clone();
+    wrong.truncate(2);
+    wrong[1]["snapshot"] = serde_json::json!("0".repeat(64));
+    fs::write(&kept, serde_json::to_vec(&wrong)?)?;
+    let mut fresh = w.engine("a")?;
+    assert_eq!(fresh.versions(Path::new("f.txt"))?.len(), 4);
+    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
+    assert_eq!(heads.len(), 4);
+    assert_ne!(heads[1]["snapshot"], serde_json::json!("0".repeat(64)));
+
+    // and a file that doesn't read is no history at all
+    fs::write(&kept, b"not json")?;
+    assert_eq!(w.engine("a")?.versions(Path::new("f.txt"))?.len(), 4);
+    Ok(())
+}
