@@ -382,7 +382,10 @@ folder off, to keep it on one computer.
 
 Earlier versions and deleted files stay for 30 days, the least of what
 iCloud, Dropbox and Google Drive keep, which keeps what your account
-stores small: `omacloud versions notes.md` lists
+stores small. Older ones thin out, as Time Machine's do: every version from
+the last day stays, then the last of each hour for a week, then the last of
+each day. So a file that lived only for an hour, more than a day ago, may
+not come back. `omacloud versions notes.md` lists
 a file's versions, and `omacloud restore notes.md --at 3` writes version 3
 beside you as `notes.md.v3` (`--to` elsewhere, the file itself included). `omacloud deleted`
 lists the files deleted in the last 30 days with the

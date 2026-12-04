@@ -2442,10 +2442,11 @@ impl Engine {
         Ok(stats)
     }
 
-    /// Let versions older than `keep` go. Every snapshot from within it
-    /// stays, with the newest before it (the state the window opens on, so
-    /// whatever was there at any moment in it can come back), the latest,
-    /// and the one each member computer last synced. The data only the
+    /// Let versions older than `keep` go, and thin those within it: every
+    /// one from the last day stays, then the last of each hour for a week,
+    /// then the last of each day ([`thinned`]). The newest before the window
+    /// stays too (the state the window opens on), with the latest, and the
+    /// one each member computer last synced. The data only the
     /// others used is marked for deletion, and deleted by a later tidy if
     /// nothing took it up again: rustic's lock-free prune, safe beside other
     /// computers syncing. One computer of an account tidies, from `watch`,
@@ -2520,16 +2521,31 @@ impl Engine {
             .collect();
         let named: Vec<String> = heads.iter().rev().filter_map(|h| self.snapshot_now(h)).collect();
         standing.extend(named.first().cloned());
-        standing.extend(named.into_iter().find(|id| old.contains(id)));
+        standing.extend(named.iter().find(|id| old.contains(*id)).cloned());
+        // inside the window, older versions thin out: every one from the
+        // last day, then the last of each hour for a week, then of each day
+        let place: BTreeMap<&String, usize> = named.iter().rev().enumerate().map(|(i, id)| (id, i)).collect();
+        let dated: Vec<(String, i64, Option<usize>)> = snaps
+            .iter()
+            .map(|s| {
+                let id = snapshot_hex(&s.id);
+                let at = place.get(&id).copied();
+                (id, s.time.timestamp().as_second(), at)
+            })
+            .collect();
+        let thin = thinned(&dated, Timestamp::now().as_second(), cutoff.as_second());
         let gone: Vec<_> = snaps
             .iter()
-            .filter(|s| old.contains(&snapshot_hex(&s.id)) && !standing.contains(&snapshot_hex(&s.id)))
+            .filter(|s| {
+                let id = snapshot_hex(&s.id);
+                (old.contains(&id) || thin.contains(&id)) && !standing.contains(&id)
+            })
             .map(|s| s.id)
             .collect();
         if !gone.is_empty() {
             repo.delete_snapshots(&gone)?;
             info!(
-                "let {} versions older than {} days go",
+                "let {} versions go: older than {} days, or thinned to one an hour after a day and one a day after a week",
                 gone.len(),
                 keep.as_secs() / 86_400
             );
@@ -4177,11 +4193,83 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Every version from the last [`ALL_FOR`] stays; then the last of each
+/// hour until [`HOURLY_FOR`], then the last of each day.
+const ALL_FOR: i64 = 24 * 3600;
+const HOURLY_FOR: i64 = 7 * 24 * 3600;
+
+/// Of `snaps` (id, time in seconds, place in the history if it has one),
+/// those that thinning lets go: inside the window (from `cutoff` on), older
+/// than a day, and not the last of their hour (within a week) or of their
+/// day. The last is the latest in the history, a computer's clock being
+/// what it is; one no head names (it lost the race for its head) ranks
+/// below those that do, by its time.
+fn thinned(snaps: &[(String, i64, Option<usize>)], now: i64, cutoff: i64) -> BTreeSet<String> {
+    let mut last: BTreeMap<(bool, i64), (Option<usize>, i64, &String)> = BTreeMap::new();
+    let mut thinnable = Vec::new();
+    for (id, at, place) in snaps {
+        let age = now - at;
+        if *at < cutoff || age <= ALL_FOR {
+            continue;
+        }
+        let bucket = if age <= HOURLY_FOR {
+            (false, at.div_euclid(3600))
+        } else {
+            (true, at.div_euclid(86_400))
+        };
+        thinnable.push((id, bucket));
+        let rank = (*place, *at, id);
+        let kept = last.entry(bucket).or_insert(rank);
+        if rank > *kept {
+            *kept = rank;
+        }
+    }
+    thinnable
+        .into_iter()
+        .filter(|(id, bucket)| last.get(bucket).is_none_or(|(_, _, kept)| kept != id))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn older_versions_thin_to_one_an_hour_then_one_a_day() {
+        let hour = 3600;
+        let day = 24 * hour;
+        let now = 100 * day;
+        let cutoff = now - 30 * day;
+        let id = |n: &str| n.to_string();
+        let snaps = vec![
+            // within the last day: all stay
+            (id("today-1"), now - 2 * hour, Some(50)),
+            (id("today-2"), now - 3 * hour, Some(49)),
+            // two days ago, the same hour: the later in the history stays
+            (id("h-early"), now - 2 * day + 10, Some(40)),
+            (id("h-late"), now - 2 * day + 20, Some(41)),
+            // two days ago, another hour: alone, it stays
+            (id("h-other"), now - 2 * day - 2 * hour, Some(39)),
+            // ten days ago, the same day: one stays, the latest in the
+            // history even with an earlier clock
+            (id("d-a"), now - 10 * day + 100, Some(20)),
+            (id("d-b"), now - 10 * day + 50, Some(21)),
+            (id("d-c"), now - 10 * day + 200, None),
+            // past the window: tidy's own rule, not this one
+            (id("old"), now - 40 * day, Some(1)),
+        ];
+        let gone = thinned(&snaps, now, cutoff);
+        assert_eq!(
+            gone,
+            ["h-early", "d-a", "d-c"]
+                .into_iter()
+                .map(String::from)
+                .collect::<BTreeSet<_>>()
+        );
+    }
 
     #[test]
     fn tree_traversals_reuse_emptiness_and_skip_equal_subtrees() -> Result<()> {

@@ -11,6 +11,9 @@
   once, and the notification can hand it to Omarchy's coding agent to find what writes it and ask
   you whether to stop syncing it; `omacloud status` lists it for any agent. One such file once
   made 3,000 versions a day.
+- Older versions thin out, as Time Machine's do: every version from the last day stays, then the
+  last of each hour for a week, then the last of each day, up to the 30 days kept. What an account
+  stores no longer grows with how often files change.
 - The count of an account's versions in a day, which slows pushes past 200, survives a restart.
 - Storage at Omacloud: the site now reads how full the storage is. The query was refused by
   Cloudflare, so a full storage was never noticed.

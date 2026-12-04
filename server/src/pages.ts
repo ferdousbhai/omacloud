@@ -170,7 +170,8 @@ export const llms = (env: Env) => {
 > Omacloud syncs files and settings between Omarchy computers, with end-to-end encryption.
 > The folders that a person chooses sync in place. Omarchy settings, AI agent instructions, skills and settings,
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys sync too.
-> Earlier versions and deleted files stay for 30 days. Storage is either Omacloud's (a subscription: 100 GB
+> Earlier versions and deleted files stay for 30 days (every version from the last day, then one an hour for a
+> week, then one a day). Storage is either Omacloud's (a subscription: 100 GB
 > for $3.99 a month, 500 GB for $9.99, nothing to set up) or the person's own: Dropbox, an S3 bucket
 > (Cloudflare R2, Hetzner or a different provider), or a drive or NAS, with no Omacloud account.
 > The storage format is plain restic, so restic or rustic can restore all data without Omacloud.
