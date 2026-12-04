@@ -51,12 +51,14 @@ plain restic command that restores everything without Omacloud.
 On Omarchy (x86_64 or aarch64):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh
-echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh &&
+  echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  $f" | sha256sum -c && bash "$f"'
 ```
 
-The second line runs the installer only if it is the file this page was
-written for (its SHA-256), so nothing unchecked runs as root.
+Root downloads the installer to a file of its own, checks it is the file this
+page was written for (its SHA-256), and runs that same file, so nothing
+unchecked runs as root, and nothing can change it in between.
 
 Where Omarchy's own `[omarchy]` package repository carries Omacloud, the
 installer installs it from there, as do Install > Service > Omacloud in the

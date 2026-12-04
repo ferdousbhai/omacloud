@@ -29,7 +29,7 @@ def check(host, failure='', manifest=False):
         (root / 'CHANGELOG.md').write_text(f'## {VERSION}\nTest release\n')
         (root / 'install.sh').write_text((ROOT / 'install.sh').read_text())
         (root / 'README.md').write_text(
-            f'curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v{VERSION}/install.sh\n')
+            f'  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v{VERSION}/install.sh &&\n')
         script = root / 'scripts/release.sh'
         script.write_text((ROOT / 'scripts/release.sh').read_text())
         other = 'aarch64' if host == 'x86_64' else 'x86_64'

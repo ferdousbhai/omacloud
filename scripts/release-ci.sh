@@ -64,7 +64,7 @@ grep -q "^## $version\([ (]\|$\)" "$staging/CHANGELOG.md" \
   || { echo "The changelog does not contain $version." >&2; exit 1; }
 # The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
 # holds that to the tree's file). The release it names is this one, or an earlier one that published this same file.
-pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$staging/README.md" | sort -u)
+pinned=$(sed -n 's|^  curl -fsSLo "\$f" https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh \&\&$|\1|p' "$staging/README.md" | sort -u)
 if [[ $pinned != "$version" ]]; then
   [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
     && retry 60 gh api "repos/$repository/contents/install.sh?ref=v$pinned" --jq .content | base64 --decode | cmp -s - "$staging/install.sh" \
@@ -140,14 +140,16 @@ PY
 done
 cp "$staging/install.sh" "$assets/install.sh"
 awk -v v="## $version" '$0 ~ "^"v"([ (]|$)" {on=1; next} /^## / && on {exit} on' "$staging/CHANGELOG.md" > "$staging/notes.md"
-# The install command checks the installer before running it as root: this release's file, by its SHA-256.
+# The install command checks the installer before running it as root: this release's file, by its SHA-256, in a
+# file of root's own that it then runs.
 cat >> "$staging/notes.md" <<NOTES
 
 Install on x86_64 or aarch64 Omarchy:
 
 \`\`\`sh
-curl -fsSLO https://github.com/$repository/releases/download/v$version/install.sh
-echo "$(sha256sum "$staging/install.sh" | cut -d' ' -f1)  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=\$(mktemp) && trap "rm -f \$f" EXIT &&
+  curl -fsSLo "\$f" https://github.com/$repository/releases/download/v$version/install.sh &&
+  echo "$(sha256sum "$staging/install.sh" | cut -d' ' -f1)  \$f" | sha256sum -c && bash "\$f"'
 \`\`\`
 NOTES
 # Recheck master after download/signing so a concurrent change cannot be

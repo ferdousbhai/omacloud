@@ -17,11 +17,12 @@ when available, otherwise adds Omacloud's signed repo, then install within that
 scope (Omarchy x86_64/aarch64):
 
 ```bash
-curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh
-echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh" | sha256sum -c && sudo bash install.sh
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh &&
+  echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  $f" | sha256sum -c && bash "$f"'
 ```
 
-The second line runs the installer only if its SHA-256 is the one written here: never pipe a download into a shell.
+Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is the one written here: never pipe a download into a shell.
 
 If sudo needs a password, have the owner run it in a terminal. Installation does
 not authorize joining an account, syncing files, or restoring settings.

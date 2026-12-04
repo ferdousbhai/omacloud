@@ -24,7 +24,7 @@ def check(failure=''):
         # that published the same file ('pinned-same'); never one whose installer was another ('readme-pin').
         pin = '1.2.3' if failure not in ('readme-pin', 'pinned-same') else '1.2.2'
         (root / 'README.md').write_text(
-            f'curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v{pin}/install.sh\n')
+            f'  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v{pin}/install.sh &&\n')
         script = root / 'scripts/release-ci.sh'
         script.write_text((ROOT / 'scripts/release-ci.sh').read_text())
         # Its Omarchy recipe step fails here (no recipe at the tag), which must only warn.

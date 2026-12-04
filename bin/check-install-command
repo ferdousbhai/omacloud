@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The install commands Omacloud gives run the installer only after checking it.
 
-A page that pipes a download into a root shell has root run a script before anything says it is the right one. Every
-page here instead downloads a release's install.sh by its version and runs it only if its SHA-256 is the one
-written beside it. This holds, for the README, the docs, the skill agents are given, the site's pages and the
+A page that pipes a download into a root shell has root run a script before anything says it is the right one, and
+one that checks a file in the user's own folder and then hands it to root lets that file change in between. Every
+page here instead has one root shell download a release's install.sh by its version into a file of its own (mktemp),
+check that its SHA-256 is the one written beside it, and run that same file. This holds, for the README, the docs, the skill agents are given, the site's pages and the
 release scripts' notes: nothing pipes a download into a shell, and every pinned SHA-256 is this tree's install.sh
 (so a change to install.sh needs the pin moved to the release that will carry it; the release scripts refuse a
 README that names another release's installer). bin/check runs it every time.
@@ -20,7 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PIPED = re.compile(r'\|\s*(sudo\s+)?(ba|z)?sh(\s|$|[`\'"<\\])')
-PINNED = re.compile(r'curl -fsSLO https://github\.com/ferdousbhai/omacloud/releases/download/v([0-9.]+)/install\.sh')
+PINNED = re.compile(r'curl -fsSLo "\$f" https://github\.com/ferdousbhai/omacloud/releases/download/v([0-9.]+)/install\.sh')
+# Any download of an installer, of whatever form: each has to be the one checked command.
+DOWNLOAD = re.compile(r'curl[^\n]*install\.sh')
 
 
 def pages(root=ROOT):
@@ -35,7 +38,13 @@ def pages(root=ROOT):
 
 def problems(root=ROOT):
     digest = hashlib.sha256((root / 'install.sh').read_bytes()).hexdigest()
-    checked = f'echo "{digest}  install.sh" | sha256sum -c && sudo bash install.sh'
+    def checked(version):
+        # One root shell: its own file, the release's installer in it, the check, that file run. On a page it may be
+        # one line or broken after each "&&".
+        url = f'https://github.com/ferdousbhai/omacloud/releases/download/v{version}/install.sh'
+        return re.compile(
+            r"sudo bash -c 'f=\$\(mktemp\) && trap \"rm -f \$f\" EXIT &&\s+curl -fsSLo \"\$f\" " + re.escape(url) +
+            r' &&\s+echo "' + digest + r'  \$f" \| sha256sum -c && bash "\$f"( [^\'\n]*)?\'')
     found, pins = [], {}
     for name in pages(root):
         text = (root / name).read_text()
@@ -44,9 +53,17 @@ def problems(root=ROOT):
         for number, line in enumerate(text.splitlines(), 1):
             if PIPED.search(line):
                 found.append(f'{name}:{number} pipes into a shell: download install.sh, check its SHA-256, then run it')
+        if name.endswith('.sh'):
+            # The release scripts write the command for a version they are given: theirs is the same form, with
+            # the user's own folder nowhere in it.
+            if re.search(r'curl -fsSLO[^\n]*install\.sh|sudo bash install\.sh', text):
+                found.append(f"{name} writes an install command that checks a file root then runs from elsewhere")
+            continue
         versions = set(PINNED.findall(text))
-        if versions and checked not in text:
-            found.append(f"{name} downloads v{', v'.join(sorted(versions))}'s install.sh without checking it against "
+        downloads = len(DOWNLOAD.findall(text))
+        if downloads and (downloads != len(PINNED.findall(text)) or
+                          sum(len(checked(version).findall(text)) for version in versions) != downloads):
+            found.append(f"{name} downloads {', '.join('v' + v for v in sorted(versions)) or 'an'} install.sh without root checking it against "
                          f"this tree's SHA-256 ({digest})")
         for version in versions:
             pins.setdefault(version, []).append(name)
