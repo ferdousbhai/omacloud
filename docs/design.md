@@ -99,10 +99,11 @@ sleep counts as something moving. A computer that hears every other one's doorbe
 (below) reads it only twice a day and on waking: the bell tells it when to look.
 A computer that wrote the marker itself knows it, and doesn't sync to hear its own
 news. Local changes are pushed after a second of quiet, and a folder that never goes
-quiet in batches: five pushes at once, then one every three minutes, since each push
-is a dozen requests to the storage and a sync on every other computer. Past 200
-versions in a day, from all the account's computers, a push waits fifteen minutes,
-and past 400 an hour: a day stays under about 500.
+quiet in batches: five pushes at once, then one every five minutes, since each push
+is a dozen requests to the storage and a sync on every other computer. Past 100
+versions in a day, from all the account's computers, a push waits half an hour,
+and past 200 two hours: a day stays near 150, against a few dozen on a busy one.
+The day's count is kept on disk, so a restart doesn't reset it.
 
 A computer that pushed also rings the others' doorbells (`doorbell.rs`), so they
 look at once instead of at their next read: a UDP packet to each online Tailscale

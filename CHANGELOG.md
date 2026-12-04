@@ -6,6 +6,10 @@
   read the whole history, a request for each version, every time the daemon started (waking,
   upgrading) and once a day, on every computer: about 23,000 requests each time on an account
   with 23,000 versions, most of what an idle account cost.
+- Tighter limits on versions: a folder that keeps changing is pushed every five minutes after
+  the first five, an account past 100 versions in a day every half hour, and past 200 every two
+  hours, so a day stays near 150 (an ordinary busy day is a few dozen). The day's count survives a
+  restart. One computer with a file that never stopped changing made 3,000 versions a day.
 - Storage at Omacloud: the site now reads how full the storage is. The query was refused by
   Cloudflare, so a full storage was never noticed.
 
