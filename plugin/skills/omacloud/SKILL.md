@@ -96,11 +96,16 @@ owner runs `omacloud devices revoke FINGERPRINT --lost`; the rest is in
 
 ## Setup (only when requested)
 
-Storage is the owner's own Dropbox (the simplest), or an S3 bucket: Cloudflare R2,
+Storage is Omacloud's (the simplest, a subscription), the owner's own Dropbox, or an S3 bucket: Cloudflare R2,
 Hetzner or any other with create-only writes, or a folder on a drive or NAS of theirs
 (https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md). Agree on device name, folders, and whether
 to sync settings first.
 
+- New account in storage at Omacloud (a subscription, $3.99 a month for 100 GB or $9.99
+  for 500 GB; nothing to set up elsewhere): the owner runs `omacloud init --provider
+  omacloud` (`--plan 500gb` for more) in their own terminal, pays on the page it opens,
+  and is shown the recovery code once. Say first that the storage is deleted when the
+  subscription ends. Never start one unasked.
 - New account: on Dropbox, the owner runs `omacloud init --provider dropbox` in their
   own terminal, allows Omacloud in the browser, and is shown the recovery code once.
   With a bucket, the owner makes a private one and a key at their provider, then
@@ -137,8 +142,8 @@ account's keys, as `devices revoke --lost` does: it needs `--yes`, the owner's t
 
 Agents off the owner's computers (claude.ai, a phone): `omacloud agents connect`
 (every folder that syncs; name folders to give fewer, `--read-only` to leave writing out) puts up a connector and prints its
-address and a passphrase, so the owner runs it, in their terminal. With a subscription
-(`omacloud subscription` says; `omacloud subscribe` starts one, $4 a month) Omacloud runs
+address and a passphrase, so the owner runs it, in their terminal. With storage at Omacloud
+(`omacloud subscription` says; `omacloud subscribe` starts one, from $3.99 a month) Omacloud runs
 it. Without, it goes in the owner's own Cloudflare account, which needs the Workers Paid
 plan; the owner allows it in the browser the command opens (or, with no browser, gives an
 API token: OMACLOUD_CLOUDFLARE_TOKEN or asked for). Say first what it trades:

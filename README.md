@@ -14,12 +14,14 @@ only ever holds what it can't read. Underneath it's plain restic, so you can
 always restore without Omacloud. [docs/design.md](docs/design.md) explains
 how it protects your data.
 
-Storage is your own: your Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any
+Storage is your choice. Omacloud can keep it for you: 100 GB for $3.99 a
+month or 500 GB for $9.99, with nothing to set up ([below](#storage-at-omacloud)).
+Or use your own: your Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any
 other provider with create-only writes, or a folder on a drive or NAS of yours
-([docs/providers.md](docs/providers.md)).
-You pay your provider, if anything; Omacloud runs no storage and charges
-nothing unless you subscribe ([below](#made-for-your-ai-agents)). Your family and friends each get an account of their own, in their own
-Dropbox or a bucket you set up for them ([below](#family-and-friends)).
+([docs/providers.md](docs/providers.md)). Then you pay your provider, if
+anything, and Omacloud is free. Either way the storage holds only what your
+computers encrypted. Your family and friends each get an account of their own
+([below](#family-and-friends)).
 
 ## Made for your AI agents
 
@@ -34,25 +36,15 @@ reach your folders too, through a connector: `omacloud agents connect`
 (every folder you sync, or only those you name). It's there only if you set it
 up, and it's the one thing here that reads your files without you at it:
 once an agent you gave its passphrase to signs in, the connector opens
-them. It runs in your own Cloudflare account, or with a
-subscription at Omacloud: [docs/cloud-agents.md](docs/cloud-agents.md) says
-what it trades.
+them. With storage at Omacloud, Omacloud runs it; otherwise it runs in your own
+Cloudflare account: [docs/cloud-agents.md](docs/cloud-agents.md) says what it
+trades.
 
-Omacloud is free, and has no AI of its own. There's no account with us and
-no analytics, and unless you ask for it nothing of yours reaches a server of
-ours: Omacloud talks only to your own storage, and omacloud.computer serves
-the installer and the browser page. `omacloud export` gives you the plain
-restic command that restores everything without Omacloud.
-
-A subscription ($4 a month, `omacloud subscribe`) is for one thing:
-Omacloud runs your connector for agents, so you need no Cloudflare account.
-A connector of your own needs Cloudflare's Workers Paid plan, $5 a month: if
-you have that already, put the connector in your own account, free, and
-skip the subscription. You can end it any time, and `omacloud agents
-connect --own-cloudflare` moves a connector to your own account. The
-connector's keys rest sealed under its passphrase, so what Omacloud keeps it
-can't read by itself. `omacloud subscription` shows where it stands, and
-`omacloud subscription manage` ends it.
+Omacloud has no AI of its own, and no analytics. On your own storage there's
+no account with us, and unless you ask for it nothing of yours reaches a
+server of ours: Omacloud talks only to your storage, and omacloud.computer
+serves the installer and the browser page. `omacloud export` gives you the
+plain restic command that restores everything without Omacloud.
 
 ## Install
 
@@ -100,9 +92,19 @@ new versions until you install the signed repository.
 
 ## Set up
 
-The simplest way is your own Dropbox: on the first computer, click Set Up
-With Dropbox in the Omacloud app (Omacloud in the app launcher, or `omacloud
-open`), or run this and allow Omacloud in your browser:
+The simplest way is storage at Omacloud: on the first computer, click Use
+Omacloud's Storage in the Omacloud app (Omacloud in the app launcher, or
+`omacloud open`), or run this:
+
+```sh
+omacloud init --provider omacloud              # 100 GB; --plan 500gb for 500 GB
+```
+
+It opens Stripe's payment page, and setting up goes on by itself once the
+subscription is paid for ([below](#storage-at-omacloud)).
+
+Or use your own Dropbox: click Set Up With Dropbox, or run this and allow
+Omacloud in your browser:
 
 ```sh
 omacloud init --provider dropbox
@@ -156,6 +158,28 @@ history.
 Without a bucket, `omacloud init --repo <path> --coordinator <directory>`
 keeps the repository and the records that keep computers in step in two
 directories you share yourself, for development.
+
+## Storage at Omacloud
+
+A subscription: 100 GB for $3.99 a month, or 500 GB for $9.99, paid through
+Stripe. Omacloud keeps a bucket for your account at Cloudflare R2, with a key
+that reaches that bucket alone, and your computers read and write it
+directly. Your files are encrypted on your computers first, so Omacloud
+can't read them. The subscription also has Omacloud run your connector for
+agents ([above](#made-for-your-ai-agents)).
+
+- `omacloud subscription` shows where it stands; `omacloud subscribe --plan
+  500gb` moves to the larger plan, and Stripe charges the difference for the
+  rest of the month.
+- When the storage is full, changes made on your computers wait, and changes
+  from your other computers still come in. The bar says so.
+- Your recovery code alone gets you back in, on a new computer with nothing
+  else: `omacloud init --provider omacloud` with the code in
+  `OMACLOUD_RECOVERY_CODE`.
+- It renews each month until you end it with `omacloud subscription manage`.
+  **When it ends, the storage is deleted**, with every version in it; the
+  files on your computers stay. To keep everything, copy it to storage of
+  your own first: `omacloud export --to`.
 
 ## Keyboard
 

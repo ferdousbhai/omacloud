@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.39
+
+- Storage at Omacloud: 100 GB for $3.99 a month, or 500 GB for $9.99, with nothing to set up at a
+  provider. `omacloud init --provider omacloud` (or Use Omacloud's Storage in the app) opens the
+  payment page and sets up once it's paid for. Your computers read and write the storage directly,
+  encrypted as everywhere else; the recovery code alone gets back in. When the storage is full,
+  changes made here wait and others' still come in; `omacloud subscribe --plan 500gb` makes room.
+  When the subscription ends, the storage is deleted, which is said before it can be ended.
+- The subscription includes Omacloud running the connector for agents. The connector alone ($4) is
+  sold no more; a subscription that has it goes on as it is.
+
 ## 0.0.38 (2026-12-04)
 
 - A folder that keeps changing is pushed in batches: five pushes go at once, then one every

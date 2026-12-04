@@ -1371,11 +1371,9 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         b.connect_clicked(move |_| open(tag));
         first.append(&b);
     };
-    // storage Omacloud runs, once the site sells it (OMACLOUD_APP_HOSTED=1 shows it before)
-    if HOSTED_STORAGE || std::env::var_os("OMACLOUD_APP_HOSTED").is_some() {
-        choice(&tr("Use Omacloud's Storage"), None, "hosted");
-    }
-    choice(&tr("Set Up With Dropbox"), Some("suggested-action"), "dropbox");
+    // storage Omacloud runs: nothing to set up anywhere else
+    choice(&tr("Use Omacloud's Storage"), Some("suggested-action"), "hosted");
+    choice(&tr("Set Up With Dropbox"), None, "dropbox");
     choice(&tr("I Already Use Omacloud"), None, "join");
     choice(&tr("Use My Own Storage"), Some("flat"), "bucket");
     if let Some(tag) = at {
@@ -1452,9 +1450,6 @@ fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     });
     step(Some(nav), &tr("What to Sync"), &page, Some(&connect))
 }
-
-/// Whether setup offers storage Omacloud runs: not until omacloud.computer sells it.
-const HOSTED_STORAGE: bool = false;
 
 /// The plans with storage, as `init --plan` names them.
 const STORAGE_PLANS: [&str; 2] = ["100gb", "500gb"];

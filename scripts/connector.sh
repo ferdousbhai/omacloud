@@ -178,8 +178,8 @@ for _ in $(seq 50); do [ -s "$work/site2-port" ] && break; sleep 0.1; done
 OMACLOUD_SITE=http://127.0.0.1:$(cat "$work/site2-port")
 export OMACLOUD_SITE
 # nobody who never ran `subscribe` has the site asked about them
-oc subscription | grep -q "No subscription, and you may not need one" || fail "a subscription nobody started was looked up: $(oc subscription)"
-oc subscribe | grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}$" || fail "no address to subscribe at: $(oc subscribe)"
+oc subscription | grep -q "No subscription. Your own storage needs none" || fail "a subscription nobody started was looked up: $(oc subscription)"
+oc subscribe | grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=100gb$" || fail "no address to subscribe at: $(oc subscribe)"
 oc subscription | grep -q "Not paid for yet" || fail "an unpaid subscription isn't said: $(oc subscription)"
 # not paid for: it still goes to the person's own Cloudflare account
 rm -f "$work/cf/upload.json"

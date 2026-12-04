@@ -6,14 +6,14 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src blob:; media-src blob:; frame-src blob:; connect-src *; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: encrypted file and settings sync for Omarchy</title>
-<meta name="description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.">
+<meta name="description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.">
 <link rel="canonical" href="https://omacloud.computer/files/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Omacloud">
 <meta property="og:title" content="Omacloud: encrypted file and settings sync for Omarchy">
-<meta property="og:description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.">
+<meta property="og:description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.">
 <meta property="og:url" content="https://omacloud.computer/files/">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Omacloud", "description": "Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer and keeps them in storage that you own.", "url": "https://omacloud.computer/files/", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Omarchy (Arch Linux), x86_64 and aarch64", "license": "https://opensource.org/licenses/MIT", "isAccessibleForFree": true, "codeRepository": "https://github.com/ferdousbhai/omacloud", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "publisher": {"@type": "Organization", "name": "SummonGhost, Inc."}}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Omacloud", "description": "Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.", "url": "https://omacloud.computer/files/", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Omarchy (Arch Linux), x86_64 and aarch64", "license": "https://opensource.org/licenses/MIT", "isAccessibleForFree": true, "codeRepository": "https://github.com/ferdousbhai/omacloud", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "publisher": {"@type": "Organization", "name": "SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -52,7 +52,7 @@
 </form>
 <section id="about">
 <h2>Sync for Omarchy computers</h2>
-<p>Omacloud keeps your files and your setup the same on each of your Omarchy computers. Your computer encrypts all data before it sends the data. The data stays in storage that you own.</p>
+<p>Omacloud keeps your files and your setup the same on each of your Omarchy computers. Your computer encrypts all data before it sends the data, so the storage cannot read it.</p>
 <h3>What it syncs</h3>
 <ul>
 <li>The folders that you choose in your home folder, such as Documents and Pictures.</li>
@@ -63,16 +63,17 @@
 <h3>How it works</h3>
 <ul>
 <li>Encryption is end to end. The storage provider cannot read your files or their names.</li>
-<li>You use your own storage: Dropbox, an S3 bucket (Cloudflare R2, Hetzner or a different provider), or a drive or NAS.</li>
+<li>Omacloud can keep your storage, or you use your own: Dropbox, an S3 bucket (Cloudflare R2, Hetzner or a different provider), or a drive or NAS.</li>
 <li>Earlier versions and deleted files stay for 30 days.</li>
 <li>The storage format is plain restic. You can restore all your data without Omacloud.</li>
 <li>To add a computer, install Omacloud and enter a join code from one of your other computers.</li>
-<li>Omacloud is open source under the MIT license. It has no accounts and no analytics.</li>
+<li>Omacloud is open source under the MIT license. It has no analytics.</li>
 </ul>
 <h3>Made for AI agents</h3>
 <p>Tell your coding agent what you want, for example &ldquo;restore the draft that I deleted last week&rdquo;. The agent does the work with the <code>omacloud</code> command. A connector can also give an agent that is not on your computers, such as claude.ai, access to the folders that you name.</p>
 <h3>Price</h3>
-<p>Omacloud is free. You pay only your storage provider. An optional subscription, $4 a month, lets Omacloud run your connector for agents. If you have Cloudflare&rsquo;s Workers Paid plan, you can run the connector in your own account at no cost.</p>
+<p>With your own storage, Omacloud is free. You pay only your storage provider.</p>
+<p>Storage at Omacloud is a subscription: 100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. There is nothing to set up. It also runs your connector for agents. The subscription renews each month until you end it. When it ends, the storage is deleted, so copy your files to your own storage first.</p>
 <p><a href="https://github.com/ferdousbhai/omacloud#readme">Read the documentation</a> <a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">How the encryption works</a></p>
 </section>
 <footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>

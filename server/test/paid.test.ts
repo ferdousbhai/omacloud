@@ -93,6 +93,7 @@ const settings = JSON.stringify({ v: 2, sealed: "c2VhbGVk", folders: ["Notes"], 
 
 test("subscribing goes to Stripe's checkout, and only Stripe says who has paid", async () => {
 	const { p, asked } = tier();
+	p.buckets = { token: "r2", account: "acct" };
 	assert.equal(await paid(p, new Request(`${site}/privacy`)), null);
 	const sent = await call(p, `/subscribe/${id}`);
 	assert.equal(sent.status, 303);
@@ -100,13 +101,16 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	const checkout = asked[0].body as URLSearchParams;
 	assert.equal(checkout.get("client_reference_id"), id);
 	assert.equal(checkout.get("line_items[0][price_data][product]"), "prod_one");
-	// $4 a month
-	assert.equal(checkout.get("line_items[0][price_data][unit_amount]"), "400");
+	// storage by default: 100 GB, $3.99 a month
+	assert.equal(checkout.get("line_items[0][price_data][unit_amount]"), "399");
+	assert.equal(checkout.get("metadata[plan]"), "100gb");
 	assert.equal(checkout.get("line_items[0][price_data][currency]"), "usd");
 	assert.equal(checkout.get("line_items[0][price_data][recurring][interval]"), "month");
 	assert.equal(checkout.get("subscription_data[metadata][subscriber]"), id);
-	// the payment page itself says who needn't pay
-	assert.match(checkout.get("custom_text[submit][message]") ?? "", /Workers Paid plan\? You don't need this/);
+	// the payment page itself says what ends with the subscription
+	assert.match(checkout.get("custom_text[submit][message]") ?? "", /storage is deleted/);
+	// the connector alone is sold no more
+	assert.equal((await call(p, `/subscribe/${id}?plan=connector`)).status, 404);
 	// a promotion code is taken, and with nothing to pay no card is asked for
 	assert.equal(checkout.get("allow_promotion_codes"), "true");
 	assert.equal(checkout.get("payment_method_collection"), "if_required");
@@ -243,7 +247,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await call(p, `/subscribe/${id}?plan=500gb`)).status, 303);
 	assert.equal((asked[1].body as URLSearchParams).get("line_items[0][price_data][unit_amount]"), "999");
 
-	// the connector's plan has no storage
+	// the connector's plan, which a subscription from before may have, has no storage
 	await subscribe(p);
 	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "connector");
 	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);
@@ -299,7 +303,8 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "500gb");
 	// not down to less than is stored (42 GB here), and never off storage that holds something
 	assert.equal((await change("100gb")).status, 200);
-	assert.equal((await change("connector")).status, 409);
+	// nor back to the connector alone, which isn't sold
+	assert.equal((await change("connector")).status, 404);
 	assert.equal((await call(p, "/api/plan", { method: "POST", key: "b".repeat(64), body: JSON.stringify({ plan: "100gb" }) })).status, 402);
 
 	// asked again (set up anew from the recovery code): a new key. The one before still works, for the computers that hold it; the one before that goes

@@ -130,7 +130,7 @@ enum Cmd {
         bucket: BucketArgs,
         /// With `--provider omacloud`: how much storage, `100gb` ($3.99 a
         /// month) or `500gb` ($9.99) [default: 100gb]
-        #[arg(long, hide = true)]
+        #[arg(long)]
         plan: Option<String>,
         /// For development, without a bucket: where the files live, a path
         /// (with --coordinator)
@@ -197,18 +197,16 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<AgentsCmd>,
     },
-    /// Start a subscription ($4 a month, a dollar under the Cloudflare
-    /// plan a connector of your own needs): Omacloud runs your connector for agents.
-    /// With Workers Paid of your own you don't need it. Shows the address
-    /// where you pay; no account, no email kept here
+    /// Start a subscription to storage at Omacloud ($3.99 a month for 100
+    /// GB, $9.99 for 500 GB), which runs your connector for agents too. Shows
+    /// the address where you pay; no account, no email kept here. With a
+    /// subscription already, `--plan` moves it to another plan
     Subscribe {
-        /// A plan with storage at Omacloud too: `100gb` ($3.99 a month) or
-        /// `500gb` ($9.99). `omacloud init --provider omacloud` sets up on it.
-        /// With a subscription already, it moves to that plan
-        #[arg(long, hide = true)]
+        /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
+        #[arg(long)]
         plan: Option<String>,
         /// Move to the plan without asking
-        #[arg(long, hide = true)]
+        #[arg(long)]
         yes: bool,
     },
     /// Where your subscription stands; `manage` changes the card or ends it
@@ -517,9 +515,7 @@ enum BrowsersCmd {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     /// Storage Omacloud runs for you, with a subscription: nothing to set
-    /// up at a provider (`init` only). Not said in the help until the site
-    /// sells it
-    #[value(hide = true)]
+    /// up at a provider (`init` only)
     Omacloud,
     Dropbox,
     R2,
@@ -2995,11 +2991,13 @@ fn run(cli: Cli) -> Out {
         Cmd::Browsers { action } => browsers(&paths, action.unwrap_or(BrowsersCmd::List)),
         Cmd::Agents { action } => agents(&paths, action.unwrap_or(AgentsCmd::List)),
         Cmd::Subscribe { plan: plan_name, yes } => {
-            let storage = plan_name.as_deref().map(|name| storage_plan(Some(name))).transpose()?;
+            // only a plan named moves a subscription there is
+            let named = plan_name.is_some();
+            let (name, size, price) = storage_plan(plan_name.as_deref())?;
             let plan = plan::Plan::make(&paths.subscription())?;
             fs::write(paths.subscribing(), "")?;
             // subscribed already, and another plan named: move to it
-            if let (Some((name, size, price)), true) = (storage, plan.active()) {
+            if named && plan.active() {
                 if plan.status()?["plan"] == json!(name) {
                     return Ok(
                         Response::new(json!({ "plan": name, "changed": false }), "already on that plan")
@@ -3023,27 +3021,14 @@ fn run(cli: Cli) -> Out {
                 return Ok(Response::new(json!({ "active": true }), "already subscribed")
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));
             }
-            if let Some((name, size, price)) = storage {
-                let url = plan.subscribe_url_for(name);
-                return Ok(
-                    Response::new(json!({ "url": url }), "open the address to subscribe").human(format!(
-                        "Storage at Omacloud: {size} for {price} a month, paid through Stripe, and Omacloud runs \
-                     your connector for agents too. It renews each month until you end it (`omacloud subscription \
-                     manage`). When it ends, what is stored there is deleted: `omacloud export --to` copies it to \
-                     storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets this \
-                     computer up on it."
-                    )),
-                );
-            }
-            let url = plan.subscribe_url();
+            let url = plan.subscribe_url_for(name);
             Ok(
-                Response::new(json!({ "url": url }), "open the address to subscribe").human(format!(
-                    "Already on Cloudflare's Workers Paid plan? You don't need this: `omacloud agents connect \
-                 <folder>` puts your connector in your own account, free.\n\nOtherwise, open this to subscribe: $4 a \
-                 month, a dollar under that plan, paid through Stripe.\n\n     {url}\n\nThen \
-                 `omacloud agents connect <folder>` has Omacloud run your connector. End it any time with `omacloud \
-                 subscription manage`; `omacloud agents connect --own-cloudflare` moves a connector to your own \
-                 account."
+                Response::new(json!({ "url": url, "plan": name }), "open the address to subscribe").human(format!(
+                    "Storage at Omacloud: {size} for {price} a month, paid through Stripe, and Omacloud runs your \
+                     connector for agents too. It renews each month until you end it (`omacloud subscription \
+                     manage`). When it ends, what is stored there is deleted: `omacloud export --to` copies it to \
+                     storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets a \
+                     computer up on it. `--plan 500gb` is 500 GB for $9.99."
                 )),
             )
         }
@@ -3053,9 +3038,8 @@ fn run(cli: Cli) -> Out {
             let Some(plan) = plan else {
                 return Ok(
                     Response::new(json!({ "active": false, "status": "none" }), "not subscribed").human(
-                        "No subscription, and you may not need one: a connector goes in your own Cloudflare account \
-                     free (`omacloud agents connect`), and a passkey on your other devices is free. `omacloud \
-                     subscribe` has Omacloud run the connector.",
+                        "No subscription. Your own storage needs none, and a passkey on your other devices is free. \
+                     `omacloud subscribe` starts storage at Omacloud, which runs your connector for agents too.",
                     ),
                 );
             };

@@ -96,16 +96,16 @@ export interface Paid {
 	now: () => number;
 }
 
-const NOT_NEEDED =
-	"Already on Cloudflare's Workers Paid plan? You don't need this: `omacloud agents connect` runs your connector in your own account, free. This is for having Omacloud run it for you.";
-// What's sold, a month. `connector`: Omacloud runs the connector for agents,
-// a dollar under the Cloudflare plan a connector of one's own needs. The
-// others add storage, `bytes` of it, priced to cover R2's with room over.
-export const PLANS: Record<string, { cents: number; bytes: number }> = {
-	connector: { cents: 400, bytes: 0 },
-	"100gb": { cents: 399, bytes: 100e9 },
-	"500gb": { cents: 999, bytes: 500e9 },
+// What's sold, a month: storage, `bytes` of it, priced to cover R2's with
+// room over, and Omacloud running the connector for agents with it.
+// `connector` (the connector alone, $4) is sold no more and kept for a
+// subscription that has it.
+export const PLANS: Record<string, { cents: number; bytes: number; sold: boolean }> = {
+	"100gb": { cents: 399, bytes: 100e9, sold: true },
+	"500gb": { cents: 999, bytes: 500e9, sold: true },
+	connector: { cents: 400, bytes: 0, sold: false },
 };
+const sold = (plan: unknown): plan is string => typeof plan === "string" && plan in PLANS && PLANS[plan].sold;
 const planOf = (s: Subscriber | null) => PLANS[s?.plan ?? "connector"] ?? PLANS.connector;
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE =
@@ -278,9 +278,9 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	if (subscribing && req.method === "GET") {
 		const id = subscribing[1];
 		if (active(await p.store.subscriber(id))) return Response.redirect(`${p.site}/subscribed`, 303);
-		const plan = url.searchParams.get("plan") ?? "connector";
-		// a plan with storage is sold only where there are the means to give it
-		if (!(plan in PLANS) || (PLANS[plan].bytes > 0 && !p.buckets)) return refuse(404, "no_plan", "there's no such plan");
+		const plan = url.searchParams.get("plan") ?? "100gb";
+		// storage is sold only where there are the means to give it
+		if (!sold(plan) || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
 		const session = await stripe(p, "checkout/sessions", {
 			mode: "subscription",
 			// the price is said here, not kept at Stripe: one place to change it
@@ -292,10 +292,9 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			client_reference_id: id,
 			"subscription_data[metadata][subscriber]": id,
 			"metadata[plan]": plan,
-			success_url: `${p.site}/subscribed${plan === "connector" ? "" : `?plan=${plan}`}`,
+			success_url: `${p.site}/subscribed?plan=${plan}`,
 			cancel_url: `${p.site}/`,
-			// said where the paying is done: nobody should pay who needn't
-			"custom_text[submit][message]": PLANS[plan].bytes > 0 ? WITH_STORAGE : NOT_NEEDED,
+			"custom_text[submit][message]": WITH_STORAGE,
 			// a code of Stripe's making (Product catalog, Coupons) takes the
 			// price off, and then no card is asked for
 			allow_promotion_codes: "true",
@@ -349,8 +348,8 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	if (path === "/api/plan" && req.method === "POST") {
 		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
 		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-		const plan = typeof asked.plan === "string" && asked.plan in PLANS ? asked.plan : null;
-		if (!plan || (PLANS[plan].bytes > 0 && !p.buckets)) return refuse(404, "no_plan", "there's no such plan");
+		const plan = sold(asked.plan) ? asked.plan : null;
+		if (!plan || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
 		if (plan === (subscriber.plan ?? "connector")) return json({ plan, changed: false });
 		const kept = await p.store.storage(id);
 		if (kept && !kept.ended && p.buckets) {
