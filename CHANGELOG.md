@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.39
+## 0.0.39 (2026-12-04)
 
 - Storage at Omacloud: 100 GB for $3.99 a month, or 500 GB for $9.99, with nothing to set up at a
   provider. `omacloud init --provider omacloud` (or Use Omacloud's Storage in the app) opens the
