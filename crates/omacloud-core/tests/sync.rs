@@ -542,6 +542,11 @@ fn concurrent_devices_converge_without_losing_writes() -> Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
     let w = World::new(&["x", "y"])?;
     let mut engines = vec![w.engine("x")?, w.engine("y")?];
+    // every file here is rewritten far more than a noisy one: this is about
+    // writes racing, so none is held back
+    for e in &mut engines {
+        e.set_noisy_timing(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    }
     let written: BTreeSet<String> = thread::scope(|s| {
         let handles: Vec<_> = engines
             .iter_mut()
@@ -3323,5 +3328,72 @@ fn the_history_is_kept_here_and_only_what_came_after_is_fetched() -> Result<()> 
     // and a file that doesn't read is no history at all
     fs::write(&kept, b"not json")?;
     assert_eq!(w.engine("a")?.versions(Path::new("f.txt"))?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_noisy_file_is_held_to_its_turn_while_the_rest_goes_up() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let mut a = w.engine("a")?;
+    let mut b = w.engine("b")?;
+    a.set_noisy_timing(
+        std::time::Duration::from_millis(1500),
+        std::time::Duration::from_secs(3),
+    );
+    // something rewrites a file over and over: past ten pushes in the hour it's noisy, once
+    for n in 1..=11 {
+        let f = write(&w.dir("a"), "app.state", &"x".repeat(n));
+        a.notice([f]);
+        a.sync()?;
+    }
+    let found = a.take_newly_noisy();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, Path::new("app.state"));
+    assert_eq!(
+        found[0].on_disk.as_deref(),
+        Some(w.dir("a").join("app.state").as_path())
+    );
+    assert!(found[0].pushes > omacloud_core::NOISY_PUSHES);
+    assert!(a.take_newly_noisy().is_empty(), "told about once");
+    assert_eq!(a.noisy().len(), 1);
+
+    // its next change waits, and asks for no sync; the rest goes up as ever
+    let f = write(&w.dir("a"), "app.state", "held");
+    assert!(!a.notice([f]), "a held file wakes nothing");
+    assert!(!a.has_pending());
+    let g = write(&w.dir("a"), "notes.md", "an edit");
+    assert!(a.notice([g]));
+    assert_eq!(a.sync()?.pushed, 1);
+    b.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join("notes.md"))?, "an edit");
+    assert_eq!(fs::read_to_string(w.dir("b").join("app.state"))?, "x".repeat(11));
+    assert!(a.next_noisy_due().is_some());
+
+    // another computer changes it meanwhile: the held change here isn't written over
+    let theirs = write(&w.dir("b"), "app.state", "from b");
+    b.notice([theirs]);
+    b.sync()?;
+    a.sync()?;
+    let here = digest(&w.dir("a"));
+    assert!(
+        here.values().any(|v| v == "held"),
+        "the change held here survived the pull: {here:?}"
+    );
+    assert!(here.values().any(|v| v == "from b"), "and b's arrived: {here:?}");
+
+    // its turn comes: it goes up
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+    let f = write(&w.dir("a"), "app.state", "its turn");
+    a.notice([f]);
+    if a.noisy_due() || a.has_pending() {
+        a.sync()?;
+    }
+    b.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join("app.state"))?, "its turn");
+
+    // quiet long enough, it's an ordinary file again
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    _ = a.noisy_due();
+    assert!(a.noisy().is_empty());
     Ok(())
 }

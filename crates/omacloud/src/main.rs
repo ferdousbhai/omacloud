@@ -1135,6 +1135,11 @@ impl Paths {
     fn browsers(&self) -> PathBuf {
         self.data.join("browsers.json")
     }
+    /// The files the daemon found noisy, as it last wrote them, for
+    /// `status` (and so for the window and agents) to show.
+    fn noisy(&self) -> PathBuf {
+        self.data.join("noisy.json")
+    }
     /// Its being there says the bar was decided: shown once by the daemon,
     /// or turned on or off by the person. So it's never put back unasked.
     fn bar_decided(&self) -> PathBuf {
@@ -2093,6 +2098,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     // storage at Omacloud that's full: asked hourly, and pushes wait for room
     let mut over = false;
     let (mut quota_at, mut adding): (Option<Instant>, bool) = (None, false);
+    // none until the daemon finds one: what was noted before is over
+    let mut last_noisy: Vec<omacloud_core::Noisy> = Vec::new();
+    _ = fs::remove_file(paths.noisy());
     let (mut paused, mut waiting) = (false, false);
     let mut packages_at: Option<Instant> = None;
     let mut tidied_at: Option<Instant> = None;
@@ -2304,6 +2312,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 }
             );
         }
+        // noisy files whose turn came go up with the rest
+        _ = engine.noisy_due();
         let turn = if over {
             Some(Duration::from_secs(3600))
         } else {
@@ -2365,6 +2375,13 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
                         a.arrived(&config.folder, &arrived);
                     }
+                    // a file found noisy: told once, to the person and, through
+                    // the notification, to their agent
+                    for n in engine.take_newly_noisy() {
+                        if let Some(a) = alerts.as_ref() {
+                            a.noisy(&n);
+                        }
+                    }
                     // the marker as this sync left it, or else as read
                     // before syncing: anything written since moves it
                     // again, and this computer's own news isn't news to it
@@ -2423,6 +2440,18 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             a.new_folders(&config.folder, &paths.data, &home_folders(&config.folder), &synced);
         }
         let until = held.map_or(wait(active_at, heard), |turn| turn.min(wait(active_at, heard)));
+        let until = engine
+            .next_noisy_due()
+            .map_or(until, |due| due.max(Duration::from_secs(1)).min(until));
+        // what `status` shows of them, when it changed
+        let now_noisy = engine.noisy();
+        if now_noisy != last_noisy {
+            match serde_json::to_vec(&now_noisy) {
+                Ok(bytes) => _ = fs::write(paths.noisy(), bytes),
+                Err(e) => debug!("noting the noisy files: {e}"),
+            }
+            last_noisy = now_noisy;
+        }
         let mut notice = |changed: Option<Vec<PathBuf>>| match changed {
             // what matters is pending now; the rest needs nothing
             Some(paths) => _ = engine.notice(paths),
@@ -5599,6 +5628,20 @@ fn status(paths: &Paths) -> Out {
             out.push_str(&groups_text(&settings.groups, "  "));
         }
     }
+    // only while the daemon runs: it alone holds them back
+    let noisy: Vec<omacloud_core::Noisy> = daemon
+        .then(|| fs::read(paths.noisy()).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for n in &noisy {
+        say!(
+            out,
+            "noisy    {} changes all the time: it goes up every {} minutes (`omacloud choose <path> off` stops syncing it)",
+            n.on_disk.as_deref().unwrap_or(&n.path).display(),
+            omacloud_core::NOISY_EVERY.as_secs() / 60
+        );
+    }
     say!(out, "daemon   {}", if daemon { "running" } else { "not running" });
 
     let summary = format!(
@@ -5664,6 +5707,7 @@ fn status(paths: &Paths) -> Out {
         },
         "secrets": e.secrets_devices(),
         "choices": choice_table(paths, &config, &mut e).0,
+        "noisy": noisy,
         "daemon": daemon,
     });
     Ok(Response::new(data, summary).human(out.trim_end()))

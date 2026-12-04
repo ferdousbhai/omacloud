@@ -62,6 +62,15 @@ shows every file of the account read-only, with history, fetched as it's
 opened; run it in the background, search or read there, then stop it by its
 PID. Nothing there changes the account.
 
+**A file that keeps changing.** `omacloud status` lists in `noisy` the files
+something keeps rewriting (more than ten pushes in an hour: a log, a cache, an
+app's state). Each goes up only every 30 minutes, so it doesn't pile up versions
+in the owner's storage; the rest syncs as before. The owner is notified, and the
+notification can hand it to you. Find what writes the file (`lsof`, the app's
+docs, its name) and say whether it's worth syncing at all; only with the owner's
+OK, stop it: `omacloud choose <path> off`. It's noisy no more after an hour
+without a change.
+
 **Work out why a computer isn't syncing.** Run `omacloud status` and read, in
 order: `set_up` false (not set up here); `daemon` false (the background sync
 isn't running: `systemctl --user status omacloud`; with the owner's OK,

@@ -313,6 +313,39 @@ pub enum KeyChange {
     Switch(u64, crate::bucket_key::Credentials),
 }
 
+/// A file pushed more than this many times in [`NOISY_WINDOW`] is noisy: no
+/// one edits a file that often, so something keeps rewriting it (a log, a
+/// cache, an app's state).
+pub const NOISY_PUSHES: usize = 10;
+pub const NOISY_WINDOW: Duration = Duration::from_secs(3600);
+/// A noisy file goes up at most this often; the rest of what changed goes
+/// up as it always does.
+pub const NOISY_EVERY: Duration = Duration::from_secs(1800);
+/// Quiet this long, a noisy file is an ordinary one again.
+pub const NOISY_CALM: Duration = Duration::from_secs(3600);
+
+/// A file found noisy here, as `Engine::noisy` tells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Noisy {
+    /// As the account names it (`Documents/x`, `.settings/...`).
+    pub path: PathBuf,
+    /// Where it is on this computer.
+    pub on_disk: Option<PathBuf>,
+    /// Since when, in seconds since the epoch.
+    pub since: u64,
+    /// Pushes of it in the hour before it was found.
+    pub pushes: usize,
+}
+
+struct NoisyState {
+    since: u64,
+    pushes: usize,
+    last_push: Instant,
+    last_change: Instant,
+    /// changed, and held until its turn
+    waiting: bool,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     /// Paths pushed (puts and deletes).
@@ -391,6 +424,15 @@ pub struct Engine {
     /// The storage is full: others' changes still come in, this computer's
     /// wait.
     full: bool,
+    /// When each path went up, within the last [`NOISY_WINDOW`].
+    pushed: HashMap<PathBuf, std::collections::VecDeque<Instant>>,
+    /// Files that change all the time, each held to a push every
+    /// [`NOISY_EVERY`]; and those newly found so, to tell about once.
+    noisy: BTreeMap<PathBuf, NoisyState>,
+    newly_noisy: Vec<PathBuf>,
+    /// [`NOISY_EVERY`] and [`NOISY_CALM`], shorter in tests
+    noisy_every: Duration,
+    noisy_calm: Duration,
     /// The chain of heads as last verified here, from the first. Heads are
     /// written once and never change, so only what came after is fetched:
     /// read whole, a long history cost a request per head each time the
@@ -508,6 +550,11 @@ impl Engine {
             rescan: true,
             full: false,
             history: Vec::new(),
+            pushed: HashMap::new(),
+            noisy: BTreeMap::new(),
+            newly_noisy: Vec::new(),
+            noisy_every: NOISY_EVERY,
+            noisy_calm: NOISY_CALM,
             ignore_rules: Vec::new(),
             ignores: Ignores::defaults(),
             reserved: BTreeSet::new(),
@@ -974,6 +1021,118 @@ impl Engine {
     #[must_use]
     pub fn take_own_marker(&mut self) -> Option<String> {
         self.coord.own_marker()
+    }
+
+    /// Keep back from `local` the noisy files whose turn hasn't come: they
+    /// wait, out of what's pending, until [`Engine::noisy_due`].
+    fn hold_noisy(&mut self, local: &mut BTreeMap<PathBuf, Local>) {
+        local.retain(|path, _| match self.noisy.get_mut(path) {
+            Some(n) if n.last_push.elapsed() < self.noisy_every => {
+                n.waiting = true;
+                false
+            }
+            _ => true,
+        });
+        for path in self.noisy.iter().filter(|(_, n)| n.waiting).map(|(p, _)| p) {
+            _ = self.pending.remove(path);
+        }
+    }
+
+    /// `paths` went up: count them, and find which are noisy.
+    fn note_pushed(&mut self, paths: &[PathBuf]) {
+        let now = Instant::now();
+        for path in paths {
+            let times = self.pushed.entry(path.clone()).or_default();
+            times.push_back(now);
+            match self.noisy.get_mut(path) {
+                Some(n) => {
+                    n.last_push = now;
+                    n.waiting = false;
+                }
+                None if times.len() > NOISY_PUSHES => {
+                    let since = unix_now();
+                    _ = self.noisy.insert(
+                        path.clone(),
+                        NoisyState {
+                            since,
+                            pushes: times.len(),
+                            last_push: now,
+                            last_change: now,
+                            waiting: false,
+                        },
+                    );
+                    self.newly_noisy.push(path.clone());
+                    warn!(
+                        "{} changed {} times in an hour: from now on it goes up at most every {} minutes",
+                        path.display(),
+                        times.len(),
+                        self.noisy_every.as_secs() / 60
+                    );
+                }
+                None => {}
+            }
+        }
+        self.pushed.retain(|_, times| {
+            while times.front().is_some_and(|t| t.elapsed() >= NOISY_WINDOW) {
+                _ = times.pop_front();
+            }
+            !times.is_empty()
+        });
+    }
+
+    /// Noisy files whose turn came go back to what's pending; those quiet
+    /// for [`NOISY_CALM`] are ordinary again. Whether any went back.
+    pub fn noisy_due(&mut self) -> bool {
+        let mut due = false;
+        for (path, n) in &mut self.noisy {
+            if n.waiting && n.last_push.elapsed() >= self.noisy_every {
+                n.waiting = false;
+                _ = self.pending.insert(path.clone());
+                due = true;
+            }
+        }
+        self.noisy.retain(|_, n| {
+            n.waiting || n.last_change.elapsed() < self.noisy_calm || n.last_push.elapsed() < self.noisy_calm
+        });
+        due
+    }
+
+    /// How long until a held noisy file's turn, if one waits.
+    #[must_use]
+    pub fn next_noisy_due(&self) -> Option<Duration> {
+        self.noisy
+            .values()
+            .filter(|n| n.waiting)
+            .map(|n| self.noisy_every.saturating_sub(n.last_push.elapsed()))
+            .min()
+    }
+
+    /// How long a noisy file waits between pushes, and how long it stays
+    /// noisy once quiet: for tests, which can't wait half an hour.
+    #[doc(hidden)]
+    pub fn set_noisy_timing(&mut self, every: Duration, calm: Duration) {
+        self.noisy_every = every;
+        self.noisy_calm = calm;
+    }
+
+    /// The files noisy here now.
+    #[must_use]
+    pub fn noisy(&self) -> Vec<Noisy> {
+        self.noisy
+            .iter()
+            .map(|(path, n)| Noisy {
+                path: path.clone(),
+                on_disk: self.local(path),
+                since: n.since,
+                pushes: n.pushes,
+            })
+            .collect()
+    }
+
+    /// The files found noisy since last asked, to tell about once.
+    pub fn take_newly_noisy(&mut self) -> Vec<Noisy> {
+        let new = std::mem::take(&mut self.newly_noisy);
+        self.noisy().into_iter().filter(|n| new.contains(&n.path)).collect()
     }
 
     /// Local changes noticed and not pushed yet.
@@ -2084,6 +2243,14 @@ impl Engine {
             if rel.as_os_str().is_empty() || rel.is_absolute() || self.excluded(&rel, false) {
                 continue;
             }
+            // a noisy file waits its turn quietly: nothing to look at now
+            if let Some(n) = self.noisy.get_mut(&rel) {
+                n.last_change = Instant::now();
+                if n.last_push.elapsed() < self.noisy_every {
+                    n.waiting = true;
+                    continue;
+                }
+            }
             relevant = true;
             _ = self.pending.insert(rel);
         }
@@ -2220,6 +2387,11 @@ impl Engine {
             if std::mem::take(&mut self.rescan) {
                 self.queue_rescan(&repo)?;
             }
+            // a held noisy file is a local change all the same: a pull must
+            // see it, or another computer's change would write over it
+            for (path, _) in self.noisy.iter().filter(|(_, n)| n.waiting) {
+                _ = self.pending.insert(path.clone());
+            }
             let mut local = self.local_changes(&repo)?;
 
             if head.as_ref().map(|h| h.seq) != self.state.base.as_ref().map(|b| b.seq) || !rejoining.is_empty() {
@@ -2234,6 +2406,9 @@ impl Engine {
             } else {
                 self.note_away(&repo)?;
             }
+            // only now: a pull must see every local change, a noisy file's
+            // too, or it would write over it
+            self.hold_noisy(&mut local);
 
             if local.is_empty() {
                 self.pending.clear();
@@ -2247,9 +2422,11 @@ impl Engine {
                 self.save_state()?;
                 return Ok(stats);
             }
+            let going: Vec<PathBuf> = local.keys().cloned().collect();
             match self.push(&repo, local)? {
                 Some((pushed, moved)) => {
                     stats.pushed += pushed;
+                    self.note_pushed(&going);
                     self.pending = moved;
                     if self.pending.is_empty() {
                         self.state.synced_at = unix_now();

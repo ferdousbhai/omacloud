@@ -319,6 +319,57 @@ impl Alerts {
         });
     }
 
+    /// Say that a file changes all the time and now goes up only every half
+    /// hour. Where Omarchy's coding agent is there, the notification can
+    /// hand it to the agent (as Omarchy hands it a crash): to find what
+    /// writes the file, and ask the person whether to stop syncing it.
+    pub fn noisy(&self, noisy: &omacloud_core::Noisy) {
+        let shown = noisy.on_disk.as_deref().map_or_else(
+            || noisy.path.display().to_string(),
+            |p| match std::env::var_os("HOME").map(PathBuf::from) {
+                Some(home) if p.starts_with(&home) => format!("~/{}", p.strip_prefix(&home).unwrap_or(p).display()),
+                _ => p.display().to_string(),
+            },
+        );
+        let every = omacloud_core::NOISY_EVERY.as_secs() / 60;
+        let summary = "A synced file keeps changing".to_string();
+        let body = format!(
+            "{shown} changed {} times in an hour, so it now syncs every {every} minutes; everything else syncs as \
+             before. If it shouldn't sync at all: omacloud choose {shown} off",
+            noisy.pushes
+        );
+        let prompt = noisy_prompt(&shown, noisy.pushes, every);
+        let config = self.config.clone();
+        std::thread::spawn(move || {
+            let agent = which("omarchy-agent");
+            let mut send = Command::new("notify-send");
+            send.args(["--app-name=Omacloud", "--icon=omacloud", "--action=default=Open"]);
+            if agent.is_some() {
+                send.arg("--action=agent=Ask an Agent");
+            }
+            let Ok(out) = send.args([&summary, &body]).stderr(Stdio::null()).output() else {
+                return;
+            };
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "agent" => {
+                    if let Some(agent) = agent {
+                        _ = Command::new(agent).args(["--pick", "--prompt", &prompt]).spawn();
+                    }
+                }
+                "default" => {
+                    let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
+                    let mut app = Command::new(me);
+                    app.args(["open", "overview"]);
+                    if let Some(config) = config {
+                        app.env("OMACLOUD_CONFIG", config);
+                    }
+                    _ = app.spawn();
+                }
+                _ => {}
+            }
+        });
+    }
+
     fn show(&self, summary: &str, body: &str, page: &str) {
         let (summary, body, page) = (summary.to_string(), body.to_string(), page.to_string());
         let config = self.config.clone();
@@ -351,9 +402,41 @@ impl Alerts {
     }
 }
 
+/// What Omarchy's coding agent is asked about a noisy file.
+fn noisy_prompt(shown: &str, pushes: usize, every: u64) -> String {
+    format!(
+        "Omacloud found a synced file on this Omarchy computer that keeps changing: {shown} (changed \
+         {pushes} times in an hour). Something keeps rewriting it, such as a log, a cache or an app's \
+         state. Omacloud now syncs it every {every} minutes, so it doesn't pile up versions in the \
+         storage, and syncs everything else as before.\n\n\
+         Find out what writes it, and tell me whether it's worth syncing at all. If it isn't, ask me \
+         before stopping it: `omacloud choose {shown} off`. Use the omacloud skill (`omacloud skill` \
+         prints it); `omacloud status` lists the noisy files."
+    )
+}
+
+/// The program `name` on PATH, if it's there.
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_asked_about_a_noisy_file_is_told_the_file_and_to_ask_first() {
+        let prompt = noisy_prompt("~/.config/app/state.json", 14, 30);
+        assert!(prompt.contains("~/.config/app/state.json"));
+        assert!(prompt.contains("14 times in an hour"));
+        assert!(prompt.contains("every 30 minutes"));
+        assert!(prompt.contains("ask me before stopping it: `omacloud choose ~/.config/app/state.json off`"));
+        assert!(prompt.contains("omacloud skill"));
+    }
 
     #[test]
     fn arrivals_say_how_many_from_where_and_which_folder() {

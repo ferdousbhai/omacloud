@@ -6,6 +6,11 @@
   read the whole history, a request for each version, every time the daemon started (waking,
   upgrading) and once a day, on every computer: about 23,000 requests each time on an account
   with 23,000 versions, most of what an idle account cost.
+- A file that keeps changing (more than ten pushes in an hour: a log, a cache, an app's state)
+  now goes up at most every 30 minutes, while everything else syncs as before. You're notified
+  once, and the notification can hand it to Omarchy's coding agent to find what writes it and ask
+  you whether to stop syncing it; `omacloud status` lists it for any agent. One such file once
+  made 3,000 versions a day.
 - The count of an account's versions in a day, which slows pushes past 200, survives a restart.
 - Storage at Omacloud: the site now reads how full the storage is. The query was refused by
   Cloudflare, so a full storage was never noticed.

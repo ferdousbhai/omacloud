@@ -103,7 +103,13 @@ quiet in batches: five pushes at once, then one every three minutes, since each 
 is a dozen requests to the storage and a sync on every other computer. Past 200
 versions in a day, from all the account's computers, a push waits fifteen minutes,
 and past 400 an hour: a backstop, kept on disk across restarts, as one noisy file is
-held back on its own (below).
+held back on its own: a file pushed more than ten times in an hour (something keeps
+rewriting it: a log, a cache, an app's state) goes up at most every 30 minutes, while
+everything else goes up as before. A pull still compares it, so another computer's
+change to it makes a conflict copy rather than writing over it. It's ordinary again
+after an hour without a change. The person is notified once, and the notification can
+hand the file to Omarchy's coding agent (`omarchy-agent`), as Omarchy does with a
+crash; `omacloud status` lists it (`noisy`) for any agent.
 
 A computer that pushed also rings the others' doorbells (`doorbell.rs`), so they
 look at once instead of at their next read: a UDP packet to each online Tailscale
