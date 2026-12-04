@@ -73,6 +73,9 @@ export async function makeKey(b: Buckets, net: typeof fetch, name: string): Prom
  * in the last 30 days, as Cloudflare's analytics have them (which run some
  * minutes behind). A bucket too new to be in them holds nothing yet.
  */
+// The storage's newest reading needs its time as a dimension: Cloudflare
+// orders by nothing that isn't one ("cannot order by datetime"), which the
+// first real run of this found.
 export async function usage(b: Buckets, net: typeof fetch, name: string, now: number): Promise<{ bytes: number; requests: number }> {
 	const day = 24 * 3600;
 	const at = (seconds: number) => new Date(seconds * 1000).toISOString();
@@ -85,6 +88,7 @@ export async function usage(b: Buckets, net: typeof fetch, name: string, now: nu
 		accounts(filter: { accountTag: $account }) {
 			stored: r2StorageAdaptiveGroups(limit: 1, filter: { datetime_geq: $recent, datetime_leq: $now, bucketName: $bucket }, orderBy: [datetime_DESC]) {
 				max { payloadSize metadataSize }
+				dimensions { datetime }
 			}
 			asked: r2OperationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $month, datetime_leq: $now, bucketName: $bucket }) {
 				sum { requests }

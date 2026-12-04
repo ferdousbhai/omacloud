@@ -271,6 +271,8 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	// how full it is and what it was asked this month, as Cloudflare counts them for that bucket
 	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket, endpoint: "https://acct.r2.cloudflarestorage.com", quota: 100e9, used: 42e9, requests: 1000 });
 	assert.equal(JSON.parse(asked.find((a) => a.url.endsWith("/graphql"))?.body as string).variables.bucket, bucket);
+	// ordered by time, which Cloudflare allows only with the time as a dimension
+	assert.match(JSON.parse(asked.find((a) => a.url.endsWith("/graphql"))?.body as string).query, /orderBy: \[datetime_DESC\]\) \{\s*max \{ payloadSize metadataSize \}\s*dimensions \{ datetime \}/);
 	// its key reaches that bucket and no other, and the browser page may read it
 	const token = JSON.parse(asked.find((a) => a.url.endsWith("/tokens") && a.method === "POST")?.body as string);
 	assert.deepEqual(token.policies, [{ effect: "allow", permission_groups: [{ id: "group-rw" }], resources: { [`com.cloudflare.edge.r2.bucket.acct_default_${bucket}`]: "*" } }]);
