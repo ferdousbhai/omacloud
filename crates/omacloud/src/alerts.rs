@@ -72,6 +72,7 @@ pub struct Alerts {
     held: BTreeSet<PathBuf>,
     requests_at: Option<Instant>,
     key_refused: bool,
+    clock_wrong: bool,
     folders_at: Option<Instant>,
 }
 
@@ -128,6 +129,7 @@ impl Alerts {
             held: BTreeSet::new(),
             requests_at: None,
             key_refused: false,
+            clock_wrong: false,
             folders_at: None,
         }
     }
@@ -184,15 +186,42 @@ impl Alerts {
 
     /// Say that the storage refuses this device's key: it retries, but only
     /// a person can give it a new one.
-    pub fn key_refused(&mut self) {
+    /// Said in the words for where the account is: Dropbox is allowed
+    /// again in a browser, a bucket is given its new key.
+    pub fn key_refused(&mut self, dropbox: bool) {
         if !std::mem::replace(&mut self.key_refused, true) {
             self.show(
                 "This device can't reach your storage",
-                "Your storage refused its key. If it changed while this device was away, run omacloud bucket \
-                 set-key --here-only (Dropbox asks you to allow it again), with --access-key-id <id> for a bucket.",
+                if dropbox {
+                    "Dropbox turned this device away. If Omacloud was allowed again from another device, run \
+                     omacloud bucket set-key --here-only to allow it here too."
+                } else {
+                    "Your bucket refused this device's key. If the key was changed while this device was away, \
+                     run omacloud bucket set-key --here-only --access-key-id <new key id>."
+                },
                 "overview",
             );
         }
+    }
+
+    /// The storage turns requests down because this computer's clock is
+    /// off: said once, until syncing works again.
+    pub fn clock_wrong(&mut self) {
+        if !std::mem::replace(&mut self.clock_wrong, true) {
+            self.show(
+                "This device's clock is wrong",
+                "Your storage turns down requests from a device whose clock is off. Syncing goes on by itself \
+                 once the clock is right; if it stays wrong, check Date and Time in your settings.",
+                "overview",
+            );
+        }
+    }
+
+    /// Syncing worked: what went wrong before is over, and may be said
+    /// again if it comes back.
+    pub fn synced(&mut self) {
+        self.key_refused = false;
+        self.clock_wrong = false;
     }
 
     /// Offer to sync a folder that's new directly in home (`now`: its

@@ -9,6 +9,10 @@
   An account past 200 versions in a day pushes every fifteen minutes, and past 400 every hour.
 - A computer no longer syncs again to hear its own push: it knows the change marker it wrote.
 - The subscription is $4 a month.
+- A computer whose clock is off (just after waking, before it's set again) no longer says the storage
+  refused its key: the storage turned its requests down for their time, which is said as that and
+  goes away by itself. The refused-key notice says what to do for a bucket or for Dropbox, not both.
+- `omacloud agents connect` with no folder gives the agent every folder that syncs.
 
 ## 0.0.37 (2026-12-01)
 

@@ -383,13 +383,26 @@ const READERS: usize = 16;
 /// provider, most likely after a key change this computer missed.
 #[must_use]
 pub fn key_refused(err: &anyhow::Error) -> bool {
-    err.chain().any(|e| {
-        e.downcast_ref::<opendal::Error>().is_some_and(|e| {
-            // R2 answers a deleted key with a 401, which OpenDAL leaves
-            // unclassified; a 403 comes here as PermissionDenied
-            e.kind() == ErrorKind::PermissionDenied
-                || (e.kind() == ErrorKind::Unexpected && e.to_string().contains("status: 401"))
+    // a computer whose clock is off signs every request with the wrong
+    // time, and gets a 403 for it: that's no news about the key
+    !clock_wrong(err)
+        && err.chain().any(|e| {
+            e.downcast_ref::<opendal::Error>().is_some_and(|e| {
+                // R2 answers a deleted key with a 401, which OpenDAL leaves
+                // unclassified; a 403 comes here as PermissionDenied
+                e.kind() == ErrorKind::PermissionDenied
+                    || (e.kind() == ErrorKind::Unexpected && e.to_string().contains("status: 401"))
+            })
         })
+}
+
+/// Whether `err` is the storage turning a request down for the time it was
+/// signed at: this computer's clock is off, as it can be just after waking.
+#[must_use]
+pub fn clock_wrong(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        let said = e.to_string();
+        said.contains("RequestTimeTooSkewed") || said.contains("RequestExpired")
     })
 }
 
@@ -763,6 +776,24 @@ impl Coordinator for BucketCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrong_clock_isnt_a_refused_key() {
+        // as R2 answered a computer whose clock was a day behind, after waking
+        let skewed = anyhow::Error::new(
+            opendal::Error::new(ErrorKind::PermissionDenied, "S3Error { code: \"RequestTimeTooSkewed\", message: \"The difference between the request time and the server's time is too large.\" }"),
+        )
+        .context("listing devices");
+        assert!(clock_wrong(&skewed));
+        assert!(!key_refused(&skewed));
+        // a deleted key is still that
+        let refused = anyhow::Error::new(opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            "S3Error { code: \"AccessDenied\" }",
+        ));
+        assert!(key_refused(&refused));
+        assert!(!clock_wrong(&refused));
+    }
 
     /// A request that ran out of time is the storage out of reach, as the
     /// daemon and the CLI word it, even after the retries gave it up.

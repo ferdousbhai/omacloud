@@ -35,7 +35,7 @@ use notify::{RecursiveMode, Watcher};
 use omacloud_core::{
     BucketCoordinator, Coordinator, DirCoordinator, Engine, KeyChange, Links, Membership, RepoSpec, SettingsSetup,
     Setup, account,
-    bucket::key_refused,
+    bucket::{clock_wrong, key_refused},
     bucket_key::Credentials,
     devices::{fingerprint, public_hex},
     head::{load_or_create_key, write_private},
@@ -2640,6 +2640,9 @@ fn run_sync(
         Ok(st) => {
             *waiting = false;
             *moved = st;
+            if let Some(a) = alerts {
+                a.synced();
+            }
             if st != omacloud_core::Stats::default() {
                 info!("synced: {st:?}");
             }
@@ -2656,10 +2659,18 @@ fn run_sync(
         }
         // a key change this computer missed: it may yet come back, but only
         // a person can give it the new key
+        // this computer's clock is off (just after waking, before it's set
+        // again): try again, and say so if it goes on
+        Err(e) if clock_wrong(&e) => {
+            warn!("the storage turns down requests signed at this computer's time, which is off: {e:#}");
+            if let Some(a) = alerts {
+                a.clock_wrong();
+            }
+        }
         Err(e) if key_refused(&e) => {
             warn!("the storage refused this computer's key, will retry: {e:#}");
             if let Some(a) = alerts {
-                a.key_refused();
+                a.key_refused(engine.repository().is_ok_and(|(spec, ..)| spec.is_dropbox()));
             }
             return Synced::Refused;
         }
