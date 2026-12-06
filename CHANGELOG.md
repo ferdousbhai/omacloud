@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Move from iCloud works with iCloud for Omarchy 0.17.0, whose one command is `icloud`: the app
+  asks `icloud leave`, or `icloud-session leave` where only an older iCloud for Omarchy is
+  installed. Before, the app looked for `icloud-session` alone, so with 0.17.0 the menu would be gone.
+
 ## 0.0.40 (2026-12-04)
 
 - A computer keeps the history of versions it has checked, and fetches only the newer ones. It

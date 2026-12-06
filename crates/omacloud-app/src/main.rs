@@ -782,7 +782,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     header.pack_end(&sync);
     // leaving iCloud is optional and rare: in this menu only, and only with
     // the iCloud apps installed
-    let has_menu = on_path("icloud-session");
+    let has_menu = icloud_command().is_some();
     if has_menu {
         let menu = gio::Menu::new();
         fill_menu(&menu);
@@ -2928,27 +2928,35 @@ fn recovery() -> gtk::ScrolledWindow {
     page
 }
 
-/// Whether `bin` is a program on PATH.
-fn on_path(bin: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+/// The iCloud for Omarchy command on PATH that leaves iCloud, if any:
+/// `icloud`, else `icloud-session`, its name before 0.17.0, whose `leave`
+/// takes the same arguments and prints the same result. The old name can go
+/// once iCloud for Omarchy older than 0.17.0 is no longer in use.
+fn icloud_command() -> Option<&'static str> {
+    icloud_command_in(std::env::var_os("PATH").as_deref())
+}
+
+fn icloud_command_in(path: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    let path = path?;
+    ["icloud", "icloud-session"]
+        .into_iter()
+        .find(|bin| std::env::split_paths(path).any(|d| d.join(bin).is_file()))
 }
 
 /// Move from iCloud: iCloud for Omarchy's Notes, Reminders and iCloud Drive
-/// handed to Omacloud (`icloud-session leave`). Optional and for good, so
-/// nothing is chosen at the start, and leaving waits for the word `leave`.
+/// handed to Omacloud (`icloud leave`). Optional and for good, so nothing is
+/// chosen at the start, and leaving waits for the word `leave`.
 fn move_from_icloud(ui: &Rc<Ui>) {
     let ui = ui.clone();
-    cli_then(
-        &["icloud-session", "leave", "--dry-run"],
-        Vec::new(),
-        move |r| match r {
-            Ok(data) => leave_dialog(&ui, &data),
-            Err(e) => ui.toast(&e.shown()),
-        },
-    );
+    // gone since the window opened: running it says so
+    let icloud = icloud_command().unwrap_or("icloud");
+    cli_then(&[icloud, "leave", "--dry-run"], Vec::new(), move |r| match r {
+        Ok(data) => leave_dialog(&ui, &data, icloud),
+        Err(e) => ui.toast(&e.shown()),
+    });
 }
 
-fn leave_dialog(ui: &Rc<Ui>, data: &Value) {
+fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
     let home = std::env::var("HOME").unwrap_or_default();
     let (page, column) = page();
     // Everything it says follows a switch of language while it is open.
@@ -3085,7 +3093,7 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value) {
             if id != "leave" {
                 return;
             }
-            let mut argv = vec!["icloud-session".to_string(), "leave".to_string()];
+            let mut argv = vec![icloud.to_string(), "leave".to_string()];
             argv.extend(chosen.borrow().iter().cloned());
             argv.push("--yes".to_string());
             let busy = waiting(&ui, || {
@@ -3106,7 +3114,7 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value) {
     dialog.present(&ui.window);
 }
 
-/// What `icloud-session leave` did, in a sentence. The apps are Apple's
+/// What `icloud leave` did, in a sentence. The apps are Apple's
 /// names, as they are; why one didn't leave is iCloud for Omarchy's English.
 fn leave_outcome(d: &Value) -> String {
     let empty = Vec::new();
@@ -3441,6 +3449,25 @@ mod tests {
         }
         let widget = std::fs::read_to_string(root.join("contrib/omarchy-plugin/Widget.qml")).unwrap();
         assert!(widget.contains("run(\"omacloud open\")"));
+    }
+
+    /// `icloud` leaves iCloud; `icloud-session`, from before iCloud for
+    /// Omarchy 0.17.0, only where `icloud` isn't; with neither there is no menu.
+    #[test]
+    fn leaving_asks_icloud_and_else_icloud_session() {
+        let root = std::env::temp_dir().join(format!("omacloud-app-icloud-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("icloud-session"), "").unwrap();
+        std::fs::write(new.join("icloud"), "").unwrap();
+        let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
+        assert_eq!(super::icloud_command_in(Some(&path(&[&new]))), Some("icloud"));
+        assert_eq!(super::icloud_command_in(Some(&path(&[&old]))), Some("icloud-session"));
+        assert_eq!(super::icloud_command_in(Some(&path(&[&old, &new]))), Some("icloud"));
+        assert_eq!(super::icloud_command_in(Some(&path(&[&root]))), None);
+        assert_eq!(super::icloud_command_in(None), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
