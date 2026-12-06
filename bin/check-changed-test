@@ -56,7 +56,7 @@ expect "sync" scripts/s3-sync.sh scripts/s3-choices.sh
 expect "connector" scripts/connector.sh
 expect "connector" scripts/connector/run.mjs scripts/build-connector.sh
 expect "bar" scripts/bar-widget.sh scripts/bar-widget/qs/Ui/Bar.qml
-expect "" docs/design.md docs/overview.png AGENTS.md CLAUDE.md CONTRIBUTING.md CHANGELOG.md LICENSE \
+expect "" docs/design.md docs/overview.png AGENTS.md CONTRIBUTING.md CHANGELOG.md LICENSE \
   THIRD_PARTY_NOTICES.md SHARED_SUPPORT.md shared-support.json .claude-plugin/marketplace.json .git-blame-ignore-revs
 expect "" .agents/skills/faster-ci/SKILL.md .agents/skills/faster-ci/scripts/repeat .claude/skills/faster-ci
 expect "" scripts/build-package.sh scripts/dropbox-sync.sh scripts/web-files.sh
