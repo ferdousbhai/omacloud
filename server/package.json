@@ -9,9 +9,9 @@
     "check": "cf workers types && tsc --noEmit && node --experimental-strip-types --test test/*.test.ts"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "2.0.0-rc.6",
+    "@cloudflare/vite-plugin": "2.0.1",
     "@types/node": "^26.6.11",
-    "cf": "1.0.0-rc.6",
+    "cf": "1.0.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.2"
   }
