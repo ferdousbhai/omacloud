@@ -92,6 +92,11 @@ oldest=$(tail -n 1 <<<"$versions" | cut -d' ' -f1)
 [ "$(call read_file "{\"path\":\"Notes/Shared/plan.md\",\"version\":\"$oldest\"}")" = "first draft" ] || fail "the first version reads wrong"
 
 # what it writes, a computer takes in: over the file that's there, and new ones
+# A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
+for config in "$work/a.toml"; do
+  sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
+  grep -qx 'pause_on_battery_below = 0' "$config" || fail "no battery threshold in $config"
+done
 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >"$work/watch.log" 2>&1 &
 pids+=($!)
 call write_file '{"path":"Notes/Shared/plan.md","content":"third draft, by an agent\n"}' | grep -q "^Sent Notes/Shared/plan.md" || fail "the write wasn't sent"

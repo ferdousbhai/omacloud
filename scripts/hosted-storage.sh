@@ -100,6 +100,11 @@ oc b subscription manage | grep -q "that storage is deleted" || fail "the second
 
 # full: the daemon stops pushing what changes here, and still brings in what the others changed
 echo 100000000000 >"$work/site/used"
+# A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
+for config in "$work/b/config.toml"; do
+  sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
+  grep -qx 'pause_on_battery_below = 0' "$config" || fail "no battery threshold in $config"
+done
 "$OMACLOUD" --config "$work/b/config.toml" watch >"$work/b.log" 2>&1 &
 daemon=$!
 pids+=("$daemon")

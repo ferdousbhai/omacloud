@@ -178,6 +178,11 @@ if [ -n "${S3_KEY2:-}" ]; then
   oc c sync >/dev/null
   oc a bucket status | grep -q 'every computer switched' || { oc a bucket status; echo "c didn't switch"; exit 1; }
   oc a bucket status | grep -q '^c .*switched$' || { oc a bucket status; echo "status doesn't name c"; exit 1; }
+  # A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
+  for config in "$work/a.toml"; do
+    sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
+    grep -qx 'pause_on_battery_below = 0' "$config" || { echo "no battery threshold in $config" >&2; exit 1; }
+  done
   # a daemon running when its key changes restarts into the new one
   ended=0
   timeout 30 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >/dev/null 2>&1 &

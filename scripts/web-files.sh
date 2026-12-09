@@ -61,6 +61,11 @@ rm "$work/A/Work/Reports/sales.csv" "$work/A/Photos/forest.png"
 printed=$(on_tty "$OMACLOUD" --config "$work/a.toml" web-code | grep '^omacloud-web-')
 
 # a computer of the account, running: what the page uploads, it takes in
+# A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
+for config in "$work/a.toml"; do
+  sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
+  grep -qx 'pause_on_battery_below = 0' "$config" || { echo "no battery threshold in $config" >&2; exit 1; }
+done
 "$OMACLOUD" --config "$work/a.toml" watch --poll 2 >"$work/watch.log" 2>&1 &
 pids+=($!)
 (cd "$work/site" && python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1) &
