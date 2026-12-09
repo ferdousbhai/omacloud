@@ -5894,7 +5894,7 @@ fn subfolder(home: &Path, given: &str) -> Result<String> {
     let plain = parts.iter().all(|c| matches!(c, std::path::Component::Normal(_)));
     let (Some(first), true, true) = (parts.first(), parts.len() >= 2, plain) else {
         return Err(fail::usage(format!("{given:?} isn't a subfolder of a folder of home"))
-            .hint("give one like Documents/Notes; a whole folder is `folders skip`")
+            .hint("give one like Documents/Notes; a whole folder is `choose <folder> off`")
             .into());
     };
     let name = folder_name(home, &first.as_os_str().to_string_lossy())?;
