@@ -8,7 +8,7 @@
 
 {"do":"wait","role":"list-item","name":"Documents","visible":true}
 {"do":"focus","role":"switch","name":"Documents"}
-{"do":"language","code":"da","catalog":"dev/qa/da.json"}
+{"do":"language","code":"da","catalog":"da.json"}
 {"do":"wait","role":"toggle-button","name":"Oversigt","visible":true}
 {"do":"wait","role":"toggle-button","name":"Enheder","visible":true}
 {"do":"wait","role":"button","name":"Synkroniser nu","visible":true}

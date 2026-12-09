@@ -11,7 +11,7 @@
 {"do":"click","role":"list-item","name":"Lost every computer?"}
 {"do":"type","text":"K7QM","role":"text-box","name":"Recovery code"}
 {"do":"focus","role":"text-box","name":"Bucket name"}
-{"do":"language","code":"da","catalog":"dev/qa/da.json"}
+{"do":"language","code":"da","catalog":"da.json"}
 {"do":"wait","role":"button","name":"Opret konto","visible":true}
 {"do":"wait","role":"group","name":"Din bucket","visible":true}
 {"do":"wait","role":"text-box","name":"Bucket name","text":"harbour-files","focused":true}
