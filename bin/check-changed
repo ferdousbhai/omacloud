@@ -39,7 +39,6 @@ bin/**                             all        # the check, and these rules
 .github/**                         all
 .githooks/**                       all
 .gitignore                         all
-.gitattributes                     all
 vendor/**                          all        # patched rustic and OpenDAL, built into omacloud-core
 server/package-lock.json           all        # a lockfile
 scripts/fake-s3.py                 all        # the stand-in bucket the checks on storage share

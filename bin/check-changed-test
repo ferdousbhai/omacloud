@@ -30,7 +30,7 @@ expect() { # what should run, then the changed paths
 # Every rule.
 for path in Cargo.toml Cargo.lock rustfmt.toml bin/check bin/check-changed bin/check-changed-test \
   bin/check-shared-support .github/workflows/ci.yml .github/workflows/release-verification.yml .githooks/pre-push \
-  .gitignore .gitattributes vendor/rustic_core/src/lib.rs vendor/upstream-patches/x.patch server/package-lock.json \
+  .gitignore vendor/rustic_core/src/lib.rs vendor/upstream-patches/x.patch server/package-lock.json \
   scripts/fake-s3.py; do
   expect everything "$path"
 done
