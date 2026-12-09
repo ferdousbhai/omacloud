@@ -1,7 +1,7 @@
 # Maintainer: Ferdous Bhai <https://github.com/ferdousbhai>
 #
 # Builds from this checkout; a plain `makepkg` in this directory builds the
-# package locally. scripts/release.sh builds, signs and publishes releases.
+# package locally. scripts/release-ci.sh signs and publishes releases.
 # packaging/omarchy-pkgs/omacloud/PKGBUILD builds the same package from a
 # release tarball for Omarchy's repository; scripts/tests/omarchy-recipe.py
 # keeps the two in step.

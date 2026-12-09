@@ -60,7 +60,7 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "the rules of --changed (bin/check-changed-test)"
 bin/check-changed-test
-# Whatever changed: it reads the README, the docs, the skill, the site's pages and the release scripts, in no time.
+# Whatever changed: it reads the README, the docs, the skill, the site's pages and the release script, in no time.
 step "the install commands check the installer (bin/check-install-command)"
 bin/check-install-command
 step "the bar widget as a plugin of its own (bin/check-plugin-listing)"

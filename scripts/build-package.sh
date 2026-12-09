@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a release candidate natively in an Arch container. Tags made here
-# stay inside the container; the output is unsigned until release.sh signs it.
+# stay inside the container; the output is unsigned until release-ci.sh signs it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

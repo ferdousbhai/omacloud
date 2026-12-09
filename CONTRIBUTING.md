@@ -133,10 +133,7 @@ then delete `bar-decided` from the data directory, so the packaged daemon shows 
 `python3 scripts/tests/installer.py` checks architecture selection,
 repository migration, deferring to Omarchy's `[omarchy]` repository when it
 carries omacloud, and repeated installation with isolated files and
-commands. `python3 scripts/tests/release.py` checks that each repository
-contains only its architecture and that metadata, signing, or database
-failures stop publication. It needs `bsdtar` (libarchive-tools on Ubuntu).
-`python3 scripts/tests/verify-release.py` exercises the container verification
+commands. `python3 scripts/tests/verify-release.py` exercises the container verification
 commands, including wrong runtime/package architectures and embedded builder
 paths. `python3 scripts/tests/omarchy-recipe.py` checks that the Omarchy
 recipe builds the same package as `pkgbuild/PKGBUILD`, and
@@ -176,7 +173,7 @@ The install command in the README, the skill, the site's pages and each release'
 release's `install.sh` by its version and runs it only if its SHA-256 is the one written beside it;
 nothing pipes a download into a shell (`bin/check-install-command`, in every check). The pinned
 SHA-256 is the tree's `install.sh`, so a change to `install.sh` moves the pin, on every page, to the
-version about to be released; the release scripts refuse a README that names a release whose
+version about to be released; `scripts/release-ci.sh` refuses a README that names a release whose
 installer was another file.
 
 Omarchy's `[omarchy]` repository builds Omacloud from the recipe in
@@ -191,41 +188,14 @@ script opens a pull request only when the recipe changed otherwise. It
 prints the next step; a failure only warns, and it can be rerun (with
 `--dry-run` to see what it would do).
 
-### Build a package locally for a release
+### Build or verify a package locally
 
-Release packages must be built natively on both x86_64 and aarch64 from the
-same committed source, with `Cargo.toml` and `CHANGELOG.md` updated first.
-CI's `packages` jobs build both architectures in Arch containers and upload
-`omacloud-x86_64` and `omacloud-aarch64` artifacts. Each contains a zstd
-package and `source-commit.txt`. Download the other architecture's artifact
-from a successful CI run of the exact master commit you are releasing:
+`scripts/build-package.sh <architecture> <version> [output-directory]` runs
+the same container build as CI's `packages` jobs; it needs Docker and
+`ARM_VERIFY_IMAGE` for an ARM build. The candidate tag is created inside the
+container and does not alter the checkout's tags.
 
-```sh
-gh run download <run-id> --name omacloud-x86_64 --dir /tmp/omacloud-release-x86_64
-```
-
-The release script checks the source manifest when present and rejects a
-package from a different commit. Locally, `scripts/build-package.sh
-<architecture> <version> [output-directory]` runs the same container build;
-it needs Docker and `ARM_VERIFY_IMAGE` for an ARM build. The candidate tag
-is created inside the container and does not alter the checkout's tags.
-
-To build the other architecture manually instead:
-On the other builder, tag that commit locally as `v<version>` and run
-`cd pkgbuild && PKGEXT=.pkg.tar.zst makepkg`; transfer its package to the releasing machine,
-outside `dist/`. The release script creates its own tag on a clean `master`
-checkout and builds the host package:
-
-```sh
-scripts/release.sh <version> /path/to/omacloud-<version>-1-<other-architecture>.pkg.tar.zst
-```
-
-The script checks both packages' names, versions and architectures, signs
-both using the key pinned in `install.sh`, uses zstd package compression on both builders, and creates separate signed
-`omacloud` and `omacloud-aarch64` databases. It publishes these with the
-installer and the signing key under both repository names.
-
-Publishing starts the Release verification workflow either way: it installs
+Publishing starts the Release verification workflow: it installs
 each architecture's package in a clean container, checks its package
 architecture and runs the CLI. To run `scripts/verify-release.sh` yourself,
 set `ARM_VERIFY_IMAGE` to an Arch Linux ARM image with pacman and
@@ -239,9 +209,7 @@ docker import --platform linux/arm64 /tmp/omacloud-arch-arm.tar.gz omacloud-arch
 Then use `ARM_VERIFY_IMAGE=omacloud-arch-arm`. Docker needs native execution
 or configured emulation for both platforms. Verification pins the installer and repository assets to the release tag.
 Only a confirmed defect after installation removes the release and tag;
-infrastructure and installer failures retain them for investigation. A
-release taken down this way leaves `release.sh`'s local tag: `git tag -d
-v<version>` before releasing again.
+infrastructure and installer failures retain them for investigation.
 
 ## Checking a release
 

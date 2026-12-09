@@ -66,7 +66,7 @@ README.md                          rust       # include_str! in the app's test o
 # The two recipes change together (scripts/tests/omarchy-recipe.py); the app's test one_name_everywhere reads both.
 pkgbuild/**                        rust,packaging
 packaging/**                       rust,packaging
-install.sh                         packaging  # scripts/tests/installer.py; the release scripts' tests copy it
+install.sh                         packaging  # scripts/tests/installer.py; the release script's test copies it
 
 # Each script with the check that runs it. A script that isn't listed is everything.
 scripts/restic-compat.sh           sync
@@ -81,7 +81,6 @@ scripts/bar-widget.sh              bar
 scripts/bar-widget/**              bar
 scripts/check-links.sh             rust,packaging   # run on the debug builds, and by scripts/tests/check-links.py
 scripts/tests/**                   packaging
-scripts/release.sh                 packaging  # scripts/tests/release.py
 scripts/release-ci.sh              packaging  # scripts/tests/release-ci.py
 scripts/omarchy-pkgs.sh            packaging  # scripts/tests/omarchy-pkgs.py, release-ci.py
 scripts/verify-release.sh          packaging  # scripts/tests/verify-release.py

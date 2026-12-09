@@ -47,7 +47,6 @@ expect "server" server/README.md
 expect "server" web/app.js web/style.css web/index.html
 expect "packaging" install.sh
 expect "packaging" scripts/tests/installer.py
-expect "packaging" scripts/release.sh
 expect "packaging" scripts/release-ci.sh
 expect "packaging" scripts/omarchy-pkgs.sh
 expect "packaging" scripts/verify-release.sh
