@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::Rng;
+use rand::RngExt as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,9 +49,9 @@ pub(crate) const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
 /// 28 random characters from an unambiguous alphabet, about 140 bits.
 #[must_use]
 pub fn random_secret() -> String {
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = UnwrapErr(SysRng);
     (0..28)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
 }
 
@@ -470,7 +472,7 @@ mod tests {
     use super::*;
 
     fn key() -> SigningKey {
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        SigningKey::generate(&mut rand::rng())
     }
 
     fn add(k: &SigningKey, name: &str) -> Action {

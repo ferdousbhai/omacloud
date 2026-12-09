@@ -321,7 +321,7 @@ mod tests {
     use crate::devices::{Action, DeviceEntry, genesis};
 
     fn key() -> SigningKey {
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        SigningKey::generate(&mut rand::rng())
     }
 
     #[test]

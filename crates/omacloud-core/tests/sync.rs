@@ -38,7 +38,7 @@ impl World {
         let coord = Arc::new(DirCoordinator::new(tmp.path().join("coord"))?);
         let keys: BTreeMap<String, SigningKey> = devices
             .iter()
-            .map(|d| (d.to_string(), SigningKey::generate(&mut rand::rngs::OsRng)))
+            .map(|d| (d.to_string(), SigningKey::generate(&mut rand::rng())))
             .collect();
         // the first device creates the account, the others join with the
         // recovery code; names starting with "outsider" stay out
@@ -387,7 +387,7 @@ fn approval_refuses_a_device_shown_another_account() -> Result<()> {
     let mut a = w.engine("a")?;
     a.sync()?;
     // the coordinator showed the joining device a root of its own making
-    let fake_root = hex::encode(SigningKey::generate(&mut rand::rngs::OsRng).verifying_key().as_bytes());
+    let fake_root = hex::encode(SigningKey::generate(&mut rand::rng()).verifying_key().as_bytes());
     let req = JoinRequest::new(&w.keys["outsider"], "outsider", &fake_root);
     w.coord.request(&req)?;
     assert!(a.approve(&a.requests()?[0]).is_err());
@@ -500,7 +500,7 @@ fn rotation_locks_out_removed_devices_and_keeps_history() -> Result<()> {
     assert_eq!(digest(&w.dir("outsider-d")), digest(&da));
 
     // and so does a device joining with the recovery code
-    let e_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let e_key = SigningKey::generate(&mut rand::rng());
     account::join_with_recovery(w.coord.as_ref(), &w.recovery_code, &e_key, "e")?;
     let e_dir = w.tmp.path().join("e");
     fs::create_dir_all(&e_dir)?;

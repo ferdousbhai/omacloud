@@ -8,7 +8,9 @@
 //! Combining checks that the result derives the tagged root.
 
 use anyhow::{Context, Result, bail, ensure};
-use rand::RngCore;
+use rand::Rng as _;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 
 use crate::devices::{public_hex, root_key};
@@ -65,7 +67,7 @@ pub fn split(code: &str, k: u8, n: u8) -> Result<Vec<String>> {
     );
     let root = public_hex(&root_key(code)?);
     let secret = normalize(code).into_bytes();
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = UnwrapErr(SysRng);
     // one random polynomial per byte, the byte as its constant term
     let polys: Vec<Vec<u8>> = secret
         .iter()

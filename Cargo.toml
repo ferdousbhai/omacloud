@@ -12,7 +12,7 @@ repository = "https://github.com/ferdousbhai/omacloud"
 omacloud-core = { path = "crates/omacloud-core" }
 omacloud-web = { path = "crates/omacloud-web" }
 # a web link as a code a phone's camera reads; no image formats
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 rustic_core = "0.13"
 rustic_backend = { version = "0.7", default-features = false, features = ["opendal"] }
 opendal = { version = "0.58", default-features = false, features = ["blocking", "services-s3", "services-dropbox", "layers-retry", "layers-timeout"] }
@@ -21,22 +21,22 @@ anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.9"
-ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
-rand = "0.8"
-sha2 = "0.10"
+toml = "1"
+ed25519-dalek = { version = "3", features = ["rand_core", "serde"] }
+rand = "0.10"
+sha2 = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "rustls"] }
 base64 = "0.23"
 crypto_box = { version = "0.9", features = ["seal"] }
 hex = "0.4"
-notify = "8"
+notify = "9"
 ignore = "0.4"
 libc = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 log = "0.4"
 env_logger = "0.11"
 tempfile = "3"
-fuser = { version = "0.18", default-features = false }
+fuser = { version = "0.19", default-features = false }
 
 # rustic_core 0.13 plus pack padding and splice_tree, see vendor/rustic_core/OMACLOUD.md
 [patch.crates-io]

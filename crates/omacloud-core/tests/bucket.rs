@@ -12,7 +12,7 @@ use omacloud_core::{
 };
 
 fn key() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    SigningKey::generate(&mut rand::rng())
 }
 
 fn coordinator(dir: &Path) -> Result<Arc<BucketCoordinator>> {

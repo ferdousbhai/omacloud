@@ -258,7 +258,7 @@ mod tests {
         let code = crate::devices::new_recovery_code();
         let root = root_key(&code)?;
         let sealed = seal(&public_hex(&root), &entries)?;
-        let other = SigningKey::generate(&mut rand::rngs::OsRng);
+        let other = SigningKey::generate(&mut rand::rng());
         assert!(open(&other, &sealed).is_err());
         assert_eq!(open(&root, &sealed)?, entries);
 

@@ -47,7 +47,7 @@ fn reads_what_the_engine_wrote() {
         options: BTreeMap::new(),
     };
     let coord = Arc::new(DirCoordinator::new(tmp.path().join("coord")).unwrap());
-    let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing = SigningKey::generate(&mut rand::rng());
     let created = account::create(coord.as_ref(), &spec, &signing, "a").unwrap();
     let folder = tmp.path().join("a");
     fs::create_dir_all(folder.join("Notes")).unwrap();
@@ -125,7 +125,7 @@ fn reads_what_the_engine_wrote() {
     // what a browser uploads, a computer takes: the engine vouches for a
     // session's key, the reader signs and seals with it, and the inbox's
     // checks pass with what both sides made
-    let session = SigningKey::generate(&mut rand::rngs::OsRng);
+    let session = SigningKey::generate(&mut rand::rng());
     let session_public = hex::encode(session.verifying_key().to_bytes());
     let endorsement = serde_json::to_string(&engine.endorse_upload_key(&session_public, 2000)).unwrap();
     let sealed = omacloud_web::upload::make(

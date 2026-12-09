@@ -16,6 +16,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signer, SigningKey};
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
@@ -529,7 +531,7 @@ pub fn load_or_create_key(path: &Path) -> Result<SigningKey> {
             Ok(SigningKey::from_bytes(&bytes))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let key = SigningKey::generate(&mut UnwrapErr(SysRng));
             if let Some(dir) = path.parent() {
                 fs::create_dir_all(dir)?;
             }
@@ -570,7 +572,7 @@ mod tests {
     use crate::devices::{Action, genesis};
 
     fn key() -> SigningKey {
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        SigningKey::generate(&mut rand::rng())
     }
 
     /// A root and two devices, a and b.

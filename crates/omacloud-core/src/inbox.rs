@@ -15,6 +15,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -113,7 +115,7 @@ impl Endorsement {
 /// the browser, and its public half (hex), which a member endorses.
 #[must_use]
 pub fn session_key() -> ([u8; 32], String) {
-    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     (key.to_bytes(), public_hex(&key))
 }
 
@@ -215,7 +217,7 @@ mod tests {
     use super::*;
 
     fn key() -> SigningKey {
-        SigningKey::generate(&mut rand::rngs::OsRng)
+        SigningKey::generate(&mut rand::rng())
     }
 
     /// What the browser's side makes, before the repository's key seals it.

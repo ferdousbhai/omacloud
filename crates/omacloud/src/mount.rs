@@ -161,7 +161,7 @@ impl Filesystem for View {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
@@ -262,15 +262,17 @@ pub fn run(view: View, dir: &Path, every: Duration, refresh: &mut dyn FnMut() ->
         fuser::MountOption::DefaultPermissions,
     ];
     let current = view.browse.clone();
-    let session = fuser::spawn_mount(view, dir, &config)?;
+    // Served on a thread of our own, as fuser's spawn_mount would, so that
+    // its handle says when an outside unmount ended it.
+    let mut session = fuser::Session::new(view, dir, &config)?;
+    let mut unmount = session.unmount_callable();
+    let served = std::thread::spawn(move || session.run());
     let mut last = SystemTime::now();
-    loop {
-        if session.guard.is_finished() {
-            // unmounted from outside (`fusermount3 -u`)
-            return Ok(session.join()?);
-        }
+    // until unmounted from outside (`fusermount3 -u`) or signalled
+    while !served.is_finished() {
         if signalled(Duration::from_secs(1)) {
-            return Ok(session.umount_and_join()?);
+            unmount.unmount()?;
+            break;
         }
         if last.elapsed().unwrap_or_default() >= every {
             if let Some(b) = refresh() {
@@ -279,6 +281,10 @@ pub fn run(view: View, dir: &Path, every: Duration, refresh: &mut dyn FnMut() ->
             last = SystemTime::now();
         }
     }
+    let ended = served
+        .join()
+        .map_err(|_| anyhow::anyhow!("the mount's thread panicked"))?;
+    Ok(ended?)
 }
 
 /// Block SIGINT and SIGTERM in this thread and every thread started after,
