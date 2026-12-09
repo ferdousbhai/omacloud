@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
       - name: Prepare Arch Linux ARM image
@@ -38,7 +38,7 @@ jobs:
       - name: Record a confirmed package failure
         if: failure() && steps.install.outputs.confirmed_failure == 'true'
         run: mkdir -p confirmed-failure && touch confirmed-failure/${{ matrix.architecture }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure() && steps.install.outputs.confirmed_failure == 'true'
         with:
           name: confirmed-install-failure-${{ matrix.architecture }}
@@ -53,7 +53,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: confirmed-install-failure-*
           path: confirmed-failure
