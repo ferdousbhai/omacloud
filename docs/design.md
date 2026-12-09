@@ -283,6 +283,11 @@ the bucket needs delete protection (R2 bucket locks, object lock elsewhere;
 here, because a key that could turn it on could turn it off. It's a step of
 setting up a bucket, and the setup doesn't check for it. On Dropbox there's no such
 lock: what's left is Dropbox's own deleted-files recovery, for as long as your plan keeps them.
+The R2 arrangement providers.md gives, a lock on the whole bucket with the
+sync records in a second, plain one (`--coordination-bucket`), hasn't been
+tried against a real lock yet. Trying it should also settle whether
+`RepoSpec::destroy`, which turns retries off for a refused delete, and
+tidying's later retries behave well under one.
 
 One bucket is one provider. A provider losing the bucket or closing your
 account takes the backup with it, though every computer keeps its synced files.
@@ -308,6 +313,34 @@ above).
   lets a program act as them in a terminal trusts it with what that
   terminal shows.
 
+## Known limits
+
+- On Dropbox, the old refresh token is revoked only by the computer that
+  changed the key, once every computer has switched. If that computer dies
+  first, the old token stays live.
+- A folder removed from the cloud is told by its absence from the account's
+  tree. So when a computer that syncs one folder whole (`init --folder`)
+  deletes a folder at its top, the others take it as a removal: they keep
+  their copies and stop syncing it.
+
+These cost requests to the storage, not correctness, and are left as they
+are until there are numbers measured on R2 (the idle figures in
+[providers.md](providers.md) are an estimate):
+
+- Each sync round opens the repository again, two billed listings.
+- Each sync reads every epoch record again (`EpochChain::advance`).
+- Each process lists each log once when it starts, then finds new entries
+  one HEAD at a time (`last_seq`).
+- A computer writes its `synced` record each time its base moves.
+- Reading a computer's grants lists all of `grants/`.
+- Coordination reads with its own 16 readers, whatever the `connections`
+  option says.
+
+Considered and left alone: one storage layout for `DirCoordinator` and
+`BucketCoordinator` (a larger redesign; they have drifted a little), and one
+constructor for the storage operators that `BucketCoordinator` and the
+vendored `rustic_backend` each build.
+
 ## Not yet
 
 - A second copy in another bucket or at home, kept by Omacloud. Until then
@@ -319,6 +352,12 @@ above).
   every file read-only, fetched on open, but a folder is either kept here
   in full or skipped, not freed file by file.
 - Sharing with other people (#8, #15).
+- Adding a person, or removing a computer, in one click on your own storage.
+  The plan: the computer of whoever pays the provider keeps a credential that
+  makes buckets and keys, in a file only its owner reads, as narrow as the
+  provider allows and removable in one click. A stolen computer of theirs
+  could then reach the family's buckets at that provider, though not read
+  them.
 - A phone app (#35); a phone's browser has the page above. Editing a file in a
   browser: it reads, uploads and puts back, and nothing more.
 - An outside review of this design (#18).
