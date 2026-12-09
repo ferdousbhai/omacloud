@@ -1,8 +1,9 @@
 #!/bin/bash
 # Install Omacloud on Omarchy from its signed package repository, and keep it
-# updating with the system:
-#
-#   curl -fsSL https://omacloud.computer/install.sh | sudo bash
+# updating with the system. The README gives the command that runs it: one root
+# shell downloads a release's copy of this file to a file of its own, checks
+# its SHA-256 against the one written there, and runs that same file. Never
+# pipe a download of it into a shell.
 #
 # Every step is idempotent, so re-running is safe. When Omarchy's own
 # [omarchy] repository carries omacloud, it installs from there and adds

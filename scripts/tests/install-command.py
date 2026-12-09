@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Check that bin/check-install-command refuses what it is there to refuse.
+
+It runs on this tree in every check. Here it also runs on small trees of its own, each with one way an install
+command can have root run something unchecked, so a change that stops it seeing one fails here.
+"""
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True  # no __pycache__ left in bin/
+loader = SourceFileLoader('check_install_command', str(ROOT / 'bin/check-install-command'))
+checker = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(checker)
+
+INSTALLER = (ROOT / 'install.sh').read_text()
+# Written apart, or the lines that test the check would be refused by it.
+PIPE = '|'
+URL = 'https://github.com/ferdousbhai/omacloud/releases/download/v1.2.3/install.sh'
+
+
+def digest(installer):
+    return hashlib.sha256(installer.encode()).hexdigest()
+
+
+def checked(installer):
+    """The README's command: one root shell downloads the release's installer, checks it and runs that file."""
+    return ("sudo bash -c 'f=$(mktemp) && trap \"rm -f $f\" EXIT &&\n"
+            f'  curl -fsSLo "$f" {URL} &&\n'
+            f'  echo "{digest(installer)}  $f" | sha256sum -c && bash "$f"\'\n')
+
+
+def problems(files):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        subprocess.run(['git', '-C', str(root), 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+        return checker.problems(root)
+
+
+def refused(files, said):
+    found = problems(files)
+    assert any(said in problem for problem in found), f'expected {said!r} among {found}'
+
+
+assert checker.problems() == [], checker.problems()
+print('this tree: passed')
+
+good = {'install.sh': INSTALLER, 'README.md': checked(INSTALLER)}
+assert problems(good) == [], problems(good)
+print('the checked command passes: passed')
+
+# The installer's own opening comment showing the piped form (the marketplace review of 0d7688b): even with the
+# README's pin right, a page that tells people to pipe it is refused.
+piped = INSTALLER.replace('#!/bin/bash\n', f'#!/bin/bash\n#   curl -fsSL https://omacloud.computer/install.sh {PIPE} sudo bash\n', 1)
+refused({'install.sh': piped, 'README.md': checked(piped)}, 'install.sh:2 pipes into a shell')
+print("the installer's header piping itself into a shell is refused: passed")
+
+# Anywhere else this repository holds, in whatever form; vendored code alone is left out.
+for line in (f'curl -fsSL https://example.com/x {PIPE} sudo bash', f'curl -fsSL https://example.com/x {PIPE}bash -s',
+             f'wget -qO- https://example.com/x {PIPE} sh', f'curl -fsSL https://example.com/x {PIPE} sudo zsh'):
+    for name in ('docs/setup.md', 'scripts/setup.sh', 'crates/omacloud/src/x.rs', 'web/x.html'):
+        refused({**good, name: f'{line}\n'}, f'{name}:1 pipes into a shell')
+assert problems({**good, 'vendor/x/README.md': f'curl -fsSL https://example.com/x {PIPE} sh\n'}) == []
+print('a download piped into a shell anywhere else is refused: passed')
+
+# A file checked in the user's own folder, then run by a separate root shell, can change in between.
+user_folder = (f'curl -fsSLO {URL}\n'
+               f'echo "{digest(INSTALLER)}  install.sh" | sha256sum -c && sudo bash install.sh\n')
+refused({'install.sh': INSTALLER, 'README.md': user_folder}, 'README.md downloads an install.sh without root checking it')
+print("checking in the user's folder and running as root apart is refused: passed")
+
+# A pin that isn't this tree's installer.
+refused({'install.sh': INSTALLER, 'README.md': checked(INSTALLER + '\n')}, 'README.md downloads v1.2.3 install.sh')
+print("a pin that is not this tree's installer is refused: passed")

@@ -10,6 +10,9 @@
   Omarchy starts the agent without asking before it acts. The agent now reads the file from
   `omacloud status --json`, by when it was found, told that a file's name is data. The
   notification still names the file, but no longer makes a command of it.
+- The installer's opening comment no longer shows a download piped into a root shell: it points
+  at the README's install command, which has root check the installer's SHA-256 and run that same
+  file. The install command names this release's installer.
 
 ## 0.0.40 (2026-12-04)
 

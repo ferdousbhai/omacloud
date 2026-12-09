@@ -18,8 +18,8 @@ scope (Omarchy x86_64/aarch64):
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh &&
-  echo "cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.41/install.sh &&
+  echo "effc7407cadcd99025e3df4019076ae27e071bdc80ea6c1cb24d04cb5cf20b5b  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is the one written here: never pipe a download into a shell.

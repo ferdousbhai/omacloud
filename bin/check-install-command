@@ -5,12 +5,10 @@ A page that pipes a download into a root shell has root run a script before anyt
 one that checks a file in the user's own folder and then hands it to root lets that file change in between. Every
 page here instead has one root shell download a release's install.sh by its version into a file of its own (mktemp),
 check that its SHA-256 is the one written beside it, and run that same file. This holds, for the README, the docs, the skill agents are given, the site's pages and the
-release scripts' notes: nothing pipes a download into a shell, and every pinned SHA-256 is this tree's install.sh
-(so a change to install.sh needs the pin moved to the release that will carry it; the release scripts refuse a
-README that names another release's installer). bin/check runs it every time.
-
-install.sh's own opening comment still shows the piped form: the pinned release published that very file, so it
-changes with the next release that changes install.sh.
+release scripts' notes: every pinned SHA-256 is this tree's install.sh (so a change to install.sh needs the pin moved
+to the release that will carry it; the release scripts refuse a README that names another release's installer).
+And nothing this repository holds, install.sh's own opening comment among it, pipes a download into a shell: only
+vendored code is left out. bin/check runs it every time, and scripts/tests/install-command.py checks it.
 """
 import hashlib
 import html
@@ -26,10 +24,14 @@ PINNED = re.compile(r'curl -fsSLo "\$f" https://github\.com/ferdousbhai/omacloud
 DOWNLOAD = re.compile(r'curl[^\n]*install\.sh')
 
 
+def tracked(root=ROOT):
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z'], capture_output=True, text=True, check=True)
+    return [name for name in listed.stdout.split('\0') if name]
+
+
 def pages(root=ROOT):
-    tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '-z'], capture_output=True, text=True, check=True)
-    for name in tracked.stdout.split('\0'):
-        if not name or name.startswith(('vendor/', '.agents/', '.claude/')) or name == 'CHANGELOG.md':
+    for name in tracked(root):
+        if name.startswith(('vendor/', '.agents/', '.claude/')) or name == 'CHANGELOG.md':
             continue
         if name.endswith('.md') or name in ('web/index.html', 'server/src/pages.ts', 'scripts/release.sh',
                                             'scripts/release-ci.sh'):
@@ -46,17 +48,24 @@ def problems(root=ROOT):
             r"sudo bash -c 'f=\$\(mktemp\) && trap \"rm -f \$f\" EXIT &&\s+curl -fsSLo \"\$f\" " + re.escape(url) +
             r' &&\s+echo "' + digest + r'  \$f" \| sha256sum -c && bash "\$f"( [^\'\n]*)?\'')
     found, pins = [], {}
-    for name in pages(root):
-        text = (root / name).read_text()
+    for name in tracked(root):
+        data = (root / name).read_bytes() if (root / name).is_file() else b''
+        if name.startswith('vendor/') or b'\0' in data:
+            continue
+        text = data.decode(errors='replace')
         if name.endswith('.html'):
             text = html.unescape(text)
         for number, line in enumerate(text.splitlines(), 1):
             if PIPED.search(line):
                 found.append(f'{name}:{number} pipes into a shell: download install.sh, check its SHA-256, then run it')
+    for name in pages(root):
+        text = (root / name).read_text()
+        if name.endswith('.html'):
+            text = html.unescape(text)
         if name.endswith('.sh'):
             # The release scripts write the command for a version they are given: theirs is the same form, with
             # the user's own folder nowhere in it.
-            if re.search(r'curl -fsSLO[^\n]*install\.sh|sudo bash install\.sh', text):
+            if re.search(r'curl -fsSLO[^\n]*install\.sh', text) or 'sudo bash install.sh' in text:
                 found.append(f"{name} writes an install command that checks a file root then runs from elsewhere")
             continue
         versions = set(PINNED.findall(text))
