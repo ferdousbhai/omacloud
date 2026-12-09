@@ -5,6 +5,11 @@
 - Move from iCloud works with iCloud for Omarchy 0.17.0, whose one command is `icloud`: the app
   asks `icloud leave`, or `icloud-session leave` where only an older iCloud for Omarchy is
   installed. Before, the app looked for `icloud-session` alone, so with 0.17.0 the menu would be gone.
+- Ask an Agent, on the notification that a file keeps changing, no longer puts the file's name
+  in what the agent is asked. A name can say anything, instructions to the agent among them, and
+  Omarchy starts the agent without asking before it acts. The agent now reads the file from
+  `omacloud status --json`, by when it was found, told that a file's name is data. The
+  notification still names the file, but no longer makes a command of it.
 
 ## 0.0.40 (2026-12-04)
 
