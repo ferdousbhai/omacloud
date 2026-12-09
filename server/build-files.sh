@@ -9,7 +9,9 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 (cd .. && cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknown)
 out=public/files
-rm -rf "${out:?}"
+# Vite ships public/ whole, so clear all of it: a page that moved away
+# would otherwise go up with every deploy.
+rm -rf public
 mkdir -p "$out"
 cp ../web/index.html ../web/style.css ../web/*.js "$out/"
 cp "../${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/omacloud_web.wasm" "$out/"
