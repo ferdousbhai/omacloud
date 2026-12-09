@@ -26,9 +26,7 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
       - name: Prepare Arch Linux ARM image
         if: matrix.architecture == 'aarch64'
-        run: |
-          curl -fL --retry 3 https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o "$RUNNER_TEMP/arch-arm.tar.gz"
-          docker import --platform linux/arm64 "$RUNNER_TEMP/arch-arm.tar.gz" omacloud-arch-arm
+        run: scripts/arch-arm-image.sh omacloud-arch-arm
       - name: Install the signed release
         id: install
         env:
