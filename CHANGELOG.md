@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.41 (2026-12-10)
 
 - Move from iCloud works with iCloud for Omarchy 0.17.0, whose one command is `icloud`: the app
   asks `icloud leave`, or `icloud-session leave` where only an older iCloud for Omarchy is
