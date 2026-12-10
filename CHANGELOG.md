@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.42 (2026-12-10)
+
+- Google Drive (including Google One) as storage: `omacloud init --provider gdrive` (or Set Up
+  With Google Drive in the app) asks Google only for the `drive.file` scope — the `Omacloud`
+  folder it creates, and nothing else in your Drive — and encrypts everything before it leaves.
+  Works with the CLI, daemon, GTK app, `omacloud mount`, `omacloud agents connect`, `omacloud
+  export` (through rclone or direct download), and lost-computer revocation (`devices revoke
+  --lost`). Built-in sign-in passes token exchanges and refreshes through
+  `omacloud.computer/google/token` (stateless, keeping nothing) so no OAuth secret lives in the
+  source tree; setting `OMACLOUD_GDRIVE_CLIENT_ID` and `OMACLOUD_GDRIVE_CLIENT_SECRET` talks
+  straight to Google instead.
+- Folders kept by another sync (`.nosync`, such as iCloud for Omarchy's `~/Documents/Notes`,
+  `~/Documents/Reminders` and `~/iCloud Drive`) stay off by default, and can now be turned on per
+  computer without leaving iCloud: `omacloud choose Documents/Notes sync`, `omacloud choose
+  "iCloud Drive" sync`, or under **Other syncs** in the app's Overview. Other computers with
+  `.nosync` keep those folders off so two syncs don't fight, `.nosync` and `.icloud-notes/` never
+  sync, and a folder added on another computer no longer pulls over a local `.nosync` folder.
+
 ## 0.0.41 (2026-12-10)
 
 - Move from iCloud works with iCloud for Omarchy 0.17.0, whose one command is `icloud`: the app
