@@ -13,7 +13,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use crate::fail;
-use crate::loopback::{Came, challenge, on_desktop, open_browser, random_url_safe, wait_for_code};
+use crate::loopback::{
+    Came, challenge, http_client, on_desktop, open_browser, post_form_retry, random_url_safe, wait_for_code,
+};
 
 pub const OLD_TOKEN_FILE: &str = "dropbox-old-token";
 
@@ -32,40 +34,49 @@ struct Token {
 }
 
 fn agent() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?)
+    http_client(Duration::from_secs(60))
 }
 
-fn authorize_url(extra: &str) -> String {
-    format!(
-        "https://www.dropbox.com/oauth2/authorize?client_id={APP_KEY}&response_type=code&token_access_type=offline{extra}"
-    )
+fn authorize_url(params: &[(&str, &str)]) -> Result<String> {
+    let mut all = vec![
+        ("client_id", APP_KEY),
+        ("response_type", "code"),
+        ("token_access_type", "offline"),
+    ];
+    all.extend_from_slice(params);
+    Ok(reqwest::Url::parse_with_params("https://www.dropbox.com/oauth2/authorize", all)?.into())
 }
 
 /// Authorize Omacloud's app and get an offline refresh token.
 pub fn authorize() -> Result<String> {
     // one already allowed, for setting up where nobody is at a browser
-    if let Ok(token) = std::env::var("OMACLOUD_DROPBOX_REFRESH_TOKEN") {
+    if let Ok(token) = std::env::var("OMACLOUD_DROPBOX_REFRESH_TOKEN")
+        && !token.is_empty()
+    {
         return Ok(token);
     }
     let verifier = random_url_safe(48);
     let challenge = challenge(&verifier);
-    let pkce = format!("&code_challenge={challenge}&code_challenge_method=S256");
     let listener = on_desktop()
         .then(|| TcpListener::bind(("127.0.0.1", REDIRECT_PORT)).ok())
         .flatten();
     let Some(listener) = listener else {
-        eprintln!(
-            "Open this Dropbox authorization URL, allow Omacloud, and paste the code it shows:\n\n  {}\n",
-            authorize_url(&pkce)
-        );
+        let url = authorize_url(&[
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])?;
+        eprintln!("Open this Dropbox authorization URL, allow Omacloud, and paste the code it shows:\n\n  {url}\n");
         let code = crate::read_secret("OMACLOUD_DROPBOX_AUTH_CODE", "Dropbox authorization code")?;
         return exchange(&[("code", &code), ("code_verifier", &verifier)]);
     };
     let redirect = format!("http://127.0.0.1:{REDIRECT_PORT}{REDIRECT_PATH}");
     let state = random_url_safe(16);
-    let url = authorize_url(&format!("{pkce}&redirect_uri={redirect}&state={state}"));
+    let url = authorize_url(&[
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("redirect_uri", redirect.as_str()),
+        ("state", state.as_str()),
+    ])?;
     eprintln!("Allow Omacloud in Dropbox in your browser. If it didn't open, go to:\n\n  {url}\n");
     open_browser(&url);
     let not_allowed = |what: &str, hint: &str| fail::setup("dropbox_not_allowed", what).hint(hint);
@@ -98,41 +109,16 @@ pub fn authorize() -> Result<String> {
 /// A request to Dropbox's token service. One turned down as too fast wasn't
 /// used, so it can go again, and asking someone to allow Omacloud again is the
 /// worse way to wait.
-fn token_request(form: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
-    let agent = agent()?;
-    let mut pause = Duration::from_secs(1);
-    loop {
-        let response = agent
-            .post("https://api.dropboxapi.com/oauth2/token")
-            .form(form)
-            .send()
-            .context("asking Dropbox's token service")?;
-        let status = response.status().as_u16();
-        if status != 429 && status < 500 {
-            return Ok(response);
-        }
-        if pause > Duration::from_secs(30) {
-            return Err(fail::unavailable(format!("Dropbox answered {status}"))
-                .hint("try again in a minute")
-                .into());
-        }
-        let asked = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .map(Duration::from_secs)
-            .unwrap_or_default();
-        std::thread::sleep(asked.max(pause));
-        pause *= 2;
-    }
+fn token_request(client: &reqwest::blocking::Client, form: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
+    post_form_retry(client, "https://api.dropboxapi.com/oauth2/token", form, "Dropbox")
 }
 
 /// Trade an authorization code for an offline refresh token.
 fn exchange(fields: &[(&str, &str)]) -> Result<String> {
+    let client = agent()?;
     let mut form = vec![("grant_type", "authorization_code"), ("client_id", APP_KEY)];
     form.extend_from_slice(fields);
-    let response = token_request(&form)?;
+    let response = token_request(&client, &form)?;
     let status = response.status().as_u16();
     if !response.status().is_success() {
         // what Dropbox says about a refused code: it never repeats the code
@@ -152,11 +138,15 @@ fn exchange(fields: &[(&str, &str)]) -> Result<String> {
 /// the file is deleted: how a web link's browser reads what was left for
 /// it before it has the token. `path` is from the top of the app's folder.
 pub fn temporary_link(refresh_token: &str, path: &str) -> Result<String> {
-    let token = token_request(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_token),
-        ("client_id", APP_KEY),
-    ])?;
+    let client = agent()?;
+    let token = token_request(
+        &client,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", APP_KEY),
+        ],
+    )?;
     ensure!(
         token.status().is_success(),
         "Dropbox refused this computer's sign-in ({})",
@@ -165,7 +155,7 @@ pub fn temporary_link(refresh_token: &str, path: &str) -> Result<String> {
     let access = serde_json::from_str::<Token>(&token.text()?)
         .context("Dropbox token response")?
         .access_token;
-    let answer = agent()?
+    let answer = client
         .post("https://api.dropboxapi.com/2/files/get_temporary_link")
         .bearer_auth(access)
         .header("content-type", "application/json")
@@ -186,12 +176,16 @@ pub fn temporary_link(refresh_token: &str, path: &str) -> Result<String> {
 
 /// Revoke an old authorization after every remaining computer has switched.
 pub fn revoke(refresh_token: &str) -> Result<()> {
+    let client = agent()?;
     // Dropbox refuses an empty secret: a public app sends none
-    let token = token_request(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", refresh_token),
-        ("client_id", APP_KEY),
-    ])?;
+    let token = token_request(
+        &client,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", APP_KEY),
+        ],
+    )?;
     // refused: it's revoked already
     if matches!(token.status().as_u16(), 400 | 401) {
         return Ok(());
@@ -202,7 +196,7 @@ pub fn revoke(refresh_token: &str) -> Result<()> {
         token.status()
     );
     let access: Token = serde_json::from_str(&token.text()?)?;
-    let response = agent()?
+    let response = client
         .post("https://api.dropboxapi.com/2/auth/token/revoke")
         .bearer_auth(&access.access_token)
         .header("content-type", "application/json")
@@ -215,18 +209,4 @@ pub fn revoke(refresh_token: &str) -> Result<()> {
         response.status()
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_challenge_is_s256_of_the_verifier() {
-        // RFC 7636, appendix B
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(challenge(verifier), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-        // 48 bytes: 64 characters, within PKCE's 43 to 128
-        assert_eq!(random_url_safe(48).len(), 64);
-    }
 }

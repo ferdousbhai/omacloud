@@ -17,18 +17,20 @@
 //! or made while out of reach, is made up within 20 seconds. When it hears
 //! all the others, a computer barely polls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use log::{debug, info};
 use sha2::{Digest, Sha256};
 
 /// Where it listens, unless `OMACLOUD_DOORBELL_PORT` says otherwise.
-pub const PORT: u16 = 41760;
+const PORT: u16 = 41760;
 const GREET_EVERY: Duration = Duration::from_secs(20);
+const TAILSCALE_TTL: Duration = Duration::from_secs(300);
+const MAX_SEEN_NONCES: usize = 256;
 const HELLO: u8 = 0;
 const CHANGED: u8 = 1;
 const LEN: usize = 2 + 1 + 16 + 16 + 8 + 16;
@@ -48,14 +50,46 @@ pub fn reach() -> Option<String> {
 /// A running doorbell; its two threads share it.
 pub struct Doorbell(Arc<Shared>);
 
+#[derive(Default)]
+struct NonceWindow {
+    order: VecDeque<[u8; 16]>,
+    set: HashSet<[u8; 16]>,
+}
+
+impl NonceWindow {
+    /// Returns `true` if `nonce` is fresh; `false` if replayed.
+    fn accept(&mut self, nonce: [u8; 16]) -> bool {
+        if !self.set.insert(nonce) {
+            return false;
+        }
+        self.order.push_back(nonce);
+        if self.order.len() > MAX_SEEN_NONCES
+            && let Some(old) = self.order.pop_front()
+        {
+            _ = self.set.remove(&old);
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
 pub struct Shared {
     socket: UdpSocket,
     secret: Mutex<String>,
     /// Addresses the other computers published (`ip:port`).
     published: Mutex<Vec<SocketAddr>>,
+    /// Cached online Linux Tailscale peers, refreshed in the greeter thread so
+    /// `ring()` never blocks the daemon loop on a subprocess.
+    tailscale: Mutex<(Option<Instant>, Vec<IpAddr>)>,
     rung: AtomicBool,
     /// Each computer heard from, by its masked-in id, and when.
     heard: Mutex<HashMap<[u8; 16], Instant>>,
+    /// Recent verified packet nonces, to drop replays.
+    nonces: Mutex<NonceWindow>,
     /// This computer's device key, which its id comes from.
     me: String,
     /// The newest version (head) this computer has.
@@ -94,8 +128,10 @@ impl Doorbell {
             socket: UdpSocket::bind(("0.0.0.0", port))?,
             secret: Mutex::new(secret),
             published: Mutex::new(Vec::new()),
+            tailscale: Mutex::new((None, Vec::new())),
             rung: AtomicBool::new(false),
             heard: Mutex::new(HashMap::new()),
+            nonces: Mutex::new(NonceWindow::default()),
             me,
             latest: AtomicU64::new(latest),
             port,
@@ -105,13 +141,18 @@ impl Doorbell {
             let mut buf = [0u8; 64];
             loop {
                 let Ok((n, from)) = listener.socket.recv_from(&mut buf) else {
+                    std::thread::sleep(Duration::from_millis(100));
                     continue;
                 };
                 let key = listener.key();
-                let Some((kind, id, seq)) = verify(&key, &buf[..n]) else {
+                let Some((kind, nonce, id, seq)) = verify(&key, &buf[..n]) else {
                     continue;
                 };
                 if id == device_id(&key, &listener.me) {
+                    continue;
+                }
+                let fresh = listener.nonces.lock().is_ok_and(|mut w| w.accept(nonce));
+                if !fresh {
                     continue;
                 }
                 if let Ok(mut h) = listener.heard.lock() {
@@ -129,6 +170,7 @@ impl Doorbell {
         let greeter = shared.clone();
         std::thread::spawn(move || {
             loop {
+                greeter.refresh_tailscale();
                 greeter.send(HELLO);
                 std::thread::sleep(GREET_EVERY);
             }
@@ -171,8 +213,18 @@ impl Shared {
 
     /// The account's password changed (a new epoch).
     pub fn set_secret(&self, secret: String) {
-        if let Ok(mut s) = self.secret.lock() {
+        let changed = self.secret.lock().is_ok_and(|mut s| {
+            let diff = *s != secret;
             *s = secret;
+            diff
+        });
+        if changed {
+            if let Ok(mut h) = self.heard.lock() {
+                h.clear();
+            }
+            if let Ok(mut n) = self.nonces.lock() {
+                n.clear();
+            }
         }
     }
 
@@ -180,6 +232,20 @@ impl Shared {
     pub fn set_published(&self, addrs: Vec<SocketAddr>) {
         if let Ok(mut p) = self.published.lock() {
             *p = addrs;
+        }
+    }
+
+    fn refresh_tailscale(&self) {
+        let stale = self
+            .tailscale
+            .lock()
+            .is_ok_and(|t| t.0.is_none_or(|at| at.elapsed() >= TAILSCALE_TTL));
+        if !stale {
+            return;
+        }
+        let peers = tailscale_peers();
+        if let Ok(mut t) = self.tailscale.lock() {
+            *t = (Some(Instant::now()), peers);
         }
     }
 
@@ -197,7 +263,9 @@ impl Shared {
             .lock()
             .map(|p| p.iter().filter(|a| same_network(mine, a.ip())).copied().collect())
             .unwrap_or_default();
-        to.extend(tailscale_peers().into_iter().map(|ip| SocketAddr::new(ip, self.port)));
+        if let Ok(ts) = self.tailscale.lock() {
+            to.extend(ts.1.iter().map(|&ip| SocketAddr::new(ip, self.port)));
+        }
         to.sort();
         to.dedup();
         for addr in to {
@@ -239,17 +307,7 @@ fn tag(key: &str, body: &[u8]) -> [u8; 16] {
 /// `OC`, the kind, a nonce, the sender's id and newest version masked with
 /// it, and a tag.
 fn make(key: &str, kind: u8, me: &str, seq: u64) -> Vec<u8> {
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    // unique, not secret: the tag is what can't be forged
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let nonce = hash16(&[
-        &now.to_le_bytes(),
-        &COUNT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
-        &std::process::id().to_le_bytes(),
-    ]);
+    let nonce: [u8; 16] = rand::random();
     let (id, m) = (device_id(key, me), mask(key, &nonce));
     let mut p = Vec::with_capacity(LEN);
     p.extend_from_slice(b"OC");
@@ -262,24 +320,31 @@ fn make(key: &str, kind: u8, me: &str, seq: u64) -> Vec<u8> {
     p
 }
 
-/// The kind, sender and sender's newest version of a genuine packet.
-fn verify(key: &str, p: &[u8]) -> Option<(u8, [u8; 16], u64)> {
+/// The kind, nonce, sender and sender's newest version of a genuine packet.
+fn verify(key: &str, p: &[u8]) -> Option<(u8, [u8; 16], [u8; 16], u64)> {
     if key.is_empty() || p.len() != LEN || &p[..2] != b"OC" {
         return None;
     }
-    if tag(key, &p[2..LEN - 16]) != p[LEN - 16..] {
+    let expected = tag(key, &p[2..LEN - 16]);
+    let diff = expected
+        .iter()
+        .zip(&p[LEN - 16..])
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
         return None;
     }
-    let (nonce, masked) = (&p[3..19], &p[19..35]);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&p[3..19]);
+    let masked = &p[19..35];
     let mut id = [0u8; 16];
-    for ((o, a), b) in id.iter_mut().zip(masked).zip(mask(key, nonce)) {
+    for ((o, a), b) in id.iter_mut().zip(masked).zip(mask(key, &nonce)) {
         *o = a ^ b;
     }
     let mut seq = [0u8; 8];
-    for ((o, a), b) in seq.iter_mut().zip(&p[35..43]).zip(seq_mask(key, nonce)) {
+    for ((o, a), b) in seq.iter_mut().zip(&p[35..43]).zip(seq_mask(key, &nonce)) {
         *o = a ^ b;
     }
-    Some((p[2], id, u64::from_le_bytes(seq)))
+    Some((p[2], nonce, id, u64::from_le_bytes(seq)))
 }
 
 /// This computer's address on its local network: the one it would send
@@ -336,7 +401,8 @@ mod tests {
     #[test]
     fn only_the_account_can_ring() {
         let p = make("secret", CHANGED, "laptop", 42);
-        assert_eq!(verify("secret", &p), Some((CHANGED, device_id("secret", "laptop"), 42)));
+        let (kind, nonce, id, seq) = verify("secret", &p).unwrap();
+        assert_eq!((kind, id, seq), (CHANGED, device_id("secret", "laptop"), 42));
         assert_eq!(verify("other", &p), None);
         let mut forged = p.clone();
         forged[2] = HELLO;
@@ -344,5 +410,9 @@ mod tests {
         // two packets from one computer look unrelated
         let q = make("secret", CHANGED, "laptop", 42);
         assert_ne!(p[19..43], q[19..43]);
+        // replayed nonces are rejected
+        let mut window = NonceWindow::default();
+        assert!(window.accept(nonce));
+        assert!(!window.accept(nonce));
     }
 }

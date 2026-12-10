@@ -57,11 +57,17 @@ fn changed_since(path: &Path) -> Option<Duration> {
     then.elapsed().ok()
 }
 
-/// The message of a failed command's JSON envelope.
-fn failure(stdout: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(stdout)
-        .ok()
-        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+/// The message of a failed command's JSON error line on stderr (the last line
+/// after any warnings).
+fn failure(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim())
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        })
         .unwrap_or_default()
 }
 
@@ -136,7 +142,9 @@ impl Alerts {
 
     /// Announce what is new since the last look.
     pub fn check(&mut self, engine: &mut Engine) {
-        for path in engine.settings_status().held {
+        let held = engine.held_settings();
+        self.held.retain(|p| held.contains(p));
+        for path in held {
             if self.held.insert(path.clone()) {
                 self.show(
                     "A setting changed on two machines",
@@ -155,6 +163,7 @@ impl Alerts {
         let Ok(requests) = engine.requests() else {
             return;
         };
+        self.requests.retain(|d| requests.iter().any(|r| r.device == *d));
         for r in requests {
             if self.requests.insert(r.device.clone()) {
                 self.show(
@@ -177,6 +186,7 @@ impl Alerts {
                 "--app-name=Omacloud",
                 "--icon=omacloud",
                 "--urgency=critical",
+                "--",
                 "This device was removed",
                 "Another device removed it from the account, so it has stopped syncing. Your files here stay.",
             ])
@@ -243,11 +253,18 @@ impl Alerts {
         let (settled, fresh) = new_in_home(seen.as_ref(), now, |name| {
             // a file manager makes "New Folder" and renames it: wait until
             // the name has stood a while
-            changed_since(&home.join(name)).is_none_or(|age| age >= NAME_SETTLES)
+            !name.contains('\n') && changed_since(&home.join(name)).is_none_or(|age| age >= NAME_SETTLES)
         });
         if seen.as_ref() != Some(&settled) {
-            let list: Vec<&str> = settled.iter().map(String::as_str).collect();
-            _ = fs::write(&file, list.join("\n"));
+            let list: Vec<&str> = settled
+                .iter()
+                .map(String::as_str)
+                .filter(|n| !n.contains('\n'))
+                .collect();
+            let part = file.with_extension("part");
+            if fs::write(&part, list.join("\n")).is_ok() {
+                _ = fs::rename(&part, &file);
+            }
         }
         let held = |n: &String| home.join(n).join(omacloud_core::sync::HELD_MARKER).is_file();
         for name in fresh.into_iter().filter(|n| !synced.contains(n) && !held(n)) {
@@ -268,6 +285,7 @@ impl Alerts {
                     // as long as Omarchy's shell shows one
                     "--expire-time=30000",
                     &format!("--action=default=Sync {name}"),
+                    "--",
                     &format!("Sync {name}?"),
                     &format!("~/{name} is new on this computer. Click to sync it on all your computers."),
                 ])
@@ -279,18 +297,19 @@ impl Alerts {
             if String::from_utf8_lossy(&out.stdout).trim() != "default" {
                 return;
             }
-            let mut add = Command::new("omacloud");
-            add.args(["folders", "add", "--json"]).arg(&path);
+            let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
+            let mut add = Command::new(me);
+            add.args(["folders", "add", "--json", "--"]).arg(&path);
             if let Some(config) = config {
                 add.env("OMACLOUD_CONFIG", config);
             }
-            let (summary, body) = match add.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+            let (summary, body) = match add.stdin(Stdio::null()).output() {
                 Ok(out) if out.status.success() => (format!("{name} now syncs"), String::new()),
-                Ok(out) => (format!("{name} couldn't be added"), failure(&out.stdout)),
+                Ok(out) => (format!("{name} couldn't be added"), failure(&out.stderr)),
                 Err(e) => (format!("{name} couldn't be added"), e.to_string()),
             };
             _ = Command::new("notify-send")
-                .args(["--app-name=Omacloud", "--icon=omacloud", &summary, &body])
+                .args(["--app-name=Omacloud", "--icon=omacloud", "--", &summary, &body])
                 .stderr(Stdio::null())
                 .status();
         });
@@ -309,6 +328,7 @@ impl Alerts {
                     "--icon=folder-download",
                     "--expire-time=8000",
                     "--action=default=Show",
+                    "--",
                     &summary,
                     &body,
                 ])
@@ -318,7 +338,12 @@ impl Alerts {
                 return;
             };
             if String::from_utf8_lossy(&out.stdout).trim() == "default" {
-                _ = Command::new("xdg-open").arg(open).spawn();
+                _ = Command::new("xdg-open")
+                    .arg(open)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
         });
     }
@@ -346,13 +371,16 @@ impl Alerts {
             if agent.is_some() {
                 send.arg("--action=agent=Ask an Agent");
             }
-            let Ok(out) = send.args([&summary, &body]).stderr(Stdio::null()).output() else {
+            let Ok(out) = send.args(["--", &summary, &body]).stderr(Stdio::null()).output() else {
                 return;
             };
             match String::from_utf8_lossy(&out.stdout).trim() {
                 "agent" => {
                     if let Some(agent) = agent {
-                        _ = Command::new(agent).args(["--pick", "--prompt", &prompt]).spawn();
+                        _ = Command::new(agent)
+                            .args(["--pick", "--prompt", &prompt])
+                            .stdin(Stdio::null())
+                            .status();
                     }
                 }
                 "default" => {
@@ -362,7 +390,7 @@ impl Alerts {
                     if let Some(config) = config {
                         app.env("OMACLOUD_CONFIG", config);
                     }
-                    _ = app.spawn();
+                    _ = app.stdin(Stdio::null()).status();
                 }
                 _ => {}
             }
@@ -379,6 +407,7 @@ impl Alerts {
                     "--app-name=Omacloud",
                     "--icon=omacloud",
                     "--action=default=Open",
+                    "--",
                     &summary,
                     &body,
                 ])
@@ -395,7 +424,7 @@ impl Alerts {
                 if let Some(config) = config {
                     app.env("OMACLOUD_CONFIG", config);
                 }
-                _ = app.spawn();
+                _ = app.stdin(Stdio::null()).status();
             }
         });
     }
@@ -436,12 +465,13 @@ fn noisy_prompt(noisy: &omacloud_core::Noisy, every: u64) -> String {
     )
 }
 
-/// The program `name` on PATH, if it's there.
+/// The executable `name` on PATH, if it's there.
 fn which(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
     std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
             .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
+            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     })
 }
 

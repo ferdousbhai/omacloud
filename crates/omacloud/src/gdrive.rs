@@ -16,7 +16,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use crate::fail;
-use crate::loopback::{Came, challenge, on_desktop, open_browser, random_url_safe, wait_for_code};
+use crate::loopback::{
+    Came, challenge, http_client, on_desktop, open_browser, post_form_retry, random_url_safe, wait_for_code,
+};
 
 /// Omacloud's public Google Cloud Desktop OAuth client ID (`omacloud-510708`,
 /// `drive.file` scope). Its `client_secret` lives on `omacloud.computer/google/token`,
@@ -33,13 +35,6 @@ const REDIRECT_PATH: &str = "/gdrive";
 #[derive(Deserialize)]
 struct Token {
     refresh_token: Option<String>,
-}
-
-fn agent() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .build()?)
 }
 
 /// The Google Cloud OAuth client ID, optional secret, and whether Omacloud's
@@ -163,33 +158,8 @@ pub fn authorize(client_id: &str, client_secret: &str, token_url: Option<&str>) 
 }
 
 fn token_request(url: &str, form: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
-    let agent = agent()?;
-    let mut pause = Duration::from_secs(1);
-    loop {
-        let response = agent
-            .post(url)
-            .form(form)
-            .send()
-            .context("asking Google's token service")?;
-        let status = response.status().as_u16();
-        if status != 429 && status < 500 {
-            return Ok(response);
-        }
-        if pause > Duration::from_secs(30) {
-            return Err(fail::unavailable(format!("Google answered {status}"))
-                .hint("try again in a minute")
-                .into());
-        }
-        let asked = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .map(Duration::from_secs)
-            .unwrap_or_default();
-        std::thread::sleep(asked.max(pause));
-        pause *= 2;
-    }
+    let client = http_client(Duration::from_secs(60))?;
+    post_form_retry(&client, url, form, "Google")
 }
 
 fn exchange(token_url: &str, client_id: &str, client_secret: &str, fields: &[(&str, &str)]) -> Result<String> {

@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use fuser::{
@@ -24,10 +24,14 @@ use omacloud_core::browse::{Browse, Entry, Kind, Opened};
 /// when it's refreshed, which is rare next to this.
 const TTL: Duration = Duration::from_secs(10);
 
+type DirEntries = Vec<(INodeNo, FileType, String)>;
+type OpenFile = (Arc<Browse>, Arc<Opened>);
+
 pub struct View {
     browse: Arc<Mutex<Arc<Browse>>>,
     inodes: Mutex<Inodes>,
-    open: Mutex<HashMap<u64, Arc<Opened>>>,
+    open: Mutex<HashMap<u64, OpenFile>>,
+    dirs: Mutex<HashMap<u64, Arc<DirEntries>>>,
     next_fh: AtomicU64,
     uid: u32,
     gid: u32,
@@ -63,6 +67,7 @@ impl View {
             browse: Arc::new(Mutex::new(Arc::new(browse))),
             inodes: Mutex::new(inodes),
             open: Mutex::new(HashMap::new()),
+            dirs: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             uid,
             gid,
@@ -70,12 +75,30 @@ impl View {
     }
 
     fn browse(&self) -> Arc<Browse> {
-        self.browse.lock().unwrap().clone()
+        self.browse.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn path(&self, ino: INodeNo) -> Option<PathBuf> {
         let i = usize::try_from(u64::from(ino)).ok()?.checked_sub(1)?;
-        self.inodes.lock().unwrap().paths.get(i).cloned()
+        self.inodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paths
+            .get(i)
+            .cloned()
+    }
+
+    fn dir_entries(&self, ino: INodeNo, path: &Path) -> anyhow::Result<DirEntries> {
+        let entries = self.browse().list(path)?;
+        let mut inodes = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = path.parent().map_or(INodeNo::ROOT, |p| INodeNo(inodes.number(p)));
+        let mut all = Vec::with_capacity(entries.len() + 2);
+        all.push((ino, FileType::Directory, ".".to_string()));
+        all.push((parent, FileType::Directory, "..".to_string()));
+        for e in entries {
+            all.push((INodeNo(inodes.number(&path.join(&e.name))), file_type(e.kind), e.name));
+        }
+        Ok(all)
     }
 
     fn attr(&self, ino: u64, e: &Entry) -> FileAttr {
@@ -132,7 +155,7 @@ impl Filesystem for View {
         let path = dir.join(name);
         match self.browse().entry(&path) {
             Ok(Some(e)) => {
-                let ino = self.inodes.lock().unwrap().number(&path);
+                let ino = self.inodes.lock().unwrap_or_else(|e| e.into_inner()).number(&path);
                 reply.entry(&TTL, &self.attr(ino, &e), Generation(0));
             }
             Ok(None) => reply.error(Errno::ENOENT),
@@ -157,7 +180,8 @@ impl Filesystem for View {
         };
         match self.browse().link(&path) {
             Ok(target) => reply.data(target.as_os_str().as_encoded_bytes()),
-            Err(_) => reply.error(Errno::EINVAL),
+            Err(e) if e.to_string().ends_with("is not a symlink") => reply.error(Errno::EINVAL),
+            Err(e) => reply.error(failed("readlink", &e)),
         }
     }
 
@@ -168,12 +192,17 @@ impl Filesystem for View {
         let Some(path) = self.path(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        match self.browse().open(&path) {
+        let browse = self.browse();
+        match browse.open(&path) {
             Ok(f) => {
                 let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-                _ = self.open.lock().unwrap().insert(fh, Arc::new(f));
-                // the contents never change under a handle: the kernel may cache them
-                reply.opened(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE);
+                _ = self
+                    .open
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fh, (browse, Arc::new(f)));
+                // drop page cache across opens so a refreshed head shows new bytes
+                reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(failed("open", &e)),
         }
@@ -190,10 +219,10 @@ impl Filesystem for View {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let Some(f) = self.open.lock().unwrap().get(&fh.0).cloned() else {
+        let Some((browse, f)) = self.open.lock().unwrap_or_else(|e| e.into_inner()).get(&fh.0).cloned() else {
             return reply.error(Errno::EBADF);
         };
-        match self.browse().read(&f, offset, size as usize) {
+        match browse.read(&f, offset, size as usize) {
             Ok(bytes) => reply.data(&bytes),
             Err(e) => reply.error(failed("read", &e)),
         }
@@ -209,39 +238,56 @@ impl Filesystem for View {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        _ = self.open.lock().unwrap().remove(&fh.0);
+        _ = self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&fh.0);
         reply.ok();
     }
 
-    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+    fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let Some(path) = self.path(ino) else {
             return reply.error(Errno::ENOENT);
         };
-        let entries = match self.browse().list(&path) {
-            Ok(e) => e,
-            Err(e) => return reply.error(failed("readdir", &e)),
-        };
-        let parent = path
-            .parent()
-            .map_or(INodeNo::ROOT, |p| INodeNo(self.inodes.lock().unwrap().number(p)));
-        let mut all = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (parent, FileType::Directory, "..".to_string()),
-        ];
-        let mut inodes = self.inodes.lock().unwrap();
-        for e in entries {
-            all.push((INodeNo(inodes.number(&path.join(&e.name))), file_type(e.kind), e.name));
+        match self.dir_entries(ino, &path) {
+            Ok(all) => {
+                let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                _ = self
+                    .dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fh, Arc::new(all));
+                reply.opened(FileHandle(fh), FopenFlags::empty());
+            }
+            Err(e) => reply.error(failed("opendir", &e)),
         }
-        drop(inodes);
+    }
+
+    fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let cached = self.dirs.lock().unwrap_or_else(|e| e.into_inner()).get(&fh.0).cloned();
+        let all = match cached {
+            Some(all) => all,
+            None => {
+                let Some(path) = self.path(ino) else {
+                    return reply.error(Errno::ENOENT);
+                };
+                match self.dir_entries(ino, &path) {
+                    Ok(all) => Arc::new(all),
+                    Err(e) => return reply.error(failed("readdir", &e)),
+                }
+            }
+        };
         for (i, (ino, kind, name)) in all
-            .into_iter()
+            .iter()
             .enumerate()
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         {
-            if reply.add(ino, i as u64 + 1, kind, name) {
+            if reply.add(*ino, i as u64 + 1, *kind, name) {
                 break;
             }
         }
+        reply.ok();
+    }
+
+    fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
+        _ = self.dirs.lock().unwrap_or_else(|e| e.into_inner()).remove(&fh.0);
         reply.ok();
     }
 }
@@ -267,18 +313,22 @@ pub fn run(view: View, dir: &Path, every: Duration, refresh: &mut dyn FnMut() ->
     let mut session = fuser::Session::new(view, dir, &config)?;
     let mut unmount = session.unmount_callable();
     let served = std::thread::spawn(move || session.run());
-    let mut last = SystemTime::now();
+    let mut last = Instant::now();
     // until unmounted from outside (`fusermount3 -u`) or signalled
     while !served.is_finished() {
         if signalled(Duration::from_secs(1)) {
-            unmount.unmount()?;
+            if let Err(e) = unmount.unmount()
+                && !served.is_finished()
+            {
+                return Err(e.into());
+            }
             break;
         }
-        if last.elapsed().unwrap_or_default() >= every {
+        if last.elapsed() >= every {
             if let Some(b) = refresh() {
-                *current.lock().unwrap() = Arc::new(b);
+                *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(b);
             }
-            last = SystemTime::now();
+            last = Instant::now();
         }
     }
     let ended = served
@@ -301,7 +351,7 @@ pub fn block_signals() {
 }
 
 /// Whether SIGINT or SIGTERM came within `wait`.
-fn signalled(wait: Duration) -> bool {
+pub(crate) fn signalled(wait: Duration) -> bool {
     // SAFETY: as in block_signals; sigtimedwait only reads the set and timeout
     unsafe {
         let mut set = std::mem::zeroed();
@@ -310,7 +360,7 @@ fn signalled(wait: Duration) -> bool {
         libc::sigaddset(&raw mut set, libc::SIGTERM);
         let timeout = libc::timespec {
             tv_sec: i64::try_from(wait.as_secs()).unwrap_or(1),
-            tv_nsec: 0,
+            tv_nsec: i64::from(wait.subsec_nanos()),
         };
         libc::sigtimedwait(&raw const set, std::ptr::null_mut(), &raw const timeout) > 0
     }

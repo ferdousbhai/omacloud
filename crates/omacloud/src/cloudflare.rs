@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     fail::{self, CliError},
-    loopback::{Came, challenge, on_desktop, open_browser, random_url_safe, wait_for_code},
+    loopback::{Came, challenge, http_client, on_desktop, open_browser, random_url_safe, wait_for_code},
 };
 
 /// Omacloud as Cloudflare knows it (Manage Account, OAuth clients, in
@@ -24,12 +24,7 @@ const CLIENT: &str = "6b4a9ea3ec241e507a1bbc6b4e06ebd5";
 const SCOPE: &str = "workers-scripts.admin";
 
 fn agent() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        // workers.dev and the API turn away clients that don't say what they are
-        .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .context("making a client for Cloudflare")
+    http_client(Duration::from_secs(60)).context("making a client for Cloudflare")
 }
 
 /// Leave to edit Workers in an account the person picks, asked of Cloudflare
@@ -90,16 +85,18 @@ fn allowed_in_browser(client: &str, stand_in: Option<&str>) -> Result<String> {
         ])
         .send()
         .map_err(|e| fail::unavailable(format!("Cloudflare didn't answer: {e}")))?;
+    let status = response.status();
     let said: Value = response
         .text()
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or(Value::Null);
     said["access_token"].as_str().map(str::to_string).ok_or_else(|| {
+        let fallback = format!("it answered {status} with no token");
         let why = said["error_description"]
             .as_str()
             .or_else(|| said["error"].as_str())
-            .unwrap_or("it gave no token");
+            .unwrap_or(&fallback);
         fail::setup(
             "cloudflare_refused",
             format!("Cloudflare didn't let Omacloud in: {why}"),
@@ -148,7 +145,7 @@ impl Api {
     /// If they don't allow it, or give no token.
     pub fn with_leave() -> Result<Self> {
         let client = std::env::var("OMACLOUD_CLOUDFLARE_CLIENT").unwrap_or_else(|_| CLIENT.to_string());
-        let by_token = std::env::var_os("OMACLOUD_CLOUDFLARE_TOKEN").is_some();
+        let by_token = std::env::var("OMACLOUD_CLOUDFLARE_TOKEN").is_ok_and(|s| !s.trim().is_empty());
         let stand_in = std::env::var("OMACLOUD_CLOUDFLARE_OAUTH").ok();
         if !by_token && !client.is_empty() && (on_desktop() || stand_in.is_some()) {
             return Self::new(allowed_in_browser(&client, stand_in.as_deref())?);
@@ -211,6 +208,9 @@ impl Api {
     /// If the token sees none or several, or Cloudflare refuses.
     pub fn account(&self, given: Option<&str>) -> Result<String> {
         if let Some(id) = given {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(fail::usage(format!("{id:?} isn't a valid Cloudflare account id")).into());
+            }
             return Ok(id.to_string());
         }
         let found = self.send(

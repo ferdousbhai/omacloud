@@ -4,12 +4,13 @@
 //! watcher then sees a new file, and the next sync carries it like any other.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use log::{info, warn};
 use omacloud_core::{Engine, Inbox, RepoSpec, inbox};
 
@@ -24,6 +25,10 @@ pub struct Uploads {
     inbox: Inbox,
     /// The marker as last acted on; the outer `None` before the first look.
     seen: Option<Option<String>>,
+    /// Inbox entry names left for another computer under this `(marker, folders)` pair,
+    /// so we don't re-download them every minute while nothing changed.
+    skipped_for: Option<(Option<String>, Option<Vec<String>>)>,
+    skipped: HashSet<String>,
     looked: Option<Instant>,
 }
 
@@ -36,6 +41,8 @@ impl Uploads {
             .map(|inbox| Self {
                 inbox,
                 seen: None,
+                skipped_for: None,
+                skipped: HashSet::new(),
                 looked: None,
             })
     }
@@ -53,6 +60,11 @@ impl Uploads {
             Ok(marker) => marker,
             Err(e) => return warn!("looking at the inbox: {e:#}"),
         };
+        let key = (marker.clone(), folders.map(<[String]>::to_vec));
+        if self.skipped_for.as_ref() != Some(&key) {
+            self.skipped.clear();
+            self.skipped_for = Some(key);
+        }
         if self.seen.as_ref() == Some(&marker) {
             return;
         }
@@ -61,31 +73,33 @@ impl Uploads {
             self.seen = Some(marker);
             return;
         }
-        match self.take_all(engine, root, folders) {
-            // only when all of it went through: what's left is tried again
+        match self.take_all(engine, root) {
+            // only when all of it went through (or is accounted for): what's left is tried again
             Ok(true) => self.seen = Some(marker),
             Ok(false) => {}
             Err(e) => warn!("taking in uploads: {e:#}"),
         }
     }
 
-    /// Whether nothing is left to try again.
-    fn take_all(&self, engine: &mut Engine, root: &Path, folders: Option<&[String]>) -> Result<bool> {
+    /// Whether nothing is left to try again under the current `(marker, folders)`.
+    fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<bool> {
         let waiting = self.inbox.waiting()?;
         if waiting.is_empty() {
             return Ok(true);
         }
         // who is in the account now decides whose word counts
         _ = engine.refresh_devices()?;
-        let (spec, secret, _) = engine.repository()?;
-        let reader = spec
-            .key_files()?
-            .iter()
-            .find_map(|key| omacloud_web::Reader::open(&secret.password, key).ok())
+        let (_, secret, _) = engine.repository()?;
+        let master = serde_json::to_vec(&secret.key)?;
+        let reader = omacloud_web::Reader::with_key(&master)
+            .map_err(anyhow::Error::msg)
             .context("the repository's key didn't open")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut done = true;
         for (name, written) in waiting {
+            if self.skipped.contains(&name) {
+                continue;
+            }
             let opened = self
                 .inbox
                 .read(&name)
@@ -97,21 +111,20 @@ impl Uploads {
                     warn!("an upload was turned away: {e:#}");
                     if now.saturating_sub(written) > KEEP_BAD {
                         self.inbox.remove(&name)?;
+                    } else {
+                        // a key rotation in progress may make this readable on a later look
+                        done = false;
                     }
                     continue;
                 }
             };
-            // a folder this computer doesn't sync is another computer's to take
-            let top = upload
-                .path
-                .components()
-                .next()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned());
-            if folders.is_some_and(|f| !top.is_some_and(|t| f.contains(&t))) {
-                done = false;
+            // a folder or subfolder this computer doesn't sync is another computer's to take
+            if !engine.accepts_upload(&upload.path) {
+                _ = self.skipped.insert(name);
                 continue;
             }
-            let to = save(root, &upload)?;
+            let dest = engine.on_disk(&upload.path);
+            let to = save(root, &dest, &upload)?;
             info!(
                 "took in {} from {}",
                 to.display(),
@@ -123,7 +136,7 @@ impl Uploads {
     }
 }
 
-/// A name beside `path` that nothing has: `plan (2).md`.
+/// A name beside `path` that nothing (including a broken symlink) has: `plan (2).md`.
 fn free_name(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let ext = path
@@ -132,38 +145,74 @@ fn free_name(path: &Path) -> PathBuf {
         .unwrap_or_default();
     (2..)
         .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
+        .find(|p| fs::symlink_metadata(p).is_err())
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Save an upload under `root`: where it was saved. A browser's never goes
+/// Reject any symlink between `root` and `target` so an upload can't write outside `root`.
+fn reject_symlinks(root: &Path, target: &Path) -> Result<()> {
+    let rel = target
+        .strip_prefix(root)
+        .with_context(|| format!("upload target {} is outside {}", target.display(), root.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            bail!("refusing to save upload through symlink {}", cur.display());
+        }
+    }
+    Ok(())
+}
+
+/// Save an upload at `dest` under `root`: where it was saved. A browser's never goes
 /// over a file that's there (unless it's the same file, taken in before); an
 /// agent's does, as editing a file is what it was let in to do, and what was
 /// there is the version before.
-fn save(root: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
-    let mut to = root.join(&upload.path);
-    if let Ok(there) = fs::read(&to) {
-        if there == upload.content {
-            return Ok(to);
+fn save(root: &Path, dest: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
+    reject_symlinks(root, dest)?;
+    let mut to = dest.to_path_buf();
+    if let Ok(meta) = fs::symlink_metadata(&to) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to overwrite symlink {}", to.display());
         }
-        if !upload.replace {
+        if meta.is_dir() {
+            if upload.replace {
+                bail!("refusing to overwrite directory {}", to.display());
+            }
             to = free_name(&to);
+        } else if let Ok(there) = fs::read(&to) {
+            if there == upload.content {
+                return Ok(to);
+            }
+            if !upload.replace {
+                to = free_name(&to);
+            }
         }
     }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
+    reject_symlinks(root, &to)?;
     // whole under another name first (one that stays on this computer): a sync never sees half of it
     let part = to.with_file_name(format!(
         ".{}.part.nosync",
         to.file_name().unwrap_or_default().to_string_lossy()
     ));
-    fs::write(&part, &upload.content)?;
-    if let Some(mtime) = upload.mtime {
-        let file = fs::File::options().write(true).open(&part)?;
-        _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime));
+    let write_res = (|| -> Result<()> {
+        fs::write(&part, &upload.content)?;
+        if let Some(mtime) = upload.mtime {
+            let file = fs::File::options().write(true).open(&part)?;
+            _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime));
+        }
+        fs::rename(&part, &to).with_context(|| format!("saving {}", to.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        _ = fs::remove_file(&part);
     }
-    fs::rename(&part, &to).with_context(|| format!("saving {}", to.display()))?;
+    write_res?;
     Ok(to)
 }
 
@@ -181,20 +230,20 @@ mod tests {
             replace: false,
         };
         assert_eq!(
-            save(dir.path(), &upload(b"one")).unwrap(),
+            save(dir.path(), &dir.path().join("Work/plan.md"), &upload(b"one")).unwrap(),
             dir.path().join("Work/plan.md")
         );
         // the same file again (two computers took it in): still one
         assert_eq!(
-            save(dir.path(), &upload(b"one")).unwrap(),
+            save(dir.path(), &dir.path().join("Work/plan.md"), &upload(b"one")).unwrap(),
             dir.path().join("Work/plan.md")
         );
         assert_eq!(
-            save(dir.path(), &upload(b"two")).unwrap(),
+            save(dir.path(), &dir.path().join("Work/plan.md"), &upload(b"two")).unwrap(),
             dir.path().join("Work/plan (2).md")
         );
         assert_eq!(
-            save(dir.path(), &upload(b"three")).unwrap(),
+            save(dir.path(), &dir.path().join("Work/plan.md"), &upload(b"three")).unwrap(),
             dir.path().join("Work/plan (3).md")
         );
         assert_eq!(fs::read(dir.path().join("Work/plan.md")).unwrap(), b"one");
@@ -209,8 +258,21 @@ mod tests {
             replace: true,
             ..upload(b"edited")
         };
-        assert_eq!(save(dir.path(), &edit).unwrap(), dir.path().join("Work/plan.md"));
+        assert_eq!(
+            save(dir.path(), &dir.path().join("Work/plan.md"), &edit).unwrap(),
+            dir.path().join("Work/plan.md")
+        );
         assert_eq!(fs::read(dir.path().join("Work/plan.md")).unwrap(), b"edited");
         assert_eq!(fs::read_dir(dir.path().join("Work")).unwrap().count(), 3);
+
+        // refuses to write through a symlink
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("Escape")).unwrap();
+        let escaped = inbox::Upload {
+            path: PathBuf::from("Escape/pwn.txt"),
+            ..upload(b"bad")
+        };
+        assert!(save(dir.path(), &dir.path().join("Escape/pwn.txt"), &escaped).is_err());
+        assert!(!outside.path().join("pwn.txt").exists());
     }
 }

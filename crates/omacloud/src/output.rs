@@ -461,10 +461,12 @@ impl CliError {
     }
 
     /// Prints the error on stderr and returns the exit code, 1. For a
-    /// machine it is the error object on one line, the last on stderr, after
-    /// any warning logged before it: a reader takes the last line.
+    /// machine (or when `OMACLOUD_ERROR_FORMAT=json` is set by a PTY host like
+    /// the desktop app) it is the error object on one line, the last on stderr,
+    /// after any warning logged before it: a reader takes the last line.
     pub fn report(&self, mode: Mode) -> u8 {
-        if mode.is_machine() {
+        let json_err = mode.is_machine() || std::env::var_os("OMACLOUD_ERROR_FORMAT").is_some_and(|v| v == "json");
+        if json_err {
             eprintln!("{}", self.json());
         } else {
             eprintln!("{}", self.text());

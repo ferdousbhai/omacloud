@@ -956,7 +956,7 @@ const BUCKET: &str = "bucket";
 /// `coordinator` of a computer set up on the Omacloud network, which is gone.
 const OLD_NETWORK: &str = "network";
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct FolderChoice {
     /// Folders this device adds to the account
     #[serde(default)]
@@ -1008,27 +1008,59 @@ fn user_dirs(home: &Path) -> Vec<(&'static str, String)> {
     .collect()
 }
 
+/// Parsed XDG user directories for one machine, loaded once per command.
+struct UserDirs {
+    names: BTreeMap<String, String>,
+    at_home: Vec<String>,
+}
+
+impl UserDirs {
+    fn load(home: &Path) -> Self {
+        let entries = user_dirs(home);
+        let names = entries
+            .iter()
+            .filter_map(|(name, value)| {
+                let local = value.replace("$HOME/", "");
+                let direct = !local.is_empty() && !local.contains('/') && !local.starts_with('$');
+                (direct && local != *name).then(|| ((*name).to_string(), local))
+            })
+            .collect();
+        let at_home = entries
+            .into_iter()
+            .filter(|(name, value)| {
+                matches!(*name, "Desktop" | "Downloads") && matches!(value.as_str(), "$HOME" | "$HOME/")
+            })
+            .map(|(name, _)| name.to_string())
+            .collect();
+        Self { names, at_home }
+    }
+
+    fn folder_name(&self, home: &Path, name: &str) -> Result<String> {
+        let name = name.trim().trim_end_matches('/');
+        let name = name.strip_prefix("~/").unwrap_or(name);
+        let name = Path::new(name)
+            .strip_prefix(home)
+            .ok()
+            .and_then(Path::to_str)
+            .unwrap_or(name);
+        if name.is_empty() || name.contains('/') || name.starts_with('.') {
+            return Err(fail::usage(format!("{name:?} isn't a folder directly in home"))
+                .hint("give one like Music")
+                .into());
+        }
+        Ok(self
+            .names
+            .iter()
+            .find(|(_, local)| local.as_str() == name)
+            .map_or_else(|| name.to_string(), |(account, _)| account.clone()))
+    }
+}
+
 /// The account's name for a folder of home given by its name here
 /// (`Bilder` is `Pictures` when that's where Pictures lives here), or a
 /// usage error when it isn't a folder directly in home.
 fn folder_name(home: &Path, name: &str) -> Result<String> {
-    // by its path too, as a file manager or a shell's completion gives it
-    let name = name.trim().trim_end_matches('/');
-    let name = name.strip_prefix("~/").unwrap_or(name);
-    let name = Path::new(name)
-        .strip_prefix(home)
-        .ok()
-        .and_then(Path::to_str)
-        .unwrap_or(name);
-    if name.is_empty() || name.contains('/') || name.starts_with('.') {
-        return Err(fail::usage(format!("{name:?} isn't a folder directly in home"))
-            .hint("give one like Music")
-            .into());
-    }
-    Ok(xdg_names(home)
-        .into_iter()
-        .find(|(_, local)| local == name)
-        .map_or_else(|| name.to_string(), |(account, _)| account))
+    UserDirs::load(home).folder_name(home, name)
 }
 
 /// A folder of home by its account name, and where it lives here (`local`:
@@ -1041,26 +1073,45 @@ fn folder_here(home: &Path, local: &BTreeMap<String, String>, name: &str) -> Val
 /// the English names the account uses (`Documents` -> `Dokumente`). Only
 /// folders directly in home count.
 fn xdg_names(home: &Path) -> BTreeMap<String, String> {
-    user_dirs(home)
-        .into_iter()
-        .filter_map(|(name, value)| {
-            let local = value.replace("$HOME/", "");
-            let direct = !local.is_empty() && !local.contains('/') && !local.starts_with('$');
-            (direct && local != name).then(|| (name.to_string(), local))
-        })
-        .collect()
+    UserDirs::load(home).names
 }
 
 /// The usual folders this computer points at home itself (Omarchy's
 /// `XDG_DESKTOP_DIR="$HOME/"`): there is no such folder to sync.
 fn xdg_at_home(home: &Path) -> Vec<String> {
-    user_dirs(home)
-        .into_iter()
-        .filter(|(name, value)| {
-            matches!(*name, "Desktop" | "Downloads") && matches!(value.as_str(), "$HOME" | "$HOME/")
-        })
-        .map(|(name, _)| name.to_string())
-        .collect()
+    UserDirs::load(home).at_home
+}
+
+/// Create a private directory (`0o700`) for keys, state, and lock files.
+fn create_private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+/// First `n` Unicode scalar values of `s`, safe for any UTF-8 string.
+fn prefix_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Single-quote `s` safely for POSIX shells.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Preserve an outer recovery instruction even when `err` carries a `CliError`
+/// (`fail::classify` otherwise surfaces only the inner `CliError`).
+fn with_recovery_note(err: anyhow::Error, note: String) -> anyhow::Error {
+    if let Some(inner) = err.chain().find_map(|c| c.downcast_ref::<CliError>()) {
+        let mut updated = inner.clone();
+        updated.message = format!("{note}: {}", updated.message);
+        return updated.into();
+    }
+    err.context(note)
 }
 
 fn yes() -> bool {
@@ -1603,7 +1654,9 @@ fn qr_for_terminal(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Until Enter (or the terminal going away), or `at_most`.
+/// Until Enter (or the terminal going away), SIGINT/SIGTERM, or `at_most`.
+/// Call [`mount::block_signals`] before starting threads so Ctrl-C wakes this
+/// and lets the caller clean up.
 fn wait_for_enter(at_most: Duration) {
     let (done, wait) = std::sync::mpsc::channel();
     _ = std::thread::spawn(move || {
@@ -1611,26 +1664,38 @@ fn wait_for_enter(at_most: Duration) {
         _ = std::io::stdin().read_line(&mut line);
         _ = done.send(());
     });
-    _ = wait.recv_timeout(at_most);
+    let deadline = Instant::now() + at_most;
+    loop {
+        if wait.try_recv().is_ok() {
+            return;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if mount::signalled(left.min(Duration::from_millis(200))) {
+            return;
+        }
+    }
 }
 
-/// Switch this device to a newer bucket key, if one was published. A daemon
-/// sees the saved config and restarts into it.
-fn follow_bucket_key(paths: &Paths, e: &mut Engine) -> Result<()> {
+/// Switch this device to a newer bucket key, if one was published. Returns
+/// `true` when the key switched (so the daemon restarts into it immediately).
+fn follow_bucket_key(paths: &Paths, e: &mut Engine) -> Result<bool> {
     let mut config = load(paths)?;
-    let seq = match e.key_change_since(config.bucket_key_seq)? {
-        KeyChange::None => return Ok(()),
-        KeyChange::CaughtUp(seq) => seq,
+    let (seq, switched) = match e.key_change_since(config.bucket_key_seq)? {
+        KeyChange::None => return Ok(false),
+        KeyChange::CaughtUp(seq) => (seq, false),
         KeyChange::Switch(seq, key) => {
             config.repo.set_key(&key);
             info!("switched to bucket key {seq}");
-            seq
+            (seq, true)
         }
     };
     // said first: said and not saved, it's only said again
     e.ack_bucket_key(seq)?;
     config.bucket_key_seq = seq;
-    save(paths, &config)
+    save(paths, &config)?;
+    Ok(switched)
 }
 
 fn engine(paths: &Paths, config: &Config) -> Result<Engine> {
@@ -1867,6 +1932,7 @@ fn hosted(
     if given.bucket.is_some()
         || given.access_key_id.is_some()
         || given.endpoint.is_some()
+        || given.region.is_some()
         || given.account.is_some()
         || given.root.is_some()
         || given.coordination_bucket.is_some()
@@ -1874,6 +1940,9 @@ fn hosted(
         return Err(fail::usage("storage at Omacloud takes no bucket or key: the site makes them").into());
     }
     let (name, size, price) = storage_plan(plan_name)?;
+    if recovery.is_none() {
+        need_terminal_for_recovery_code()?;
+    }
     let plan = match recovery {
         Some(code) => {
             let root =
@@ -1900,7 +1969,6 @@ fn hosted(
                     .into(),
             );
         }
-        need_terminal_for_recovery_code()?;
         eprintln!(
             "Storage at Omacloud is a subscription: {price} a month for {size}, paid through Stripe. It renews \
              each month until you end it. When it ends, what is stored there is deleted: `omacloud export --to` \
@@ -2014,7 +2082,7 @@ fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Op
         need_terminal_for_recovery_code()?;
         check_bucket(coord.as_ref())?;
     }
-    fs::create_dir_all(&paths.data)?;
+    create_private_dir(&paths.data)?;
     let signing = load_or_create_key(&paths.device_key())?;
     let me = fingerprint(&public_hex(&signing));
     fs::create_dir_all(&config.folder)?;
@@ -2094,11 +2162,39 @@ const REFUSED_WAIT: Duration = Duration::from_secs(300);
 
 /// Why the daemon stopped.
 enum Ended {
+    /// Stopped cleanly on SIGINT/SIGTERM (e.g. `systemctl --user stop`).
+    Interrupted,
     /// Removed from the account, or the account can't be verified.
     Stopped,
     /// The package replaced the binary, or settings sync or the bucket's key
     /// changed: restart into the new one.
     Upgraded,
+}
+
+/// Acquire a non-blocking exclusive lock so only one `watch` daemon runs per
+/// config. Held until the returned `File` is dropped.
+fn acquire_watch_lock(paths: &Paths) -> Result<fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    create_private_dir(&paths.data)?;
+    let lock_path = paths.data.join("watch.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    // SAFETY: flock on a valid open file descriptor
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(fail::usage("another omacloud watch daemon is already running for this config").into());
+        }
+        return Err(err).with_context(|| format!("locking {}", lock_path.display()));
+    }
+    Ok(file)
 }
 
 /// Exit status to be restarted (an upgrade, a changed config): a failure to
@@ -2109,6 +2205,7 @@ const UPGRADED: i32 = 75;
 /// Keep the folders in sync, until sync must stop or an upgrade replaced
 /// this binary.
 fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
+    let _watch_lock = acquire_watch_lock(paths)?;
     power::be_nice();
     let mut engine = engine(paths, config)?;
     let exe = Exe::running();
@@ -2116,6 +2213,14 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     // a path changed, or `None`: events were lost, look at everything
     let (files, rx) = mpsc::channel();
     let bell_wake = files.clone();
+    let sig_wake = files.clone();
+    let stop_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_signal.clone();
+    std::thread::spawn(move || {
+        while !mount::signalled(Duration::from_secs(1)) {}
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        _ = sig_wake.send(Some(Vec::new()));
+    });
     let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         _ = files.send(match res {
             // a file or folder opened or read changed nothing, and this
@@ -2225,7 +2330,10 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         }
     }
     let config_mtime = || fs::metadata(&paths.config).and_then(|m| m.modified()).ok();
+    let ignore_mtime = || fs::metadata(paths.ignore()).and_then(|m| m.modified()).ok();
     let mut config_seen = config_mtime();
+    let mut ignore_seen = ignore_mtime();
+    let mut current_folders = config.folders.clone();
     let (mut seen_marker, mut full_at, mut folders_changed) = (None, None, false);
     // the change marker, looked at no more than once a poll: a browser's
     // files wake this loop every second or two, and need no storage request
@@ -2234,6 +2342,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     // through: a sync that keeps failing mustn't walk every file each poll
     let mut rescan_at: Option<Instant> = None;
     loop {
+        if stop_signal.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Ended::Interrupted);
+        }
         let (mono, wall) = (clocks.0.elapsed(), clocks.1.elapsed().unwrap_or_default());
         clocks = (Instant::now(), std::time::SystemTime::now());
         let slept = wall > mono + Duration::from_secs(30);
@@ -2245,8 +2356,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             active_at = Instant::now();
         }
         // the config was edited: folders are followed as they are; settings
-        // sync turned on or off, or a new bucket key, restarts into it (exit
-        // 75, as for an upgrade, which the unit restarts)
+        // sync, limits, notifications, or a new bucket key restarts into it
+        // (exit 75, as for an upgrade, which the unit restarts)
         let now = config_mtime();
         if now != config_seen {
             config_seen = now;
@@ -2255,16 +2366,42 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     || c.settings_skip != config.settings_skip
                     || c.settings_files != config.settings_files
                     || c.repo != config.repo
+                    || c.limits != config.limits
+                    || c.notifications != config.notifications
+                    || c.device != config.device
+                    || c.folder != config.folder
+                    || c.coordinator != config.coordinator
+                    || c.coordination_bucket != config.coordination_bucket
+                    || c.folders.is_some() != config.folders.is_some()
                 {
-                    info!("settings sync or the bucket's key changed; restarting into it");
+                    info!("config changed; restarting into it");
                     return Ok(Ended::Upgraded);
                 }
-                if let Some(choice) = c.folders {
-                    info!("folder choice changed");
-                    engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
-                    folders_changed = true;
+                if c.folders != current_folders {
+                    current_folders = c.folders.clone();
+                    if let Some(choice) = c.folders {
+                        info!("folder choice changed");
+                        engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
+                        folders_changed = true;
+                    }
                 }
             }
+        }
+        // user ignore rules edited: reload without restarting
+        let now_ignore = ignore_mtime();
+        if now_ignore != ignore_seen {
+            ignore_seen = now_ignore;
+            let rules = match fs::read_to_string(paths.ignore()) {
+                Ok(text) => text.lines().map(str::to_string).collect(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => {
+                    warn!("reading ignore rules: {err}");
+                    Vec::new()
+                }
+            };
+            info!("ignore rules changed");
+            engine.set_ignore_rules(rules);
+            engine.request_rescan();
         }
         bar.beat();
         // between syncs: an upgrade restarts into the new binary
@@ -2306,7 +2443,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 warn!("closing old web links: {e:#}");
             }
             record_packages(config, &mut engine);
-            _ = record_choices(paths, config, &mut engine);
+            _ = record_choices(paths, config, &mut engine, None);
             if config.repo.supports_browser()
                 && let Err(e) = browsers_now(paths, &mut engine, config)
             {
@@ -2458,7 +2595,12 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     .collect();
                 bell.set_published(published);
             }
+            let has_held = !engine.held_settings().is_empty();
             match &synced {
+                Synced::Ok if has_held => bar.say(
+                    bar::Standing::Attention,
+                    "a setting changed on two computers: choose one",
+                ),
                 Synced::Ok if over => bar.say(bar::Standing::Attention, "storage is full: changes here wait"),
                 Synced::Ok => bar.say(bar::Standing::Synced, "up to date"),
                 Synced::Failed if waiting => {
@@ -2466,7 +2608,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 }
                 Synced::Failed => bar.say(bar::Standing::Syncing, "couldn't sync, trying again"),
                 Synced::Refused => bar.say(bar::Standing::Attention, "your storage refused this computer's key"),
-                Synced::Stop => bar.say(bar::Standing::Attention, "stopped: open Omacloud to see why"),
+                Synced::Stop => bar.say_sticky(bar::Standing::Attention, "stopped: open Omacloud to see why"),
             }
             match synced {
                 Synced::Stop => {
@@ -2511,23 +2653,26 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     refused_at = Some(Instant::now());
                 }
             }
-            // the account's new bucket key: saved, it restarts this into it. A
+            // the account's new bucket key: saved, restart immediately into it. A
             // key just refused can't read one
-            if refused_at.is_none_or(|t: Instant| t.elapsed() >= REFUSED_WAIT)
-                && let Err(e) =
-                    follow_bucket_key(paths, &mut engine).and_then(|()| retire_old_token(paths, &mut engine).map(drop))
-            {
-                warn!("checking for a new bucket key: {e:#}");
+            if refused_at.is_none_or(|t: Instant| t.elapsed() >= REFUSED_WAIT) {
+                match follow_bucket_key(paths, &mut engine) {
+                    Ok(true) => return Ok(Ended::Upgraded),
+                    Ok(false) => {
+                        if let Err(e) = retire_old_token(paths, &mut engine) {
+                            warn!("retiring the old token: {e:#}");
+                        }
+                    }
+                    Err(e) => warn!("checking for a new bucket key: {e:#}"),
+                }
             }
-            if let Some(a) = alerts.as_mut() {
-                a.check(&mut engine);
-            }
-            if !engine.settings_status().held.is_empty() {
-                bar.say(
-                    bar::Standing::Attention,
-                    "a setting changed on two computers: choose one",
-                );
-            }
+        }
+        // check join requests and held settings even while idle
+        if !paused
+            && !refused
+            && let Some(a) = alerts.as_mut()
+        {
+            a.check(&mut engine);
         }
         // what a browser uploaded: saved here, for the next sync to carry
         if let (Some(u), false) = (uploads.as_mut(), paused || refused) {
@@ -2546,6 +2691,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         let until = engine
             .next_noisy_due()
             .map_or(until, |due| due.max(Duration::from_secs(1)).min(until));
+        // cap sleep so bar heartbeats, uploads, new-folder offers, config/ignore
+        // reloads, battery checks, and upgrade detection never starve
+        let until = until.min(Duration::from_secs(10));
         // what `status` shows of them, when it changed
         let now_noisy = engine.noisy();
         if now_noisy != last_noisy {
@@ -2562,6 +2710,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         };
         match rx.recv_timeout(until) {
             Ok(changed) => {
+                if stop_signal.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(Ended::Interrupted);
+                }
                 // the doorbell's empty wake isn't a change here
                 if changed.as_ref().is_none_or(|c| !c.is_empty()) {
                     active_at = Instant::now();
@@ -2569,6 +2720,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 notice(changed);
                 let first = Instant::now();
                 loop {
+                    if stop_signal.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(Ended::Interrupted);
+                    }
                     match rx.recv_timeout(quiet) {
                         Ok(more) => {
                             notice(more);
@@ -2907,9 +3061,13 @@ fn main() -> std::process::ExitCode {
         agent_skill::refresh(&home, &SKILL);
     }
     if let Cmd::Watch { poll } = cli.cmd {
+        // block SIGINT/SIGTERM before spawning any threads so clean stops
+        // unwind through `Bar::drop` and update `bar.json`
+        mount::block_signals();
         // the daemon: systemd acts on these exit codes (contrib/omacloud.service)
         let ended = Paths::new(cli.config).and_then(|paths| watch(&paths, &load(&paths)?, Duration::from_secs(poll)));
         match ended {
+            Ok(Ended::Interrupted) => return std::process::ExitCode::SUCCESS,
             Ok(Ended::Upgraded) => std::process::exit(UPGRADED),
             // the account stopped (this device was removed): a human looks
             Ok(Ended::Stopped) => std::process::exit(2),
@@ -3028,6 +3186,9 @@ fn run(cli: Cli) -> Out {
             let (bucket, key_secret, hosted_plan) = if bucket.provider == Some(Provider::Omacloud)
                 && join_code.is_none()
             {
+                if coordinator.is_some() || repo.is_some() {
+                    return Err(fail::usage("storage at Omacloud takes no --coordinator or --repo").into());
+                }
                 let (bucket, secret, plan) = hosted(&paths, &bucket, plan_name.as_deref(), recovery_code.as_deref())?;
                 (bucket, Some(secret), Some(plan))
             } else if plan_name.is_some() {
@@ -3132,7 +3293,7 @@ fn run(cli: Cli) -> Out {
             let config = load(&paths)?;
             let mut e = engine(&paths, &config)?;
             record_packages(&config, &mut e);
-            _ = record_choices(&paths, &config, &mut e);
+            _ = record_choices(&paths, &config, &mut e, None);
             let st = match e.sync() {
                 Err(err) if err.downcast_ref::<Membership>() == Some(&Membership::NotApproved) => {
                     let me = fingerprint(&e.device_key());
@@ -3145,7 +3306,7 @@ fn run(cli: Cli) -> Out {
                 other => other?,
             };
             let summary = format!("pushed {}, pulled {}, conflicts {}", st.pushed, st.pulled, st.conflicts);
-            follow_bucket_key(&paths, &mut e)?;
+            _ = follow_bucket_key(&paths, &mut e)?;
             let data = json!({
                 "pushed": st.pushed,
                 "pulled": st.pulled,
@@ -3175,9 +3336,11 @@ fn run(cli: Cli) -> Out {
             let (name, size, price) = storage_plan(plan_name.as_deref())?;
             let plan = plan::Plan::make(&paths.subscription())?;
             fs::write(paths.subscribing(), "")?;
+            let standing = plan.status().ok();
+            let is_active = standing.as_ref().is_some_and(|s| s["active"] == json!(true));
             // subscribed already, and another plan named: move to it
-            if named && plan.active() {
-                if plan.status()?["plan"] == json!(name) {
+            if named && is_active {
+                if standing.as_ref().is_some_and(|s| s["plan"] == json!(name)) {
                     return Ok(
                         Response::new(json!({ "plan": name, "changed": false }), "already on that plan")
                             .human(format!("You're on the {size} plan already.")),
@@ -3196,7 +3359,7 @@ fn run(cli: Cli) -> Out {
                     "Your subscription is now {size} of storage at {price} a month."
                 )));
             }
-            if plan.active() {
+            if is_active {
                 return Ok(Response::new(json!({ "active": true }), "already subscribed")
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));
             }
@@ -3226,7 +3389,7 @@ fn run(cli: Cli) -> Out {
                 Some(SubscriptionCmd::Manage) => {
                     let url = plan.portal()?;
                     // said before the page that ends it: what ends with it
-                    let stored = plan.storage_paid() > 0;
+                    let stored = paths.hosted().exists() || plan.storage_paid() > 0;
                     let warning = if stored {
                         "Your files are kept in storage at Omacloud. If you end the subscription, that storage is \
                          deleted when the month you paid for is over, and the files in it can't be brought back. \
@@ -3334,7 +3497,8 @@ fn run(cli: Cli) -> Out {
         Cmd::Deleted { days } => {
             let config = load(&paths)?;
             let now = omacloud_core::jiff::Timestamp::now();
-            let since = omacloud_core::jiff::Timestamp::from_second(now.as_second() - i64::from(days) * 86_400)?;
+            let secs = i64::from(days).saturating_mul(86_400);
+            let since = omacloud_core::jiff::Timestamp::from_second(now.as_second().saturating_sub(secs).max(0))?;
             let mut e = engine(&paths, &config)?;
             e.load_folders()?;
             let mut gone = e.deleted(since)?;
@@ -3386,7 +3550,7 @@ fn run(cli: Cli) -> Out {
             // before any thread starts, so Ctrl-C reaches the unmount
             mount::block_signals();
             let config = load(&paths)?;
-            let dir = std::path::absolute(dir)?;
+            let dir = absolute(&dir)?;
             let mut e = engine(&paths, &config)?;
             e.load_folders()?;
             let inside = if config.folders.is_some() {
@@ -3561,9 +3725,10 @@ fn run(cli: Cli) -> Out {
                 save(&paths, &config)?;
             }
             let mut e = engine(&paths, &config)?;
-            let mut out = settings_text(&e.settings_status());
+            let settings_st = e.settings_status();
+            let mut out = settings_text(&settings_st);
             record_packages(&config, &mut e);
-            _ = record_choices(&paths, &config, &mut e);
+            _ = record_choices(&paths, &config, &mut e, Some(&settings_st.own));
             let st = e.sync()?;
             say!(out, "files and settings: pulled {}", st.pulled);
             // only a computer taking another's place gets what it backed up only
@@ -3669,7 +3834,7 @@ fn run(cli: Cli) -> Out {
             Ok(Response::new(data, summary.clone()).human(format!("{summary}\n{}", leftover_text(&r))))
         }
         Cmd::Bar { action } => {
-            fs::create_dir_all(&paths.data)?;
+            create_private_dir(&paths.data)?;
             fs::write(paths.bar_decided(), "")?;
             let home = Paths::config_home();
             match action {
@@ -3710,6 +3875,10 @@ fn run(cli: Cli) -> Out {
         Cmd::WebLink { keep, .. } => {
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("a web link (it opens your files)").into());
+            }
+            if !keep {
+                // block SIGINT/SIGTERM before any background threads start so Ctrl-C closes the link cleanly
+                mount::block_signals();
             }
             let (config, code) = WebCode::with_upload(&paths)?;
             let seed: [u8; omacloud_web::link::SEED] = rand::random();
@@ -3782,45 +3951,60 @@ fn run(cli: Cli) -> Out {
             let repo = &spec.repository;
             let mut out = String::new();
             if spec.is_dropbox() {
+                let target = format!(
+                    "rclone:dropbox:Apps/Omacloud{}",
+                    spec.options.get("root").map_or("", |r| r.trim_end_matches('/'))
+                );
                 say!(
                     out,
                     "# restore without omacloud: restic reads Dropbox through rclone (a remote you\n\
                      # set up, here called dropbox), or copy it first with `omacloud export --to <folder>`\n\
                      # (repository epoch {epoch})\n\
-                     RESTIC_PASSWORD='{password}' \\\n  \
-                     restic -r rclone:dropbox:Apps/Omacloud{} restore latest --target <dir>",
-                    spec.options.get("root").map_or("", |r| r.trim_end_matches('/'))
+                     RESTIC_PASSWORD={} \\\n  \
+                     restic -r {} restore latest --target <dir>",
+                    sh_quote(&password),
+                    sh_quote(&target),
                 );
                 return Ok(Response::new(Value::Null, "export").human(out.trim_end()));
             }
             if spec.is_gdrive() {
+                let target = format!(
+                    "rclone:gdrive:{}",
+                    spec.options.get("root").map_or("Omacloud", |r| r.trim_matches('/'))
+                );
                 say!(
                     out,
                     "# restore without omacloud: restic reads Google Drive through rclone (a remote you\n\
                      # set up, here called gdrive), or copy it first with `omacloud export --to <folder>`\n\
                      # (repository epoch {epoch})\n\
-                     RESTIC_PASSWORD='{password}' \\\n  \
-                     restic -r rclone:gdrive:{} restore latest --target <dir>",
-                    spec.options.get("root").map_or("Omacloud", |r| r.trim_matches('/'))
+                     RESTIC_PASSWORD={} \\\n  \
+                     restic -r {} restore latest --target <dir>",
+                    sh_quote(&password),
+                    sh_quote(&target),
                 );
                 return Ok(Response::new(Value::Null, "export").human(out.trim_end()));
             }
             if spec.is_remote() {
                 let opt = |k: &str| spec.options.get(k).cloned().unwrap_or_default();
+                let target = format!(
+                    "s3:{}/{}{}",
+                    opt("endpoint"),
+                    opt("bucket"),
+                    opt("root").trim_end_matches('/')
+                );
                 say!(
                     out,
                     "# restore without omacloud: restic or rustic, this bucket and password\n\
                      # (repository epoch {epoch}; restic reads any S3 storage's key from the AWS_ names,\n\
                      # whoever the provider is)\n\
-                     AWS_ACCESS_KEY_ID='{}' AWS_SECRET_ACCESS_KEY='{}' AWS_DEFAULT_REGION='{}' \\\n  \
-                     RESTIC_PASSWORD='{password}' \\\n  \
-                     restic -r s3:{}/{}{} restore latest --target <dir>",
-                    opt("access_key_id"),
-                    opt("secret_access_key"),
-                    opt("region"),
-                    opt("endpoint"),
-                    opt("bucket"),
-                    opt("root").trim_end_matches('/')
+                     AWS_ACCESS_KEY_ID={} AWS_SECRET_ACCESS_KEY={} AWS_DEFAULT_REGION={} \\\n  \
+                     RESTIC_PASSWORD={} \\\n  \
+                     restic -r {} restore latest --target <dir>",
+                    sh_quote(&opt("access_key_id")),
+                    sh_quote(&opt("secret_access_key")),
+                    sh_quote(&opt("region")),
+                    sh_quote(&password),
+                    sh_quote(&target),
                 );
                 return Ok(Response::new(Value::Null, "export").human(out.trim_end()));
             }
@@ -3834,7 +4018,9 @@ fn run(cli: Cli) -> Out {
             say!(out);
             say!(
                 out,
-                "RESTIC_PASSWORD='{password}' restic -r {repo} restore latest --target <dir>"
+                "RESTIC_PASSWORD={} restic -r {} restore latest --target <dir>",
+                sh_quote(&password),
+                sh_quote(repo),
             );
             Ok(Response::new(Value::Null, "export").human(out.trim_end()))
         }
@@ -4035,7 +4221,7 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                     } else {
                         format!("{name} is removed; finish with `omacloud bucket set-key`")
                     };
-                    err.context(finish)
+                    with_recovery_note(err, finish)
                 })?;
                 if on_gdrive {
                     say!(
@@ -4339,8 +4525,8 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
             };
             let hosted = subscribed.is_some();
             let (url, account) = if let Some(out) = std::env::var_os("OMACLOUD_CONNECTOR_OUT") {
-                // for trying the connector without Cloudflare: its settings, to a file
-                fs::write(&out, &settings)?;
+                // for trying the connector without Cloudflare: its settings, to a private file
+                write_private(Path::new(&out), settings.as_bytes())?;
                 ("http://127.0.0.1".to_string(), String::new())
             } else if let Some(plan) = &subscribed {
                 (plan.connect(&name, &settings)?, String::new())
@@ -4485,11 +4671,10 @@ fn browsers_now(
         _ = fs::write(paths.browsers(), "[]");
         return Ok((notes, found));
     }
-    let (spec, secret, _) = e.repository()?;
-    let reader = spec
-        .key_files()?
-        .iter()
-        .find_map(|key| omacloud_web::Reader::open(&secret.password, key).ok())
+    let (_, secret, _) = e.repository()?;
+    let master = serde_json::to_vec(&secret.key)?;
+    let reader = omacloud_web::Reader::with_key(&master)
+        .map_err(anyhow::Error::msg)
         .context("the repository's key didn't open")?;
     for (id, sealed) in sealed {
         let Some(note) = reader
@@ -4535,7 +4720,7 @@ fn browsers(paths: &Paths, action: BrowsersCmd) -> Out {
                 say!(
                     out,
                     "{}  {}  ({lock})",
-                    &id[..id.len().min(8)],
+                    prefix_chars(id, 8),
                     output::terminal_safe(&note.name)
                 );
             }
@@ -4556,10 +4741,20 @@ fn browsers(paths: &Paths, action: BrowsersCmd) -> Out {
         }
         BrowsersCmd::Remove { id, yes } => {
             let mut matching = found.iter().filter(|(full, _)| full.starts_with(&id));
-            let (Some((full, note)), None) = (matching.next(), matching.next()) else {
-                return Err(fail::not_found(format!("no one browser's id starts with {id}"))
-                    .hint("`omacloud browsers` lists them")
-                    .into());
+            let (full, note) = match (matching.next(), matching.next()) {
+                (Some(one), None) => one,
+                (None, _) => {
+                    return Err(fail::not_found(format!("no browser's id starts with {id}"))
+                        .hint("`omacloud browsers` lists them")
+                        .into());
+                }
+                (Some(_), Some(_)) => {
+                    return Err(
+                        CliError::new("ambiguous", Kind::Usage, format!("{id} matches several browsers"))
+                            .hint("give more of the id from `omacloud browsers`")
+                            .into(),
+                    );
+                }
             };
             let name = output::terminal_safe(&note.name);
             confirm(
@@ -4591,7 +4786,9 @@ fn browsers(paths: &Paths, action: BrowsersCmd) -> Out {
                         here_only: false,
                     },
                 )
-                .map_err(|err| err.context(format!("{name} is removed; finish with `omacloud bucket set-key`")))?;
+                .map_err(|err| {
+                    with_recovery_note(err, format!("{name} is removed; finish with `omacloud bucket set-key`"))
+                })?;
                 say!(
                     out,
                     "The old Dropbox token is revoked once your computers have switched."
@@ -4622,11 +4819,10 @@ fn package_list(device: &str) -> Option<String> {
                 .collect()
         })
     };
-    let all = run(&["-Qqe"])?;
+    let repo = run(&["-Qqen"])?;
     let foreign = run(&["-Qqem"]).unwrap_or_default();
-    let repo: Vec<&String> = all.iter().filter(|p| !foreign.contains(p)).collect();
     let mut text = format!("# explicitly installed packages on {device}\n[repo]\n");
-    for p in repo {
+    for p in &repo {
         text.push_str(p);
         text.push('\n');
     }
@@ -4660,6 +4856,13 @@ fn packages(paths: &Paths, action: PackagesCmd) -> Out {
     e.sync()?;
     let dir = paths.data.join("packages");
     let read = |device: &str| -> Result<(Vec<String>, Vec<String>)> {
+        let mut comps = Path::new(device).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(fail::usage(format!("{device:?} isn't a device name")).into());
+        }
         let text = match fs::read_to_string(dir.join(format!("{device}.txt"))) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(fail::not_found(format!("no package list from {device}"))
@@ -4731,6 +4934,15 @@ fn packages(paths: &Paths, action: PackagesCmd) -> Out {
                 );
             }
             if yes && !missing.is_empty() {
+                for p in &missing {
+                    let valid = !p.is_empty()
+                        && !p.starts_with('-')
+                        && p.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-'));
+                    if !valid {
+                        return Err(fail::usage(format!("{p:?} isn't a valid Arch package name")).into());
+                    }
+                }
                 let mut pacman = std::process::Command::new("sudo");
                 pacman.args(["pacman", "-S", "--needed"]);
                 // --yes said it already where nobody can answer pacman
@@ -4745,9 +4957,13 @@ fn packages(paths: &Paths, action: PackagesCmd) -> Out {
                     eprint!("{out}");
                     out.clear();
                 }
-                let status = pacman.args(missing.iter().map(|s| s.as_str())).status().map_err(|e| {
-                    CliError::new("unavailable", Kind::Unavailable, format!("running sudo pacman: {e}"))
-                })?;
+                let status = pacman
+                    .arg("--")
+                    .args(missing.iter().map(|s| s.as_str()))
+                    .status()
+                    .map_err(|e| {
+                        CliError::new("unavailable", Kind::Unavailable, format!("running sudo pacman: {e}"))
+                    })?;
                 if !status.success() {
                     return Err(CliError::new("command_failed", Kind::Error, "pacman did not finish").into());
                 }
@@ -4836,7 +5052,7 @@ fn settings(paths: &Paths, action: SettingsCmd) -> Out {
             let rel = under_home(&path)?;
             let rel = rel.as_path();
             let mut e = engine(paths, &config)?;
-            if !e.settings_status().held.iter().any(|p| p.as_path() == rel) {
+            if !e.held_settings().iter().any(|p| p.as_path() == rel) {
                 return Err(
                     fail::not_found(format!("~/{} is not waiting to be resolved", rel.display()))
                         .hint("`omacloud settings status` lists what is")
@@ -4871,18 +5087,29 @@ fn under_home(path: &Path) -> Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let rel = abs
-        .strip_prefix(&home)
-        .map_err(|_| {
-            fail::usage(format!("{} is not under your home", abs.display()))
+    let raw = abs.strip_prefix(&home).map_err(|_| {
+        fail::usage(format!("{} is not under your home", abs.display()))
+            .hint("give a setting like ~/.config/hypr/bindings.lua")
+    })?;
+    // drop `.` components, and reject `..` which would name another file than the manifest matched
+    let mut rel = PathBuf::new();
+    for c in raw.components() {
+        match c {
+            std::path::Component::Normal(p) => rel.push(p),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(fail::usage(format!("{} names a file through `..`", path.display()))
+                    .hint("give the file's own path, like ~/.config/hypr/bindings.lua")
+                    .into());
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err(
+            fail::usage(format!("{} is your home folder, not a file under it", path.display()))
                 .hint("give a setting like ~/.config/hypr/bindings.lua")
-        })?
-        .to_path_buf();
-    // `..` would name another file than the one the manifest matched
-    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(fail::usage(format!("{} names a file through `..`", path.display()))
-            .hint("give the file's own path, like ~/.config/hypr/bindings.lua")
-            .into());
+                .into(),
+        );
     }
     Ok(rel)
 }
@@ -5062,7 +5289,7 @@ fn choose(paths: &Paths, what: Option<String>, choice: Option<Choice>) -> Out {
     if let Err(err) = e.tidy_own() {
         say!(out, "an older copy backed up from this computer stays for now: {err:#}");
     }
-    _ = record_choices(paths, &config, &mut e);
+    _ = record_choices(paths, &config, &mut e, None);
     let label = Choice::label(choice.word());
     say!(out, "{shown}: {label} on this computer");
     Ok(Response::new(
@@ -5124,6 +5351,23 @@ fn chosen(paths: &Paths, config: &Config, what: &str) -> Result<Chosen> {
     })
 }
 
+/// Unescape a single ignore rule written by [`set_ignore_rule`], preserving
+/// escaped backslashes and trailing spaces.
+fn unescape_ignore_rule(rule: &str) -> String {
+    let mut out = String::with_capacity(rule.len());
+    let mut chars = rule.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Leave one path of the synced folder out here, or take it back, through
 /// this computer's ignore rules (`~/.config/omacloud/ignore`).
 fn set_ignore_rule(paths: &Paths, account: &Path, dir: bool, off: bool) -> Result<()> {
@@ -5143,7 +5387,10 @@ fn set_ignore_rule(paths: &Paths, account: &Path, dir: bool, off: bool) -> Resul
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).context("reading ignore rules"),
     };
-    let mut lines: Vec<&str> = text.lines().filter(|l| l.trim() != rule).collect();
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.strip_suffix('\r').unwrap_or(l).trim_start() != rule)
+        .collect();
     if off {
         lines.push(&rule);
     }
@@ -5162,7 +5409,7 @@ fn set_ignore_rule(paths: &Paths, account: &Path, dir: bool, off: bool) -> Resul
 
 /// What syncs on this computer, as the others show it: each folder, group
 /// of settings and settings file with a choice made (or made for it).
-fn my_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
+fn my_choices(paths: &Paths, config: &Config, e: &mut Engine, own_settings: Option<&[PathBuf]>) -> Value {
     let mut folders = serde_json::Map::new();
     if let Some(f) = &config.folders {
         _ = e.load_folders();
@@ -5182,8 +5429,9 @@ fn my_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
     }
     // paths `choose` left out through the ignore rules
     for line in fs::read_to_string(paths.ignore()).unwrap_or_default().lines() {
-        if let Some(rule) = line.trim().strip_prefix('/') {
-            let path: String = rule.trim_end_matches('/').replace('\\', "");
+        let line = line.strip_suffix('\r').unwrap_or(line).trim_start();
+        if let Some(rule) = line.strip_prefix('/') {
+            let path = unescape_ignore_rule(rule.strip_suffix('/').unwrap_or(rule));
             _ = folders.insert(path, json!("off"));
         }
     }
@@ -5197,7 +5445,15 @@ fn my_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
     if config.settings {
         // what's backed up only from here, then each file chosen (one that
         // isn't here still shows)
-        for p in e.settings_status().own {
+        let owned;
+        let own = match own_settings {
+            Some(own) => own,
+            None => {
+                owned = e.own_settings();
+                &owned
+            }
+        };
+        for p in own {
             _ = files.insert(format!("~/{}", p.display()), json!("backup"));
         }
         for (p, c) in &config.settings_files {
@@ -5210,8 +5466,8 @@ fn my_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
 
 /// Publish this computer's choices, for `omacloud choose` on the others;
 /// the next sync carries them. Returns them.
-fn record_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
-    let mine = my_choices(paths, config, e);
+fn record_choices(paths: &Paths, config: &Config, e: &mut Engine, own_settings: Option<&[PathBuf]>) -> Value {
+    let mine = my_choices(paths, config, e, own_settings);
     if let Err(err) = e.record_choices(&mine) {
         warn!("recording what syncs here: {err:#}");
     }
@@ -5222,7 +5478,7 @@ fn record_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
 fn choices(paths: &Paths) -> Out {
     let config = load(paths)?;
     let mut e = engine(paths, &config)?;
-    let (data, text) = choice_table(paths, &config, &mut e);
+    let (data, text) = choice_table(paths, &config, &mut e, None, true);
     let n = data["devices"].as_array().map_or(0, Vec::len);
     Ok(Response::new(
         data,
@@ -5232,8 +5488,20 @@ fn choices(paths: &Paths) -> Out {
 }
 
 /// Every computer's choices: as data (`devices`, `items`), and as a table.
-fn choice_table(paths: &Paths, config: &Config, e: &mut Engine) -> (Value, String) {
-    let mine = record_choices(paths, config, e);
+/// When `persist` is false (read-only `status`), this computer's choices are
+/// computed in memory without touching `choices/` on disk.
+fn choice_table(
+    paths: &Paths,
+    config: &Config,
+    e: &mut Engine,
+    own_settings: Option<&[PathBuf]>,
+    persist: bool,
+) -> (Value, String) {
+    let mine = if persist {
+        record_choices(paths, config, e, own_settings)
+    } else {
+        my_choices(paths, config, e, own_settings)
+    };
     let me = e.device_key();
     let members = e.state().devices.members();
     let recorded = e.choices();
@@ -5581,11 +5849,26 @@ fn read_recovery_code() -> Result<String> {
     read_secret("OMACLOUD_RECOVERY_CODE", "recovery code")
 }
 
+/// Restores terminal echo settings even on early return or panic.
+struct EchoGuard(Option<libc::termios>);
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if let Some(old) = self.0 {
+            // SAFETY: restoring the termios captured from STDIN_FILENO
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const old) };
+            eprintln!();
+        }
+    }
+}
+
 /// A secret from the environment variable `var`, or asked for on stdin
 /// without echoing it: never from the command line, where other processes
 /// can read it.
 fn read_secret(var: &str, what: &str) -> Result<String> {
-    if let Ok(s) = std::env::var(var) {
+    if let Ok(s) = std::env::var(var)
+        && !s.trim().is_empty()
+    {
         return Ok(s);
     }
     // asked only where someone can answer
@@ -5596,7 +5879,7 @@ fn read_secret(var: &str, what: &str) -> Result<String> {
     }
     eprint!("{what}: ");
     // SAFETY: termios calls on stdin with a zeroed, then filled, struct
-    let saved = unsafe {
+    let _guard = EchoGuard(unsafe {
         let mut t: libc::termios = std::mem::zeroed();
         (libc::tcgetattr(libc::STDIN_FILENO, &raw mut t) == 0).then(|| {
             let old = t;
@@ -5604,15 +5887,10 @@ fn read_secret(var: &str, what: &str) -> Result<String> {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const t);
             old
         })
-    };
+    });
     let mut line = String::new();
-    let read = std::io::stdin().read_line(&mut line);
-    if let Some(old) = saved {
-        // SAFETY: restoring the settings read above
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const old) };
-        eprintln!();
-    }
-    read?;
+    std::io::stdin().read_line(&mut line)?;
+    drop(_guard);
     let secret = line.trim().to_string();
     if secret.is_empty() {
         return Err(fail::usage(format!("no {what} given")).into());
@@ -5769,7 +6047,12 @@ fn status(paths: &Paths) -> Out {
         None => say!(out, "repo     {}", repo.repository),
     }
     match &st.base {
-        Some(b) => say!(out, "synced   head {} (snapshot {})", b.seq, &b.snapshot[..8]),
+        Some(b) => say!(
+            out,
+            "synced   head {} (snapshot {})",
+            b.seq,
+            prefix_chars(&b.snapshot, 8)
+        ),
         None => say!(out, "synced   nothing yet"),
     }
     if let Some((epoch, _)) = &st.secret {
@@ -5827,14 +6110,14 @@ fn status(paths: &Paths) -> Out {
         "folder": config.folder,
         "folders": config.folders.as_ref().map(|f| {
             // the usual folders this computer doesn't sync, with where they'd be
-            let local = xdg_names(&config.folder);
-            let here = |name: &str| folder_here(&config.folder, &local, name);
-            let others: Vec<_> = other_folders(&config.folder, &synced, &f.skip)
+            let dirs = UserDirs::load(&config.folder);
+            let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
+            let others: Vec<_> = other_folders(&dirs, &synced, &f.skip)
                 .into_iter()
                 .map(here)
                 .collect();
             let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
-            let held: Vec<_> = held_folders(&config.folder, &local, &synced, f)
+            let held: Vec<_> = held_folders(&config.folder, &dirs, &synced, f)
                 .into_iter()
                 .map(|(name, path, syncing, parent_synced)| {
                     json!({
@@ -5851,7 +6134,7 @@ fn status(paths: &Paths) -> Out {
                     .collect::<Vec<_>>(),
                 "skipped": skipped,
                 "others": others,
-                "more": more_folders(&config.folder, &synced, &f.skip)
+                "more": more_folders(&config.folder, &dirs, &synced, &f.skip)
                     .iter()
                     .map(|n| here(n))
                     .collect::<Vec<_>>(),
@@ -5884,7 +6167,7 @@ fn status(paths: &Paths) -> Out {
             "groups": settings.groups,
         },
         "secrets": e.secrets_devices(),
-        "choices": choice_table(paths, &config, &mut e).0,
+        "choices": choice_table(paths, &config, &mut e, Some(&settings.own), false).0,
         "noisy": noisy,
         "daemon": daemon,
     });
@@ -5914,13 +6197,14 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     let (mut back, mut removing) = (None, None);
     // what's weighed is for choosing: not after every change
     let weigh = matches!(action, FoldersCmd::List);
-    let local = xdg_names(&config.folder);
+    let dirs = UserDirs::load(&config.folder);
+    let local = &dirs.names;
     let here_of = |name: &str| local.get(name).cloned().unwrap_or_else(|| name.to_string());
     let held_marker = |p: &Path| p.join(omacloud_core::sync::HELD_MARKER).is_file();
     let changed = match action {
         FoldersCmd::List => false,
         FoldersCmd::Add { name } => {
-            let name = folder_name(&config.folder, &name)?;
+            let name = dirs.folder_name(&config.folder, &name)?;
             back = Some(name.clone());
             let dir = config.folder.join(here_of(&name));
             fs::create_dir_all(&dir)?;
@@ -5936,7 +6220,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
             let name = if known.contains(given) || choice.add.contains(given) || choice.skip.contains(given) {
                 given.to_string()
             } else {
-                folder_name(&config.folder, given)?
+                dirs.folder_name(&config.folder, given)?
             };
             let dir = config.folder.join(here_of(&name));
             let mut ch = choice.add.remove(&name);
@@ -5948,7 +6232,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
             }
         }
         FoldersCmd::Unskip { ref name } => {
-            let name2 = folder_name(&config.folder, name)?;
+            let name2 = dirs.folder_name(&config.folder, name)?;
             let dir = config.folder.join(here_of(&name2));
             let mut ch = choice.skip.remove(name.trim()) || choice.skip.remove(&name2);
             if held_marker(&dir) {
@@ -5959,7 +6243,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
         }
         FoldersCmd::Exclude { ref path } => {
             let p = subfolder(&config.folder, path)?;
-            let on_disk = account_on_disk(&config.folder, &local, &p);
+            let on_disk = account_on_disk(&config.folder, local, &p);
             let was_held = choice.include_held.remove(&p);
             if held_marker(&on_disk) {
                 was_held
@@ -5975,7 +6259,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
                     .hint(format!("turn it on first: `omacloud choose {parent} sync`"))
                     .into());
             }
-            let on_disk = account_on_disk(&config.folder, &local, &p);
+            let on_disk = account_on_disk(&config.folder, local, &p);
             let mut ch = choice.exclude.remove(&p);
             if held_marker(&on_disk) {
                 ch |= choice.include_held.insert(p);
@@ -5983,7 +6267,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
             ch
         }
         FoldersCmd::Remove { ref name, yes } => {
-            let name = folder_name(&config.folder, name)?;
+            let name = dirs.folder_name(&config.folder, name)?;
             confirm(
                 yes,
                 "taking a folder out of the cloud",
@@ -6026,7 +6310,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
         let list: Vec<&str> = excluded.iter().map(String::as_str).collect();
         say!(out, "left out here: {}", list.join(", "));
     }
-    let held = held_folders(&config.folder, &local, &synced, choice);
+    let held = held_folders(&config.folder, &dirs, &synced, choice);
     let held_off: Vec<&str> = held.iter().filter(|h| !h.2).map(|h| h.0.as_str()).collect();
     if !held_off.is_empty() {
         say!(out, "kept by another sync (off here): {}", held_off.join(", "));
@@ -6047,13 +6331,13 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
         let path = e.on_disk(Path::new(name));
         json!({ "name": name, "path": path, "size": size(&path) })
     };
-    let others = other_folders(home, &synced, skipped);
+    let others = other_folders(&dirs, &synced, skipped);
     let data = json!({
         "synced": synced.iter().map(|(name, path)| json!({ "name": name, "path": path, "size": size(path) })).collect::<Vec<_>>(),
         "skipped": skipped.iter().map(|s| sized(s)).collect::<Vec<_>>(),
         "others": others.iter().map(|n| sized(n)).collect::<Vec<_>>(),
         // not weighed: these can be most of home
-        "more": more_folders(home, &synced, skipped)
+        "more": more_folders(home, &dirs, &synced, skipped)
             .iter()
             .map(|n| json!({ "name": n, "path": e.on_disk(Path::new(n)) }))
             .collect::<Vec<_>>(),
@@ -6079,15 +6363,14 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
 
 /// The usual folders this computer doesn't sync and could.
 fn other_folders(
-    home: &Path,
+    dirs: &UserDirs,
     synced: &[(String, PathBuf)],
     skip: &std::collections::BTreeSet<String>,
 ) -> Vec<&'static str> {
-    let at_home = xdg_at_home(home);
     USUAL_FOLDERS
         .iter()
         .filter(|u| !synced.iter().any(|(n, _)| n == *u) && !skip.contains(**u))
-        .filter(|u| !at_home.iter().any(|h| h == *u))
+        .filter(|u| !dirs.at_home.iter().any(|h| h == *u))
         .copied()
         .collect()
 }
@@ -6108,10 +6391,15 @@ fn home_folders(home: &Path) -> Vec<String> {
 
 /// Every other folder of home this computer could sync, past the usual
 /// ones: `~/Projects`, by the account's names.
-fn more_folders(home: &Path, synced: &[(String, PathBuf)], skip: &std::collections::BTreeSet<String>) -> Vec<String> {
+fn more_folders(
+    home: &Path,
+    dirs: &UserDirs,
+    synced: &[(String, PathBuf)],
+    skip: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
     home_folders(home)
         .into_iter()
-        .filter_map(|n| folder_name(home, &n).ok())
+        .filter_map(|n| dirs.folder_name(home, &n).ok())
         .filter(|n| !USUAL_FOLDERS.contains(&n.as_str()))
         .filter(|n| !synced.iter().any(|(s, _)| s == n) && !skip.contains(n))
         // another sync keeps it (`~/iCloud Drive`): listed under `held` instead
@@ -6139,17 +6427,18 @@ fn account_on_disk(home: &Path, local: &BTreeMap<String, String>, account: &str)
 /// parent folder syncing here)`.
 fn held_folders(
     home: &Path,
-    local: &BTreeMap<String, String>,
+    dirs: &UserDirs,
     synced: &[(String, PathBuf)],
     choice: &FolderChoice,
 ) -> Vec<(String, PathBuf, bool, bool)> {
     use omacloud_core::sync::HELD_MARKER;
+    let local = &dirs.names;
     let marked = |dir: &Path| dir.join(HELD_MARKER).is_file();
     let is_synced = |top: &str| synced.iter().any(|(n, _)| n == top);
     let mut out: BTreeMap<String, (PathBuf, bool, bool)> = BTreeMap::new();
 
     for dir in home_folders(home) {
-        let Ok(name) = folder_name(home, &dir) else {
+        let Ok(name) = dirs.folder_name(home, &dir) else {
             continue;
         };
         let path = home.join(&dir);
@@ -6163,11 +6452,10 @@ fn held_folders(
     for (name, path) in synced {
         _ = parents.insert(name.clone(), path.clone());
     }
-    let at_home = xdg_at_home(home);
     for name in USUAL_FOLDERS
         .iter()
         .copied()
-        .filter(|u| !at_home.iter().any(|h| h == u))
+        .filter(|u| !dirs.at_home.iter().any(|h| h == u))
         .map(str::to_string)
         .chain(choice.skip.iter().cloned())
     {
@@ -6227,15 +6515,25 @@ fn subfolder(home: &Path, given: &str) -> Result<String> {
     Ok(format!("{name}/{}", rest.join("/")))
 }
 
-/// The bytes of the files under `path`, not following links.
+/// The bytes of the files under `path`, not following links (iterative).
 fn tree_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if !meta.is_dir() {
-        return meta.len();
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            total = total.saturating_add(meta.len());
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&cur) {
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
     }
-    fs::read_dir(path).map_or(0, |entries| entries.flatten().map(|e| tree_size(&e.path())).sum())
+    total
 }
 
 /// Revoke the Dropbox token a key change here replaced, once every computer has
@@ -6559,5 +6857,20 @@ mod tests {
         }
         assert!(seen, "no event from the folder made again");
         Ok(())
+    }
+
+    #[test]
+    fn cli_helpers_handle_quoting_utf8_and_ignore_escapes() {
+        assert_eq!(sh_quote("simple"), "'simple'");
+        assert_eq!(sh_quote("it's $(bad)"), "'it'\\''s $(bad)'");
+        assert_eq!(prefix_chars("héllo_world", 8), "héllo_wo");
+        assert_eq!(prefix_chars("short", 8), "short");
+        assert_eq!(unescape_ignore_rule(r"a\\b\ c\ "), r"a\b c ");
+        let inner: anyhow::Error = fail::setup("dropbox_not_allowed", "refused").into();
+        let wrapped = with_recovery_note(inner, "laptop is removed; finish with `omacloud bucket set-key`".into());
+        let classified = fail::classify(&wrapped);
+        assert_eq!(classified.code, "dropbox_not_allowed");
+        assert!(classified.message.contains("laptop is removed"));
+        assert!(classified.message.contains("refused"));
     }
 }

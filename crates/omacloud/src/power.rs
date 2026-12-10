@@ -23,7 +23,7 @@ pub struct Battery {
     pub discharging: bool,
 }
 
-/// Read the first battery under `/sys/class/power_supply`.
+/// Read system battery state under `/sys/class/power_supply`.
 #[must_use]
 pub fn battery() -> Option<Battery> {
     battery_in(Path::new("/sys/class/power_supply"))
@@ -31,15 +31,38 @@ pub fn battery() -> Option<Battery> {
 
 fn battery_in(root: &Path) -> Option<Battery> {
     let read = |dir: &Path, f: &str| fs::read_to_string(dir.join(f)).ok().map(|s| s.trim().to_string());
-    fs::read_dir(root).ok()?.flatten().find_map(|e| {
+    let mut capacities = Vec::new();
+    let mut discharging = false;
+    let mut charging = false;
+    for e in fs::read_dir(root).ok()?.flatten() {
         let dir = e.path();
-        if read(&dir, "type")? != "Battery" {
-            return None;
+        if read(&dir, "scope").as_deref() == Some("Device") {
+            continue;
         }
-        Some(Battery {
-            percent: read(&dir, "capacity")?.parse().ok()?,
-            discharging: read(&dir, "status")? == "Discharging",
-        })
+        match read(&dir, "type").as_deref() {
+            Some("Mains") if read(&dir, "online").as_deref() == Some("1") => return None,
+            Some("Battery") => {
+                let Some(percent) = read(&dir, "capacity").and_then(|c| c.parse::<u8>().ok()) else {
+                    continue;
+                };
+                let Some(status) = read(&dir, "status") else {
+                    continue;
+                };
+                capacities.push(u16::from(percent.min(100)));
+                discharging |= status == "Discharging";
+                charging |= status == "Charging";
+            }
+            _ => {}
+        }
+    }
+    if capacities.is_empty() {
+        return None;
+    }
+    let avg = capacities.iter().sum::<u16>() / u16::try_from(capacities.len()).unwrap_or(1);
+    Some(Battery {
+        #[allow(clippy::cast_possible_truncation)]
+        percent: avg as u8,
+        discharging: discharging && !charging,
     })
 }
 
@@ -79,5 +102,42 @@ mod tests {
         fs::write(bat.join("status"), "Charging\n").unwrap();
         assert!(!should_pause(battery_in(root.path()), 20));
         assert!(!should_pause(None, 20)); // desktops never pause
+    }
+
+    #[test]
+    fn ignores_device_batteries_respects_ac_and_averages_system_batteries() {
+        let root = tempfile::tempdir().unwrap();
+        let mouse = root.path().join("hidpp_battery_0");
+        fs::create_dir_all(&mouse).unwrap();
+        fs::write(mouse.join("type"), "Battery\n").unwrap();
+        fs::write(mouse.join("scope"), "Device\n").unwrap();
+        fs::write(mouse.join("capacity"), "5\n").unwrap();
+        fs::write(mouse.join("status"), "Discharging\n").unwrap();
+        assert_eq!(battery_in(root.path()), None);
+
+        let bat0 = root.path().join("BAT0");
+        let bat1 = root.path().join("BAT1");
+        fs::create_dir_all(&bat0).unwrap();
+        fs::create_dir_all(&bat1).unwrap();
+        fs::write(bat0.join("type"), "Battery\n").unwrap();
+        fs::write(bat0.join("capacity"), "10\n").unwrap();
+        fs::write(bat0.join("status"), "Discharging\n").unwrap();
+        fs::write(bat1.join("type"), "Battery\n").unwrap();
+        fs::write(bat1.join("capacity"), "70\n").unwrap();
+        fs::write(bat1.join("status"), "Not charging\n").unwrap();
+        assert_eq!(
+            battery_in(root.path()),
+            Some(Battery {
+                percent: 40,
+                discharging: true
+            })
+        );
+        assert!(!should_pause(battery_in(root.path()), 20));
+
+        let ac = root.path().join("AC");
+        fs::create_dir_all(&ac).unwrap();
+        fs::write(ac.join("type"), "Mains\n").unwrap();
+        fs::write(ac.join("online"), "1\n").unwrap();
+        assert_eq!(battery_in(root.path()), None);
     }
 }

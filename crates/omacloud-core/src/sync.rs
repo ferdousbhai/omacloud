@@ -1002,6 +1002,20 @@ impl Engine {
                 .is_some_and(|n| self.synced.contains(n))
     }
 
+    /// Whether a browser/agent upload at `path` should be taken in here (within
+    /// synced folders and neither excluded nor held by another sync).
+    #[must_use]
+    pub fn accepts_upload(&self, path: &Path) -> bool {
+        is_plain_rel(path)
+            && !path.starts_with(".omacloud")
+            && self.syncs(path)
+            && !self
+                .folders
+                .as_ref()
+                .is_some_and(|f| f.exclude.iter().any(|x| path.starts_with(x)))
+            && !self.held.iter().any(|x| path.starts_with(x))
+    }
+
     /// A synced folder itself (`Documents`), as opposed to what's in it.
     fn is_folder_root(&self, path: &Path) -> bool {
         self.folders.is_some() && path.components().count() == 1 && !path.starts_with(".omacloud")

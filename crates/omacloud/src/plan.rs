@@ -5,13 +5,18 @@
 //! email: the key in a request is the whole of it. `OMACLOUD_SITE` names
 //! another copy of the site, for trying one.
 
-use std::{fs, io::Write as _, os::unix::fs::OpenOptionsExt as _, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
+use omacloud_core::head::write_private;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::fail;
+use crate::{fail, loopback::http_client};
+
+fn is_valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub struct Plan {
     key: String,
@@ -28,11 +33,7 @@ pub fn site() -> String {
 
 impl Plan {
     fn with(key: String) -> Option<Self> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .ok()?;
+        let client = http_client(Duration::from_secs(30)).ok()?;
         Some(Self {
             key,
             site: site(),
@@ -43,9 +44,7 @@ impl Plan {
     /// This computer's key at the site, if it made one.
     pub fn read(path: &Path) -> Option<Self> {
         let key = fs::read_to_string(path).ok()?.trim().to_string();
-        (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| Self::with(key))
-            .flatten()
+        is_valid_key(&key).then(|| Self::with(key)).flatten()
     }
 
     /// The same, made now if there's none.
@@ -58,17 +57,7 @@ impl Plan {
             return Ok(plan);
         }
         let key = hex::encode(rand::random::<[u8; 32]>());
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|mut f| f.write_all(key.as_bytes()))
-            .with_context(|| format!("writing {}", path.display()))?;
+        write_private(path, key.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
         Self::with(key).context("making a client for omacloud.computer")
     }
 
@@ -79,21 +68,8 @@ impl Plan {
     ///
     /// If it isn't one, or can't be written.
     pub fn adopt(path: &Path, key: &str) -> Result<Self> {
-        anyhow::ensure!(
-            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-            "that isn't a key of omacloud.computer's"
-        );
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .and_then(|mut f| f.write_all(key.as_bytes()))
-            .with_context(|| format!("writing {}", path.display()))?;
+        anyhow::ensure!(is_valid_key(key), "that isn't a key of omacloud.computer's");
+        write_private(path, key.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
         Self::with(key.to_string()).context("making a client for omacloud.computer")
     }
 
@@ -177,10 +153,7 @@ impl Plan {
     ///
     /// If the site can't be reached.
     pub fn left_for_recovery(account: &str) -> Result<Option<String>> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = http_client(Duration::from_secs(30))?;
         let response = client
             .get(format!("{}/api/recovery/{account}", site()))
             .send()
@@ -236,11 +209,6 @@ impl Plan {
     /// If the site can't be reached.
     pub fn status(&self) -> Result<Value> {
         self.call(reqwest::Method::GET, "/api/subscription", None)
-    }
-
-    /// Whether it's paid for now; `false` too when the site can't say.
-    pub fn active(&self) -> bool {
-        self.status().is_ok_and(|s| s["active"] == Value::Bool(true))
     }
 
     /// Stripe's page for changing the card or ending the subscription.

@@ -53,7 +53,7 @@ impl Standing {
 /// only when something changed.
 pub struct Bar {
     file: PathBuf,
-    said: Option<(Standing, String, Instant)>,
+    said: Option<(Standing, String, bool, Instant)>,
 }
 
 /// How often what was said is said again, so it doesn't go old.
@@ -75,15 +75,29 @@ impl Bar {
 
     /// Say how sync stands. A failure to write only leaves the bar behind.
     pub fn say(&mut self, standing: Standing, text: &str) {
+        self.write(standing, text, false);
+    }
+
+    /// Say how sync stands and keep it shown after the daemon exits (used when
+    /// sync stopped and requires the user's attention).
+    pub fn say_sticky(&mut self, standing: Standing, text: &str) {
+        self.write(standing, text, true);
+    }
+
+    fn write(&mut self, standing: Standing, text: &str, sticky: bool) {
         if self
             .said
             .as_ref()
-            .is_some_and(|(s, t, at)| *s == standing && t == text && at.elapsed() < AGAIN)
+            .is_some_and(|(s, t, st, at)| *s == standing && t == text && *st == sticky && at.elapsed() < AGAIN)
         {
             return;
         }
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let line = json!({ "state": standing.name(), "text": text, "at": at }).to_string();
+        let line = if sticky {
+            json!({ "state": standing.name(), "text": text, "at": at, "sticky": true }).to_string()
+        } else {
+            json!({ "state": standing.name(), "text": text, "at": at }).to_string()
+        };
         // written whole beside it, then moved: the widget never reads half
         let part = self.file.with_extension("json.part");
         let written = self
@@ -93,14 +107,14 @@ impl Bar {
             .and_then(|()| fs::write(&part, line))
             .and_then(|()| fs::rename(&part, &self.file));
         if written.is_ok() {
-            self.said = Some((standing, text.to_string(), Instant::now()));
+            self.said = Some((standing, text.to_string(), sticky, Instant::now()));
         }
     }
 
     /// Still here: say the same again once it's getting old.
     pub fn beat(&mut self) {
-        if let Some((standing, text, _)) = self.said.clone() {
-            self.say(standing, &text);
+        if let Some((standing, text, sticky, _)) = self.said.clone() {
+            self.write(standing, &text, sticky);
         }
     }
 }
@@ -178,7 +192,9 @@ pub fn hide(config_home: &Path) -> Result<()> {
     // the shell may not know it: gone is what was asked for
     _ = omarchy(&["omarchy", "plugin", "disable", PLUGIN]);
     let link = plugin_link(config_home);
-    if fs::read_link(&link).is_ok() {
+    if let Ok(target) = fs::read_link(&link)
+        && (target == packaged() || target == Path::new("/usr/share/omacloud/omarchy-plugin"))
+    {
         fs::remove_file(&link)?;
         _ = omarchy(&["omarchy-shell", "shell", "rescanPlugins"]);
     }
@@ -214,18 +230,20 @@ mod tests {
         for source in sources {
             // the app's own code, not its tests
             let code = source.split("#[cfg(test)]").next().unwrap();
-            for call in code.split("say(").skip(1) {
-                let call = call.trim_start();
-                let Some(standing) = call
-                    .strip_prefix("bar::Standing::")
-                    .or_else(|| call.strip_prefix("Standing::"))
-                else {
-                    continue;
-                };
-                let text = standing
-                    .split_once('"')
-                    .map(|(_, rest)| rest.split('"').next().unwrap());
-                said.extend(text.map(str::to_string));
+            for pat in ["say(", "say_sticky("] {
+                for call in code.split(pat).skip(1) {
+                    let call = call.trim_start();
+                    let Some(standing) = call
+                        .strip_prefix("bar::Standing::")
+                        .or_else(|| call.strip_prefix("Standing::"))
+                    else {
+                        continue;
+                    };
+                    let text = standing
+                        .split_once('"')
+                        .map(|(_, rest)| rest.split('"').next().unwrap());
+                    said.extend(text.map(str::to_string));
+                }
             }
         }
         assert!(said.len() >= 9, "{said:?}");
