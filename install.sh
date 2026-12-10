@@ -14,6 +14,18 @@
 # new versions from then on.
 set -euo pipefail
 
+TMPFILES=()
+cleanup() {
+  local f
+  for f in ${TMPFILES[@]+"${TMPFILES[@]}"}; do
+    [[ -n $f && ( -e $f || -L $f ) ]] || continue
+    rm -f "$f" 2>/dev/null || { (( EUID != 0 )) && sudo rm -f "$f" 2>/dev/null; } || true
+  done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 REPO=omacloud
 RELEASES=https://github.com/ferdousbhai/omacloud/releases/latest/download
 SIGNING_KEY_FINGERPRINT=52130299581DAD685226900CA89CA1A6A1E74251
@@ -29,9 +41,11 @@ SIGNING_KEY_FINGERPRINT=52130299581DAD685226900CA89CA1A6A1E74251
 add_signed_repo() {
   local name="$1" release="$2" fingerprint="$3"
   local conf="/etc/pacman.d/$name.conf" include="Include = /etc/pacman.d/$name.conf"
-  local sudo='' key user home hook_dir as_user
+  local sudo='' key conf_tmp user home uid='' hook_dir
+  local -a as_user=()
   (( EUID == 0 )) || sudo=sudo
   key="$(mktemp)"
+  TMPFILES+=("$key")
   if ! curl -fsSL "$release/$name-signing-key.asc" -o "$key"; then
     rm -f "$key"
     echo "Could not download the package-signing key from $release." >&2
@@ -52,15 +66,24 @@ add_signed_repo() {
   $sudo pacman-key --add "$key"
   $sudo pacman-key --lsign-key "$fingerprint"
   rm -f "$key"
-  printf '[%s]\nSigLevel = Required DatabaseRequired\nServer = %s\n' "$name" "$release" | $sudo tee "$conf" >/dev/null
+  conf_tmp="$($sudo mktemp "$conf.XXXXXX")"
+  TMPFILES+=("$conf_tmp")
+  printf '[%s]\nSigLevel = Required DatabaseRequired\nServer = %s\n' "$name" "$release" | $sudo tee "$conf_tmp" >/dev/null
+  $sudo chmod 644 "$conf_tmp"
+  $sudo mv -f "$conf_tmp" "$conf"
   # ARM updates replace [omarchy] and everything below its header up to
   # the next section. Keep our Include before repository sections so it
   # cannot be mistaken for part of [omarchy], even on an existing install.
-  restore_repo_include() {
-    local include=$1 temporary sudo=''
-    (( EUID == 0 )) || sudo=sudo
+  # Runs in a subshell so its EXIT trap is self-contained when serialized into
+  # the hook and never replaces the installer's own trap.
+  restore_repo_include() (
+    local repo_include=$1 temporary='' new='' run_sudo=''
+    (( EUID == 0 )) || run_sudo=sudo
+    trap '[[ -z $temporary ]] || rm -f "$temporary" 2>/dev/null || true; [[ -z $new || ( ! -e $new && ! -L $new ) ]] || $run_sudo rm -f "$new" 2>/dev/null || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     temporary=$(mktemp)
-    awk -v repo_include="$include" '
+    awk -v repo_include="$repo_include" '
       $0 == repo_include { next }
       !added && /^[[:space:]]*\[/ && !/^[[:space:]]*\[options\]/ {
         print repo_include
@@ -70,38 +93,44 @@ add_signed_repo() {
       END { if (!added) print repo_include }
     ' /etc/pacman.conf > "$temporary"
     if ! cmp -s "$temporary" /etc/pacman.conf; then
-      # Whole or not at all: a new file beside it, renamed over it. Where that
-      # cannot be (pacman.conf is itself a mount), written in place as before.
-      local new=/etc/pacman.conf.new.$$
-      # A link (a managed dotfile) is written through, not replaced by a file.
-      if [[ -L /etc/pacman.conf ]] || ! { $sudo install -m 644 "$temporary" "$new" && $sudo mv -f "$new" /etc/pacman.conf; } 2>/dev/null; then
-        $sudo rm -f "$new" 2>/dev/null || true
-        $sudo tee /etc/pacman.conf < "$temporary" >/dev/null
+      # Whole or not at all: a new file beside it, preserving ownership and
+      # permissions, renamed over it. A symlink (a managed dotfile) or a
+      # bind-mounted pacman.conf is written in place instead.
+      if [[ ! -L /etc/pacman.conf ]] && new="$($run_sudo mktemp /etc/pacman.conf.XXXXXX 2>/dev/null)"; then
+        if $run_sudo tee "$new" < "$temporary" >/dev/null 2>&1 \
+          && $run_sudo chown --reference=/etc/pacman.conf "$new" 2>/dev/null \
+          && $run_sudo chmod --reference=/etc/pacman.conf "$new" 2>/dev/null \
+          && $run_sudo mv -f "$new" /etc/pacman.conf 2>/dev/null; then
+          exit 0
+        fi
+        $run_sudo rm -f "$new" 2>/dev/null || true
       fi
+      $run_sudo tee /etc/pacman.conf < "$temporary" >/dev/null
     fi
-    rm -f "$temporary"
-  }
+  )
   restore_repo_include "$include"
   user="${SUDO_USER:-${USER:-$(id -un)}}"
-  home="$(getent passwd "$user" | cut -d: -f6)" || home=''   # no such account: no hook
+  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''   # no such account: no hook
   if [[ -n $home && -d $home/.config/omarchy ]]; then
     # The home is the user's: write there as them, so a symlink in it cannot
     # turn root's write onto a system file.
-    as_user=()
-    if (( EUID == 0 )) && [[ $(id -u "$user") != 0 ]]; then
-      as_user=(runuser -u "$user" --)
+    if (( EUID == 0 )); then
+      uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
+      [[ -z $uid || $uid == 0 ]] || as_user=(runuser -u "$user" --)
     fi
-    hook_dir="$home/.config/omarchy/hooks/pre-refresh-pacman.d"
-    "${as_user[@]}" mkdir -p "$hook_dir"
-    # The user's shell reads the pipe it inherits (root's pipe cannot be
-    # reopened by path once runuser drops privileges), and mv replaces the
-    # hook file, never writing through a link there.
-    {
-      printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
-        "# Restore the [$name] repository before Omarchy's ARM source rewrite."
-      declare -f restore_repo_include
-      printf 'restore_repo_include %q\n' "$include"
-    } | "${as_user[@]}" bash -c 'umask 022; t=$(mktemp "$1.XXXXXX") && cat >"$t" && chmod 755 "$t" && mv -fT "$t" "$1"' _ "$hook_dir/$name"
+    if (( EUID != 0 )) || [[ -n $uid ]]; then
+      hook_dir="$home/.config/omarchy/hooks/pre-refresh-pacman.d"
+      "${as_user[@]}" mkdir -p "$hook_dir"
+      # The user's shell reads the pipe it inherits (root's pipe cannot be
+      # reopened by path once runuser drops privileges), and mv replaces the
+      # hook file, never writing through a link there.
+      {
+        printf '%s\n' '#!/bin/bash' 'set -euo pipefail' \
+          "# Restore the [$name] repository before Omarchy's ARM source rewrite."
+        declare -f restore_repo_include
+        printf 'restore_repo_include %q\n' "$include"
+      } | "${as_user[@]}" bash -c 'set -euo pipefail; umask 022; t=$(mktemp "$1.XXXXXX"); trap '\''rm -f "$t"'\'' EXIT; cat >"$t" && chmod 755 "$t" && mv -fT "$t" "$1"' _ "$hook_dir/$name"
+    fi
   fi
   $sudo pacman -Sy
 }
@@ -126,21 +155,75 @@ if [[ ! $SIGNING_KEY_FINGERPRINT =~ ^[0-9A-F]{40}$ ]]; then
   exit 1
 fi
 
+# Replace /etc/pacman.conf atomically with the contents of $1, preserving its
+# ownership and permissions. A symlink or bind mount falls back to in-place.
+write_pacman_conf() {
+  local temporary=$1 sudo='' new=''
+  (( EUID == 0 )) || sudo=sudo
+  if cmp -s "$temporary" /etc/pacman.conf; then
+    return 0
+  fi
+  if [[ ! -L /etc/pacman.conf ]] && new="$($sudo mktemp /etc/pacman.conf.XXXXXX 2>/dev/null)"; then
+    TMPFILES+=("$new")
+    if $sudo tee "$new" < "$temporary" >/dev/null 2>&1 \
+      && $sudo chown --reference=/etc/pacman.conf "$new" 2>/dev/null \
+      && $sudo chmod --reference=/etc/pacman.conf "$new" 2>/dev/null \
+      && $sudo mv -f "$new" /etc/pacman.conf 2>/dev/null; then
+      return 0
+    fi
+    $sudo rm -f "$new" 2>/dev/null || true
+  fi
+  $sudo tee /etc/pacman.conf < "$temporary" >/dev/null
+}
+
 # Remove a repository this installer added: its pacman.conf Include, its
 # file and its Omarchy hook. The signing key stays trusted; it signs nothing
 # else.
 remove_repo() {
-  local name="$1" sudo='' include rest user home
+  local name="$1" sudo='' include temporary user home uid=''
+  local -a as_user=()
   (( EUID == 0 )) || sudo=sudo
   include="Include = /etc/pacman.d/$name.conf"
-  if grep -qxF "$include" /etc/pacman.conf; then
-    rest="$(grep -vxF "$include" /etc/pacman.conf || true)"
-    printf '%s\n' "$rest" | $sudo tee /etc/pacman.conf >/dev/null
+  if [[ -f /etc/pacman.conf ]] && grep -qxF "$include" /etc/pacman.conf; then
+    temporary="$(mktemp)"
+    TMPFILES+=("$temporary")
+    awk -v repo_include="$include" '$0 != repo_include { print }' /etc/pacman.conf > "$temporary"
+    write_pacman_conf "$temporary"
+    rm -f "$temporary"
   fi
   $sudo rm -f "/etc/pacman.d/$name.conf"
   user="${SUDO_USER:-${USER:-$(id -un)}}"
-  home="$(getent passwd "$user" | cut -d: -f6)"
-  [[ -z $home ]] || $sudo rm -f "$home/.config/omarchy/hooks/pre-refresh-pacman.d/$name"
+  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
+  if [[ -n $home && $home == /* ]]; then
+    if (( EUID == 0 )); then
+      uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
+      [[ -z $uid || $uid == 0 ]] || as_user=(runuser -u "$user" --)
+    fi
+    if (( EUID != 0 )) || [[ -n $uid ]]; then
+      # The home is the user's: drop privileges to them (never unlink inside
+      # $home as root for a non-root account) and reject symlinks or unexpected
+      # ownership on every path component down to the hook file.
+      "${as_user[@]}" bash -c '
+        set -euo pipefail
+        home=${1%/} name=$2
+        [[ -n $home && -n $name && $name != */* && $name != . && $name != .. ]] || exit 0
+        [[ ! -L $home && -d $home && $(stat -c %u "$home") == "$EUID" ]] || exit 0
+        dir=$home
+        for part in .config omarchy hooks pre-refresh-pacman.d; do
+          dir=$dir/$part
+          [[ ! -L $dir && -d $dir ]] || exit 0
+          owner=$(stat -c %u "$dir")
+          if [[ $part == pre-refresh-pacman.d ]]; then
+            [[ $owner == "$EUID" ]] || exit 0
+          else
+            [[ $owner == "$EUID" || $owner == 0 ]] || exit 0
+          fi
+        done
+        hook=$dir/$name
+        [[ ! -L $hook && -f $hook && $(stat -c %u "$hook") == "$EUID" ]] && rm -f -- "$hook" || true
+      ' _ "$home" "$name"
+    fi
+  fi
 }
 
 # Before its rename this was OneCloud, from an [onecloud] repository with

@@ -170,10 +170,12 @@ and master changing while the release is being prepared.
 
 The install command in the README, the skill, the site's pages and each release's notes downloads a
 release's `install.sh` by its version and runs it only if its SHA-256 is the one written beside it;
-nothing pipes a download into a shell (`bin/check-install-command`, in every check). The pinned
-SHA-256 is the tree's `install.sh`, so a change to `install.sh` moves the pin, on every page, to the
-version about to be released; `scripts/release-ci.sh` refuses a README that names a release whose
-installer was another file.
+nothing pipes a download into a shell (`bin/check-install-command`, in every check). When pages pin
+an already-tagged release, `bin/check-install-command` verifies the SHA-256 against that tag's
+`install.sh` so unreleased edits to `install.sh` never break live install commands; when cutting a
+release whose `install.sh` changed, move the pin on every page to the version about to be released
+(which `bin/check-install-command` checks against this tree's `install.sh`, and `scripts/release-ci.sh`
+refuses a README that still names an earlier installer).
 
 Omarchy's `[omarchy]` repository builds Omacloud from the recipe in
 `packaging/omarchy-pkgs/omacloud`, which downloads the tag's source tarball;

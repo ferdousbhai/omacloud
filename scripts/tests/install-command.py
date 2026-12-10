@@ -28,26 +28,54 @@ def digest(installer):
     return hashlib.sha256(installer.encode()).hexdigest()
 
 
-def checked(installer):
+def checked(installer, version='1.2.3'):
     """The README's command: one root shell downloads the release's installer, checks it and runs that file."""
+    url = f'https://github.com/ferdousbhai/omacloud/releases/download/v{version}/install.sh'
     return ("sudo bash -c 'f=$(mktemp) && trap \"rm -f $f\" EXIT &&\n"
-            f'  curl -fsSLo "$f" {URL} &&\n'
+            f'  curl -fsSLo "$f" {url} &&\n'
             f'  echo "{digest(installer)}  $f" | sha256sum -c && bash "$f"\'\n')
 
 
-def problems(files):
+def git(root, *args):
+    subprocess.run(
+        ['git', '-C', str(root), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+         '-c', 'commit.gpgsign=false', *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def problems(files, tags=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        git(root, 'init', '-q')
+        for tag, spec in (tags or {}).items():
+            tag_files, annotated = spec if isinstance(spec, tuple) else (spec, False)
+            for existing in list(root.iterdir()):
+                if existing.name == '.git':
+                    continue
+                if existing.is_dir():
+                    subprocess.run(['rm', '-rf', str(existing)], check=True)
+                else:
+                    existing.unlink()
+            for name, text in tag_files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            git(root, 'add', '-A')
+            git(root, 'commit', '-q', '--allow-empty', '-m', tag)
+            if annotated:
+                git(root, 'tag', '-a', tag, '-m', tag)
+            else:
+                git(root, 'tag', tag)
         for name, text in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text)
-        subprocess.run(['git', '-C', str(root), 'init', '-q'], check=True)
-        subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+        git(root, 'add', '-A')
         return checker.problems(root)
 
 
-def refused(files, said):
-    found = problems(files)
+def refused(files, said, tags=None):
+    found = problems(files, tags=tags)
     assert any(said in problem for problem in found), f'expected {said!r} among {found}'
 
 
@@ -78,6 +106,23 @@ user_folder = (f'curl -fsSLO {URL}\n'
 refused({'install.sh': INSTALLER, 'README.md': user_folder}, 'README.md downloads an install.sh without root checking it')
 print("checking in the user's folder and running as root apart is refused: passed")
 
-# A pin that isn't this tree's installer.
+# A pin that isn't this tree's installer (for an untagged upcoming release).
 refused({'install.sh': INSTALLER, 'README.md': checked(INSTALLER + '\n')}, 'README.md downloads v1.2.3 install.sh')
 print("a pin that is not this tree's installer is refused: passed")
+
+# A pin naming an already-tagged release must match that tag's immutable install.sh,
+# even when the working tree has newer unreleased edits.
+older = INSTALLER + '# older release\n'
+for annotated in (False, True):
+    tags = {'v1.0.0': ({'install.sh': older, 'README.md': checked(older, '1.0.0')}, annotated)}
+    assert problems({'install.sh': INSTALLER, 'README.md': checked(older, '1.0.0')}, tags=tags) == []
+    refused({'install.sh': INSTALLER, 'README.md': checked(INSTALLER, '1.0.0')}, 'v1.0.0:install.sh', tags=tags)
+    # Moving the pin to an untagged upcoming release checks against this tree's install.sh.
+    assert problems({'install.sh': INSTALLER, 'README.md': checked(INSTALLER, '1.0.1')}, tags=tags) == []
+    refused({'install.sh': INSTALLER, 'README.md': checked(older, '1.0.1')}, 'README.md downloads v1.0.1 install.sh', tags=tags)
+print('a tagged release pin is checked against that tag, not unreleased tree edits: passed')
+
+# A tagged release without install.sh is refused.
+refused({'install.sh': INSTALLER, 'README.md': checked(INSTALLER, '0.1.0')}, 'v0.1.0 has no install.sh',
+        tags={'v0.1.0': {'README.md': 'old\n'}})
+print('a tagged release without install.sh is refused: passed')

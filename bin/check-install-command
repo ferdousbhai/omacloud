@@ -5,8 +5,10 @@ A page that pipes a download into a root shell has root run a script before anyt
 one that checks a file in the user's own folder and then hands it to root lets that file change in between. Every
 page here instead has one root shell download a release's install.sh by its version into a file of its own (mktemp),
 check that its SHA-256 is the one written beside it, and run that same file. This holds, for the README, the docs, the skill agents are given, the site's pages and the
-notes release-ci.sh writes: every pinned SHA-256 is this tree's install.sh (so a change to install.sh needs the pin
-moved to the release that will carry it; release-ci.sh refuses a README that names another release's installer).
+notes release-ci.sh writes: when a page pins a release that is already tagged in git, its SHA-256 must match that
+tag's install.sh (so unreleased edits to install.sh do not break live install commands); when it pins an upcoming
+untagged release, its SHA-256 must match this tree's install.sh (and release-ci.sh refuses to publish a release whose
+README still pins an older installer).
 And nothing this repository holds, install.sh's own opening comment among it, pipes a download into a shell: only
 vendored code is left out. bin/check runs it every time, and scripts/tests/install-command.py checks it.
 """
@@ -37,9 +39,32 @@ def pages(root=ROOT):
             yield name
 
 
+def expected_digest(root, version):
+    """SHA-256 of v<version>'s install.sh when that release is tagged here, else this tree's."""
+    tag = f'v{version}'
+    has_tag = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', '-q', '--verify', f'refs/tags/{tag}^{{commit}}'],
+        capture_output=True,
+    ).returncode == 0
+    if has_tag:
+        tagged = subprocess.run(
+            ['git', '-C', str(root), 'cat-file', 'blob', f'refs/tags/{tag}^{{commit}}:install.sh'],
+            capture_output=True,
+        )
+        if tagged.returncode != 0:
+            return None, f'{tag} has no install.sh'
+        return hashlib.sha256(tagged.stdout).hexdigest(), f'{tag}:install.sh'
+    return hashlib.sha256((root / 'install.sh').read_bytes()).hexdigest(), "this tree's install.sh"
+
+
 def problems(root=ROOT):
-    digest = hashlib.sha256((root / 'install.sh').read_bytes()).hexdigest()
-    def checked(version):
+    tree_digest = hashlib.sha256((root / 'install.sh').read_bytes()).hexdigest()
+    digests = {}
+    def for_version(version):
+        if version not in digests:
+            digests[version] = expected_digest(root, version)
+        return digests[version]
+    def checked(version, digest):
         # One root shell: its own file, the release's installer in it, the check, that file run. On a page it may be
         # one line or broken after each "&&".
         url = f'https://github.com/ferdousbhai/omacloud/releases/download/v{version}/install.sh'
@@ -67,12 +92,26 @@ def problems(root=ROOT):
             if re.search(r'curl -fsSLO[^\n]*install\.sh', text) or 'sudo bash install.sh' in text:
                 found.append(f"{name} writes an install command that checks a file root then runs from elsewhere")
             continue
-        versions = set(PINNED.findall(text))
+        versions = sorted(set(PINNED.findall(text)))
         downloads = len(DOWNLOAD.findall(text))
-        if downloads and (downloads != len(PINNED.findall(text)) or
-                          sum(len(checked(version).findall(text)) for version in versions) != downloads):
-            found.append(f"{name} downloads {', '.join('v' + v for v in sorted(versions)) or 'an'} install.sh without root checking it against "
-                         f"this tree's SHA-256 ({digest})")
+        if downloads:
+            missing_tags = []
+            matched = 0
+            for version in versions:
+                digest, source = for_version(version)
+                if digest is None:
+                    missing_tags.append(source)
+                else:
+                    matched += len(checked(version, digest).findall(text))
+            if missing_tags:
+                found.append(f"{name} downloads {', '.join('v' + v for v in versions)} install.sh ({'; '.join(missing_tags)})")
+            elif downloads != len(PINNED.findall(text)) or matched != downloads:
+                if len(versions) == 1:
+                    digest, source = for_version(versions[0])
+                    expected = f"{source}'s SHA-256 ({digest})"
+                else:
+                    expected = f"this tree's SHA-256 ({tree_digest})"
+                found.append(f"{name} downloads {', '.join('v' + v for v in versions) or 'an'} install.sh without root checking it against {expected}")
         for version in versions:
             pins.setdefault(version, []).append(name)
     if 'README.md' not in [name for names in pins.values() for name in names]:
