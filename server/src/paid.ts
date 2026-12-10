@@ -71,7 +71,7 @@ export interface Store {
 	putConnector(c: Connector): Promise<void>;
 	dropConnector(id: string, name: string): Promise<void>;
 	passkey(credential: string): Promise<Passkey | null>;
-	passkeys(id: string): Promise<Passkey[]>;
+	passkeyCount(id: string): Promise<number>;
 	putPasskey(p: Passkey): Promise<void>;
 	dropPasskeys(id: string, credential?: string): Promise<void>;
 	storage(id: string): Promise<Storage | null>;
@@ -169,19 +169,26 @@ async function stripe(p: Paid, path: string, params?: Record<string, string>): P
 // A subscriber who stopped paying keeps nothing running here. (Their
 // passkeys stay: those were never what the subscription was for.)
 async function end(p: Paid, id: string): Promise<void> {
-	for (const c of await p.store.connectors(id)) {
-		await removeConnector(p.cloud, p.fetch, c.script);
-		await p.store.dropConnector(id, c.name);
-	}
-	// their bucket: the key is taken back now and R2 told to empty it; the
-	// bucket itself goes once it's empty (`sweep`)
-	const kept = await p.store.storage(id);
-	if (kept && !kept.ended && p.buckets) {
-		await dropKey(p.buckets, p.fetch, kept.key);
-		if (kept.previous) await dropKey(p.buckets, p.fetch, kept.previous);
-		await emptyBucket(p.buckets, p.fetch, kept.bucket);
-		await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
-	}
+	const [connectors, kept] = await Promise.all([p.store.connectors(id), p.store.storage(id)]);
+	await Promise.all([
+		...connectors.map(async (c) => {
+			await removeConnector(p.cloud, p.fetch, c.script);
+			await p.store.dropConnector(id, c.name);
+		}),
+		// their bucket: the key is taken back now and R2 told to empty it; the
+		// bucket itself goes once it's empty (`sweep`)
+		kept && !kept.ended && p.buckets
+			? (async () => {
+					const buckets = p.buckets!;
+					await Promise.all([
+						dropKey(buckets, p.fetch, kept.key),
+						kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined,
+						emptyBucket(buckets, p.fetch, kept.bucket),
+					]);
+					await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
+				})()
+			: undefined,
+	]);
 }
 
 // Delete the buckets of ended subscriptions that R2 has emptied by now. Run
@@ -189,9 +196,12 @@ async function end(p: Paid, id: string): Promise<void> {
 // costs nothing while it waits.
 async function sweep(p: Paid): Promise<void> {
 	if (!p.buckets) return;
-	for (const kept of await p.store.endedStorage()) {
-		if (await dropBucket(p.buckets, p.fetch, kept.bucket)) await p.store.dropStorage(kept.subscriber);
-	}
+	const buckets = p.buckets;
+	await Promise.all(
+		(await p.store.endedStorage()).map(async (kept) => {
+			if (await dropBucket(buckets, p.fetch, kept.bucket)) await p.store.dropStorage(kept.subscriber);
+		}),
+	);
 }
 
 // What Stripe tells this about a subscription, checked to be Stripe's
@@ -233,13 +243,19 @@ export async function proves(p: Paid, key: Passkey, proof: { authenticator_data:
 		const clientBytes = decode(proof.client_data);
 		const client = JSON.parse(new TextDecoder().decode(clientBytes)) as { type: string; challenge: string; origin: string };
 		const [exp, nonce, mark] = new TextDecoder().decode(decode(client.challenge)).split(".");
-		if (client.type !== "webauthn.get" || client.origin !== new URL(p.site).origin) return false;
-		if (Number(exp) < p.now() || !same(await challengeFor(p, Number(exp), nonce), `${exp}.${nonce}.${mark}`)) return false;
+		const siteUrl = new URL(p.site);
+		if (client.type !== "webauthn.get" || client.origin !== siteUrl.origin) return false;
+		if (Number(exp) < p.now()) return false;
 		const auth = decode(proof.authenticator_data);
-		const site = new Uint8Array(await sha256(utf8.encode(new URL(p.site).hostname)));
+		if (auth.length < 37 || (auth[32] & 0x05) !== 0x05) return false;
+		const [expectedChallenge, siteHash, clientHash] = await Promise.all([
+			challengeFor(p, Number(exp), nonce),
+			sha256(utf8.encode(siteUrl.hostname)),
+			sha256(clientBytes),
+		]);
 		// the site it's for, and that someone was there and checked (UP, UV)
-		if (auth.length < 37 || !same(hex(auth.subarray(0, 32)), hex(site)) || (auth[32] & 0x05) !== 0x05) return false;
-		const signedOver = new Uint8Array([...auth, ...new Uint8Array(await sha256(clientBytes))]);
+		if (!same(expectedChallenge, `${exp}.${nonce}.${mark}`) || !same(hex(auth.subarray(0, 32)), hex(siteHash))) return false;
+		const signedOver = new Uint8Array([...auth, ...new Uint8Array(clientHash)]);
 		let signature = decode(proof.signature);
 		const spki = decode(key.public_key);
 		if (key.alg === -7) {
@@ -329,16 +345,16 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 
 	const id = await who(req);
 	if (!id) return refuse(401, "no_key", "this needs the account's key");
-	const subscriber = await p.store.subscriber(id);
 	if (path === "/api/subscription" && req.method === "GET") {
+		const [subscriber, connectors, passkeys] = await Promise.all([p.store.subscriber(id), p.store.connectors(id), p.store.passkeyCount(id)]);
 		return json({
 			active: active(subscriber),
 			status: subscriber?.status ?? "none",
 			until: subscriber?.until ?? 0,
 			plan: active(subscriber) ? (subscriber.plan ?? "connector") : "none",
 			storage: active(subscriber) ? planOf(subscriber).bytes : 0,
-			connectors: (await p.store.connectors(id)).map((c) => ({ name: c.name, url: c.url })),
-			passkeys: (await p.store.passkeys(id)).length,
+			connectors: connectors.map((c) => ({ name: c.name, url: c.url })),
+			passkeys,
 		});
 	}
 	// another plan, on the subscription there is: Stripe charges or credits
@@ -346,12 +362,15 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	// price from the next. Never to less storage than is in use, and never
 	// off storage that holds something: that's ending it, which says what goes.
 	if (path === "/api/plan" && req.method === "POST") {
+		const [subscriber, kept, asked] = await Promise.all([
+			p.store.subscriber(id),
+			p.store.storage(id),
+			req.json().catch(() => ({})) as Promise<Record<string, unknown>>,
+		]);
 		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
-		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 		const plan = sold(asked.plan) ? asked.plan : null;
 		if (!plan || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
 		if (plan === (subscriber.plan ?? "connector")) return json({ plan, changed: false });
-		const kept = await p.store.storage(id);
 		if (kept && !kept.ended && p.buckets) {
 			const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
 			if (held.bytes > PLANS[plan].bytes) {
@@ -374,6 +393,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		return json({ plan, changed: true, cents: PLANS[plan].cents, storage: PLANS[plan].bytes });
 	}
 	if (path === "/api/portal" && req.method === "POST") {
+		const subscriber = await p.store.subscriber(id);
 		if (!subscriber) return refuse(402, "not_subscribed", "there's no subscription to manage");
 		const session = await stripe(p, "billing_portal/sessions", { customer: subscriber.customer, return_url: `${p.site}/` });
 		return json({ url: session.url });
@@ -383,9 +403,9 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	// key is made anew and the old one taken back: for a computer set up
 	// again from the recovery code, with no other left to give it the key.
 	if (path === "/api/storage" && p.buckets) {
+		const [subscriber, kept] = await Promise.all([p.store.subscriber(id), p.store.storage(id)]);
 		const quota = planOf(subscriber).bytes;
 		if (!active(subscriber) || !quota) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
-		const kept = await p.store.storage(id);
 		if (req.method === "GET") {
 			// how full it is, for the computers to stop at the plan's size
 			// (they are trusted to: the key itself has no limit), and how
@@ -406,9 +426,12 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		}
 	}
 	if (path === "/api/recovery" && req.method === "PUT" && p.buckets) {
-		const kept = await p.store.storage(id);
+		const [subscriber, kept, asked] = await Promise.all([
+			p.store.subscriber(id),
+			p.store.storage(id),
+			req.json().catch(() => ({})) as Promise<Record<string, unknown>>,
+		]);
 		if (!active(subscriber) || !kept || kept.ended) return refuse(402, "no_storage", "this needs storage here: `omacloud init --provider omacloud`");
-		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 		if (typeof asked.account !== "string" || !/^[0-9a-f]{64}$/.test(asked.account) || !b64url(asked.sealed, 2048)) {
 			return refuse(400, "bad_recovery", "the account's id and this key, sealed");
 		}
@@ -437,16 +460,16 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		if (!b64url(asked.credential, 1400) || !b64url(asked.public_key, 1000) || !b64url(asked.sealed, MOST_SEALED) || (asked.alg !== -7 && asked.alg !== -257)) {
 			return refuse(400, "bad_passkey", "a passkey's id, its public key and what it sealed");
 		}
-		const held = await p.store.passkey(asked.credential);
+		const [held, count] = await Promise.all([p.store.passkey(asked.credential), p.store.passkeyCount(id)]);
 		if (held && held.subscriber !== id) return refuse(409, "taken", "this passkey is another account's");
-		if (!held && (await p.store.passkeys(id)).length >= MOST_PASSKEYS) return refuse(409, "too_many", `an account keeps at most ${MOST_PASSKEYS} passkeys here`);
+		if (!held && count >= MOST_PASSKEYS) return refuse(409, "too_many", `an account keeps at most ${MOST_PASSKEYS} passkeys here`);
 		await p.store.putPasskey({ credential: asked.credential, subscriber: id, public_key: asked.public_key, alg: asked.alg, sealed: asked.sealed });
 		return json({ kept: true });
 	}
 
 	if (connector && req.method === "PUT") {
+		const [subscriber, known, settings] = await Promise.all([p.store.subscriber(id), p.store.connectors(id), req.text()]);
 		if (!active(subscriber)) return refuse(402, "not_subscribed", "this needs a subscription: `omacloud subscribe`");
-		const settings = await req.text();
 		let said: Record<string, unknown>;
 		try {
 			said = JSON.parse(settings);
@@ -457,7 +480,6 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		if (settings.length > MOST_SETTINGS || typeof said.sealed !== "string" || "storage" in said || "key" in said || "upload" in said) {
 			return refuse(400, "bad_settings", "a connector's settings hold its keys sealed, and nothing else of them");
 		}
-		const known = await p.store.connectors(id);
 		if (known.length >= MOST_CONNECTORS && !known.some((c) => c.name === connector[1])) return refuse(409, "too_many", `a subscription runs at most ${MOST_CONNECTORS} connectors`);
 		const script = `oc-${id.slice(0, 16)}-${connector[1]}`;
 		const address = await deployConnector(p.cloud, p.fetch, script, settings);
@@ -467,43 +489,55 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	return refuse(404, "not_found", "nothing is here");
 }
 
+// Track D1 schema creation once per Worker isolate (plain boolean, never a
+// cross-request Promise) so warm API requests skip DDL round-trips.
+let schemaReady = false;
+
 // The store in D1. Its tables are made by the first request that needs them.
 export function d1Store(db: D1Database): Store {
 	let ready: Promise<unknown> | undefined;
-	const made = () =>
-		(ready ??= db.batch([
-			db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL)"),
-			db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
-			db.prepare("CREATE TABLE IF NOT EXISTS connectors (subscriber TEXT NOT NULL, name TEXT NOT NULL, script TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (subscriber, name))"),
-			db.prepare("CREATE TABLE IF NOT EXISTS passkeys (credential TEXT PRIMARY KEY, subscriber TEXT NOT NULL, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sealed TEXT NOT NULL)"),
-			db.prepare("CREATE INDEX IF NOT EXISTS passkeys_subscriber ON passkeys (subscriber)"),
-			db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
-			db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
-		]).then(() =>
-			// added after the table was: one that has it already says so
-			db
-				.prepare("ALTER TABLE subscribers ADD COLUMN plan TEXT")
-				.run()
-				.catch(() => undefined),
-		));
+	const made = () => {
+		if (schemaReady) return Promise.resolve();
+		return (ready ??= db
+			.batch([
+				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
+				db.prepare("CREATE TABLE IF NOT EXISTS connectors (subscriber TEXT NOT NULL, name TEXT NOT NULL, script TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (subscriber, name))"),
+				db.prepare("CREATE TABLE IF NOT EXISTS passkeys (credential TEXT PRIMARY KEY, subscriber TEXT NOT NULL, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sealed TEXT NOT NULL)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS passkeys_subscriber ON passkeys (subscriber)"),
+				db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
+			])
+			.then(() =>
+				// added after the table was: one that has it already says so
+				db
+					.prepare("ALTER TABLE subscribers ADD COLUMN plan TEXT")
+					.run()
+					.catch(() => undefined),
+			)
+			.then(() => {
+				schemaReady = true;
+			}));
+	};
 	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());
 	const all = async <T>(sql: string, ...args: unknown[]) => (await made(), (await db.prepare(sql).bind(...args).all<T>()).results);
 	const run = async (sql: string, ...args: unknown[]) => void (await made(), await db.prepare(sql).bind(...args).run());
 	return {
-		subscriber: (id) => one<Subscriber>("SELECT * FROM subscribers WHERE id = ?", id),
-		bySubscription: (s) => one<Subscriber>("SELECT * FROM subscribers WHERE subscription = ?", s),
+		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
+		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
 		putSubscriber: (s) => run("INSERT OR REPLACE INTO subscribers (id, customer, subscription, status, until, plan) VALUES (?, ?, ?, ?, ?, ?)", s.id, s.customer, s.subscription, s.status, s.until, s.plan ?? null),
-		connectors: (id) => all<Connector>("SELECT * FROM connectors WHERE subscriber = ? ORDER BY name", id),
+		connectors: (id) => all<Connector>("SELECT subscriber, name, script, url FROM connectors WHERE subscriber = ? ORDER BY name", id),
 		putConnector: (c) => run("INSERT OR REPLACE INTO connectors (subscriber, name, script, url) VALUES (?, ?, ?, ?)", c.subscriber, c.name, c.script, c.url),
 		dropConnector: (id, name) => run("DELETE FROM connectors WHERE subscriber = ? AND name = ?", id, name),
-		passkey: (c) => one<Passkey>("SELECT * FROM passkeys WHERE credential = ?", c),
-		passkeys: (id) => all<Passkey>("SELECT * FROM passkeys WHERE subscriber = ?", id),
+		passkey: (c) => one<Passkey>("SELECT credential, subscriber, public_key, alg, sealed FROM passkeys WHERE credential = ?", c),
+		passkeyCount: async (id) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM passkeys WHERE subscriber = ?", id))?.n ?? 0,
 		putPasskey: (k) => run("INSERT OR REPLACE INTO passkeys (credential, subscriber, public_key, alg, sealed) VALUES (?, ?, ?, ?, ?)", k.credential, k.subscriber, k.public_key, k.alg, k.sealed),
 		dropPasskeys: (id, credential) =>
 			credential ? run("DELETE FROM passkeys WHERE subscriber = ? AND credential = ?", id, credential) : run("DELETE FROM passkeys WHERE subscriber = ?", id),
-		storage: (id) => one<Storage>("SELECT * FROM storage WHERE subscriber = ?", id),
-		endedStorage: () => all<Storage>("SELECT * FROM storage WHERE ended > 0"),
-		storageOf: (account) => one<Storage>("SELECT * FROM storage WHERE account = ?", account),
+		storage: (id) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE subscriber = ?", id),
+		endedStorage: () => all<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE ended > 0"),
+		storageOf: (account) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE account = ?", account),
 		putStorage: (s) =>
 			run(
 				"INSERT OR REPLACE INTO storage (subscriber, bucket, key, previous, ended, account, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)",

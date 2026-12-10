@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import worker, { googleToken } from "../src/index.ts";
+import { filesCsp } from "../src/security-headers.ts";
 
 // The assets as Cloudflare serves them: the browser page and one of its scripts.
 const assets = {
@@ -9,7 +10,12 @@ const assets = {
 		const path = new URL(req.url).pathname;
 		if (path === "/files") return Response.redirect("https://omacloud.computer/files/", 307);
 		if (path === "/files/") return new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } });
-		if (path === "/files/app.js") return new Response("//", { headers: { "content-type": "text/javascript" } });
+		if (path === "/files/app.js" || path === "/files/assets/app-abc123.js") {
+			return new Response("//", { headers: { "content-type": "text/javascript" } });
+		}
+		if (path === "/files/omacloud_web.wasm") {
+			return new Response("\0asm", { headers: { "content-type": "application/wasm" } });
+		}
 		return new Response("Not found", { status: 404 });
 	},
 };
@@ -70,6 +76,19 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const script = await get("/files/app.js");
 	assert.equal(script.status, 200);
 	assert.equal(script.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(script.headers.get("cache-control"), null);
+	// hashed chunks and versioned WASM are cached immutably; bare WASM for the CLI is not
+	const hashed = await get("/files/assets/app-abc123.js");
+	assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
+	const versionedWasm = await get("/files/omacloud_web.wasm?v=deadbeef");
+	assert.equal(versionedWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
+	const bareWasm = await get("/files/omacloud_web.wasm");
+	assert.equal(bareWasm.headers.get("cache-control"), null);
+	// style hash pins only valid sha256 values, never 'unsafe-inline'
+	const hashedCsp = filesCsp("sha256-AbCdEf012345+/=");
+	assert.ok(hashedCsp.includes("style-src 'self' 'sha256-AbCdEf012345+/='"));
+	assert.doesNotMatch(hashedCsp, /'unsafe-inline'/);
+	assert.equal(filesCsp("'unsafe-inline'"), filesCsp());
 	assert.equal((await get("/files")).status, 307);
 	assert.equal((await get("/files/nothing")).status, 404);
 	// only the browser page's own folder comes from the assets
@@ -82,6 +101,8 @@ test("Cloudflare's sign-in comes back through here to the command that started i
 	assert.equal(back.headers.get("location"), "http://127.0.0.1:43121/callback?code=abc&state=43121.xyz");
 	for (const state of ["", "80.x", "evil.example", "99999.x", "43121x"]) assert.equal((await get(`/cloudflare/callback?code=abc&state=${state}`)).status, 400, state);
 	assert.match((await get("/logo.svg")).headers.get("content-type") ?? "", /svg/);
+	assert.equal((await get("/logo.svg")).headers.get("x-content-type-options"), "nosniff");
+	assert.equal((await get("/health")).headers.get("cache-control"), "no-store");
 });
 
 test("Google Drive token proxy injects client_secret only for Omacloud's client and loopback PKCE", async () => {
@@ -113,7 +134,17 @@ test("Google Drive token proxy injects client_secret only for Omacloud's client 
 			fakeFetch,
 		);
 
-	// rejects wrong client_id, bad grant_type, missing PKCE verifier, or non-loopback redirect
+	// rejects wrong client_id, bad grant_type, missing PKCE verifier, non-loopback redirect, or oversized body
+	const huge = await googleToken(
+		new Request("https://omacloud.computer/google/token", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: "x".repeat(9000),
+		}),
+		gEnv,
+		fakeFetch,
+	);
+	assert.equal(huge.status, 400);
 	assert.equal((await post({ client_id: "other", grant_type: "refresh_token", refresh_token: "r" })).status, 400);
 	assert.equal((await post({ client_id: "cid.apps.googleusercontent.com", grant_type: "client_credentials" })).status, 400);
 	assert.equal(

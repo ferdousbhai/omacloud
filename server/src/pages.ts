@@ -40,7 +40,7 @@ ${body}
 <footer><a href="/">Omacloud</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">Source</a></footer>
 </main>
 </html>`,
-		{ headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300" } },
+		{ headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" } },
 	);
 }
 
@@ -155,7 +155,7 @@ afford to lose.</p>
 /** /robots.txt: every page may be read, by search engines and agents alike. */
 export const robots = (env: Env) =>
 	new Response(`User-agent: *\nAllow: /\n\nSitemap: ${env.PUBLIC_URL.replace(/\/$/, "")}/sitemap.xml\n`, {
-		headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300" },
+		headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" },
 	});
 
 /** /sitemap.xml: the pages a search engine should know. */
@@ -163,7 +163,7 @@ export const sitemap = (env: Env) => {
 	const site = env.PUBLIC_URL.replace(/\/$/, "");
 	const urls = ["/files/", "/privacy", "/terms"].map((path) => `<url><loc>${site}${path}</loc></url>`).join("");
 	return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`, {
-		headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=300" },
+		headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" },
 	});
 };
 

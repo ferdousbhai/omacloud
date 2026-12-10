@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Connector, type Paid, type Passkey, type Storage, type Store, type Subscriber, paid } from "../src/paid.ts";
+import { type Connector, type Paid, type Passkey, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
 
 // What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare.
 
@@ -29,7 +29,7 @@ function memory(): Store {
 		putConnector: async (c) => void connectors.set(`${c.subscriber}/${c.name}`, c),
 		dropConnector: async (i, name) => void connectors.delete(`${i}/${name}`),
 		passkey: async (c) => passkeys.get(c) ?? null,
-		passkeys: async (i) => [...passkeys.values()].filter((k) => k.subscriber === i),
+		passkeyCount: async (i) => [...passkeys.values()].filter((k) => k.subscriber === i).length,
 		putPasskey: async (k) => void passkeys.set(k.credential, k),
 		dropPasskeys: async (i, credential) => {
 			for (const k of [...passkeys.values()]) if (k.subscriber === i && (!credential || k.credential === credential)) passkeys.delete(k.credential);
@@ -330,4 +330,37 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	emptied.value = true;
 	await fromStripe(p, "customer.subscription.updated", { id: "sub_none", status: "active" });
 	assert.equal(await p.store.storage(id), null);
+});
+
+test("d1Store initializes schema once across requests and counts passkeys in SQL", async () => {
+	let batches = 0;
+	const queries: string[] = [];
+	const db = {
+		batch: async (stmts: unknown[]) => {
+			batches++;
+			return stmts.map(() => ({ success: true }));
+		},
+		prepare: (sql: string) => ({
+			bind: (..._args: unknown[]) => ({
+				first: async () => {
+					queries.push(sql);
+					return sql.includes("COUNT(*)") ? { n: 3 } : null;
+				},
+				all: async () => {
+					queries.push(sql);
+					return { results: [] };
+				},
+				run: async () => {
+					queries.push(sql);
+					return { success: true };
+				},
+			}),
+			run: async () => ({ success: true }),
+		}),
+	} as unknown as D1Database;
+
+	assert.equal(await d1Store(db).passkeyCount("sub-1"), 3);
+	assert.equal(await d1Store(db).subscriber("sub-1"), null);
+	assert.equal(batches, 1);
+	assert.ok(queries.some((q) => q.includes("SELECT COUNT(*) AS n FROM passkeys")));
 });

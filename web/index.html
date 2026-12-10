@@ -13,7 +13,7 @@
 <meta property="og:title" content="Omacloud: encrypted file and settings sync for Omarchy">
 <meta property="og:description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.">
 <meta property="og:url" content="https://omacloud.computer/files/">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareApplication", "name": "Omacloud", "description": "Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.", "url": "https://omacloud.computer/files/", "applicationCategory": "UtilitiesApplication", "operatingSystem": "Omarchy (Arch Linux), x86_64 and aarch64", "license": "https://opensource.org/licenses/MIT", "isAccessibleForFree": true, "codeRepository": "https://github.com/ferdousbhai/omacloud", "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}, "publisher": {"@type": "Organization", "name": "SummonGhost, Inc."}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.","url":"https://omacloud.computer/files/","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -42,7 +42,7 @@
 <label>Repository password <input name="password" type="password" required></label>
 </details>
 <button type="submit" class="primary">Open</button>
-<button id="passkey" type="button" hidden>Sign In With a Passkey</button>
+<button id="passkey" type="button">Sign In With a Passkey</button>
 <div id="install">
 <span>Install on Omarchy</span>
 <div><code id="install-command">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.41/install.sh &amp;&amp; echo &quot;effc7407cadcd99025e3df4019076ae27e071bdc80ea6c1cb24d04cb5cf20b5b  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
@@ -81,7 +81,7 @@
 
 <main id="home" hidden>
 <header>
-<svg class="mark" viewBox="0 0 64 44" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
+<svg class="mark" viewBox="0 0 64 44" width="28" height="19" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
 <strong>Omacloud</strong>
 <span class="grow"></span>
 <button id="home-stay" type="button" hidden title="Keep this device signed in. It uses fingerprint or face unlock if the device has one.">Stay Signed In</button>
@@ -91,16 +91,16 @@
 </header>
 <p id="home-status" class="note" role="status"></p>
 <div id="tiles">
-<button id="home-files" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg><strong>Files</strong><span>All the folders that you sync</span></button>
-<button id="home-photos" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><rect class="tile-photo" x="8" y="12" width="48" height="40" rx="5"/><circle class="tile-sun" cx="23" cy="26" r="5"/><path class="tile-hill" d="M8 46l14-13 10 9 9-8 15 13v0a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5z"/></svg><strong>Photos</strong><span>The pictures in your folders</span></button>
-<button id="home-recents" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><circle class="tile-face" cx="32" cy="32" r="23"/><path class="tile-hands" d="M32 18v15l10 6"/></svg><strong>Recents</strong><span>The latest changes</span></button>
-<button id="home-deleted" type="button" class="tile"><svg viewBox="0 0 64 64" aria-hidden="true"><path class="tile-bin" d="M17 20h30l-3 34H20z"/><path class="tile-lid" d="M13 20h38M26 20v-7h12v7"/></svg><strong>Recently Deleted</strong><span>Deleted files, kept for 30 days</span></button>
+<button id="home-files" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg><strong>Files</strong><span>All the folders that you sync</span></button>
+<button id="home-photos" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><rect class="tile-photo" x="8" y="12" width="48" height="40" rx="5"/><circle class="tile-sun" cx="23" cy="26" r="5"/><path class="tile-hill" d="M8 46l14-13 10 9 9-8 15 13v0a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5z"/></svg><strong>Photos</strong><span>The pictures in your folders</span></button>
+<button id="home-recents" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><circle class="tile-face" cx="32" cy="32" r="23"/><path class="tile-hands" d="M32 18v15l10 6"/></svg><strong>Recents</strong><span>The latest changes</span></button>
+<button id="home-deleted" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><path class="tile-bin" d="M17 20h30l-3 34H20z"/><path class="tile-lid" d="M13 20h38M26 20v-7h12v7"/></svg><strong>Recently Deleted</strong><span>Deleted files, kept for 30 days</span></button>
 </div>
 </main>
 
 <div id="browser" hidden>
 <header>
-<button id="go-home" type="button" title="Home"><svg class="mark" viewBox="0 0 64 44" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
+<button id="go-home" type="button" title="Home"><svg class="mark" viewBox="0 0 64 44" width="28" height="19" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
 <strong>Omacloud</strong></button>
 <span class="grow"></span>
 <button id="lock" type="button" title="Close your files">Lock</button>
@@ -117,15 +117,15 @@
 <option value="size">Size</option>
 </select>
 <div class="toggle" role="group" aria-label="View">
-<button id="as-grid" type="button" title="Icons" aria-label="Icons"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z"/></svg></button>
-<button id="as-list" type="button" title="List" aria-label="List"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v2H2zM2 7h12v2H2zM2 11h12v2H2z"/></svg></button>
+<button id="as-grid" type="button" title="Icons" aria-label="Icons"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z"/></svg></button>
+<button id="as-list" type="button" title="List" aria-label="List"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12v2H2zM2 7h12v2H2zM2 11h12v2H2z"/></svg></button>
 </div>
 <button id="upload" type="button" hidden>Upload</button>
 <button id="putback" type="button" hidden disabled>Put Back</button>
 <input id="files" type="file" multiple hidden>
 <button id="download" type="button" disabled>Download</button>
 </div>
-<div id="items" tabindex="0"></div>
+<div id="items" role="listbox" aria-label="Files" tabindex="0"></div>
 <footer id="status" role="status"></footer>
 </section>
 </div>

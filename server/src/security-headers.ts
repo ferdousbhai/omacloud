@@ -1,9 +1,12 @@
 // Headers every HTML page gets: no sniffing, framing or referrer, HTTPS only.
 // The CSP sets only directives that need no exception for the pages' inline
 // script and style; a page that sets its own CSP keeps it.
-export function secureDocument(response: Response): Response {
+export function secureDocument(response: Response, extra?: Record<string, string>): Response {
 	if (!response.headers.get("content-type")?.includes("text/html")) return response;
 	const headers = new Headers(response.headers);
+	if (extra) {
+		for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+	}
 	headers.set("X-Content-Type-Options", "nosniff");
 	headers.set("X-Frame-Options", "DENY");
 	headers.set("Referrer-Policy", "no-referrer");
@@ -16,24 +19,33 @@ export function secureDocument(response: Response): Response {
 
 // The browser page's policy: this site's own scripts, styles and WebAssembly;
 // pictures, sound and documents only as the page itself decrypted them; and
-// requests only to storage over HTTPS. No inline code, no other site's code,
-// no framing.
-export const FILES_CSP = [
-	"default-src 'none'",
-	"script-src 'self' 'wasm-unsafe-eval'",
-	"style-src 'self'",
-	"img-src blob:",
-	"media-src blob:",
-	"frame-src blob:",
-	"connect-src 'self' https:",
-	"base-uri 'none'",
-	"form-action 'none'",
-	"frame-ancestors 'none'",
-].join("; ");
+// requests only to storage over HTTPS. When build-files.sh inlines the minified
+// sign-in stylesheet, its SHA-256 hash is pinned here instead of 'unsafe-inline'.
+export function filesCsp(styleHash = ""): string {
+	const styleSrc = /^sha256-[A-Za-z0-9+/]+=*$/.test(styleHash) ? `style-src 'self' '${styleHash}'` : "style-src 'self'";
+	return [
+		"default-src 'none'",
+		"script-src 'self' 'wasm-unsafe-eval'",
+		styleSrc,
+		"img-src blob:",
+		"media-src blob:",
+		"frame-src blob:",
+		"connect-src 'self' https:",
+		"base-uri 'none'",
+		"form-action 'none'",
+		"frame-ancestors 'none'",
+	].join("; ");
+}
+
+export const FILES_CSP = filesCsp();
 
 // What the page loads (scripts, styles, WebAssembly): served as what it is.
-export function secureAsset(response: Response): Response {
+// Content-hashed assets under /files/assets/ and versioned WASM are cached immutably.
+export function secureAsset(response: Response, immutable = false): Response {
 	const headers = new Headers(response.headers);
 	headers.set("X-Content-Type-Options", "nosniff");
+	if (immutable && response.status === 200) {
+		headers.set("Cache-Control", "public, max-age=31536000, immutable");
+	}
 	return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

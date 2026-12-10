@@ -47,12 +47,14 @@ export const endpoint = (b: Buckets) => `https://${b.account}.r2.cloudflarestora
 export async function makeBucket(b: Buckets, net: typeof fetch, name: string, origin: string): Promise<void> {
 	const made = await call(b, net, "making the bucket", "r2/buckets", "POST", { name });
 	if (!made.ok && made.status !== 409) throw Object.assign(new Error(made.words), { status: made.status });
-	// Omacloud in a browser reads the bucket from this site's page
-	await must(b, net, "letting the browser page read the bucket", `r2/buckets/${name}/cors`, "PUT", {
-		rules: [{ allowed: { origins: [origin], methods: ["GET", "HEAD", "PUT"], headers: ["*"] }, exposeHeaders: ["ETag"], maxAgeSeconds: 3600 }],
-	});
-	// someone who subscribed again before their old bucket was gone
-	await must(b, net, "keeping what goes in the bucket", `r2/buckets/${name}/lifecycle`, "PUT", { rules: [] });
+	// Omacloud in a browser reads the bucket from this site's page; also clear
+	// any lifecycle rule left from an ended subscription before reusing the bucket.
+	await Promise.all([
+		must(b, net, "letting the browser page read the bucket", `r2/buckets/${name}/cors`, "PUT", {
+			rules: [{ allowed: { origins: [origin], methods: ["GET", "HEAD", "PUT"], headers: ["*"] }, exposeHeaders: ["ETag"], maxAgeSeconds: 3600 }],
+		}),
+		must(b, net, "keeping what goes in the bucket", `r2/buckets/${name}/lifecycle`, "PUT", { rules: [] }),
+	]);
 }
 
 /** A key that reads and writes the bucket `name`, and no other. */

@@ -19,7 +19,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknown
+cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknown \
+  --config 'profile.release.opt-level="z"' \
+  --config 'profile.release.package.scrypt.opt-level=3' \
+  --config 'profile.release.lto=true' \
+  --config 'profile.release.codegen-units=1' \
+  --config 'profile.release.panic="abort"' \
+  --config 'profile.release.strip=true'
 mkdir -p "$work/site" "$work/A/Notes" "$work/A/Photos"
 cp web/*.html web/*.css web/*.js "$work/site/"
 cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/omacloud_web.wasm" "$work/site/"

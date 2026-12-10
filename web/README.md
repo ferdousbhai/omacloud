@@ -5,16 +5,17 @@ storage, a bucket or Dropbox, and decrypts them in the browser. No server of
 Omacloud's sees a file or a key it can open; if the person chooses, the site
 keeps what a passkey sealed (`server/src/paid.ts`).
 
-- `index.html`, `style.css`, `app.js`: the page, laid out as iCloud is on the
-  web: the first screen (a code, a passkey, the install command, and under them what Omacloud is, for a newcomer and a search engine), a home of tiles (Files, Photos, Recents, Recently
+- `index.html`, `style.css`, `app.js`, `kept.js`: the sign-in screen (a code, a passkey, the install command, and under them what Omacloud is, for a newcomer and a search engine).
+- `browser.js`, `browser.css`: loaded only once an account opens, laid out as iCloud is on the
+  web: a home of tiles (Files, Photos, Recents, Recently
   Deleted), then a bar on top, places and the account's folders on the left,
   the open folder as icons or a list (search, sort), and a look at a file over
   it (pictures, PDFs, text, audio and video) with a download. Photos and
   Recents walk every folder of the newest version once; Recently Deleted
   compares each kept version with the next, opening only the folders that
   differ.
-- `s3.js`: listing and reading the bucket with presigned URLs, signed with the
-  browser's own crypto.
+- `s3.js`, `dropbox.js`: listing and reading storage directly from the browser
+  (lazy-loaded only for the provider in use).
 - `reader.js`: calls `omacloud_web.wasm`, built from `crates/omacloud-web`,
   which decrypts what the page fetched.
 

@@ -8,7 +8,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=${1:?where to put the connector}
-cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknown
+# Optimize the wasm binary for size while keeping scrypt fast at opt-level=3.
+cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknown \
+  --config 'profile.release.opt-level="z"' \
+  --config 'profile.release.package.scrypt.opt-level=3' \
+  --config 'profile.release.lto=true' \
+  --config 'profile.release.codegen-units=1' \
+  --config 'profile.release.panic="abort"' \
+  --config 'profile.release.strip=true'
 mkdir -p "$out"
 rm -f "${out:?}"/*.js "${out:?}"/*.wasm
 cp connector/*.js web/reader.js web/s3.js web/dropbox.js "$out/"

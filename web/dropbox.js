@@ -4,7 +4,7 @@
 // PKCE), so the token a computer holds works from a page as it does there.
 
 // Dropbox takes a call's arguments in a header, which holds ASCII only.
-const header = (value) => JSON.stringify(value).replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const header = (value) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 export class Dropbox {
 	// root is the repository's folder in the app's folder, like /Omacloud
@@ -14,6 +14,7 @@ export class Dropbox {
 		this.root = `/${(root || "").replace(/^\/+|\/+$/g, "")}`.replace(/\/$/, "");
 		this.access = "";
 		this.until = 0;
+		this._refreshing = null;
 	}
 
 	async fetch(url, init) {
@@ -29,15 +30,22 @@ export class Dropbox {
 	// a short-lived token from the long-lived one, renewed a minute early
 	async token() {
 		if (Date.now() < this.until) return this.access;
-		const response = await this.fetch("https://api.dropboxapi.com/oauth2/token", {
-			method: "POST",
-			body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: this.refreshToken, client_id: this.appKey }),
-		});
-		if (!response.ok) throw new Error("Dropbox refused this sign-in. Make a new link or code on your computer.");
-		const said = await response.json();
-		this.access = said.access_token;
-		this.until = Date.now() + (said.expires_in - 60) * 1000;
-		return this.access;
+		this._refreshing ??= (async () => {
+			try {
+				const response = await this.fetch("https://api.dropboxapi.com/oauth2/token", {
+					method: "POST",
+					body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: this.refreshToken, client_id: this.appKey }),
+				});
+				if (!response.ok) throw new Error("Dropbox refused this sign-in. Make a new link or code on your computer.");
+				const said = await response.json();
+				this.access = said.access_token;
+				this.until = Date.now() + (said.expires_in - 60) * 1000;
+				return this.access;
+			} finally {
+				this._refreshing = null;
+			}
+		})();
+		return this._refreshing;
 	}
 
 	async call(name, args) {

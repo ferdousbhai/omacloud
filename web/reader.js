@@ -4,9 +4,17 @@
 const text = new TextEncoder();
 const words = new TextDecoder();
 let wasm;
+let loading;
 
 export async function load(url) {
-	wasm ??= (await WebAssembly.instantiateStreaming(fetch(url))).instance.exports;
+	if (wasm) return;
+	loading ??= WebAssembly.instantiateStreaming(fetch(url))
+		.then((r) => (wasm = r.instance.exports))
+		.catch((e) => {
+			loading = null;
+			throw e;
+		});
+	await loading;
 }
 // the same from a module already at hand, where there's no address to fetch
 // (a Worker imports it)

@@ -46,17 +46,20 @@ export async function deployConnector(cloud: Cloud, net: typeof fetch, script: s
 			{ type: "application/json" },
 		),
 	);
-	for (const name of MODULES) {
+	const loaded = await Promise.all(MODULES.map(async (name) => [name, await cloud.module(name)] as const));
+	for (const [name, bytes] of loaded) {
 		const type = name.endsWith(".wasm") ? "application/wasm" : "application/javascript+module";
-		form.set(name, new File([await cloud.module(name)], name, { type }));
+		form.set(name, new File([bytes], name, { type }));
 	}
 	await call(cloud, net, "the connector", `scripts/${script}`, { method: "PUT", body: form });
-	await call(cloud, net, "giving the connector its address", `scripts/${script}/subdomain`, {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ enabled: true }),
-	});
-	const { subdomain } = await call(cloud, net, "saying the workers.dev name", "subdomain", { method: "GET" });
+	const [, { subdomain }] = await Promise.all([
+		call(cloud, net, "giving the connector its address", `scripts/${script}/subdomain`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ enabled: true }),
+		}),
+		call(cloud, net, "saying the workers.dev name", "subdomain", { method: "GET" }),
+	]);
 	return `https://${script}.${subdomain}.workers.dev`;
 }
 

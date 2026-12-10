@@ -2,19 +2,22 @@
 
 import { type Paid, d1Store, paid } from "./paid.ts";
 import * as pages from "./pages.ts";
-import { FILES_CSP, secureAsset, secureDocument } from "./security-headers.ts";
+import { filesCsp, secureAsset, secureDocument } from "./security-headers.ts";
+
+declare const __STYLE_HASH__: string | undefined;
+const FILES_DOCUMENT_CSP = filesCsp(typeof __STYLE_HASH__ === "string" ? __STYLE_HASH__ : "");
 
 // Omacloud in a browser: a page of static files that reads a person's storage from
 // their browser. Nothing of theirs comes here unless they ask (paid.ts: a
 // passkey's sealed note, or a subscription): the Worker only hands out the page, under a policy that lets it load this site's own code and nothing else.
-async function files(req: Request, env: Env): Promise<Response> {
+async function files(req: Request, env: Env, url: URL): Promise<Response> {
 	const response = await env.ASSETS.fetch(req);
-	if (!response.headers.get("content-type")?.includes("text/html")) return secureAsset(response);
-	const headers = new Headers(response.headers);
-	headers.set("Content-Security-Policy", FILES_CSP);
+	if (!response.headers.get("content-type")?.includes("text/html")) {
+		const immutable = url.pathname.startsWith("/files/assets/") || (url.pathname === "/files/omacloud_web.wasm" && url.searchParams.has("v"));
+		return secureAsset(response, immutable);
+	}
 	// the page and what it loads change together: don't keep an old page
-	headers.set("Cache-Control", "no-cache");
-	return secureDocument(new Response(response.body, { status: response.status, statusText: response.statusText, headers }));
+	return secureDocument(response, { "Content-Security-Policy": FILES_DOCUMENT_CSP, "Cache-Control": "no-cache" });
 }
 
 // Omacloud's mark (contrib/omacloud.svg), for where another site shows it.
@@ -80,7 +83,11 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 			status: 400,
 			headers: { "content-type": "application/json", "cache-control": "no-store" },
 		});
-	const asked = new URLSearchParams(await req.text());
+	const contentLength = Number(req.headers.get("content-length") ?? 0);
+	if (contentLength > 8192) return bad("invalid_request", "request body too large");
+	const raw = await req.text();
+	if (raw.length > 8192) return bad("invalid_request", "request body too large");
+	const asked = new URLSearchParams(raw);
 	if (asked.get("client_id") !== env.GOOGLE_DRIVE_CLIENT_ID) {
 		return bad("invalid_client", "unknown client_id");
 	}
@@ -112,7 +119,7 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 		headers: { "content-type": "application/x-www-form-urlencoded" },
 		body: forward.toString(),
 	});
-	return new Response(await res.text(), {
+	return new Response(res.body, {
 		status: res.status,
 		headers: {
 			"content-type": res.headers.get("content-type") ?? "application/json",
@@ -148,11 +155,19 @@ export default {
 			if (url.pathname === "/terms") return secureDocument(pages.terms());
 			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(["100gb", "500gb"].includes(url.searchParams.get("plan") ?? "")));
 			if (url.pathname === "/llms.txt") return pages.llms(env);
-			if (url.pathname === "/health") return new Response("ok");
+			if (url.pathname === "/health") return new Response("ok", { headers: { "cache-control": "no-store" } });
 			// for search engines: everything may be read, and where the pages are
 			if (url.pathname === "/robots.txt") return pages.robots(env);
 			if (url.pathname === "/sitemap.xml") return pages.sitemap(env);
-			if (url.pathname === "/logo.svg") return new Response(LOGO, { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" } });
+			if (url.pathname === "/logo.svg") {
+				return new Response(LOGO, {
+					headers: {
+						"content-type": "image/svg+xml",
+						"cache-control": "public, max-age=86400, stale-while-revalidate=604800",
+						"x-content-type-options": "nosniff",
+					},
+				});
+			}
 			// Cloudflare sends a person back here after they allow Omacloud to
 			// put a connector in their account (`omacloud agents connect`):
 			// this passes them on to the command waiting on their computer,
@@ -164,7 +179,7 @@ export default {
 				if (!Number.isInteger(port) || port < 1024 || port > 65535) return new Response("This isn't a sign-in Omacloud started.\n", { status: 400 });
 				return Response.redirect(`http://127.0.0.1:${port}/callback${url.search}`, 302);
 			}
-			if (url.pathname === "/files" || url.pathname.startsWith("/files/")) return files(req, env);
+			if (url.pathname === "/files" || url.pathname.startsWith("/files/")) return files(req, env, url);
 			// the latest release's installer: what it installs it checks
 			// against the signing key it pins, wherever it came from
 			if (url.pathname === "/install.sh") {

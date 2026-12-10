@@ -10,7 +10,7 @@ const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padS
 const encode = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
 
 async function hmac(key, message) {
-	const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	const k = key instanceof CryptoKey ? key : await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 	return crypto.subtle.sign("HMAC", k, text.encode(message));
 }
 
@@ -34,6 +34,23 @@ export class Bucket {
 		this.region = region || "auto";
 		this.accessKeyId = accessKeyId;
 		this.secret = secretAccessKey;
+		this._sigDay = "";
+		this._sigKey = null;
+	}
+
+	// AWS SigV4 signing key changes only once per UTC day; reuse the imported HMAC key.
+	signingKey(day) {
+		if (this._sigDay === day && this._sigKey) return this._sigKey;
+		this._sigDay = day;
+		this._sigKey = (async () => {
+			let key = text.encode("AWS4" + this.secret);
+			for (const part of [day, this.region, "s3", "aws4_request"]) key = await hmac(key, part);
+			return crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+		})();
+		this._sigKey.catch(() => {
+			if (this._sigDay === day) this._sigKey = null;
+		});
+		return this._sigKey;
 	}
 
 	async url(key, query = {}, method = "GET") {
@@ -54,10 +71,8 @@ export class Bucket {
 			.map((k) => `${encode(k)}=${encode(params[k])}`)
 			.join("&");
 		const request = [method, path, canonicalQuery, `host:${this.endpoint.host}`, "", "host", "UNSIGNED-PAYLOAD"].join("\n");
-		const digest = hex(await crypto.subtle.digest("SHA-256", text.encode(request)));
-		let key_ = text.encode("AWS4" + this.secret);
-		for (const part of [day, this.region, "s3", "aws4_request"]) key_ = await hmac(key_, part);
-		const signature = hex(await hmac(key_, ["AWS4-HMAC-SHA256", now, scope, digest].join("\n")));
+		const [digestBuf, signingKey] = await Promise.all([crypto.subtle.digest("SHA-256", text.encode(request)), this.signingKey(day)]);
+		const signature = hex(await hmac(signingKey, ["AWS4-HMAC-SHA256", now, scope, hex(digestBuf)].join("\n")));
 		return `${this.endpoint.origin}${path}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 	}
 
