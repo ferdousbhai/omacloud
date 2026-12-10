@@ -13,18 +13,11 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 
-use crate::devices::{public_hex, root_key};
+use crate::devices::{format_code, normalize_code, public_hex, root_key};
 
 const PREFIX: &str = "omacloud-share-";
 const TAG_LEN: usize = 8;
-
-/// The recovery code as the root key reads it.
-fn normalize(code: &str) -> String {
-    code.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+const SECRET_LEN: usize = 28;
 
 fn mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0;
@@ -66,7 +59,7 @@ pub fn split(code: &str, k: u8, n: u8) -> Result<Vec<String>> {
         "need at least 2 shares to rebuild, and no more than there are"
     );
     let root = public_hex(&root_key(code)?);
-    let secret = normalize(code).into_bytes();
+    let secret = normalize_code(code).into_bytes();
     let mut rng = UnwrapErr(SysRng);
     // one random polynomial per byte, the byte as its constant term
     let polys: Vec<Vec<u8>> = secret
@@ -112,11 +105,19 @@ fn parse(share: &str) -> Result<Share> {
         bail!("not an omacloud share");
     };
     let (k, _) = kn.split_once("of").context("not an omacloud share")?;
+    let k: u8 = k.parse()?;
+    let x: u8 = x.parse()?;
+    let ys = hex::decode(ys)?;
+    ensure!(
+        tag.len() == TAG_LEN && tag.bytes().all(|b| b.is_ascii_hexdigit()),
+        "not an omacloud share"
+    );
+    ensure!(k >= 2 && x >= 1 && ys.len() == SECRET_LEN, "not an omacloud share");
     Ok(Share {
         tag: tag.to_string(),
-        k: k.parse()?,
-        x: x.parse()?,
-        ys: hex::decode(ys)?,
+        k,
+        x,
+        ys,
     })
 }
 
@@ -173,12 +174,7 @@ pub fn combine(shares: &[String]) -> Result<String> {
     let code = code
         .filter(|c| root_key(c).is_ok_and(|k| public_hex(&k).starts_with(&tag)))
         .context("these shares don't rebuild the account's recovery code")?;
-    Ok(code
-        .as_bytes()
-        .chunks(4)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect::<Vec<_>>()
-        .join("-"))
+    Ok(format_code(&code))
 }
 
 #[cfg(test)]
@@ -194,7 +190,7 @@ mod tests {
         assert_eq!(needed(&shares[0])?, 3);
         for pick in [[0, 1, 2], [4, 2, 0], [1, 3, 4]] {
             let some: Vec<String> = pick.iter().map(|&i| shares[i].clone()).collect();
-            assert_eq!(normalize(&combine(&some)?), normalize(&code));
+            assert_eq!(normalize_code(&combine(&some)?), normalize_code(&code));
         }
         // too few, or a repeated share, don't
         assert!(combine(&shares[..2]).is_err());
@@ -219,6 +215,16 @@ mod tests {
         assert!(split("too-short", 2, 3).is_err());
         assert!(split(&new_recovery_code(), 1, 3).is_err());
         assert!(split(&new_recovery_code(), 4, 3).is_err());
+        // forged shares with empty tag, k < 2, x == 0, or short payload fail parse
+        for body in [
+            format!("{PREFIX}-2of3-1-{}", hex::encode([0u8; 28])),
+            format!("{PREFIX}deadbeef-1of3-1-{}", hex::encode([0u8; 28])),
+            format!("{PREFIX}deadbeef-2of3-0-{}", hex::encode([0u8; 28])),
+            format!("{PREFIX}deadbeef-2of3-1-00"),
+        ] {
+            let forged = format!("{body}-{}", check(&body));
+            assert!(parse(&forged).is_err(), "forged share accepted: {forged}");
+        }
         Ok(())
     }
 

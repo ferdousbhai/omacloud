@@ -46,10 +46,6 @@ pub fn parse_rate(text: &str) -> Result<u64> {
     Ok(rate)
 }
 
-/// Bytes that went through a throttle since the process started; for
-/// measuring.
-pub static THROTTLED_READ_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// The shared schedule: when the link is next free.
 struct Bucket {
     rate: u64,
@@ -59,7 +55,6 @@ struct Bucket {
 impl Bucket {
     /// Wait for the slot of a transfer of `bytes`.
     fn take(&self, bytes: usize) {
-        THROTTLED_READ_WRITE.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         let now = Instant::now();
         let start = {
             let mut next = self.next.lock().unwrap();
@@ -84,7 +79,7 @@ impl Throttled {
         Self {
             inner,
             bucket: Arc::new(Bucket {
-                rate,
+                rate: rate.max(1),
                 next: Mutex::new(Instant::now()),
             }),
         }

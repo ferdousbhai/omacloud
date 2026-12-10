@@ -67,8 +67,36 @@ const CHANGED: &str = "changed";
 const CHECK: &str = "create-only-check";
 
 /// Something different on every write.
-fn nonce() -> Vec<u8> {
+pub(crate) fn nonce() -> Vec<u8> {
     hex::encode(rand::random::<[u8; 16]>()).into_bytes()
+}
+
+/// Open an OpenDAL operator under `dir` beside `repo`.
+fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -> Result<(opendal::Operator, String)> {
+    let scheme = repo
+        .repository
+        .strip_prefix("opendal:")
+        .with_context(|| err_ctx.to_string())?;
+    let mut options = repo.options.clone();
+    let root = repo.under_root(dir);
+    _ = options.insert("root".into(), root.clone());
+    let _guard = runtime().enter();
+    let mut op = opendal::Operator::via_iter(scheme, options)
+        .with_context(|| format!("opening the {scheme} location for {dir}"))?
+        .layer(deadline());
+    if with_retry {
+        op = op.layer(RetryLayer::new().with_jitter());
+    }
+    Ok((op, root))
+}
+
+async fn clear_dir(op: &opendal::Operator, list_ctx: &str, del_ctx: &str) -> Result<()> {
+    for entry in op.list("/").await.with_context(|| list_ctx.to_string())? {
+        if !entry.path().ends_with('/') {
+            op.delete(entry.path()).await.with_context(|| del_ctx.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Where a computer leaves what a web link opens: beside the repository,
@@ -89,18 +117,7 @@ impl Links {
     ///
     /// If `repo` isn't in a bucket, or its options don't make an operator.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
-        let scheme = repo
-            .repository
-            .strip_prefix("opendal:")
-            .context("a web link needs the repository in a bucket")?;
-        let mut options = repo.options.clone();
-        let root = repo.under_root(LINKS);
-        _ = options.insert("root".into(), root.clone());
-        let _guard = runtime().enter();
-        let op = opendal::Operator::via_iter(scheme, options)
-            .with_context(|| format!("opening the {scheme} location for a web link"))?
-            .layer(deadline())
-            .layer(RetryLayer::new().with_jitter());
+        let (op, root) = opendal_beside(repo, LINKS, "a web link needs the repository in a bucket", true)?;
         Ok(Self { op, root })
     }
 
@@ -161,8 +178,15 @@ impl Links {
                 if entry.path().ends_with('/') {
                     continue;
                 }
-                let meta = self.op.stat(entry.path()).await.context("looking at a web link")?;
-                let written: Option<std::time::SystemTime> = meta.last_modified().map(Into::into);
+                let last_mod = match entry.metadata().last_modified() {
+                    Some(t) => Some(t),
+                    None => match self.op.stat(entry.path()).await {
+                        Ok(meta) => meta.last_modified(),
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e).context("looking at a web link"),
+                    },
+                };
+                let written: Option<std::time::SystemTime> = last_mod.map(Into::into);
                 if written.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d > age)) {
                     self.op.delete(entry.path()).await.context("removing a web link")?;
                 }
@@ -178,14 +202,7 @@ impl Links {
     ///
     /// If the storage can't be reached.
     pub fn clear(&self) -> Result<()> {
-        runtime().block_on(async {
-            for entry in self.op.list("/").await.context("listing web links")? {
-                if !entry.path().ends_with('/') {
-                    self.op.delete(entry.path()).await.context("removing a web link")?;
-                }
-            }
-            Ok(())
-        })
+        runtime().block_on(clear_dir(&self.op, "listing web links", "removing a web link"))
     }
 }
 
@@ -219,17 +236,7 @@ impl Inbox {
                 prefix,
             });
         }
-        let scheme = repo
-            .repository
-            .strip_prefix("opendal:")
-            .context("uploads need the repository at a remote provider")?;
-        let mut options = repo.options.clone();
-        _ = options.insert("root".into(), prefix.clone());
-        let _guard = runtime().enter();
-        let op = opendal::Operator::via_iter(scheme, options)
-            .with_context(|| format!("opening the {scheme} location for the inbox"))?
-            .layer(deadline())
-            .layer(RetryLayer::new().with_jitter());
+        let (op, prefix) = opendal_beside(repo, INBOX, "uploads need the repository at a remote provider", true)?;
         Ok(Self {
             store: InboxStore::Opendal(op),
             prefix,
@@ -275,8 +282,15 @@ impl Inbox {
                     if name.ends_with('/') || name == CHANGED {
                         continue;
                     }
-                    let meta = op.stat(&name).await.context("looking at an upload")?;
-                    let written = meta.last_modified().map_or(u64::MAX, |t| {
+                    let last_mod = match entry.metadata().last_modified() {
+                        Some(t) => Some(t),
+                        None => match op.stat(&name).await {
+                            Ok(meta) => meta.last_modified(),
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e).context("looking at an upload"),
+                        },
+                    };
+                    let written = last_mod.map_or(u64::MAX, |t| {
                         u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
                     });
                     found.push((name, written));
@@ -325,18 +339,12 @@ impl Browsers {
     ///
     /// If `repo` isn't in a bucket, or its options don't make an operator.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
-        let scheme = repo
-            .repository
-            .strip_prefix("opendal:")
-            .context("a browser stays signed in to an account in a bucket")?;
-        let mut options = repo.options.clone();
-        let prefix = repo.under_root(BROWSERS);
-        _ = options.insert("root".into(), prefix.clone());
-        let _guard = runtime().enter();
-        let op = opendal::Operator::via_iter(scheme, options)
-            .with_context(|| format!("opening the {scheme} location for browsers"))?
-            .layer(deadline())
-            .layer(RetryLayer::new().with_jitter());
+        let (op, prefix) = opendal_beside(
+            repo,
+            BROWSERS,
+            "a browser stays signed in to an account in a bucket",
+            true,
+        )?;
         Ok(Self { op, prefix })
     }
 
@@ -386,17 +394,7 @@ impl Browsers {
     ///
     /// If the storage can't be reached.
     pub fn clear(&self) -> Result<()> {
-        runtime().block_on(async {
-            for entry in self.op.list("/").await.context("listing browsers")? {
-                if !entry.path().ends_with('/') {
-                    self.op
-                        .delete(entry.path())
-                        .await
-                        .context("removing a browser's note")?;
-                }
-            }
-            Ok(())
-        })
+        runtime().block_on(clear_dir(&self.op, "listing browsers", "removing a browser's note"))
     }
 }
 
@@ -554,7 +552,7 @@ impl BucketCoordinator {
     }
 
     fn key(kind: &str, seq: u64) -> String {
-        format!("{kind}/{seq:020}.json")
+        format!("{kind}/{}", crate::head::seq_filename(seq))
     }
 
     fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -647,8 +645,12 @@ impl BucketCoordinator {
                 Err(e) => return Err(e).context("looking for new entries"),
             }
         }
-        _ = self.last.lock().unwrap().insert(kind, seq);
-        Ok(seq)
+        let mut guard = self.last.lock().unwrap();
+        let entry = guard.entry(kind).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+        Ok(*entry)
     }
 
     /// Entries after `after`, in order, read in parallel.
@@ -697,7 +699,11 @@ impl BucketCoordinator {
         }
         let ok = self.create(&Self::key(kind, seq), value)?;
         if ok {
-            _ = self.last.lock().unwrap().insert(kind, seq);
+            let mut guard = self.last.lock().unwrap();
+            let entry = guard.entry(kind).or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
         }
         Ok(ok)
     }

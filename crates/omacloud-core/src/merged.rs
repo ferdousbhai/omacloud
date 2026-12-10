@@ -18,8 +18,7 @@
 use std::{
     collections::BTreeSet,
     fmt, fs,
-    io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -197,25 +196,12 @@ pub fn write(path: &Path, value: &Value) -> Result<()> {
 ///
 /// When the file can't be written.
 pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
-    let (parent, name) = path
+    let parent = path
         .parent()
-        .zip(path.file_name())
+        .filter(|_| path.file_name().is_some())
         .ok_or_else(|| anyhow!("bad path {}", path.display()))?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".omacloud-tmp-{}", name.to_string_lossy()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    f.write_all(content)?;
-    f.set_permissions(fs::Permissions::from_mode(mode))?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    crate::head::write_atomic(path, content, Some(mode), true).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Keep `content` in this second's backup in `backups/history`, as `rel`,
@@ -250,25 +236,14 @@ pub fn back_up_bytes(backups: &Path, rel: &Path, content: &[u8]) -> Result<()> {
 ///
 /// When the copy fails.
 pub fn back_up(backups: &Path, rel: &Path, src: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     if !src.is_file() {
         return Ok(());
     }
     if newest(backups, rel).is_some_and(|p| same_file(&p, src)) {
         return Ok(());
     }
-    let stamp = Timestamp::now()
-        .to_zoned(TimeZone::system())
-        .strftime("%Y%m%d-%H%M%S")
-        .to_string();
-    let dest = backups.join("history").join(stamp).join(rel);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dest.parent().ok_or_else(|| anyhow!("bad path"))?)?;
-    fs::copy(src, &dest)?;
-    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let bytes = fs::read(src)?;
+    back_up_bytes(backups, rel, &bytes)
 }
 
 /// The newest copy of `rel` in `backups/history`, if any.

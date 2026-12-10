@@ -31,19 +31,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     Head,
-    bucket::NoCreateOnly,
+    bucket::{NoCreateOnly, nonce},
     devices::{Anchor, DeviceEntry, JoinRequest},
     epoch::{EpochRecord, Grant},
-    head::Coordinator,
+    head::{Coordinator, seq_filename},
     repo::RepoSpec,
 };
 
 /// Default Google Drive API base URL.
-pub const DEFAULT_API_URL: &str = "https://www.googleapis.com";
+const DEFAULT_API_URL: &str = "https://www.googleapis.com";
 /// Default Google OAuth2 token endpoint.
 pub const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Default folder in the person's My Drive.
 pub const DEFAULT_ROOT: &str = "/Omacloud";
+
+const SHORT_TIMEOUT: Duration = Duration::from_secs(60);
+const IO_TIMEOUT: Duration = Duration::from_secs(600);
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 /// Google Drive's multipart upload limit is 5 MiB; larger packs use resumable uploads.
@@ -141,8 +144,36 @@ fn escape_q(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-/// Whether a 403 JSON response from Google Drive is a rate limit rather than
-/// a permission or sign-in refusal.
+type FolderCache = Arc<Mutex<HashMap<String, Vec<String>>>>;
+
+fn shared_http() -> &'static Client {
+    static HTTP: OnceLock<Client> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        Client::builder()
+            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("HTTP client for Google Drive")
+    })
+}
+
+fn folder_cache(key: &TokenKey) -> FolderCache {
+    static CACHE: OnceLock<Mutex<HashMap<TokenKey, FolderCache>>> = OnceLock::new();
+    let mut map = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    map.entry(key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
+fn parents_clause(parent_ids: &[String]) -> String {
+    parent_ids
+        .iter()
+        .map(|id| format!("'{}' in parents", escape_q(id)))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// Whether a 403 JSON response from Google Drive is an explicit rate limit
+/// (the write was not applied, so even create-only writes may retry).
 fn is_rate_limit_403(body: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
@@ -151,15 +182,21 @@ fn is_rate_limit_403(body: &str) -> bool {
         list.iter().any(|e| {
             matches!(
                 e["reason"].as_str(),
-                Some(
-                    "rateLimitExceeded"
-                        | "userRateLimitExceeded"
-                        | "sharingRateLimitExceeded"
-                        | "backendError"
-                        | "internalError"
-                )
+                Some("rateLimitExceeded" | "userRateLimitExceeded" | "sharingRateLimitExceeded")
             )
         })
+    })
+}
+
+/// Whether a 403 JSON response is a transient Google Drive backend error
+/// (only safe to retry when `retry_transient` is true).
+fn is_transient_403(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    v["error"]["errors"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|e| matches!(e["reason"].as_str(), Some("backendError" | "internalError")))
     })
 }
 
@@ -193,19 +230,15 @@ fn retry_after(resp: &reqwest::blocking::Response) -> Option<Duration> {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
+        .map(|s| Duration::from_secs(s.min(60)))
 }
 
 fn jitter(base: Duration) -> Duration {
-    let extra_ms = u64::from(rand::random::<u16>()) % 400;
+    let extra_ms = u64::from(rand::random::<u16>()) % 100;
     base + Duration::from_millis(extra_ms)
 }
 
-fn nonce() -> Vec<u8> {
-    hex::encode(rand::random::<[u8; 16]>()).into_bytes()
-}
-
-fn build_multipart(metadata: &serde_json::Value, bytes: &[u8]) -> (String, Vec<u8>) {
+fn build_multipart(metadata: &serde_json::Value, bytes: &[u8]) -> (String, Bytes) {
     let boundary = format!("omacloud-{}", hex::encode(rand::random::<[u8; 16]>()));
     let meta = serde_json::to_vec(metadata).expect("json");
     let mut body = Vec::with_capacity(meta.len() + bytes.len() + 256);
@@ -214,13 +247,11 @@ fn build_multipart(metadata: &serde_json::Value, bytes: &[u8]) -> (String, Vec<u
     body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
     body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/related; boundary={boundary}"), body)
+    (format!("multipart/related; boundary={boundary}"), Bytes::from(body))
 }
 
-fn parse_json<T: DeserializeOwned>(resp: reqwest::blocking::Response, what: &str) -> Result<T, GdriveError> {
-    let status = resp.status().as_u16();
-    let bytes = resp.bytes().map_err(|e| GdriveError::Unreachable(e.to_string()))?;
-    serde_json::from_slice(&bytes).map_err(|e| GdriveError::Api {
+fn parse_json_bytes<T: DeserializeOwned>(status: u16, bytes: &[u8], what: &str) -> Result<T, GdriveError> {
+    serde_json::from_slice(bytes).map_err(|e| GdriveError::Api {
         status,
         body: format!("bad {what} JSON: {e}"),
     })
@@ -246,7 +277,6 @@ fn normalize_segments(path: &str) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub(crate) struct GdriveClient {
     http: Client,
-    io_http: Client,
     api_url: String,
     token_url: String,
     client_id: String,
@@ -256,8 +286,8 @@ pub(crate) struct GdriveClient {
     root_segments: Vec<String>,
     retries: usize,
     /// Full path from My Drive root (e.g. `"Omacloud/data/0a"`) -> matching Drive folder IDs
-    /// (oldest first; first is canonical for writes).
-    folders: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// (oldest first; first is canonical for writes). Shared per account/endpoint.
+    folders: FolderCache,
     /// Serializes folder creation within this client so concurrent threads don't create duplicates.
     create_dir_lock: Arc<Mutex<()>>,
     /// `(parent_folder_id, file_name)` -> Drive file ID.
@@ -265,7 +295,7 @@ pub(crate) struct GdriveClient {
 }
 
 impl GdriveClient {
-    pub fn from_options(options: &BTreeMap<String, String>, root_override: Option<&str>) -> Result<Self> {
+    pub(crate) fn from_options(options: &BTreeMap<String, String>, root_override: Option<&str>) -> Result<Self> {
         let client_id = options
             .get("client_id")
             .filter(|s| !s.is_empty())
@@ -296,19 +326,9 @@ impl GdriveClient {
             None | Some("default") => DEFAULT_RETRIES,
             Some(n) => n.parse().context("parsing Google Drive retry count")?,
         };
-        let http = Client::builder()
-            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .context("building HTTP client for Google Drive")?;
-        let io_http = Client::builder()
-            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(600))
-            .build()
-            .context("building transfer client for Google Drive")?;
+        let folder_key = (api_url.clone(), client_id.clone(), refresh_token.clone());
         Ok(Self {
-            http,
-            io_http,
+            http: shared_http().clone(),
             api_url,
             token_url,
             client_id,
@@ -317,13 +337,13 @@ impl GdriveClient {
             root,
             root_segments,
             retries,
-            folders: Arc::new(Mutex::new(HashMap::new())),
+            folders: folder_cache(&folder_key),
             create_dir_lock: Arc::new(Mutex::new(())),
             files: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    pub fn root(&self) -> &str {
+    pub(crate) fn root(&self) -> &str {
         &self.root
     }
 
@@ -359,9 +379,15 @@ impl GdriveClient {
         if !self.client_secret.is_empty() {
             form.push(("client_secret", &self.client_secret));
         }
-        let mut pause = Duration::from_secs(1);
+        let mut pause = Duration::from_millis(200);
         for attempt in 0..=self.retries {
-            let resp = match self.http.post(&self.token_url).form(&form).send() {
+            let resp = match self
+                .http
+                .post(&self.token_url)
+                .timeout(SHORT_TIMEOUT)
+                .form(&form)
+                .send()
+            {
                 Ok(r) => r,
                 Err(e) if attempt < self.retries => {
                     log::debug!("Google OAuth token request failed ({e}); retrying");
@@ -409,15 +435,16 @@ impl GdriveClient {
     }
 
     /// Execute an authenticated request. `retry_transient` enables retries on
-    /// network failures and 5xx; `false` (for create-only writes) still retries
-    /// explicit 429 / 403 rate limits where Drive did not apply the write, and
-    /// refreshes an expired access token once on 401.
+    /// network failures, 5xx, and transient 403 backend errors; `false` (for
+    /// create-only writes) still retries explicit 429 / 403 rate limits where
+    /// Drive did not apply the write, and refreshes an expired access token once
+    /// on 401.
     fn send(
         &self,
         retry_transient: bool,
         mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
     ) -> Result<reqwest::blocking::Response, GdriveError> {
-        let mut pause = Duration::from_secs(1);
+        let mut pause = Duration::from_millis(200);
         let mut refreshed = false;
         let max_attempts = self.retries;
         let mut attempt = 0usize;
@@ -460,7 +487,7 @@ impl GdriveClient {
                 }
                 return Err(GdriveError::Unreachable(format!("rate limited ({status}): {body}")));
             }
-            if status >= 500 {
+            if status >= 500 || (status == 403 && is_transient_403(&body)) {
                 if retry_transient && attempt < max_attempts {
                     attempt += 1;
                     std::thread::sleep(wait.unwrap_or_else(|| jitter(pause)));
@@ -473,6 +500,30 @@ impl GdriveClient {
                 return Err(GdriveError::KeyRefused(format!("status {status}: {body}")));
             }
             return Err(GdriveError::Api { status, body });
+        }
+    }
+
+    /// Execute an authenticated request and read the full body, retrying mid-stream
+    /// read disconnects when `retry_transient` is enabled.
+    fn send_bytes(
+        &self,
+        retry_transient: bool,
+        mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<(u16, Bytes), GdriveError> {
+        let mut pause = Duration::from_millis(200);
+        let mut attempt = 0usize;
+        loop {
+            let resp = self.send(retry_transient, &mut build)?;
+            let status = resp.status().as_u16();
+            match resp.bytes() {
+                Ok(b) => return Ok((status, b)),
+                Err(_) if retry_transient && attempt < self.retries => {
+                    attempt += 1;
+                    std::thread::sleep(jitter(pause));
+                    pause = (pause * 2).min(Duration::from_secs(30));
+                }
+                Err(e) => return Err(GdriveError::Unreachable(e.to_string())),
+            }
         }
     }
 
@@ -499,8 +550,10 @@ impl GdriveClient {
                 params.push(("pageToken", pt.as_str()));
             }
             let url = url_with_params(&base, &params)?;
-            let resp = self.send(true, |tok| self.http.get(url.clone()).bearer_auth(tok))?;
-            let list: FileList = parse_json(resp, "files.list")?;
+            let (status, bytes) = self.send_bytes(true, |tok| {
+                self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
+            })?;
+            let list: FileList = parse_json_bytes(status, &bytes, "files.list")?;
             all.extend(list.files);
             match list.next_page_token {
                 Some(t) if !t.is_empty() => page_token = Some(t),
@@ -514,11 +567,7 @@ impl GdriveClient {
         if parent_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let parent_clause = parent_ids
-            .iter()
-            .map(|id| format!("'{}' in parents", escape_q(id)))
-            .collect::<Vec<_>>()
-            .join(" or ");
+        let parent_clause = parents_clause(parent_ids);
         let q = format!(
             "({parent_clause}) and name = '{}' and mimeType = '{FOLDER_MIME}' and trashed = false",
             escape_q(name)
@@ -534,20 +583,21 @@ impl GdriveClient {
             "parents": [parent_id],
         });
         let url = url_with_params(&format!("{}/drive/v3/files", self.api_url), &[("fields", "id")])?;
-        let resp = self.send(true, |tok| {
+        let (status, bytes) = self.send_bytes(true, |tok| {
             self.http
                 .post(url.clone())
+                .timeout(SHORT_TIMEOUT)
                 .bearer_auth(tok)
                 .header("content-type", "application/json")
                 .body(meta.to_string())
         })?;
-        let created: DriveFile = parse_json(resp, "folder create")?;
+        let created: DriveFile = parse_json_bytes(status, &bytes, "folder create")?;
         Ok(created.id)
     }
 
     /// Resolve an existing folder relative to `self.root` without creating anything.
     /// Returns all matching folder IDs (oldest first), or `None` if any segment is missing.
-    pub fn resolve_folder(&self, rel: &[&str]) -> Result<Option<Vec<String>>, GdriveError> {
+    pub(crate) fn resolve_folder(&self, rel: &[&str]) -> Result<Option<Vec<String>>, GdriveError> {
         let segments = self.full_segments(rel);
         if segments.is_empty() {
             return Ok(Some(vec!["root".to_string()]));
@@ -579,7 +629,7 @@ impl GdriveClient {
 
     /// Resolve a folder relative to `self.root`, creating any missing segments.
     /// Returns the canonical (oldest) folder ID.
-    pub fn ensure_folder(&self, rel: &[&str]) -> Result<String, GdriveError> {
+    pub(crate) fn ensure_folder(&self, rel: &[&str]) -> Result<String, GdriveError> {
         let segments = self.full_segments(rel);
         if segments.is_empty() {
             return Ok("root".to_string());
@@ -613,7 +663,11 @@ impl GdriveClient {
         Ok(parent_ids[0].clone())
     }
 
-    pub fn list_files_in(&self, parent_ids: &[String], include_props: bool) -> Result<Vec<DriveFile>, GdriveError> {
+    pub(crate) fn list_files_in(
+        &self,
+        parent_ids: &[String],
+        include_props: bool,
+    ) -> Result<Vec<DriveFile>, GdriveError> {
         if parent_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -624,18 +678,14 @@ impl GdriveClient {
         };
         let mut out = Vec::new();
         for chunk in parent_ids.chunks(LIST_PARENT_BATCH) {
-            let clause = chunk
-                .iter()
-                .map(|id| format!("'{}' in parents", escape_q(id)))
-                .collect::<Vec<_>>()
-                .join(" or ");
+            let clause = parents_clause(chunk);
             let q = format!("({clause}) and mimeType != '{FOLDER_MIME}' and trashed = false");
-            let found = self.list_query(&q, fields, None)?;
+            let found = self.list_query(&q, fields, Some("createdTime,id"))?;
             {
                 let mut cache = self.files.lock().unwrap();
                 for f in &found {
                     for p in &f.parents {
-                        _ = cache.insert((p.clone(), f.name.clone()), f.id.clone());
+                        _ = cache.entry((p.clone(), f.name.clone())).or_insert_with(|| f.id.clone());
                     }
                 }
             }
@@ -644,20 +694,16 @@ impl GdriveClient {
         Ok(out)
     }
 
-    pub fn list_subfolders_in(&self, parent_ids: &[String]) -> Result<Vec<DriveFile>, GdriveError> {
+    pub(crate) fn list_subfolders_in(&self, parent_ids: &[String]) -> Result<Vec<DriveFile>, GdriveError> {
         if parent_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let clause = parent_ids
-            .iter()
-            .map(|id| format!("'{}' in parents", escape_q(id)))
-            .collect::<Vec<_>>()
-            .join(" or ");
+        let clause = parents_clause(parent_ids);
         let q = format!("({clause}) and mimeType = '{FOLDER_MIME}' and trashed = false");
         self.list_query(&q, "nextPageToken,files(id,name)", Some("createdTime,id"))
     }
 
-    pub fn find_files(
+    pub(crate) fn find_files(
         &self,
         parent_ids: &[String],
         name: &str,
@@ -666,11 +712,7 @@ impl GdriveClient {
         if parent_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let clause = parent_ids
-            .iter()
-            .map(|id| format!("'{}' in parents", escape_q(id)))
-            .collect::<Vec<_>>()
-            .join(" or ");
+        let clause = parents_clause(parent_ids);
         let q = format!(
             "({clause}) and name = '{}' and mimeType != '{FOLDER_MIME}' and trashed = false",
             escape_q(name)
@@ -690,44 +732,46 @@ impl GdriveClient {
         Ok(found)
     }
 
-    pub fn get_metadata(&self, file_id: &str) -> Result<DriveFile, GdriveError> {
+    pub(crate) fn get_metadata(&self, file_id: &str) -> Result<DriveFile, GdriveError> {
         let url = url_with_params(
             &format!("{}/drive/v3/files/{file_id}", self.api_url),
             &[("fields", "id,name,size,modifiedTime,trashed,appProperties")],
         )?;
-        let resp = self.send(true, |tok| self.http.get(url.clone()).bearer_auth(tok))?;
-        parse_json(resp, "files.get")
+        let (status, bytes) = self.send_bytes(true, |tok| {
+            self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
+        })?;
+        parse_json_bytes(status, &bytes, "files.get")
     }
 
-    pub fn download(&self, file_id: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, GdriveError> {
+    pub(crate) fn download(&self, file_id: &str, range: Option<(u64, u64)>) -> Result<Bytes, GdriveError> {
         if let Some((_, 0)) = range {
-            return Ok(Vec::new());
+            return Ok(Bytes::new());
         }
         let url = url_with_params(
             &format!("{}/drive/v3/files/{file_id}", self.api_url),
             &[("alt", "media")],
         )?;
         let range_header = range.map(|(offset, length)| format!("bytes={offset}-{}", offset + length - 1));
-        let resp = self.send(true, |tok| {
-            let mut req = self.io_http.get(url.clone()).bearer_auth(tok);
+        let (_, bytes) = self.send_bytes(true, |tok| {
+            let mut req = self.http.get(url.clone()).timeout(IO_TIMEOUT).bearer_auth(tok);
             if let Some(r) = &range_header {
                 req = req.header("range", r.as_str());
             }
             req
         })?;
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| GdriveError::Unreachable(e.to_string()))
+        Ok(bytes)
     }
 
-    pub fn generate_ids(&self, count: usize) -> Result<Vec<String>, GdriveError> {
+    pub(crate) fn generate_ids(&self, count: usize) -> Result<Vec<String>, GdriveError> {
         let count_str = count.to_string();
         let url = url_with_params(
             &format!("{}/drive/v3/files/generateIds", self.api_url),
             &[("count", count_str.as_str()), ("space", "drive")],
         )?;
-        let resp = self.send(true, |tok| self.http.get(url.clone()).bearer_auth(tok))?;
-        let generated: GeneratedIds = parse_json(resp, "generateIds")?;
+        let (status, bytes) = self.send_bytes(true, |tok| {
+            self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
+        })?;
+        let generated: GeneratedIds = parse_json_bytes(status, &bytes, "generateIds")?;
         if generated.ids.len() < count {
             return Err(GdriveError::Api {
                 status: 200,
@@ -740,7 +784,7 @@ impl GdriveClient {
     /// Create a file. When `id` is `Some(...)` and `retry_transient` is `false`,
     /// this is a create-only write: Google Drive enforces uniqueness on `id` and
     /// returns `GdriveError::Conflict` (409) if another device took it first.
-    pub fn create_file(
+    pub(crate) fn create_file(
         &self,
         parent_id: &str,
         name: &str,
@@ -769,17 +813,19 @@ impl GdriveClient {
                     ("fields", "id,name,size,modifiedTime,appProperties"),
                 ],
             )?;
-            let resp = self.send(retry_transient, |tok| {
-                self.io_http
+            let (status, resp_bytes) = self.send_bytes(retry_transient, |tok| {
+                self.http
                     .post(url.clone())
+                    .timeout(IO_TIMEOUT)
                     .bearer_auth(tok)
                     .header("content-type", content_type.as_str())
                     .body(body.clone())
             })?;
-            parse_json::<DriveFile>(resp, "multipart create")?
+            parse_json_bytes::<DriveFile>(status, &resp_bytes, "multipart create")?
         } else {
             let len_str = bytes.len().to_string();
-            let meta_bytes = serde_json::to_vec(&meta).expect("json");
+            let meta_bytes = Bytes::from(serde_json::to_vec(&meta).expect("json"));
+            let payload = Bytes::copy_from_slice(bytes);
             let url = url_with_params(
                 &upload_base,
                 &[
@@ -787,32 +833,46 @@ impl GdriveClient {
                     ("fields", "id,name,size,modifiedTime,appProperties"),
                 ],
             )?;
-            let init = self.send(retry_transient, |tok| {
-                self.http
-                    .post(url.clone())
-                    .bearer_auth(tok)
-                    .header("content-type", "application/json; charset=UTF-8")
-                    .header("x-upload-content-type", "application/octet-stream")
-                    .header("x-upload-content-length", len_str.as_str())
-                    .body(meta_bytes.clone())
-            })?;
-            let location = init
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-                .ok_or_else(|| GdriveError::Api {
-                    status: 200,
-                    body: "resumable upload returned no Location header".into(),
+            let mut session_attempt = 0usize;
+            loop {
+                let init = self.send(retry_transient, |tok| {
+                    self.http
+                        .post(url.clone())
+                        .timeout(SHORT_TIMEOUT)
+                        .bearer_auth(tok)
+                        .header("content-type", "application/json; charset=UTF-8")
+                        .header("x-upload-content-type", "application/octet-stream")
+                        .header("x-upload-content-length", len_str.as_str())
+                        .body(meta_bytes.clone())
                 })?;
-            let resp = self.send(retry_transient, |tok| {
-                self.io_http
-                    .put(&location)
-                    .bearer_auth(tok)
-                    .header("content-type", "application/octet-stream")
-                    .body(bytes.to_vec())
-            })?;
-            parse_json::<DriveFile>(resp, "resumable create")?
+                let location = init
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| GdriveError::Api {
+                        status: 200,
+                        body: "resumable upload returned no Location header".into(),
+                    })?;
+                match self.send_bytes(retry_transient, |tok| {
+                    self.http
+                        .put(&location)
+                        .timeout(IO_TIMEOUT)
+                        .bearer_auth(tok)
+                        .header("content-type", "application/octet-stream")
+                        .body(payload.clone())
+                }) {
+                    Ok((status, resp_bytes)) => {
+                        break parse_json_bytes::<DriveFile>(status, &resp_bytes, "resumable create")?;
+                    }
+                    Err(GdriveError::NotFound(_) | GdriveError::Api { status: 410, .. })
+                        if retry_transient && session_attempt < self.retries =>
+                    {
+                        session_attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
         _ = self
             .files
@@ -822,25 +882,28 @@ impl GdriveClient {
         Ok(created)
     }
 
-    pub fn update_file(&self, file_id: &str, bytes: &[u8]) -> Result<(), GdriveError> {
+    pub(crate) fn update_file(&self, file_id: &str, bytes: &[u8]) -> Result<(), GdriveError> {
         let url = url_with_params(
             &format!("{}/upload/drive/v3/files/{file_id}", self.api_url),
             &[("uploadType", "media")],
         )?;
+        let payload = Bytes::copy_from_slice(bytes);
         _ = self.send(true, |tok| {
-            self.io_http
+            self.http
                 .patch(url.clone())
+                .timeout(IO_TIMEOUT)
                 .bearer_auth(tok)
                 .header("content-type", "application/octet-stream")
-                .body(bytes.to_vec())
+                .body(payload.clone())
         })?;
         Ok(())
     }
 
-    pub fn delete_file(&self, file_id: &str) -> Result<(), GdriveError> {
+    pub(crate) fn delete_file(&self, file_id: &str) -> Result<(), GdriveError> {
         match self.send(true, |tok| {
             self.http
                 .delete(format!("{}/drive/v3/files/{file_id}", self.api_url))
+                .timeout(SHORT_TIMEOUT)
                 .bearer_auth(tok)
         }) {
             Ok(_) | Err(GdriveError::NotFound(_)) => Ok(()),
@@ -981,6 +1044,33 @@ impl GdriveBackend {
         }
         Ok(seen.into_iter().collect())
     }
+    fn read_range(&self, tpe: FileType, id: &Id, range: Option<(u64, u64)>) -> RusticResult<Bytes> {
+        let (rel_dir, name) = self.target_folder_and_name(tpe, id);
+        let file_id = self
+            .resolve_file_id(&rel_dir, &name)
+            .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
+        let read_msg = if range.is_some() {
+            "Reading file range from Google Drive failed."
+        } else {
+            "Reading file from Google Drive failed."
+        };
+        match self.client.download(&file_id, range) {
+            Ok(bytes) => Ok(bytes),
+            Err(GdriveError::NotFound(_)) => {
+                let refs: Vec<&str> = rel_dir.iter().map(String::as_str).collect();
+                if let Ok(Some(parent_ids)) = self.client.resolve_folder(&refs) {
+                    self.client.evict_file_id(&parent_ids, &name);
+                }
+                let file_id = self
+                    .resolve_file_id(&rel_dir, &name)
+                    .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
+                self.client
+                    .download(&file_id, range)
+                    .map_err(|e| backend_err(read_msg, e))
+            }
+            Err(e) => Err(backend_err(read_msg, e)),
+        }
+    }
 }
 
 impl ReadBackend for GdriveBackend {
@@ -1013,52 +1103,11 @@ impl ReadBackend for GdriveBackend {
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        let (rel_dir, name) = self.target_folder_and_name(tpe, id);
-        let file_id = self
-            .resolve_file_id(&rel_dir, &name)
-            .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
-        match self.client.download(&file_id, None) {
-            Ok(bytes) => Ok(Bytes::from(bytes)),
-            Err(GdriveError::NotFound(_)) => {
-                let refs: Vec<&str> = rel_dir.iter().map(String::as_str).collect();
-                if let Ok(Some(parent_ids)) = self.client.resolve_folder(&refs) {
-                    self.client.evict_file_id(&parent_ids, &name);
-                }
-                let file_id = self
-                    .resolve_file_id(&rel_dir, &name)
-                    .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
-                self.client
-                    .download(&file_id, None)
-                    .map(Bytes::from)
-                    .map_err(|e| backend_err("Reading file from Google Drive failed.", e))
-            }
-            Err(e) => Err(backend_err("Reading file from Google Drive failed.", e)),
-        }
+        self.read_range(tpe, id, None)
     }
 
     fn read_partial(&self, tpe: FileType, id: &Id, _cacheable: bool, offset: u32, length: u32) -> RusticResult<Bytes> {
-        let (rel_dir, name) = self.target_folder_and_name(tpe, id);
-        let range = Some((u64::from(offset), u64::from(length)));
-        let file_id = self
-            .resolve_file_id(&rel_dir, &name)
-            .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
-        match self.client.download(&file_id, range) {
-            Ok(bytes) => Ok(Bytes::from(bytes)),
-            Err(GdriveError::NotFound(_)) => {
-                let refs: Vec<&str> = rel_dir.iter().map(String::as_str).collect();
-                if let Ok(Some(parent_ids)) = self.client.resolve_folder(&refs) {
-                    self.client.evict_file_id(&parent_ids, &name);
-                }
-                let file_id = self
-                    .resolve_file_id(&rel_dir, &name)
-                    .map_err(|e| backend_err("Finding file in Google Drive failed.", e))?;
-                self.client
-                    .download(&file_id, range)
-                    .map(Bytes::from)
-                    .map_err(|e| backend_err("Reading file range from Google Drive failed.", e))
-            }
-            Err(e) => Err(backend_err("Reading file range from Google Drive failed.", e)),
-        }
+        self.read_range(tpe, id, Some((u64::from(offset), u64::from(length))))
     }
 }
 
@@ -1068,62 +1117,14 @@ impl WriteBackend for GdriveBackend {
             .client
             .ensure_folder(&[])
             .map_err(|e| backend_err("Creating repository folder in Google Drive failed.", e))?;
+        // Like Dropbox, skip pre-creating the 256 data/00..ff subfolders: write_bytes
+        // creates each bucket on demand via ensure_folder, avoiding 256 upfront POSTs
+        // and keeping pack listing fast on small repositories.
         for tpe in ALL_FILE_TYPES {
             _ = self
                 .client
                 .ensure_folder(&[tpe.dirname()])
                 .map_err(|e| backend_err("Creating repository subfolder in Google Drive failed.", e))?;
-        }
-        // Pre-create data/00..ff once here so concurrent computers never create
-        // duplicate subfolders when uploading packs into the same bucket.
-        let data_id = self
-            .client
-            .ensure_folder(&["data"])
-            .map_err(|e| backend_err("Creating data folder in Google Drive failed.", e))?;
-        let existing: HashMap<String, String> = self
-            .client
-            .list_subfolders_in(std::slice::from_ref(&data_id))
-            .map_err(|e| backend_err("Listing data subfolders in Google Drive failed.", e))?
-            .into_iter()
-            .map(|f| (f.name, f.id))
-            .collect();
-        let base = self.client.full_segments(&["data"]).join("/");
-        {
-            let mut cache = self.client.folders.lock().unwrap();
-            for (name, id) in &existing {
-                _ = cache.insert(format!("{base}/{name}"), vec![id.clone()]);
-            }
-        }
-        let missing: Vec<String> = (0u8..=255)
-            .map(|i| hex::encode([i]))
-            .filter(|name| !existing.contains_key(name))
-            .collect();
-        if !missing.is_empty() {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in missing.chunks(missing.len().div_ceil(READERS).max(1)) {
-                    let client = &self.client;
-                    let data_id = data_id.as_str();
-                    handles.push(scope.spawn(move || {
-                        let mut created = Vec::with_capacity(chunk.len());
-                        for name in chunk {
-                            let id = client.create_folder(data_id, name)?;
-                            created.push((name.clone(), id));
-                        }
-                        Ok::<_, GdriveError>(created)
-                    }));
-                }
-                let mut all = Vec::new();
-                for h in handles {
-                    all.extend(h.join().expect("gdrive data folder creator")?);
-                }
-                let mut cache = self.client.folders.lock().unwrap();
-                for (name, id) in all {
-                    _ = cache.insert(format!("{base}/{name}"), vec![id]);
-                }
-                Ok::<_, GdriveError>(())
-            })
-            .map_err(|e| backend_err("Creating data subfolders in Google Drive failed.", e))?;
         }
         Ok(())
     }
@@ -1170,6 +1171,13 @@ impl WriteBackend for GdriveBackend {
         else {
             return Ok(());
         };
+        if let Some(cached_id) = self.client.cached_file_id(&parent_ids, &name) {
+            self.client.evict_file_id(&parent_ids, &name);
+            self.client
+                .delete_file(&cached_id)
+                .map_err(|e| backend_err("Deleting file in Google Drive failed.", e))?;
+            return Ok(());
+        }
         let found = self
             .client
             .find_files(&parent_ids, &name, false)
@@ -1188,6 +1196,19 @@ impl WriteBackend for GdriveBackend {
 struct AccountIds {
     first: HashMap<String, String>,
     changed_id: Option<String>,
+}
+
+impl AccountIds {
+    fn from_props(props: &BTreeMap<String, String>) -> Self {
+        let mut ids = Self::default();
+        for kind in ["heads", "devices", "epochs", "keys"] {
+            if let Some(id) = props.get(&GdriveCoordinator::prop_name(kind)) {
+                _ = ids.first.insert(kind.to_string(), id.clone());
+            }
+        }
+        ids.changed_id = props.get("changed_id").cloned();
+        ids
+    }
 }
 
 #[derive(Clone)]
@@ -1235,7 +1256,7 @@ impl GdriveCoordinator {
     }
 
     fn key(seq: u64) -> String {
-        format!("{seq:020}.json")
+        seq_filename(seq)
     }
 
     fn prop_name(kind: &str) -> String {
@@ -1256,13 +1277,7 @@ impl GdriveCoordinator {
         let Some(file) = found.into_iter().next() else {
             return Ok(None);
         };
-        let mut ids = AccountIds::default();
-        for kind in ["heads", "devices", "epochs", "keys"] {
-            if let Some(id) = file.app_properties.get(&Self::prop_name(kind)) {
-                _ = ids.first.insert(kind.to_string(), id.clone());
-            }
-        }
-        ids.changed_id = file.app_properties.get("changed_id").cloned();
+        let ids = AccountIds::from_props(&file.app_properties);
         *self.account.lock().unwrap() = Some(ids.clone());
         Ok(Some(ids))
     }
@@ -1308,20 +1323,21 @@ impl GdriveCoordinator {
         }
     }
 
-    fn sync_log(&self, kind: &'static str) -> Result<LogState> {
+    fn sync_log(&self, kind: &'static str) -> Result<Option<LogState>> {
         let mut state = match self.logs.lock().unwrap().get(kind).cloned() {
             Some(existing) => existing,
             None => {
-                let acc = self
-                    .load_account_ids()?
-                    .context("reading Google Drive account anchor for log IDs")?;
+                let Some(acc) = self.load_account_ids()? else {
+                    return Ok(None);
+                };
                 let first_id = acc
                     .first
                     .get(kind)
                     .cloned()
                     .with_context(|| format!("account.json is missing initial ID for {kind}"))?;
-                let mut ids = BTreeMap::new();
-                let mut next_by_seq = HashMap::new();
+                let mut by_id: HashMap<String, (u64, Option<String>)> = HashMap::new();
+                let mut raw_count = 0u64;
+                let mut max_raw_seq = 0u64;
                 if let Some(dir_ids) = self
                     .client
                     .resolve_folder(&[kind])
@@ -1335,26 +1351,30 @@ impl GdriveCoordinator {
                         let Some(seq) = f.name.strip_suffix(".json").and_then(|s| s.parse::<u64>().ok()) else {
                             continue;
                         };
-                        if let Some(next) = f.app_properties.get("next_id") {
-                            _ = next_by_seq.insert(seq, next.clone());
-                        }
-                        _ = ids.insert(seq, f.id);
+                        raw_count += 1;
+                        max_raw_seq = max_raw_seq.max(seq);
+                        let next = f.app_properties.get("next_id").cloned();
+                        _ = by_id.insert(f.id, (seq, next));
                     }
                 }
-                let last = ids.keys().next_back().copied().unwrap_or(0);
-                if last > ids.len() as u64 {
-                    bail!(
-                        "the Google Drive {kind} log has gaps: entry {last} among {} entries",
-                        ids.len()
-                    );
+                if max_raw_seq > raw_count {
+                    bail!("the Google Drive {kind} log has gaps: entry {max_raw_seq} among {raw_count} entries");
                 }
-                let next_id = if last == 0 {
-                    first_id
-                } else {
-                    next_by_seq
-                        .remove(&last)
-                        .with_context(|| format!("{kind} entry {last} is missing its next_id"))?
-                };
+                // Walk the linked ID chain from first_id so duplicate filenames can't hijack slots.
+                let mut ids = BTreeMap::new();
+                let mut next_id = first_id;
+                let mut seq = 1u64;
+                while let Some((found_seq, next)) = by_id.remove(&next_id) {
+                    if found_seq != seq {
+                        break;
+                    }
+                    let Some(next) = next else {
+                        bail!("{kind} entry {seq} is missing its next_id");
+                    };
+                    _ = ids.insert(seq, next_id);
+                    next_id = next;
+                    seq += 1;
+                }
                 LogState { ids, next_id }
             }
         };
@@ -1377,8 +1397,15 @@ impl GdriveCoordinator {
                 Err(e) => return Err(e).context("looking for new entries on Google Drive"),
             }
         }
-        _ = self.logs.lock().unwrap().insert(kind, state.clone());
-        Ok(state)
+        let mut logs = self.logs.lock().unwrap();
+        let merged = match logs.get(kind) {
+            Some(existing) if existing.last_seq() > state.last_seq() => existing.clone(),
+            _ => {
+                _ = logs.insert(kind, state.clone());
+                state
+            }
+        };
+        Ok(Some(merged))
     }
 
     fn read_json<T: DeserializeOwned>(&self, file_id: &str, what: &str) -> Result<T> {
@@ -1390,7 +1417,9 @@ impl GdriveCoordinator {
     }
 
     fn after<T: DeserializeOwned + Send>(&self, kind: &'static str, after: u64) -> Result<Vec<T>> {
-        let state = self.sync_log(kind)?;
+        let Some(state) = self.sync_log(kind)? else {
+            return Ok(Vec::new());
+        };
         let entries: Vec<(u64, String)> = state
             .ids
             .range((after + 1)..)
@@ -1416,7 +1445,9 @@ impl GdriveCoordinator {
     }
 
     fn latest<T: DeserializeOwned>(&self, kind: &'static str) -> Result<Option<T>> {
-        let state = self.sync_log(kind)?;
+        let Some(state) = self.sync_log(kind)? else {
+            return Ok(None);
+        };
         match state.ids.iter().next_back() {
             None => Ok(None),
             Some((&seq, id)) => Ok(Some(self.read_json(id, &format!("{kind}/{seq}"))?)),
@@ -1428,7 +1459,9 @@ impl GdriveCoordinator {
             let cached = self.logs.lock().unwrap().get(kind).cloned();
             let state = match cached {
                 Some(s) if s.last_seq() + 1 == seq => s,
-                _ => self.sync_log(kind)?,
+                _ => self
+                    .sync_log(kind)?
+                    .context("reading Google Drive account anchor for log IDs")?,
             };
             if state.last_seq() + 1 != seq {
                 return Ok(false);
@@ -1454,7 +1487,9 @@ impl GdriveCoordinator {
             .create_file(&dir_id, &Self::key(seq), Some(&target_id), Some(&props), &bytes, false)
         {
             Ok(_) => {
-                if let Some(state) = self.logs.lock().unwrap().get_mut(kind) {
+                if let Some(state) = self.logs.lock().unwrap().get_mut(kind)
+                    && seq > state.last_seq()
+                {
                     _ = state.ids.insert(seq, target_id);
                     state.next_id = next_id;
                 }
@@ -1518,10 +1553,11 @@ impl GdriveCoordinator {
             .client
             .list_files_in(&dir_ids, false)
             .with_context(|| format!("listing {dir}"))?;
+        // Files are ordered oldest first (`createdTime,id`) to match `put_file` updating the oldest copy.
         let mut by_name: BTreeMap<String, String> = BTreeMap::new();
         for f in files {
             if f.name.ends_with(".json") && wanted(&f.name) {
-                _ = by_name.insert(f.name, f.id);
+                _ = by_name.entry(f.name).or_insert(f.id);
             }
         }
         by_name
@@ -1603,13 +1639,7 @@ impl Coordinator for GdriveCoordinator {
         let Some(file) = found.into_iter().next() else {
             return Ok(None);
         };
-        let mut ids = AccountIds::default();
-        for kind in ["heads", "devices", "epochs", "keys"] {
-            if let Some(id) = file.app_properties.get(&Self::prop_name(kind)) {
-                _ = ids.first.insert(kind.to_string(), id.clone());
-            }
-        }
-        ids.changed_id = file.app_properties.get("changed_id").cloned();
+        let ids = AccountIds::from_props(&file.app_properties);
         *self.account.lock().unwrap() = Some(ids);
         Ok(Some(self.read_json(&file.id, "account.json")?))
     }
@@ -1645,10 +1675,21 @@ impl Coordinator for GdriveCoordinator {
         _ = props.insert(Self::prop_name("keys"), keys_1.clone());
         _ = props.insert("changed_id".to_string(), changed_id.clone());
         let bytes = serde_json::to_vec(anchor)?;
-        _ = self
+        let created = self
             .client
             .create_file(&root_id, "account.json", None, Some(&props), &bytes, false)
             .context("writing account.json")?;
+        // Google Drive allows duplicate filenames; verify our file is the oldest
+        // (canonical) account.json to prevent split-brain on concurrent setup.
+        let all = self
+            .client
+            .find_files(std::slice::from_ref(&root_id), "account.json", false)
+            .context("verifying account.json")?;
+        if all.first().is_some_and(|first| first.id != created.id) {
+            _ = self.client.delete_file(&created.id);
+            _ = self.client.delete_file(&changed_id);
+            return Ok(false);
+        }
         let mut first = HashMap::new();
         _ = first.insert("heads".to_string(), heads_1);
         _ = first.insert("devices".to_string(), devices_1);
@@ -1698,7 +1739,9 @@ impl Coordinator for GdriveCoordinator {
     }
 
     fn key_record(&self, seq: u64) -> Result<Option<crate::bucket_key::KeyRecord>> {
-        let state = self.sync_log("keys")?;
+        let Some(state) = self.sync_log("keys")? else {
+            return Ok(None);
+        };
         match state.ids.get(&seq) {
             None => Ok(None),
             Some(id) => Ok(Some(self.read_json(id, &format!("keys/{seq}"))?)),
@@ -1759,7 +1802,9 @@ impl Coordinator for GdriveCoordinator {
         let files = self.client.list_files_in(&dir_ids, false).context("listing synced")?;
         let mut out = BTreeMap::new();
         for f in files {
-            if let Some(device) = f.name.strip_suffix(".json") {
+            if let Some(device) = f.name.strip_suffix(".json")
+                && !out.contains_key(device)
+            {
                 let seq: u64 = self.read_json(&f.id, &format!("synced/{}", f.name))?;
                 _ = out.insert(device.to_string(), seq);
             }
@@ -1854,19 +1899,24 @@ impl GdriveInbox {
         else {
             bail!("inbox folder is missing on Google Drive");
         };
-        let id = if let Some(cached) = self.client.cached_file_id(&dir_ids, name) {
-            cached
-        } else {
-            self.client
-                .find_files(&dir_ids, name, false)
-                .context("finding upload on Google Drive")?
-                .into_iter()
-                .next()
-                .context("upload is gone from Google Drive")?
-                .id
-        };
+        if let Some(cached) = self.client.cached_file_id(&dir_ids, name) {
+            match self.client.download(&cached, None) {
+                Ok(bytes) => return Ok(bytes.to_vec()),
+                Err(GdriveError::NotFound(_)) => self.client.evict_file_id(&dir_ids, name),
+                Err(e) => return Err(e).context("reading upload from Google Drive"),
+            }
+        }
+        let id = self
+            .client
+            .find_files(&dir_ids, name, false)
+            .context("finding upload on Google Drive")?
+            .into_iter()
+            .next()
+            .context("upload is gone from Google Drive")?
+            .id;
         self.client
             .download(&id, None)
+            .map(|b| b.to_vec())
             .context("reading upload from Google Drive")
     }
 

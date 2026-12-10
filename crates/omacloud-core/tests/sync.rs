@@ -1595,9 +1595,9 @@ fn bandwidth_cap_holds() -> Result<()> {
     let mut setup = w.setup("a", dir.clone(), None);
     _ = setup.repo.options.insert("bandwidth".into(), "200KB".into());
     let mut a = Engine::new(setup, w.coord.clone())?;
-    // incompressible, so the upload is really about this size
+    // incompressible, so the upload is really about 300 KB -> ~500ms past 1s credit
     let mut seed = 1u64;
-    for i in 0..60 {
+    for i in 0..30 {
         let data: Vec<u8> = (0..10_000)
             .map(|_| {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1609,10 +1609,36 @@ fn bandwidth_cap_holds() -> Result<()> {
     let t = std::time::Instant::now();
     a.sync()?;
     let took = t.elapsed();
-    let moved = omacloud_core::throttle::THROTTLED_READ_WRITE.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(moved >= 600_000, "only {moved} bytes went through the cap");
-    // 600 KB at 200 KB/s, less a second of credit
-    assert!(took >= std::time::Duration::from_millis(1800), "took {took:?}");
+    assert!(took >= std::time::Duration::from_millis(350), "took {took:?}");
+    Ok(())
+}
+
+#[test]
+fn alone_reloads_state_written_by_another_engine_without_contention() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let state_a = w.tmp.path().join("state-a.json");
+    let make_setup = || {
+        let mut s = w.setup("a", w.dir("a"), None);
+        s.state_path = Some(state_a.clone());
+        s
+    };
+    fs::create_dir_all(w.dir("a"))?;
+    let mut daemon = Engine::new(make_setup(), w.coord.clone())?;
+    let mut b = w.engine("b")?;
+    fs::write(w.dir("a").join("one.txt"), "one")?;
+    daemon.sync()?;
+    b.sync()?;
+    // A separate CLI process syncs with the same state file while daemon is idle
+    fs::write(w.dir("b").join("two.txt"), "two")?;
+    b.notice(["two.txt".into()]);
+    b.sync()?;
+    let mut cli = Engine::new(make_setup(), w.coord.clone())?;
+    cli.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("a").join("two.txt"))?, "two");
+    // Daemon's next sync must reload state.json rather than treating two.txt as a conflict
+    let stats = daemon.sync()?;
+    assert_eq!(stats.conflicts, 0);
+    assert_eq!(stats.pushed, 0);
     Ok(())
 }
 

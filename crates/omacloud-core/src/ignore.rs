@@ -79,9 +79,10 @@ impl Ignores {
     /// directories is ignored. `is_dir` matters for rules ending in `/`.
     #[must_use]
     pub fn is_ignored(&self, rel: &Path, is_dir: bool) -> bool {
-        if rel
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with(TEMP_PREFIX))
+        if rel.has_root()
+            || rel
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with(TEMP_PREFIX))
         {
             return true;
         }
@@ -125,6 +126,8 @@ mod tests {
         yes("Documents/Notes/.icloud-notes/background.json", false);
         no("Documents/Notes/Groceries.md", false);
         no("Documents/Notes/attachments/pic.png", false);
+        // absolute paths from untrusted input are ignored rather than panicking
+        yes("/etc/passwd", false);
         Ok(())
     }
 }

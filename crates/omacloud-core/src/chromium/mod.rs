@@ -97,7 +97,8 @@ pub const PREFS: &[&str] = &[
 /// Preferences Chromium tracks with a MAC: `kTrackedPrefs` in
 /// chrome/browser/prefs/chrome_pref_service_factory.cc, each also under
 /// `account_values.` (`kAccountPreferencesPrefix`). Never written.
-pub const PROTECTED: &[&str] = &[
+#[cfg(test)]
+const PROTECTED: &[&str] = &[
     "browser.show_home_button",
     "homepage_is_newtabpage",
     "homepage",

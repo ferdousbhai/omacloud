@@ -259,11 +259,7 @@ impl Agents {
     }
 
     fn linked(&self, rel: &str) -> bool {
-        let mut at = self.home.clone();
-        Path::new(rel).components().any(|c| {
-            at.push(c);
-            fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
-        })
+        crate::settings::via_link(&self.home, Path::new(rel))
     }
 }
 
@@ -439,18 +435,32 @@ impl Group for Agents {
         let path = self
             .path(rel)
             .ok_or_else(|| anyhow!("~/{rel} is a link; left as it is"))?;
-        let here = fs::read_to_string(&path).ok();
+        let here = match fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading ~/{rel}")),
+        };
+        let parse_mine = || -> Result<Option<Value>> {
+            here.as_deref()
+                .map(|h| serde_json::from_str(h).with_context(|| format!("parsing ~/{rel}")))
+                .transpose()
+        };
         let new = match kind {
-            Kind::CodexToml => codex_here(
-                value
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("synced Codex config has no text"))?,
-                here.as_deref(),
-            )?,
+            Kind::CodexToml => {
+                if let Some(h) = here.as_deref() {
+                    let _: toml_edit::DocumentMut = h.parse().with_context(|| format!("parsing ~/{rel}"))?;
+                }
+                codex_here(
+                    value
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("synced Codex config has no text"))?,
+                    here.as_deref(),
+                )?
+            }
             Kind::Json(local) => {
                 let mut v = value.clone();
-                let mine: Option<Value> = here.as_deref().and_then(|h| serde_json::from_str(h).ok());
+                let mine = parse_mine()?;
                 if let Some(m) = v.as_object_mut() {
                     // whatever another computer's older version sent along,
                     // even with no file here to take this one's from
@@ -463,13 +473,11 @@ impl Group for Agents {
                         }
                     }
                 }
-                let mut t = serde_json::to_string_pretty(&v)?;
-                t.push('\n');
-                t
+                format!("{}\n", serde_json::to_string_pretty(&v)?)
             }
             Kind::Hooked => {
                 let mut v = value.clone();
-                let mine: Option<Value> = here.as_deref().and_then(|h| serde_json::from_str(h).ok());
+                let mine = parse_mine()?;
                 if let Some(m) = v.as_object_mut() {
                     // this computer's own hooks stay, after the ones that travel
                     let travels = |h: &Value| self.travels(h);
@@ -482,18 +490,14 @@ impl Group for Agents {
                         _ = m.insert(HOOKS.to_string(), hooks);
                     }
                 }
-                let mut t = serde_json::to_string_pretty(&v)?;
-                t.push('\n');
-                t
+                format!("{}\n", serde_json::to_string_pretty(&v)?)
             }
             Kind::Hooks => {
                 let travels = |h: &Value| self.travels(h);
-                let mine: Option<Value> = here.as_deref().and_then(|h| serde_json::from_str(h).ok());
+                let mine = parse_mine()?;
                 let local = mine.as_ref().and_then(|mine| split_hooks(mine, &travels).1);
                 let all = join_hooks(split_hooks(value, &travels).0, local).unwrap_or_else(|| json!({}));
-                let mut t = serde_json::to_string_pretty(&all)?;
-                t.push('\n');
-                t
+                format!("{}\n", serde_json::to_string_pretty(&all)?)
             }
         };
         if here.as_deref() == Some(new.as_str()) {
@@ -562,7 +566,13 @@ impl Group for Agents {
                 }]
             };
         }
-        let names: Vec<&str> = docs.iter().map(|d| agent(d)).collect();
+        let mut names: Vec<&str> = Vec::new();
+        for d in &docs {
+            let n = agent(d);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
         vec![Item {
             group: "agents".into(),
             title: format!("{} settings", names.join(", ")),

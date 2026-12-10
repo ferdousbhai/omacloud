@@ -192,15 +192,16 @@ impl Grant {
         })
     }
 
-    fn valid(&self, chain: &DeviceChain) -> bool {
+    fn valid_for(&self, rec: &EpochRecord, chain: &DeviceChain) -> bool {
         let signed = verify_sig(
             &self.signer,
             &self.sig,
             &Self::signed_bytes(self.epoch, &self.device, &self.sealed, &self.signer),
         );
-        let by_member = self.signer == chain.root
-            || chain.members().valid.contains_key(&self.signer)
-            || chain.members().revoked.contains_key(&self.signer);
+        // Only the root, or a device that was a valid member at or after this
+        // epoch began, could legitimately hold and grant this epoch's key.
+        let by_member =
+            self.signer == chain.root || (rec.devices..=chain.len()).any(|n| chain.is_valid_at(&self.signer, n));
         signed && by_member
     }
 }
@@ -306,9 +307,22 @@ impl EpochChain {
         if let Some(sealed) = rec.keys.get(&me) {
             return Ok((rec.epoch, open(key, sealed)?));
         }
-        for grant in coord.grants(&me)? {
-            if grant.epoch == rec.epoch && grant.device == me && grant.valid(chain) {
-                return Ok((rec.epoch, open(key, &grant.sealed)?));
+        let mut grants: Vec<_> = coord
+            .grants(&me)?
+            .into_iter()
+            .filter(|g| g.epoch == rec.epoch && g.device == me && g.valid_for(rec, chain))
+            .collect();
+        // Prefer grants signed by root or currently-valid members first.
+        let valid_now = chain.members().valid;
+        grants.sort_by_key(|g| !(g.signer == chain.root || valid_now.contains_key(&g.signer)));
+        for grant in grants {
+            match open(key, &grant.sealed) {
+                Ok(secret) => return Ok((rec.epoch, secret)),
+                Err(e) => log::warn!(
+                    "ignoring unreadable grant for epoch {} from {}: {e}",
+                    rec.epoch,
+                    grant.signer
+                ),
             }
         }
         Err(EpochError::NoKey { epoch: rec.epoch }.into())
@@ -395,6 +409,11 @@ mod tests {
                 Err(EpochError::UntrustedSigner { epoch: 2 })
             );
         }
+        // a device revoked before epoch 1 cannot forge a valid grant for epoch 1
+        let rogue_grant = Grant::new(&b, 1, &public_hex(&c), &s("fake"))?;
+        assert!(!rogue_grant.valid_for(&r1, &devices));
+        let valid_grant = Grant::new(&a, 1, &public_hex(&c), &s("one"))?;
+        assert!(valid_grant.valid_for(&r1, &devices));
         // nor by naming a device list from before it was removed
         let stale = EpochRecord::next(&b, Some(&r1), 9, &before, &s("x"), BTreeMap::new())?;
         assert_eq!(stale.devices, before.len());

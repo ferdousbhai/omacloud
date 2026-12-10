@@ -212,7 +212,7 @@ impl Manifest {
 
     /// Whether this computer keeps `rel`, which could be shared, as its own.
     fn kept(&self, rel: &Path) -> bool {
-        self.keep.contains(rel) || (self.own.contains(rel) && !self.share.contains(rel))
+        self.can_keep(rel) && (self.keep.contains(rel) || (self.own.contains(rel) && !self.share.contains(rel)))
     }
 
     /// Whether `rel` is a settings file the manifest names, shared or a
@@ -336,10 +336,20 @@ impl Manifest {
     /// [`Manifest::admits`] for a file a hook runs: by what it is, never by
     /// what it would run in turn.
     pub(crate) fn admits_file(&self, rel: &Path, full: &Path) -> bool {
-        if let Some(ours) = web_app(rel, full) {
+        self.admits_file_with(rel, full, None, &mut std::collections::HashMap::new())
+    }
+
+    fn admits_file_with(
+        &self,
+        rel: &Path,
+        full: &Path,
+        icons: Option<&std::collections::HashSet<String>>,
+        marked_dirs: &mut std::collections::HashMap<PathBuf, bool>,
+    ) -> bool {
+        if let Some(ours) = web_app_with(rel, full, icons) {
             return ours;
         }
-        !self.deep(rel) || (plain_text(full) && !managed(rel, full))
+        !self.deep(rel) || plain_unmanaged_text(rel, full, marked_dirs)
     }
 
     /// Whether a shared path under `home` passes through a symlink below a
@@ -366,7 +376,19 @@ impl Manifest {
             }
             expand(home, Path::new(""), &components(pattern), &mut out);
         }
-        out.retain(|p| self.is_shared(p) && self.admits(p, &home.join(p)));
+        let has_icons = out.iter().any(|p| p.parent() == Some(Path::new(ICONS)));
+        let icons = has_icons.then(|| web_app_icons(home));
+        let mut marked_dirs = std::collections::HashMap::new();
+        out.retain(|p| {
+            if !self.is_shared(p) {
+                return false;
+            }
+            let full = home.join(p);
+            if HOOK_FOLDERS.iter().any(|folder| p.parent() == Some(Path::new(folder))) {
+                return crate::agents::hook_file_travels(self, home, &full);
+            }
+            self.admits_file_with(p, &full, icons.as_ref(), &mut marked_dirs)
+        });
         out.sort();
         out.dedup();
         out
@@ -466,21 +488,6 @@ pub const DEEP: (u64, &[&str]) = (
     &["node_modules", ".git", "__pycache__", "cache", ".cache", "caches"],
 );
 
-/// Whether the file at `path` is text and small enough for a `**` entry.
-fn plain_text(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(m) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !m.is_file() || m.len() > DEEP.0 {
-        return false;
-    }
-    let mut head = Vec::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(8192).read_to_end(&mut head))
-        .is_ok_and(|_| !head.contains(&0))
-}
-
 /// Where launchers and their icons are, under home.
 /// Where Grok and Copilot keep hooks: a JSON file a program, side by side.
 const HOOK_FOLDERS: [&str; 2] = [".grok/hooks", ".copilot/hooks"];
@@ -507,10 +514,20 @@ fn web_app_icon(launcher: &Path) -> Option<String> {
         .then(|| field("Icon=").unwrap_or_default().to_string())
 }
 
+/// All icon names referenced by Omarchy web-app launchers under `home`.
+fn web_app_icons(home: &Path) -> std::collections::HashSet<String> {
+    fs::read_dir(home.join(LAUNCHERS))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|l| web_app_icon(&l.path()))
+        .collect()
+}
+
 /// For a launcher or an icon at `full` (`rel` under home): whether it's a web
 /// app's, installed through Omarchy. Other programs put launchers and icons
 /// in the same folders, and those stay. `None` for any other file.
-fn web_app(rel: &Path, full: &Path) -> Option<bool> {
+fn web_app_with(rel: &Path, full: &Path, icons: Option<&std::collections::HashSet<String>>) -> Option<bool> {
     if rel.parent() == Some(Path::new(LAUNCHERS)) {
         return Some(web_app_icon(full).is_some());
     }
@@ -518,44 +535,62 @@ fn web_app(rel: &Path, full: &Path) -> Option<bool> {
         return None;
     }
     // an icon is a web app's when a web app's launcher here names it
-    let name = rel.file_stem()?.to_string_lossy().into_owned();
-    let home = full.ancestors().nth(rel.components().count())?;
-    let named = fs::read_dir(home.join(LAUNCHERS)).is_ok_and(|launchers| {
-        launchers
-            .flatten()
-            .any(|l| web_app_icon(&l.path()).is_some_and(|icon| icon == name))
-    });
+    let name = rel.file_stem()?.to_string_lossy();
+    let named = match icons {
+        Some(set) => set.contains(name.as_ref()),
+        None => {
+            let home = full.ancestors().nth(rel.components().count())?;
+            fs::read_dir(home.join(LAUNCHERS)).is_ok_and(|launchers| {
+                launchers
+                    .flatten()
+                    .any(|l| web_app_icon(&l.path()).is_some_and(|icon| icon == name))
+            })
+        }
+    };
     Some(named)
 }
 
 /// How a program marks a folder as its own: `.managed-by-<program>` in it.
 const MANAGED_MARKER: &str = ".managed-by-";
 
-/// Whether another program installed the file at `full` (`rel` under home)
-/// and keeps it: a folder on the way to it holds a `.managed-by-<program>`
-/// marker (a product's skill), or its first lines say it's managed by a
-/// program (an integration's hook or plugin, overwritten on its updates).
-fn managed(rel: &Path, full: &Path) -> bool {
-    use std::io::{BufRead, BufReader};
-    let marked = |dir: &Path| {
-        fs::read_dir(dir).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with(MANAGED_MARKER))
-        })
+/// Whether `full` (`rel` under home) is plain text within [`DEEP`]'s limit and
+/// not managed by another program (via a `.managed-by-*` folder marker or a
+/// `"managed by "` header in its first 5 lines), checked in a single file read.
+fn plain_unmanaged_text(rel: &Path, full: &Path, marked_dirs: &mut std::collections::HashMap<PathBuf, bool>) -> bool {
+    use std::io::Read;
+    let Ok(m) = fs::symlink_metadata(full) else {
+        return false;
     };
+    if !m.is_file() || m.len() > DEEP.0 {
+        return false;
+    }
     // the folders of `rel`, from the file's own up to home's
     let depth = rel.components().count().saturating_sub(1);
-    if full.ancestors().skip(1).take(depth).any(marked) {
-        return true;
+    for dir in full.ancestors().skip(1).take(depth) {
+        let is_marked = *marked_dirs.entry(dir.to_path_buf()).or_insert_with(|| {
+            fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(MANAGED_MARKER))
+            })
+        });
+        if is_marked {
+            return false;
+        }
     }
-    fs::File::open(full).is_ok_and(|f| {
-        BufReader::new(f)
-            .lines()
-            .take(5)
-            .map_while(Result::ok)
-            .any(|line| line.to_lowercase().contains("managed by "))
-    })
+    let mut head = Vec::new();
+    if fs::File::open(full)
+        .and_then(|f| f.take(8192).read_to_end(&mut head))
+        .is_err()
+        || head.contains(&0)
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&head);
+    !text
+        .lines()
+        .take(5)
+        .any(|line| line.to_lowercase().contains("managed by "))
 }
 
 /// A file name that holds a sign-in, a token or a key: never synced as a
@@ -635,7 +670,7 @@ fn expand(home: &Path, rel: &Path, pattern: &[String], out: &mut Vec<PathBuf>) {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() && !DEEP.1.contains(&name.as_str()) {
                 expand(home, &path, pattern, out);
-            } else if ft.is_file() && plain_text(&home.join(&path)) {
+            } else if ft.is_file() {
                 out.push(path);
             }
         }

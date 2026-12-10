@@ -384,13 +384,16 @@ fn an_account_with_no_service() -> Result<()> {
     assert_eq!(c.repository()?.2, 1);
     assert!(b.sync().is_err());
 
-    // b can't sign the next change by naming the devices from before
+    // b can't sign the next change by naming the devices from before, even by
+    // chaining two consecutive backdated records to slip past a one-step check
     let old_key = Credentials::S3 {
         access_key_id: "old-id".into(),
         secret_access_key: "old-secret".into(),
     };
-    let rogue = omacloud_core::bucket_key::KeyRecord::new(&kb, 2, &before, &old_key)?;
-    assert!(s3.coordinator()?.append_key_record(&rogue)?);
+    let rogue2 = omacloud_core::bucket_key::KeyRecord::new(&kb, 2, &before, &old_key)?;
+    let rogue3 = omacloud_core::bucket_key::KeyRecord::new(&kb, 3, &before, &old_key)?;
+    assert!(s3.coordinator()?.append_key_record(&rogue2)?);
+    assert!(s3.coordinator()?.append_key_record(&rogue3)?);
     let err = c.key_change_since(1).unwrap_err();
     assert!(format!("{err:#}").contains("older device list"), "{err:#}");
     Ok(())

@@ -9,15 +9,17 @@
 
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 
-use crate::devices::{open_with, seal_to};
+use crate::{
+    devices::{open_with, seal_to},
+    head::write_atomic,
+};
 
 /// What a bundle holds unless `~/.config/omacloud/secrets` lists otherwise.
 pub const DEFAULT_PATHS: &[&str] = &[
@@ -33,7 +35,9 @@ pub const DEFAULT_PATHS: &[&str] = &[
 ];
 
 /// Files in `.gnupg` that belong to the running agent, not to the keys.
-const SKIP: &[&str] = &["random_seed", ".#lk"];
+fn skip_name(name: &str) -> bool {
+    name == "random_seed" || name.starts_with(".#lk")
+}
 
 /// A bundle stays small: keys and tokens, not data.
 const MAX_BYTES: u64 = 16 << 20;
@@ -83,8 +87,10 @@ fn plain(p: &Path) -> bool {
 pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
     fn go(home: &Path, rel: &Path, out: &mut Vec<Entry>, total: &mut u64) -> Result<()> {
         let full = home.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            return Ok(());
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", full.display())),
         };
         if meta.is_dir() {
             let mut names: Vec<_> = fs::read_dir(&full)?
@@ -96,7 +102,7 @@ pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
             }
         } else if meta.is_file() {
             let name = rel.file_name().unwrap_or_default().to_string_lossy();
-            if SKIP.contains(&name.as_ref()) {
+            if skip_name(&name) {
                 return Ok(());
             }
             *total += meta.len();
@@ -147,7 +153,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>> {
         let n = u32::from_le_bytes(take(&mut b, 4)?.try_into()?) as usize;
         let path = PathBuf::from(std::str::from_utf8(take(&mut b, n)?)?);
         ensure!(plain(&path), "the bundle holds a path outside home");
-        let mode = u32::from_le_bytes(take(&mut b, 4)?.try_into()?);
+        let mode = u32::from_le_bytes(take(&mut b, 4)?.try_into()?) & 0o7777;
         let len = usize::try_from(u64::from_le_bytes(take(&mut b, 8)?.try_into()?))?;
         let data = take(&mut b, len)?.to_vec();
         out.push(Entry { path, mode, data });
@@ -216,20 +222,7 @@ pub fn restore(home: &Path, entries: &[Entry], backups: &Path) -> Result<Vec<Pat
             }
             Err(_) => {}
         }
-        let tmp = dest.with_file_name(format!(
-            ".{}.omacloud-tmp",
-            dest.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&e.data)?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(e.mode))?;
-        fs::rename(&tmp, &dest)?;
+        write_atomic(&dest, &e.data, Some(e.mode & 0o7777), false)?;
         written.push(e.path.clone());
     }
     Ok(written)
@@ -250,6 +243,7 @@ mod tests {
         fs::set_permissions(h.join(".ssh/id_ed25519"), fs::Permissions::from_mode(0o600))?;
         fs::write(h.join(".ssh/config"), "Host x\n")?;
         fs::write(h.join(".gnupg/random_seed"), "noise")?;
+        fs::write(h.join(".gnupg/.#lk0xdeadbeef.host.1234"), "lock")?;
         std::os::unix::fs::symlink("config", h.join(".ssh/link"))?;
         let entries = collect(h, &paths(None)?)?;
         let names: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();

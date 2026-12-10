@@ -167,7 +167,9 @@ pub fn write(path: &Path, doc: &Value, keep: Option<&str>) -> Result<()> {
     let here: BTreeSet<String> = {
         let mut st = tx.prepare(&format!("SELECT sync_guid FROM keywords WHERE {}", synced_rows(&cols)))?;
         st.query_map([], |r| r.get::<_, Option<String>>(0))?
-            .filter_map(|g| g.ok().flatten())
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
             .collect()
     };
     for guid in &here {
@@ -175,6 +177,7 @@ pub fn write(path: &Path, doc: &Value, keep: Option<&str>) -> Result<()> {
             _ = tx.execute("DELETE FROM keywords WHERE sync_guid = ?1", [guid])?;
         }
     }
+    let fields: Vec<&str> = FIELDS.iter().copied().filter(|f| cols.contains(*f)).collect();
     for (guid, e) in doc {
         let Some(e) = e.as_object() else { continue };
         // an engine needs a url and a keyword (KeywordTable drops rows
@@ -184,7 +187,6 @@ pub fn write(path: &Path, doc: &Value, keep: Option<&str>) -> Result<()> {
         {
             continue;
         }
-        let fields: Vec<&str> = FIELDS.iter().copied().filter(|f| cols.contains(*f)).collect();
         let values: Vec<Sql> = fields
             .iter()
             .map(|f| match (e.get(*f), *f) {

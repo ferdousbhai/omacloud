@@ -332,9 +332,19 @@ fn merge_node(
 /// did) gives the order, and the other side's additions go after the
 /// sibling they followed there.
 fn merge_order(base: &[String], ours: &[String], theirs: &[String], members: &BTreeSet<String>) -> Vec<String> {
+    let base_set: std::collections::HashSet<&str> = base.iter().map(String::as_str).collect();
     let reordered = |side: &[String]| {
-        let common: Vec<&String> = side.iter().filter(|x| base.contains(x)).collect();
-        let was: Vec<&String> = base.iter().filter(|x| side.contains(x)).collect();
+        let side_set: std::collections::HashSet<&str> = side.iter().map(String::as_str).collect();
+        let common: Vec<&str> = side
+            .iter()
+            .map(String::as_str)
+            .filter(|x| base_set.contains(x))
+            .collect();
+        let was: Vec<&str> = base
+            .iter()
+            .map(String::as_str)
+            .filter(|x| side_set.contains(x))
+            .collect();
         common != was
     };
     let (skeleton, other) = if reordered(theirs) && !reordered(ours) {
@@ -342,24 +352,25 @@ fn merge_order(base: &[String], ours: &[String], theirs: &[String], members: &BT
     } else {
         (ours, theirs)
     };
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::with_capacity(members.len());
+    let mut in_out: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(members.len());
     for x in skeleton {
-        if members.contains(x) && !out.contains(x) {
+        if members.contains(x) && in_out.insert(x.clone()) {
             out.push(x.clone());
         }
     }
     let mut prev: Option<&String> = None;
     for x in other {
-        if members.contains(x) && !out.contains(x) {
+        if members.contains(x) && in_out.insert(x.clone()) {
             let at = prev.and_then(|p| out.iter().position(|y| y == p)).map_or(0, |i| i + 1);
             out.insert(at, x.clone());
         }
-        if out.contains(x) {
+        if in_out.contains(x) {
             prev = Some(x);
         }
     }
     for x in members {
-        if !out.contains(x) {
+        if in_out.insert(x.clone()) {
             out.push(x.clone());
         }
     }
@@ -368,16 +379,26 @@ fn merge_order(base: &[String], ours: &[String], theirs: &[String], members: &BT
 
 /// Nodes on a parent cycle, if any.
 fn find_cycle(doc: &Doc) -> Option<Vec<String>> {
+    let mut clean: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for start in doc.keys() {
-        let mut seen = Vec::new();
-        let mut at = start.clone();
-        while let Some(p) = doc.get(&at).and_then(|n| n.parent.clone()) {
-            if let Some(i) = seen.iter().position(|s| *s == at) {
-                return Some(seen[i..].to_vec());
+        if clean.contains(start.as_str()) {
+            continue;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut at: &str = start;
+        while let Some(p) = doc.get(at).and_then(|n| n.parent.as_deref()) {
+            if clean.contains(at) {
+                break;
             }
-            seen.push(at.clone());
+            if let Some(&i) = index.get(at) {
+                return Some(seen[i..].iter().map(|s| (*s).to_string()).collect());
+            }
+            index.insert(at, seen.len());
+            seen.push(at);
             at = p;
         }
+        clean.extend(seen);
     }
     None
 }
@@ -459,7 +480,16 @@ pub fn write(file: Option<&Value>, doc: &Doc) -> Value {
         doc: &'a Doc,
         old: &'a BTreeMap<String, Map<String, Value>>,
     }
-    fn build(ctx: &Ctx, guid: &str, used: &mut BTreeSet<u64>, next_id: &mut dyn FnMut() -> u64) -> Option<Value> {
+    fn build<'a>(
+        ctx: &Ctx<'a>,
+        guid: &'a str,
+        used: &mut BTreeSet<u64>,
+        visiting: &mut BTreeSet<&'a str>,
+        next_id: &mut dyn FnMut() -> u64,
+    ) -> Option<Value> {
+        if !visiting.insert(guid) {
+            return None;
+        }
         let n = ctx.doc.get(guid)?;
         let mut m = ctx.old.get(guid).cloned().unwrap_or_default();
         let id = m
@@ -482,13 +512,18 @@ pub fn write(file: Option<&Value>, doc: &Doc) -> Value {
         if n.kind == "folder" {
             _ = m.remove("url");
             _ = m.entry("date_modified").or_insert_with(|| json!("0"));
-            let children: Vec<Value> = n.children.iter().filter_map(|c| build(ctx, c, used, next_id)).collect();
+            let children: Vec<Value> = n
+                .children
+                .iter()
+                .filter_map(|c| build(ctx, c, used, visiting, next_id))
+                .collect();
             _ = m.insert("children".into(), Value::Array(children));
         } else {
             _ = m.remove("children");
             _ = m.remove("date_modified");
             _ = m.insert("url".into(), json!(n.url.clone().unwrap_or_default()));
         }
+        _ = visiting.remove(guid);
         Some(Value::Object(m))
     }
 
@@ -522,12 +557,13 @@ pub fn write(file: Option<&Value>, doc: &Doc) -> Value {
             .unwrap_or_else(&mut next_id);
         _ = used.insert(id);
         _ = r.insert("id".into(), json!(id.to_string()));
+        let mut visiting = BTreeSet::new();
+        _ = visiting.insert(*root);
         let children: Vec<Value> = doc
             .get(*root)
-            .map(|n| n.children.clone())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| build(&ctx, c, &mut used, &mut next_id))
+            .into_iter()
+            .flat_map(|n| n.children.iter())
+            .filter_map(|c| build(&ctx, c, &mut used, &mut visiting, &mut next_id))
             .collect();
         _ = r.insert("children".into(), Value::Array(children));
         _ = roots.insert((*root).to_string(), Value::Object(r));
@@ -583,5 +619,50 @@ pub fn merge_values(base: Option<&Value>, ours: &Value, theirs: &Value) -> Merge
     Merged {
         value: serde_json::to_value(doc).unwrap_or_default(),
         conflicts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_breaks_cycles_instead_of_overflowing_stack() {
+        let mut doc = Doc::new();
+        _ = doc.insert(
+            "bookmark_bar".into(),
+            Node {
+                kind: "folder".into(),
+                name: "Bar".into(),
+                url: None,
+                parent: None,
+                children: vec!["a".into()],
+                date_added: None,
+            },
+        );
+        _ = doc.insert(
+            "a".into(),
+            Node {
+                kind: "folder".into(),
+                name: "A".into(),
+                url: None,
+                parent: Some("bookmark_bar".into()),
+                children: vec!["b".into()],
+                date_added: None,
+            },
+        );
+        _ = doc.insert(
+            "b".into(),
+            Node {
+                kind: "folder".into(),
+                name: "B".into(),
+                url: None,
+                parent: Some("a".into()),
+                children: vec!["a".into()],
+                date_added: None,
+            },
+        );
+        let out = write(None, &doc);
+        assert!(out.get("checksum").and_then(Value::as_str).is_some());
     }
 }

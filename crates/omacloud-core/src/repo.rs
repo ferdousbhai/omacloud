@@ -181,7 +181,10 @@ impl RepoSpec {
         // the config file has no content id, so listing doesn't return it;
         // it goes last, so a partly deleted repository still says what it is
         if left == 0 {
-            _ = be.remove(FileType::Config, &Id::default(), false);
+            if let Err(e) = be.remove(FileType::Config, &Id::default(), false) {
+                log::debug!("keeping config: {e}");
+                return Ok(1);
+            }
             let local = self.repository.strip_prefix("local:").unwrap_or(&self.repository);
             if !local.contains(':') && std::path::Path::new(local).is_dir() {
                 std::fs::remove_dir_all(local)?;
@@ -213,10 +216,36 @@ impl RepoSpec {
             FileType::Snapshot,
             FileType::Config,
         ] {
-            for id in from.list(tpe)? {
-                let bytes = from.read_full(tpe, &id)?;
-                to.write_bytes(tpe, &id, false, bytes.into())?;
-                n += 1;
+            let ids = from.list(tpe)?;
+            if ids.len() <= 1 {
+                for id in ids {
+                    let bytes = from.read_full(tpe, &id)?;
+                    to.write_bytes(tpe, &id, false, bytes.into())?;
+                    n += 1;
+                }
+            } else {
+                let workers = ids.len().min(8);
+                let chunk = ids.len().div_ceil(workers);
+                std::thread::scope(|scope| -> Result<()> {
+                    let handles: Vec<_> = ids
+                        .chunks(chunk)
+                        .map(|part| {
+                            let (from, to) = (&from, &to);
+                            scope.spawn(move || -> Result<()> {
+                                for id in part {
+                                    let bytes = from.read_full(tpe, id)?;
+                                    to.write_bytes(tpe, id, false, bytes.into())?;
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        h.join().expect("copy worker")?;
+                    }
+                    Ok(())
+                })?;
+                n += ids.len();
             }
         }
         Ok(n)
@@ -261,22 +290,23 @@ pub(crate) fn copy_snapshots(
     // a copy is the same snapshot under a new id: match on what it records
     let ident = |s: &SnapshotFile| (hex(&s.tree), s.time.timestamp(), s.hostname.clone());
     let wanted = src.get_snapshots(ids)?;
-    let present: BTreeMap<_, _> = dest
-        .open(dest_key)?
+    let dest_repo = dest.open_ids(dest_key)?;
+    let present: BTreeMap<_, _> = dest_repo
         .get_all_snapshots()?
         .into_iter()
         .map(|s| (ident(&s), snapshot_hex(&s.id)))
         .collect();
     let missing: Vec<_> = wanted.iter().filter(|s| !present.contains_key(&ident(s))).collect();
-    if !missing.is_empty() {
-        src.copy(&dest.open_ids(dest_key)?, missing)?;
-    }
-    let now: BTreeMap<_, _> = dest
-        .open(dest_key)?
-        .get_all_snapshots()?
-        .into_iter()
-        .map(|s| (ident(&s), snapshot_hex(&s.id)))
-        .collect();
+    let now = if missing.is_empty() {
+        present
+    } else {
+        src.copy(&dest_repo, missing)?;
+        dest_repo
+            .get_all_snapshots()?
+            .into_iter()
+            .map(|s| (ident(&s), snapshot_hex(&s.id)))
+            .collect()
+    };
     wanted
         .iter()
         .map(|s| {

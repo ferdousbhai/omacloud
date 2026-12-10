@@ -44,7 +44,25 @@ pub fn public_hex(key: &SigningKey) -> String {
 }
 
 /// What recovery codes are written with: no 0, 1, i, l or o to mistake.
-pub(crate) const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+
+/// Lowercase alphanumeric characters of a recovery code.
+pub(crate) fn normalize_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Format a normalized recovery code in groups of four separated by `-`.
+pub(crate) fn format_code(normalized: &str) -> String {
+    normalized
+        .as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect::<Vec<_>>()
+        .join("-")
+}
 
 /// 28 random characters from an unambiguous alphabet, about 140 bits.
 #[must_use]
@@ -58,12 +76,7 @@ pub fn random_secret() -> String {
 /// A new recovery code: a [`random_secret`] shown in groups of four.
 #[must_use]
 pub fn new_recovery_code() -> String {
-    random_secret()
-        .as_bytes()
-        .chunks(4)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect::<Vec<_>>()
-        .join("-")
+    format_code(&random_secret())
 }
 
 /// The account root key a recovery code stands for. Case, spaces and dashes
@@ -73,11 +86,7 @@ pub fn new_recovery_code() -> String {
 ///
 /// If the code doesn't have 28 characters.
 pub fn root_key(recovery_code: &str) -> Result<SigningKey> {
-    let code: String = recovery_code
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let code = normalize_code(recovery_code);
     anyhow::ensure!(code.len() == 28, "a recovery code has 28 characters");
     let seed: [u8; 32] = Sha256::new()
         .chain_update(b"omacloud-recovery-v1\n")

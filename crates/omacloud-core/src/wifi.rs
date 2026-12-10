@@ -71,9 +71,13 @@ impl Network {
     }
 
     fn from_json(v: &Value) -> Option<Self> {
+        let security = v.get("security")?.as_str()?;
+        if !matches!(security, "open" | "owe" | "wpa-psk" | "sae") {
+            return None;
+        }
         Some(Self {
             ssid: v.get("ssid")?.as_str()?.to_string(),
-            security: v.get("security")?.as_str()?.to_string(),
+            security: security.to_string(),
             psk: v.get("psk").and_then(Value::as_str).map(str::to_string),
             hidden: v.get("hidden").and_then(Value::as_bool).unwrap_or(false),
             autoconnect: v.get("autoconnect").and_then(Value::as_bool).unwrap_or(true),
@@ -388,7 +392,9 @@ impl Group for Wifi {
         // the key is changed on a computer: a new password is meant for all
         for (k, v) in &mut value {
             let before = base.and_then(|b| b.get(k));
-            let rekeyed = before.is_some_and(|b| b.get("psk") != o.get(k).and_then(|x| x.get("psk")));
+            let rekeyed = o
+                .get(k)
+                .is_some_and(|ov| before.is_some_and(|b| b.get("psk") != ov.get("psk")));
             let Some(m) = v.as_object_mut() else { continue };
             if rekeyed {
                 _ = m.remove(OWN_KEYS);
@@ -493,19 +499,26 @@ impl Nmcli {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| anyhow!("running nmcli: {e}"))?;
-        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(text.as_bytes())?;
-        }
+        let write_err = if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(text.as_bytes()).err()
+        } else {
+            None
+        };
         let out = child.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         // nmcli's editor echoes what it's given, keys too: never pass its
-        // output on
+        // output on. Match nmcli's own "Error:" lines rather than any substring
+        // so an SSID or password containing "Error" isn't mistaken for a failure.
         let what = args.iter().find(|a| !a.starts_with('-')).unwrap_or(&"");
-        let failed = !out.status.success() || (stdin.is_some() && stdout.contains("Error"));
+        let editor_error = stdin.is_some()
+            && stdout
+                .lines()
+                .any(|l| l.trim_start().starts_with("Error:") || l.trim_start().starts_with("Error "));
+        let failed = !out.status.success() || editor_error || write_err.is_some();
         // nmcli's exit codes: 3 a timeout, 8 NetworkManager not running, no
         // code a signal; those are worth another try, not a refusal
         let transient = matches!(out.status.code(), Some(3 | 8) | None);
-        let change = matches!(args.get(1), Some(&"edit" | &"delete")) && *what == "connection";
+        let change = matches!(args.get(1), Some(&"edit" | &"delete" | &"modify")) && *what == "connection";
         if failed && change && !transient {
             // NetworkManager answered, and said no
             return Err(merged::Refused(format!("NetworkManager refused a {} ", args[1]).trim().to_string()).into());
@@ -554,18 +567,15 @@ impl Nmcli {
         }
         c.push_str(&format!("set connection.autoconnect-priority {}\n", n.priority));
         match n.security.as_str() {
-            "open" => {
-                if !new {
-                    c.push_str("remove 802-11-wireless-security\n");
-                }
-            }
-            sec => {
+            "open" if !new => c.push_str("remove 802-11-wireless-security\n"),
+            sec @ ("owe" | "wpa-psk" | "sae") => {
                 c.push_str(&format!("set 802-11-wireless-security.key-mgmt {sec}\n"));
                 if let Some(psk) = &n.psk {
                     c.push_str(&format!("set 802-11-wireless-security.psk {}\n", clean(psk)));
                     c.push_str("set 802-11-wireless-security.psk-flags 0\n");
                 }
             }
+            _ => {}
         }
         c.push_str("save persistent\n");
         // "Saving the connection with 'autoconnect=yes'. That might result
@@ -777,6 +787,9 @@ mod tests {
         assert!(agent.network.is_err());
         let open = parse("u4", "connection.id:Free\n802-11-wireless.ssid:Free\n");
         assert_eq!(open.network.unwrap().security, "open");
+        // invalid or newline-injected security values are rejected
+        assert!(Network::from_json(&json!({"ssid": "X", "security": "wpa-psk\nquit"})).is_none());
+        assert!(Network::from_json(&json!({"ssid": "X", "security": "wpa-eap"})).is_none());
     }
 
     #[test]

@@ -23,8 +23,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::{self, ErrorKind, Read},
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -44,7 +44,7 @@ use serde_json::Value;
 use crate::{
     devices::{Action, DeviceChain, JoinRequest, public_hex, random_secret},
     epoch::{EpochChain, EpochError, EpochRecord, EpochSecret, Grant},
-    head::{Coordinator, Head, HeadTracker, write_private},
+    head::{Coordinator, Head, HeadTracker, write_atomic, write_private},
     ignore::{Ignores, TEMP_PREFIX},
     merged::{self, Concern, Group, Item, PREFIX as MERGED},
     repo::{Repo, RepoSpec, copy_snapshots, hex, snapshot_hex},
@@ -305,6 +305,10 @@ pub struct State {
     /// until one comes back to the account.
     #[serde(default)]
     pub dropped: BTreeSet<String>,
+    /// An epoch rotation whose head may have landed before its epoch record did:
+    /// kept until `append_epoch` completes so a partial failure never loses the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rotation: Option<EpochRecord>,
 }
 
 /// What a bucket key change means for this device.
@@ -424,6 +428,9 @@ pub struct Engine {
     coord: Arc<dyn Coordinator>,
     state: State,
     state_path: Option<PathBuf>,
+    /// Last observed `(mtime, len, ino)` of `state_path`, so `alone()` reloads state
+    /// written by another process even when the lock wasn't contended.
+    state_stamp: Option<(SystemTime, u64, u64)>,
     pending: BTreeSet<PathBuf>,
     rescan: bool,
     /// The storage is full: others' changes still come in, this computer's
@@ -542,6 +549,7 @@ impl Engine {
                 ..State::default()
             },
         };
+        let state_stamp = state_path.as_deref().and_then(file_stamp);
         anyhow::ensure!(state.devices.root == root, "sync state belongs to another account root");
         Ok(Self {
             device,
@@ -551,6 +559,7 @@ impl Engine {
             coord,
             state,
             state_path,
+            state_stamp,
             pending: BTreeSet::new(),
             rescan: true,
             full: false,
@@ -612,18 +621,36 @@ impl Engine {
             return Ok(KeyChange::None);
         };
         self.refresh_devices()?;
-        record.verify(&self.state.devices)?;
-        // the device list a record names never goes back, as for heads: a
-        // removed computer can't sign one naming a time it was a member
-        if record.seq > 1 {
-            let prev = self
-                .coord
-                .key_record(record.seq - 1)?
-                .ok_or_else(|| anyhow!("bucket key record {} is missing", record.seq - 1))?;
-            prev.verify(&self.state.devices)?;
+        // Verify every key record from 1.max(seen) through record.seq so a revoked
+        // device cannot slip two consecutive backdated records past a 1-step check.
+        let mut prev_devices = 0u64;
+        for seq in seen.max(1)..=record.seq {
+            let rec = if seq == record.seq {
+                record.clone()
+            } else {
+                self.coord
+                    .key_record(seq)?
+                    .ok_or_else(|| anyhow!("bucket key record {seq} is missing"))?
+            };
+            rec.verify(&self.state.devices)?;
             anyhow::ensure!(
-                record.devices >= prev.devices,
+                rec.devices >= prev_devices,
                 "bucket key record {} names an older device list than the one before it",
+                rec.seq
+            );
+            prev_devices = rec.devices;
+        }
+        // A signer that is already revoked cannot backdate seq 1 before a head we've verified.
+        if !self.state.devices.is_valid_at(&record.signer, self.state.devices.len())
+            && self
+                .state
+                .heads
+                .known
+                .as_ref()
+                .is_some_and(|h| record.devices < h.devices)
+        {
+            bail!(
+                "bucket key record {} names an older device list than the account's history",
                 record.seq
             );
         }
@@ -1351,7 +1378,8 @@ impl Engine {
         // copy, then claim the next head; if another device pushed in the
         // meantime, copy what it added and try again
         let mut map = BTreeMap::new();
-        let record = loop {
+        let mut landed = None;
+        for _ in 0..MAX_ROUNDS {
             self.state.devices.advance(self.coord.as_ref())?;
             let head = self
                 .state
@@ -1387,24 +1415,45 @@ impl Engine {
                 &secret,
                 map.clone(),
             )?;
+            // Persist the pending epoch record before writing the head so an interruption
+            // between `append(head)` and `append_epoch(record)` can recover on retry.
+            self.state.pending_rotation = Some(record.clone());
+            self.save_state()?;
             if self.coord.append_rotation(&next, &record)? {
                 self.state.heads.accept_own(&next, &self.state.devices)?;
-                break record;
+                self.state.pending_rotation = None;
+                landed = Some((head.seq, next.seq, record));
+                break;
             }
-        };
+            self.state.pending_rotation = None;
+        }
+        let (prev_seq, next_seq, record) =
+            landed.context("other computers kept pushing during key rotation; try again")?;
 
         self.state.epochs.push(record, &self.state.devices)?;
         if let Some(base) = self.state.base.as_mut()
             && let Some(id) = map.get(&base.snapshot)
         {
             base.snapshot = id.clone();
+            if base.seq == prev_seq {
+                base.seq = next_seq;
+            }
         }
         self.state.secret = Some((epoch, secret.clone()));
         self.save_state()?;
 
         // the old repository goes only once the new one checks out
         new_spec.open(&secret.key)?.check(CheckOptions::default())?.is_ok()?;
-        let left = old_spec.destroy()?;
+        let left = match old_spec.destroy() {
+            Ok(left) => left,
+            Err(e) => {
+                warn!("deleting repository epoch {old_epoch} failed ({e:#}); will retry later");
+                _ = self.state.leftover.insert(old_epoch);
+                self.state.cleaned_at = unix_now();
+                self.save_state()?;
+                return Err(e);
+            }
+        };
         if left > 0 {
             warn!(
                 "{left} files of repository epoch {old_epoch} couldn't be deleted; \
@@ -1506,6 +1555,9 @@ impl Engine {
     /// Whether a tree path is out of sync's reach: ignored in the folder,
     /// reserved, or a setting outside the manifest's shared tier.
     fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        if !is_plain_rel(path) {
+            return true;
+        }
         // package lists: one file per device, whatever the dotfiles do
         if let Ok(name) = path.strip_prefix(PACKAGES) {
             return self.settings.is_none()
@@ -1577,13 +1629,14 @@ impl Engine {
     /// If settings sync is off, or the file can't be written.
     pub fn update_package_list(&mut self, list: &str) -> Result<bool> {
         let s = self.settings.as_ref().ok_or_else(|| anyhow!("settings sync is off"))?;
+        anyhow::ensure!(is_single_name(&self.device), "invalid device name `{}`", self.device);
         let name = format!("{}.txt", self.device);
         let dest = s.packages.join(&name);
         if fs::read_to_string(&dest).is_ok_and(|old| old == list) {
             return Ok(false);
         }
         fs::create_dir_all(&s.packages)?;
-        fs::write(&dest, list)?;
+        write_atomic(&dest, list.as_bytes(), Some(0o644), false)?;
         _ = self.pending.insert(Path::new(PACKAGES).join(name));
         Ok(true)
     }
@@ -1650,11 +1703,10 @@ impl Engine {
     /// If settings sync is off, or the file can't be written.
     pub fn put_secrets(&mut self, sealed: &[u8]) -> Result<()> {
         let s = self.settings.as_ref().ok_or_else(|| anyhow!("settings sync is off"))?;
+        anyhow::ensure!(is_single_name(&self.device), "invalid device name `{}`", self.device);
         let name = format!("{}.sealed", self.device);
         fs::create_dir_all(&s.secrets)?;
-        let tmp = s.secrets.join(format!(".{name}.tmp"));
-        fs::write(&tmp, sealed)?;
-        fs::rename(&tmp, s.secrets.join(&name))?;
+        write_private(&s.secrets.join(&name), sealed)?;
         _ = self.pending.insert(Path::new(SECRETS).join(name));
         Ok(())
     }
@@ -1688,24 +1740,40 @@ impl Engine {
     /// If settings sync is off or there is no bundle from `device`.
     pub fn secrets_of(&self, device: &str) -> Result<Vec<u8>> {
         let s = self.settings.as_ref().ok_or_else(|| anyhow!("settings sync is off"))?;
+        anyhow::ensure!(is_single_name(device), "invalid device name `{device}`");
         fs::read(s.secrets.join(format!("{device}.sealed"))).with_context(|| format!("no secrets bundle from {device}"))
+    }
+
+    /// Settings currently held for conflict resolution (in-memory only, no disk/nmcli I/O).
+    #[must_use]
+    pub fn held_settings(&self) -> Vec<PathBuf> {
+        self.state
+            .held
+            .keys()
+            .filter_map(|p| self.home_rest(p).map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// This computer's own settings files (manifest scan only, no group/nmcli I/O).
+    #[must_use]
+    pub fn own_settings(&self) -> Vec<PathBuf> {
+        let dormant = self.settings.as_ref().and_then(|s| s.manifest.dormant(&s.home));
+        match (&self.settings, &dormant) {
+            (Some(s), None) => s.manifest.machine_files(&s.home),
+            _ => Vec::new(),
+        }
     }
 
     /// Settings sync on this device.
     #[must_use]
     pub fn settings_status(&self) -> SettingsStatus {
         let dormant = self.settings.as_ref().and_then(|s| s.manifest.dormant(&s.home));
-        let held: Vec<PathBuf> = self
-            .state
-            .held
-            .keys()
-            .filter_map(|p| self.home_rest(p).map(Path::to_path_buf))
-            .collect();
+        let held = self.held_settings();
         let groups = match (&self.settings, &dormant) {
             (Some(s), None) => self.groups_status(s, &held),
             _ => Vec::new(),
         };
-        let own = match (self.settings_on(), &dormant) {
+        let own = match (&self.settings, &dormant) {
             (Some(s), None) => s.manifest.machine_files(&s.home),
             _ => Vec::new(),
         };
@@ -1935,29 +2003,28 @@ impl Engine {
     fn apply_doc(&mut self, s: &SettingsSetup, g: &dyn Group, doc: &str) -> Result<Applied> {
         let rel = Path::new(g.name()).join(doc);
         let (mirror_path, applied_path) = (s.merged.join("synced").join(&rel), s.merged.join("applied").join(&rel));
+        let initial_mirror = merged::read(&mirror_path);
         // a part held back (a network in use) is tried again when the app
         // is due a look, or at once when something newer came
         if let Some(held) = self.held_docs.get(&rel)
             && !self.due_now.contains(g.name())
-            && merged::read(&mirror_path).as_ref() == Some(held)
+            && initial_mirror.as_ref() == Some(held)
         {
             return Ok(Applied::Nothing);
         }
+        let initial_applied = merged::read(&applied_path);
         // a write that failed waits longer each time, while nothing changes
         let failed_path = s.merged.join("failed").join(&rel);
         if let Some(f) = merged::read(&failed_path)
-            && f.get("mirror") == merged::read(&mirror_path).as_ref()
-            && f.get("applied") == Some(&merged::read(&applied_path).unwrap_or(Value::Null))
+            && f.get("mirror") == initial_mirror.as_ref()
+            && f.get("applied") == Some(initial_applied.as_ref().unwrap_or(&Value::Null))
             && f.get("next").and_then(Value::as_u64).is_some_and(|n| unix_now() < n)
         {
             return Ok(Applied::Nothing);
         }
         let waits =
             |mirror: Option<&Value>, applied: Option<&Value>| mirror.is_some_and(|m| waits(s, g, doc, m, applied));
-        if !waits(
-            merged::read(&mirror_path).as_ref(),
-            merged::read(&applied_path).as_ref(),
-        ) {
+        if !waits(initial_mirror.as_ref(), initial_applied.as_ref()) {
             return Ok(Applied::Nothing);
         }
         if let Some(why) = g.busy(doc) {
@@ -2082,8 +2149,11 @@ impl Engine {
         let synced = serde_json::to_value(&record)
             .map_err(anyhow::Error::from)
             .and_then(|v| merged::write(&path, &v));
-        if written.and(synced).is_err() {
-            warn!("recording merge conflicts failed");
+        if let Err(e) = written {
+            warn!("recording merge conflicts log failed: {e:#}");
+        }
+        if let Err(e) = synced {
+            warn!("recording synced merge conflicts failed: {e:#}");
         }
         _ = self.pending.insert(Path::new(MERGED).join(name));
     }
@@ -2336,6 +2406,11 @@ impl Engine {
         let Some(path) = self.state_path.clone() else {
             return Ok(None);
         };
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)?;
+        }
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2346,16 +2421,23 @@ impl Engine {
             Err(fs::TryLockError::WouldBlock) => {
                 info!("waiting for another sync on this computer to finish");
                 lock.lock()?;
-                if let Ok(bytes) = fs::read(&path) {
-                    let state: State = serde_json::from_slice(&bytes).context("reading sync state")?;
-                    anyhow::ensure!(
-                        state.devices.root == self.state.devices.root,
-                        "sync state belongs to another account root"
-                    );
-                    self.state = state;
-                }
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        // Reload state whenever another process wrote state_path since our last read/save,
+        // even if the lock wasn't contended when we arrived.
+        let disk_stamp = file_stamp(&path);
+        if disk_stamp.is_some()
+            && disk_stamp != self.state_stamp
+            && let Ok(bytes) = fs::read(&path)
+        {
+            let state: State = serde_json::from_slice(&bytes).context("reading sync state")?;
+            anyhow::ensure!(
+                state.devices.root == self.state.devices.root,
+                "sync state belongs to another account root"
+            );
+            self.state = state;
+            self.state_stamp = disk_stamp;
         }
         Ok(Some(lock))
     }
@@ -2401,6 +2483,14 @@ impl Engine {
             // head, so this index covers every blob the head needs
             self.state.devices.advance(self.coord.as_ref())?;
             self.check_membership()?;
+            // Resume any rotation interrupted between `append(head)` and `append_epoch(record)`.
+            if let Some(pending) = self.state.pending_rotation.clone() {
+                if self.coord.head()?.is_some_and(|h| h.epoch >= pending.epoch) {
+                    _ = self.coord.append_epoch(&pending)?;
+                }
+                self.state.pending_rotation = None;
+                self.save_state()?;
+            }
             self.ensure_key()?;
             let head = self.state.heads.advance(self.coord.as_ref(), &self.state.devices)?;
             let epoch = self.secret()?.0;
@@ -2581,7 +2671,7 @@ impl Engine {
         }
         // packs written in the last day may be a push still underway; packs
         // marked for deletion wait a week, for a computer reusing their data
-        let repo = self.open_repo()?;
+        let repo = if gone.is_empty() { repo } else { self.open_repo()? };
         let opts = if at_once {
             PruneOptions::default()
                 .instant_delete(true)
@@ -2729,9 +2819,18 @@ impl Engine {
         let name = dest
             .file_name()
             .ok_or_else(|| anyhow!("{} is no file name", dest.display()))?;
-        let tmp = dir.join(format!("{TEMP_PREFIX}{}", name.to_string_lossy()));
+        let tmp = dir.join(format!(
+            "{TEMP_PREFIX}{}-{}-{:016x}",
+            name.to_string_lossy(),
+            std::process::id(),
+            rand::random::<u64>()
+        ));
         let written = (|| -> Result<()> {
-            let mut f = File::create(&tmp)?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
             repo.dump(&node, &mut f)?;
             if let Some(mode) = node.meta.mode {
                 f.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
@@ -2851,9 +2950,10 @@ impl Engine {
         }
     }
 
-    fn save_state(&self) -> Result<()> {
+    fn save_state(&mut self) -> Result<()> {
         if let Some(path) = &self.state_path {
             write_private(path, &serde_json::to_vec_pretty(&self.state)?)?;
+            self.state_stamp = file_stamp(path);
         }
         Ok(())
     }
@@ -3102,7 +3202,13 @@ impl Engine {
         let base_tree = self.base_tree()?;
         let (mut deletes, mut writes) = (Vec::new(), Vec::new());
         for (path, rnode) in remote {
-            if self.excluded(&path, false) {
+            let is_dir = rnode.as_ref().is_some_and(Node::is_dir);
+            if self.excluded(&path, is_dir)
+                || (path.starts_with(".omacloud")
+                    && rnode
+                        .as_ref()
+                        .is_some_and(|n| matches!(n.node_type, NodeType::Symlink { .. })))
+            {
                 continue;
             }
             stats.pulled += 1;
@@ -3175,10 +3281,10 @@ impl Engine {
         }
         stats.conflicts += self.write_all(repo, &writes)?;
         self.reserved.clear(); // the copies exist on disk now
-        // what a person would call new files: not settings, not folders
+        // what a person would call new files: not internal `.omacloud/` files, not folders
         let files = writes
             .iter()
-            .filter(|(path, node)| !node.is_dir() && !is_setting(path) && !path.starts_with(MERGED))
+            .filter(|(path, node)| !node.is_dir() && !path.starts_with(".omacloud"))
             .map(|(path, _)| path.clone());
         self.arrived.files.extend(files);
         if !self.arrived.files.is_empty() {
@@ -3195,7 +3301,11 @@ impl Engine {
         if !writes.is_empty() || !deletes.is_empty() {
             sync_filesystem(&self.folder)?;
             if let Some(s) = self.settings_on() {
-                sync_filesystem(&s.home)?;
+                let same_dev =
+                    fs::metadata(&s.home).ok().map(|m| m.dev()) == fs::metadata(&self.folder).ok().map(|m| m.dev());
+                if !same_dev {
+                    sync_filesystem(&s.home)?;
+                }
             }
         }
         self.state.base = Some(Base {
@@ -3609,7 +3719,14 @@ impl Engine {
             }
         });
         let kept = kept.into_inner().unwrap();
+        if let Some(err) = failed.into_inner().unwrap() {
+            for (_, tmp) in &kept {
+                _ = fs::remove_file(tmp);
+            }
+            return Err(err);
+        }
         // saved here during the pull: the new version lands beside it
+        let mut conflicts = 0usize;
         for (i, tmp) in &kept {
             let (path, dest, node, _, _) = &dests[*i];
             if is_setting(path) {
@@ -3622,6 +3739,13 @@ impl Engine {
                     self.park(path, &fs::read(tmp)?)?;
                 }
                 _ = fs::remove_file(tmp);
+                conflicts += 1;
+                continue;
+            }
+            if path.starts_with(".omacloud") {
+                // Internal `.omacloud/` state (merged/packages/choices/secrets) lives in data dirs,
+                // never as user conflict copies in the synced folder.
+                fs::rename(tmp, dest)?;
                 continue;
             }
             let mtime = fs::symlink_metadata(dest)
@@ -3635,16 +3759,18 @@ impl Engine {
                 path.display(),
                 copy.display()
             );
-            if let Err(e) = fs::rename(dest, self.on_disk(&copy)) {
-                // gone meanwhile: nothing to keep
-                if e.kind() != ErrorKind::NotFound {
-                    return Err(e).with_context(|| format!("moving {} aside", dest.display()));
+            match fs::rename(dest, self.on_disk(&copy)) {
+                Ok(()) => {
+                    _ = self.pending.insert(copy);
+                    conflicts += 1;
                 }
+                // gone meanwhile: nothing to keep
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("moving {} aside", dest.display())),
             }
-            _ = self.pending.insert(copy);
             fs::rename(tmp, dest)?;
         }
-        failed.into_inner().unwrap().map_or(Ok(kept.len()), Err)
+        Ok(conflicts)
     }
 
     /// Which folders come first in a pull: Desktop and Documents (and
@@ -3733,25 +3859,47 @@ fn write_file(dest: &Path, repo: &Repo, node: &Node, base: Option<&Node>) -> Res
         return Ok(None);
     }
     let parent = dest.parent().ok_or_else(|| anyhow!("bad path"))?;
-    let tmp = parent.join(format!("{TEMP_PREFIX}{}", node.name().to_string_lossy()));
-    _ = fs::remove_file(&tmp);
-    if let NodeType::Symlink { .. } = node.node_type {
-        std::os::unix::fs::symlink(node.node_type.to_link(), &tmp)?;
-    } else {
-        let mut f = File::create(&tmp)?;
-        repo.dump(node, &mut f)?;
-        if let Some(mode) = node.meta.mode {
-            f.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| node.name().to_string_lossy().into_owned());
+    let tmp = parent.join(format!(
+        "{TEMP_PREFIX}{name}-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let prep = (|| -> Result<()> {
+        if let NodeType::Symlink { .. } = node.node_type {
+            std::os::unix::fs::symlink(node.node_type.to_link(), &tmp)?;
+        } else {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            repo.dump(node, &mut f)?;
+            let mode = node.meta.mode.map_or(0o644, |m| m & 0o777);
+            if mode != 0o600 {
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            if let Some(mtime) = node.meta.mtime {
+                f.set_modified(SystemTime::from(mtime))?;
+            }
         }
-        if let Some(mtime) = node.meta.mtime {
-            f.set_modified(SystemTime::from(mtime))?;
-        }
+        Ok(())
+    })();
+    if let Err(e) = prep {
+        _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     // checked last, as late as can be: a download can take a while
     if changed_since(&dest, base) {
         return Ok(Some(tmp));
     }
-    fs::rename(&tmp, &dest)?;
+    if let Err(e) = fs::rename(&tmp, &dest) {
+        _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(None)
 }
 
@@ -3781,22 +3929,12 @@ fn changed_since(path: &Path, base: Option<&Node>) -> bool {
 /// or the new one, never half of one. Keeps the file's mode, and writes
 /// through a symlink to where it points.
 fn replace_file(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write;
     let path = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path)?,
         _ => path.to_path_buf(),
     };
-    let (parent, name) = path.parent().zip(path.file_name()).ok_or_else(|| anyhow!("bad path"))?;
-    let tmp = parent.join(format!("{TEMP_PREFIX}{}", name.to_string_lossy()));
-    let mut f = File::create(&tmp)?;
-    f.write_all(content)?;
-    if let Ok(m) = fs::metadata(&path) {
-        f.set_permissions(m.permissions())?;
-    }
-    f.sync_all()?;
-    fs::rename(&tmp, &path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    let mode = fs::metadata(&path).ok().map(|m| m.permissions().mode() & 0o7777);
+    write_atomic(&path, content, Some(mode.unwrap_or(0o644)), true)
 }
 
 /// Make `dir` and its parents under `root`, readable by this user alone:
@@ -3955,25 +4093,59 @@ fn node_meta(m: &fs::Metadata, mtime: Timestamp) -> Metadata {
 struct LazyFile {
     path: PathBuf,
     file: Option<File>,
+    done: bool,
 }
 
 impl LazyFile {
     fn new(path: PathBuf) -> Self {
-        Self { path, file: None }
+        Self {
+            path,
+            file: None,
+            done: false,
+        }
     }
 }
 
 impl Read for LazyFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
         if self.file.is_none() {
-            self.file = Some(File::open(&self.path)?);
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.path)?;
+            if !f.metadata()?.is_file() {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+            }
+            self.file = Some(f);
         }
         let n = self.file.as_mut().unwrap().read(buf)?;
         if n == 0 {
             self.file = None; // done: release the descriptor
+            self.done = true;
         }
         Ok(n)
     }
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+
+fn is_plain_rel(path: &Path) -> bool {
+    let mut comps = path.components();
+    comps.next().is_some_and(|c| matches!(c, Component::Normal(_))) && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn is_single_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    !name.is_empty()
+        && !name.contains('\0')
+        && matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
 }
 
 /// The account's folders in `tree`: its directories, less Omacloud's own.
@@ -3989,12 +4161,13 @@ fn nodes(repo: &Repo, id: Option<TreeId>) -> Result<BTreeMap<String, Node>> {
     let Some(id) = id else {
         return Ok(BTreeMap::new());
     };
-    Ok(repo
-        .get_tree(&id)?
-        .nodes
-        .into_iter()
-        .map(|n| (n.name().to_string_lossy().into_owned(), n))
-        .collect())
+    let mut out = BTreeMap::new();
+    for n in repo.get_tree(&id)?.nodes {
+        let name = n.name().to_string_lossy().into_owned();
+        anyhow::ensure!(is_single_name(&name), "unsafe node name `{name}` in snapshot tree");
+        _ = out.insert(name, n);
+    }
+    Ok(out)
 }
 
 /// Trees read during one operation, each parsed once. Looking up many paths

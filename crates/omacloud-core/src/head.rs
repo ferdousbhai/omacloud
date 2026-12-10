@@ -261,7 +261,7 @@ impl DirCoordinator {
     }
 
     fn path(&self, kind: &str, seq: u64) -> PathBuf {
-        self.dir.join(kind).join(format!("{seq:020}.json"))
+        self.dir.join(kind).join(seq_filename(seq))
     }
 
     fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -285,13 +285,18 @@ impl DirCoordinator {
 
     /// Write `value` at `path` only if nothing is there yet.
     fn create<T: Serialize>(&self, path: &Path, value: &T) -> Result<bool> {
+        use std::io::Write;
         let bytes = serde_json::to_vec_pretty(value)?;
-        let tmp = self.dir.join(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            hex::encode(Sha256::digest(&bytes))
-        ));
-        fs::write(&tmp, bytes)?;
+        let tmp = self
+            .dir
+            .join(format!(".tmp-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Err(e) = f.write_all(&bytes) {
+            drop(f);
+            _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(f);
         let res = fs::hard_link(&tmp, path);
         _ = fs::remove_file(&tmp);
         match res {
@@ -542,28 +547,62 @@ pub fn load_or_create_key(path: &Path) -> Result<SigningKey> {
     }
 }
 
+/// Standard 20-digit zero-padded JSON filename for a sequence number.
+pub(crate) fn seq_filename(seq: u64) -> String {
+    format!("{seq:020}.json")
+}
+
+/// Atomically write `data` to `path` via a unique private temp file beside it,
+/// cleaning up the temp file on error. If `mode` is `Some`, permissions are set
+/// before renaming (always created `0o600` first so secrets are never exposed).
+pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>, sync_parent: bool) -> Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(
+        "{}{name}-{}-{:016x}",
+        crate::ignore::TEMP_PREFIX,
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let write_res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        if let Some(m) = mode
+            && (m & 0o7777) != 0o600
+        {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(m & 0o7777))?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if sync_parent
+        && let Some(dir) = path.parent()
+        && let Ok(d) = fs::File::open(dir)
+    {
+        _ = d.sync_all();
+    }
+    Ok(())
+}
+
 /// Write a file readable only by its owner.
 ///
 /// # Errors
 ///
 /// If the file can't be written.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    // beside it under its whole name and `.tmp`: two files differing only in
-    // extension never share one
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomic(path, data, Some(0o600), false)
 }
 
 #[cfg(test)]
