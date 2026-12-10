@@ -1,9 +1,55 @@
 # Where your files live
 
-Omacloud keeps everything in your own Dropbox, or an S3 bucket you rent yourself,
-or a folder on a drive or NAS of yours ([below](#a-folder-a-drive-or-a-nas)).
-You pay the provider for what you store and transfer, at their prices; Omacloud
-charges nothing for any of this. Each person needs a Dropbox, a bucket and key, or a folder of their own.
+Omacloud keeps everything in your own Google Drive, your own Dropbox, an S3
+bucket you rent yourself, or a folder on a drive or NAS of yours
+([below](#a-folder-a-drive-or-a-nas)). You pay the provider for what you store
+and transfer, at their prices; Omacloud charges nothing for any of this. Each
+person needs a Google Drive, a Dropbox, a bucket and key, or a folder of their own.
+
+## Google Drive (Google One)
+
+Uses the storage of your Google account, including any Google One subscription:
+`omacloud init --provider gdrive` (or Set Up With Google Drive in the app), then
+allow Omacloud in your browser. Omacloud requests the `drive.file` scope, so it
+reaches only the `Omacloud` folder it creates in your Drive — never your other
+Drive files, Docs or Photos — and everything in it is encrypted before it leaves.
+
+Each person signs in to their own Google account, so there are no invites: they
+run the same command. Because Google Drive allows duplicate filenames and has no
+path-based `If-None-Match`, Omacloud coordinates with pre-generated Drive file
+IDs (`files.generateIds`), which Google Drive enforces as unique (409 Conflict
+on a race).
+
+After a computer is lost, `omacloud devices revoke <fingerprint> --lost` moves
+to a new encryption key, revokes Omacloud's Google OAuth grant immediately
+(cutting off the lost computer at once), and asks you to allow Omacloud again.
+Because Google's revocation ends every token for that grant, run `omacloud
+bucket set-key --here-only` on your other computers to allow Google Drive on
+them again. There is no object lock here: Google Drive's trash is what's left
+against a computer deleting files before it's cut off.
+
+Omacloud in a browser (`omacloud.computer/files/`) doesn't open Google Drive
+accounts yet; `omacloud mount` shows every file on a computer, and `omacloud
+agents connect` reaches them from cloud agents.
+
+Leaving: `omacloud export --to <folder>` copies everything here for plain restic
+to read; `omacloud export` prints the command for restic through rclone
+(`rclone:gdrive:Omacloud`). Because `Omacloud` is a visible folder in your Drive,
+you can also download it directly from drive.google.com and restore with plain
+restic.
+
+**Using your own Google Cloud OAuth client:** Google requires a client secret on
+Desktop OAuth token exchanges and refreshes even with PKCE. For Omacloud's
+built-in client, that secret stays on `omacloud.computer/google/token` (a
+stateless pass-through that logs and stores nothing, and holds no encryption
+key) so the public source repository carries no secrets and Arch builds remain
+reproducible. To keep `omacloud.computer` out of the path completely, create a
+Desktop app OAuth 2.0 client in your own Google Cloud Console project with the
+Google Drive API enabled, then set `OMACLOUD_GDRIVE_CLIENT_ID` and
+`OMACLOUD_GDRIVE_CLIENT_SECRET` before running `omacloud init --provider gdrive`
+— Omacloud then talks straight to `oauth2.googleapis.com`. Keep the same client
+ID if you recover later: `drive.file` access is tied to the client that created
+the folder.
 
 ## Dropbox
 

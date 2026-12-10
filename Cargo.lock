@@ -2583,6 +2583,7 @@ dependencies = [
  "md-5",
  "opendal",
  "rand 0.10.4",
+ "reqwest",
  "rusqlite",
  "rustic_backend",
  "rustic_core",

@@ -136,6 +136,7 @@ fi
 if want sync; then
   [[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh target/debug/omacloud
   beside "an account in a bucket" scripts/s3-sync.sh target/debug/omacloud
+  beside "an account in Google Drive" scripts/gdrive-sync.sh target/debug/omacloud
   beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh target/debug/omacloud
   beside "an account in storage Omacloud runs, and back into it with the recovery code" scripts/hosted-storage.sh target/debug/omacloud
 fi

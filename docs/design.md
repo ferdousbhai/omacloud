@@ -11,11 +11,12 @@ can't do. The source files named here hold the details, and
 
 ## Where it's stored
 
-Everything lives in your Dropbox or a bucket you choose: a restic repository with the
-files, and beside it, under `omacloud-coordination/`, the records that keep your
-computers in step. Dropbox or any S3 store with create-only writes works
-([providers.md](providers.md)); `omacloud init` checks for them before an
-account depends on them (`BucketCoordinator::check`). Omacloud runs no storage
+Everything lives in your Google Drive, your Dropbox or a bucket you choose: a
+restic repository with the files, and beside it, under `omacloud-coordination/`,
+the records that keep your computers in step. Google Drive, Dropbox or any S3
+store with create-only writes works ([providers.md](providers.md)); `omacloud
+init` checks for them before an account depends on them (`BucketCoordinator::check`,
+`GdriveCoordinator::check`). Omacloud runs no storage
 and no service an account depends on. `omacloud init --provider folder --path
 <folder>` keeps both in a folder of a drive or NAS instead, as directories
 (`DirCoordinator`), and `--repo <path> --coordinator <dir>` does for development
@@ -70,7 +71,10 @@ the command that restores from the bucket directly (from Dropbox, through rclone
   Each switches on its next sync and says so; once all have, the old key is
   deleted at the provider, which cuts off a removed computer. On Dropbox the key is
   a refresh token: allowing Omacloud again makes a new one, and the computer that did
-  it revokes the old one once all have switched.
+  it revokes the old one once all have switched. On Google Drive the key is also a
+  refresh token: Google revokes the whole grant at once, so cutting off a lost computer
+  revokes the old sign-in immediately and then asks to allow Omacloud again; the other
+  computers re-authorize with `omacloud bucket set-key --here-only`.
 - **Secrets bundle.** ssh and gpg keys never sync as files. `omacloud secrets
   save` seals them to the root (`secrets.rs`), so only the recovery code
   opens them: no computer, not even a member, can read another computer's
@@ -86,9 +90,12 @@ so whoever can write to the storage can't roll history back, withhold it,
 fork it or forge it without the other computers noticing.
 
 The heads, device chain and epoch records are append-only logs
-(`head.rs`'s `Coordinator`), objects in the bucket (`bucket.rs`). Appending is
-a create-only write (`If-None-Match: *`, or Dropbox's add mode): the storage refuses it
-if another computer took that position first, which makes it a compare and swap.
+(`head.rs`'s `Coordinator`), objects in the bucket (`bucket.rs`) or files in
+Google Drive (`gdrive.rs`). Appending is a create-only write (`If-None-Match: *`,
+Dropbox's add mode, or Google Drive's pre-generated file IDs via `files.generateIds`,
+where each entry carries the next entry's ID in `appProperties.next_id` and Drive
+refuses a taken ID with 409 Conflict): the storage refuses it if another computer
+took that position first, which makes it a compare and swap.
 In a folder they are files in a directory (`DirCoordinator`), each
 hard linked into place so a taken name fails; an account whose folder isn't
 there (a drive unplugged) is left alone, never made again where it mounts. Every write the others need also rewrites an

@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | `error` (anything unrecognised), `verification_failed`, `pending`, `command_failed`, `cancelled` | `error` | 1 |
 //! | `usage`, `confirmation_required`, `terminal_required`, `ambiguous`, `already_set_up`, `exists`, `unsupported`, `same_key` | `usage` | 2 |
-//! | `not_set_up`, `storage_gone`, `dropbox_not_allowed`, `dropbox_code_rejected`, `not_approved`, `removed`, `recovery_code_rejected`, `join_code_rejected`, `no_account`, `key_refused`, `shares_rejected`, `settings_off`, `no_hard_links`, `folder_not_writable`, `cloudflare_refused`, `not_subscribed` | `setup` | 3 |
+//! | `not_set_up`, `storage_gone`, `dropbox_not_allowed`, `dropbox_code_rejected`, `gdrive_not_allowed`, `gdrive_code_rejected`, `gdrive_not_configured`, `not_approved`, `removed`, `recovery_code_rejected`, `join_code_rejected`, `no_account`, `key_refused`, `shares_rejected`, `settings_off`, `no_hard_links`, `folder_not_writable`, `cloudflare_refused`, `not_subscribed` | `setup` | 3 |
 //! | `not_found` | `not_found` | 4 |
 //! | `unavailable` | `unavailable` | 5 |
 
@@ -30,13 +30,14 @@ pub fn storage_gone(kind: &str) -> CliError {
         Kind::Setup,
         format!("this computer was set up on {kind}, which Omacloud no longer uses"),
     )
-    .hint("run `omacloud init` with your Dropbox, a bucket or a folder to set it up again (the old config is kept aside); the files here stay as they are")
+    .hint("run `omacloud init` with Google Drive, Dropbox, a bucket or a folder to set it up again (the old config is kept aside); the files here stay as they are")
 }
 
 /// The storage refusing a key this command was just given.
 pub fn key_refused(message: impl Into<String>) -> CliError {
     setup("key_refused", message).hint(
-        "check the key's id and secret, and that it may read and write this bucket; on Dropbox, allow Omacloud again",
+        "check the key's id and secret, and that it may read and write this bucket; on Dropbox or Google Drive, \
+         allow Omacloud again",
     )
 }
 
@@ -139,8 +140,8 @@ pub fn classify(e: &anyhow::Error) -> CliError {
     if storage_refused_key(e) {
         return key_refused(format!("the storage refused this computer's key: {message}")).hint(
             "if the account changed its key while this computer was away, get the new key from your provider \
-             and run `omacloud bucket set-key --access-key-id <id> --here-only`; on Dropbox, `omacloud bucket \
-             set-key --here-only` asks you to allow it again",
+             and run `omacloud bucket set-key --access-key-id <id> --here-only`; on Dropbox or Google Drive, \
+             `omacloud bucket set-key --here-only` asks you to allow it again",
         );
     }
     if unreachable(e) || e.chain().any(network_failure) {

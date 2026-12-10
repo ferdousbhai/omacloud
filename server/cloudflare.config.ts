@@ -33,6 +33,11 @@ export default defineConfig({
 			// optional: a token that may make R2 buckets and the tokens that
 			// are their keys. With it, plans with storage are sold (storage.ts)
 			CLOUDFLARE_STORAGE_TOKEN: bindings.secret(),
+			// Omacloud's Google Cloud Desktop OAuth client (`omacloud-510708`):
+			// Google requires client_secret even with PKCE, kept here so the
+			// public source repository stays secret-free and reproducible.
+			GOOGLE_DRIVE_CLIENT_ID: bindings.text("637980067855-9t48n60218p3f1pgb6jcb76u0a540rgo.apps.googleusercontent.com"),
+			GOOGLE_DRIVE_CLIENT_SECRET: bindings.secret(),
 		},
 	},
 });

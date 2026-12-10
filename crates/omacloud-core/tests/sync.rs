@@ -1635,6 +1635,7 @@ impl World {
                 .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
                 .collect(),
             exclude: BTreeSet::new(),
+            include_held: BTreeSet::new(),
         });
         Engine::new(setup, self.coord.clone())
     }
@@ -1810,6 +1811,111 @@ fn a_folder_another_sync_keeps_stays_here() -> Result<()> {
     Ok(())
 }
 
+/// A folder held by `.nosync` (iCloud Notes, Reminders, iCloud Drive) stays
+/// off by default, can be opted into syncing per computer without affecting
+/// other computers that also hold `.nosync`, never syncs `.nosync` or
+/// `.icloud-notes/`, and reaches computers without `.nosync`.
+#[test]
+fn a_held_folder_can_opt_in_per_computer_without_affecting_others() -> Result<()> {
+    let w = World::new(&["a", "b", "c"])?;
+    let (ha, hb, hc) = (w.home("a"), w.home("b"), w.home("c"));
+    write(&ha, "Documents/rest", "rest\n");
+    write(&ha, "Documents/Notes/a-note.md", "from a\n");
+    write(&ha, "Documents/Notes/.nosync", "");
+    write(&ha, "Documents/Notes/.icloud-notes/state.json", "a engine state\n");
+    write(&ha, "iCloud Drive/deck.txt", "slides\n");
+    write(&ha, "iCloud Drive/.nosync", "");
+
+    write(&hb, "Documents/Notes/b-note.md", "from b\n");
+    write(&hb, "Documents/Notes/.nosync", "");
+    write(&hb, "Documents/Notes/.icloud-notes/state.json", "b engine state\n");
+    write(&hb, "iCloud Drive/b-only.txt", "local on b\n");
+    write(&hb, "iCloud Drive/.nosync", "");
+
+    let mut a = w.engine_home("a", &["Documents"], &[])?;
+    let mut b = w.engine_home("b", &["Documents"], &[])?;
+    let mut c = w.engine_home("c", &["Documents"], &[])?;
+    a.sync()?;
+    b.sync()?;
+    c.sync()?;
+    assert!(!hc.join("Documents/Notes/a-note.md").exists());
+    assert!(!hc.join("iCloud Drive/deck.txt").exists());
+
+    // a opts into Documents/Notes and iCloud Drive while keeping .nosync
+    let docs_and_drive: BTreeSet<String> = ["Documents".into(), "iCloud Drive".into()].into();
+    let held_in: BTreeSet<String> = ["Documents/Notes".into(), "iCloud Drive".into()].into();
+    a.set_folders(
+        docs_and_drive.clone(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        held_in.clone(),
+    );
+    assert!(a.sync()?.pushed > 0);
+    assert!(a.folder_list().iter().any(|(n, _)| n == "iCloud Drive"));
+
+    // b still has .nosync and did not opt in: neither folder touches b
+    b.sync()?;
+    assert!(!hb.join("Documents/Notes/a-note.md").exists());
+    assert!(!hb.join("iCloud Drive/deck.txt").exists());
+    assert_eq!(fs::read_to_string(hb.join("Documents/Notes/b-note.md"))?, "from b\n");
+    assert_eq!(fs::read_to_string(hb.join("iCloud Drive/b-only.txt"))?, "local on b\n");
+    assert!(!b.folder_list().iter().any(|(n, _)| n == "iCloud Drive"));
+    assert!(b.held_folders().contains("Documents/Notes"));
+    assert!(b.held_folders().contains("iCloud Drive"));
+
+    // c has no .nosync: receives both folders, without .nosync or .icloud-notes
+    c.sync()?;
+    assert_eq!(fs::read_to_string(hc.join("Documents/Notes/a-note.md"))?, "from a\n");
+    assert_eq!(fs::read_to_string(hc.join("iCloud Drive/deck.txt"))?, "slides\n");
+    assert!(!hc.join("Documents/Notes/.nosync").exists());
+    assert!(!hc.join("Documents/Notes/.icloud-notes").exists());
+    assert!(!hc.join("iCloud Drive/.nosync").exists());
+
+    // edits on c flow back to a while keeping a's .nosync and .icloud-notes intact
+    let f = write(&hc, "Documents/Notes/from-c.md", "edited on c\n");
+    c.notice([f]);
+    c.sync()?;
+    a.sync()?;
+    assert_eq!(
+        fs::read_to_string(ha.join("Documents/Notes/from-c.md"))?,
+        "edited on c\n"
+    );
+    assert!(ha.join("Documents/Notes/.nosync").exists());
+    assert_eq!(
+        fs::read_to_string(ha.join("Documents/Notes/.icloud-notes/state.json"))?,
+        "a engine state\n"
+    );
+
+    // a opts back out: stops syncing without deleting anything on a or c
+    let docs: BTreeSet<String> = ["Documents".into()].into();
+    a.set_folders(docs, BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    a.sync()?;
+    let f = write(&ha, "Documents/Notes/after-off.md", "local only\n");
+    a.notice([f]);
+    let f = write(&hc, "Documents/Notes/c-later.md", "only c for now\n");
+    c.notice([f]);
+    a.sync()?;
+    c.sync()?;
+    a.sync()?;
+    assert!(!hc.join("Documents/Notes/after-off.md").exists());
+    assert!(!ha.join("Documents/Notes/c-later.md").exists());
+    assert_eq!(fs::read_to_string(hc.join("Documents/Notes/a-note.md"))?, "from a\n");
+
+    // opting back in merges cleanly with zero conflicts
+    a.set_folders(docs_and_drive, BTreeSet::new(), BTreeSet::new(), held_in);
+    assert_eq!(a.sync()?.conflicts, 0);
+    c.sync()?;
+    assert_eq!(
+        fs::read_to_string(ha.join("Documents/Notes/c-later.md"))?,
+        "only c for now\n"
+    );
+    assert_eq!(
+        fs::read_to_string(hc.join("Documents/Notes/after-off.md"))?,
+        "local only\n"
+    );
+    Ok(())
+}
+
 /// A subfolder left out stays out both ways, and comes back losing nothing.
 #[test]
 fn a_subfolder_left_out_and_taken_back() -> Result<()> {
@@ -1823,7 +1929,7 @@ fn a_subfolder_left_out_and_taken_back() -> Result<()> {
     b.sync()?;
     let exclude: BTreeSet<String> = ["Documents/Notes".to_string()].into();
     let docs: BTreeSet<String> = ["Documents".to_string()].into();
-    a.set_folders(docs.clone(), BTreeSet::new(), exclude);
+    a.set_folders(docs.clone(), BTreeSet::new(), exclude, BTreeSet::new());
     a.sync()?;
 
     // left out here: its changes go nowhere, and others' don't come
@@ -1844,7 +1950,7 @@ fn a_subfolder_left_out_and_taken_back() -> Result<()> {
     assert_eq!(fs::read_to_string(hb.join("Documents/rest"))?, "rest two\n");
 
     // taken back: the union, with no conflicts over what's only on one side
-    a.set_folders(docs, BTreeSet::new(), BTreeSet::new());
+    a.set_folders(docs, BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     assert_eq!(a.sync()?.conflicts, 0);
     b.sync()?;
     a.sync()?;

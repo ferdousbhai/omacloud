@@ -108,6 +108,11 @@ impl Failure {
                 tr("Omacloud wasn't allowed in Dropbox. Try again, and click Allow in the browser.")
             }
             "dropbox_code_rejected" => tr("Dropbox didn't let Omacloud in. Allow it again in the browser."),
+            "gdrive_not_allowed" => {
+                tr("Omacloud wasn't allowed in Google Drive. Try again, and click Allow in the browser.")
+            }
+            "gdrive_code_rejected" => tr("Google Drive didn't let Omacloud in. Allow it again in the browser."),
+            "gdrive_not_configured" => tr("This build of Omacloud has no Google Drive sign-in set up yet."),
             "not_approved" => tr(
                 "This computer isn't approved yet. On a computer that syncs, approve it under Devices by its \
                  fingerprint.",
@@ -118,7 +123,8 @@ impl Failure {
                 tr("That join code doesn't work. Copy the whole code again from Show Join Code on your other computer.")
             }
             "no_account" => tr(
-                "There is no Omacloud account in this storage. Check that it's the Dropbox or bucket the code is for.",
+                "There is no Omacloud account in this storage. Check that it's the Google Drive, Dropbox or bucket \
+                 the code is for.",
             ),
             "no_hard_links" => tr(
                 "That folder can't keep an account: its drive has no hard links. Use a drive formatted as ext4 or \
@@ -127,7 +133,7 @@ impl Failure {
             "folder_not_writable" => tr("That folder can't be written to. Check the drive and who may write there."),
             "key_refused" => tr(
                 "Your storage refused the key. Check the key's ID and secret, and that it may read and write the \
-                 bucket; on Dropbox, allow Omacloud again.",
+                 bucket; on Dropbox or Google Drive, allow Omacloud again.",
             ),
             "settings_off" => tr("This travels with settings sync, which is off here. Turn it on under Omarchy."),
             "already_set_up" => tr("This computer is already set up."),
@@ -1341,8 +1347,9 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     );
     welcome.set_child(Some(first.upcast_ref()));
     let nav = Nav::new(&step(None, "Omacloud", &welcome.widget, None));
-    let pages: [(&str, SetupPage); 4] = [
+    let pages: [(&str, SetupPage); 5] = [
         ("hosted", hosted_step),
+        ("gdrive", gdrive_step),
         ("dropbox", dropbox_step),
         ("join", join_step),
         ("bucket", bucket_step),
@@ -1373,6 +1380,7 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     };
     // storage Omacloud runs: nothing to set up anywhere else
     choice(&tr("Use Omacloud's Storage"), Some("suggested-action"), "hosted");
+    choice(&tr("Set Up With Google Drive"), None, "gdrive");
     choice(&tr("Set Up With Dropbox"), None, "dropbox");
     choice(&tr("I Already Use Omacloud"), None, "join");
     choice(&tr("Use My Own Storage"), Some("flat"), "bucket");
@@ -1428,6 +1436,27 @@ fn recovery_env(ui: &Rc<Ui>, entry: &gtk::PasswordEntry) -> Option<Vec<(String, 
             None
         }
     }
+}
+
+fn gdrive_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
+    let (page, column) = page();
+    let (what, sync_args) = choose_what_syncs(ui);
+    column.append(&what.widget);
+    let (rescue_group, rescue) = recovery_group();
+    column.append(&rescue_group.widget);
+    let connect = button(&tr("Continue"), Some("suggested-action"));
+    let ui = ui.clone();
+    connect.connect_clicked(move |_| {
+        let Some(env) = recovery_env(&ui, &rescue) else {
+            return;
+        };
+        let mut args = vec!["--provider".to_string(), "gdrive".to_string()];
+        args.extend(sync_args());
+        run_init(&ui, args, env, || {
+            tr("Allow Omacloud in Google Drive in your browser. Setting up can then take a minute.")
+        });
+    });
+    step(Some(nav), &tr("What to Sync"), &page, Some(&connect))
 }
 
 fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
@@ -1696,6 +1725,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let place = match repo["kind"].as_str() {
         Some("bucket") => tr!("{} at {}", text(&repo["bucket"]), text(&repo["endpoint"])),
         Some("dropbox") => tr("your Dropbox"),
+        Some("gdrive") => tr("your Google Drive"),
         Some("path") => short_path(&text(&repo["repository"])),
         _ => text(&repo["repository"]),
     };
@@ -1751,7 +1781,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         &tr("Anything named like name.nosync stays on this computer only."),
     );
     // syncing one whole folder, there's no Folders group to open them from
-    if whole_folder {
+    if whole_folder && repo["kind"] != "gdrive" {
         let online = row(
             &tr("On another device"),
             &tr("Your files in a browser, at omacloud.computer/files"),
@@ -2078,15 +2108,30 @@ const OMARCHY_FOLDERS: [&str; 6] = ["Desktop", "Documents", "Pictures", "Music",
 fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
     let empty = Vec::new();
     let folders = &s["folders"];
+    let held = folders["held"].as_array().unwrap_or(&empty);
+    let held_top: std::collections::HashSet<String> = held
+        .iter()
+        .map(|h| text(&h["name"]))
+        .filter(|n| !n.contains('/'))
+        .collect();
     let mut rows: Vec<(String, String, &'static str)> = Vec::new();
     for f in folders["synced"].as_array().unwrap_or(&empty) {
-        rows.push((text(&f["name"]), text(&f["path"]), "synced"));
+        let name = text(&f["name"]);
+        if !held_top.contains(&name) {
+            rows.push((name, text(&f["path"]), "synced"));
+        }
     }
     for f in folders["skipped"].as_array().unwrap_or(&empty) {
-        rows.push((text(&f["name"]), text(&f["path"]), "skipped"));
+        let name = text(&f["name"]);
+        if !held_top.contains(&name) {
+            rows.push((name, text(&f["path"]), "skipped"));
+        }
     }
     for f in folders["others"].as_array().unwrap_or(&empty) {
-        rows.push((text(&f["name"]), text(&f["path"]), "off"));
+        let name = text(&f["name"]);
+        if !held_top.contains(&name) {
+            rows.push((name, text(&f["path"]), "off"));
+        }
     }
     let order = |n: &str| OMARCHY_FOLDERS.iter().position(|u| *u == n);
     // the usual ones first, in their order, then a person's own by name
@@ -2131,7 +2176,9 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
         &tr("Folders"),
         &tr("Each one is the same on all your computers that sync it."),
     );
-    folders_group.set_header_suffix(Some(phone_button(ui).upcast_ref()));
+    if s["repo"]["kind"] != "gdrive" {
+        folders_group.set_header_suffix(Some(phone_button(ui).upcast_ref()));
+    }
     for r in rows {
         folders_group.add(&folder_row(r).widget);
     }
@@ -2149,6 +2196,47 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
             x.add_row(&r.widget);
         }
         folders_group.add(&x.widget);
+    }
+
+    let mut groups = vec![folders_group];
+
+    // folders kept in sync by another app (`.nosync`, such as iCloud for
+    // Omarchy's Notes, Reminders and iCloud Drive): off by default, opt in here
+    if !held.is_empty() {
+        let other = group(
+            &tr("Other syncs"),
+            &tr("Synced by another app, so off by default. Leave off on other computers that run that app."),
+        );
+        for h in held {
+            let (name, path) = (text(&h["name"]), text(&h["path"]));
+            let syncing = h["syncing"].as_bool().unwrap_or(false);
+            let parent_synced = h["parent_synced"].as_bool().unwrap_or(true);
+            if parent_synced {
+                let (ui2, name2) = (ui.clone(), name.clone());
+                let r = switch_row(&name, syncing, move |want| {
+                    let word = if want { "sync" } else { "off" };
+                    let toast = if want {
+                        tr("Syncing")
+                    } else {
+                        tr("Stopped syncing here")
+                    };
+                    ui2.act(&["omacloud", "choose", &name2, word], &toast);
+                });
+                subtitle_with_size(ui, &r, &path);
+                other.add(&r.widget);
+            } else {
+                let parent = name.split('/').next().unwrap_or("").to_string();
+                let r = row(&name, &tr!("~/{} isn't synced here", parent));
+                let b = button(&tr!("Sync ~/{}", parent), Some("flat"));
+                let (ui2, parent2) = (ui.clone(), parent);
+                b.connect_clicked(move |_| {
+                    ui2.act(&["omacloud", "choose", &parent2, "sync"], &tr("Syncing"));
+                });
+                r.add_suffix(&b);
+                other.add(&r.widget);
+            }
+        }
+        groups.push(other);
     }
 
     // Omarchy settings, beside the folders, as iCloud lists more than files
@@ -2169,7 +2257,8 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
     settings.set_subtitle(&settings_synced());
     settings_group.add(&settings.widget);
 
-    vec![folders_group, settings_group]
+    groups.push(settings_group);
+    groups
 }
 
 /// The setup page's choice of what syncs, as iCloud asks on a new Mac:
@@ -2286,7 +2375,11 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         add.connect_clicked(move |_| show_join_code(&ui2));
         g.set_header_suffix(Some(add.upcast_ref()));
     }
-    let on_dropbox = s["repo"]["kind"] == "dropbox";
+    let storage_kind = match s["repo"]["kind"].as_str() {
+        Some("dropbox") => StorageKind::Dropbox,
+        Some("gdrive") => StorageKind::Gdrive,
+        _ => StorageKind::Bucket,
+    };
     for d in list("devices") {
         let (name, fp) = (text(&d["name"]), text(&d["fingerprint"]));
         let rw = row(&name, &fp);
@@ -2319,7 +2412,7 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
                             cut_off(
                                 &ui3,
                                 &["omacloud", "devices", "revoke", fp2.as_str(), "--yes", "--lost"],
-                                on_dropbox,
+                                storage_kind,
                             );
                         } else {
                             ui3.act(
@@ -2369,7 +2462,7 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
                         cut_off(
                             &ui3,
                             &["omacloud", "browsers", "remove", id.as_str(), "--yes"],
-                            on_dropbox,
+                            storage_kind,
                         )
                     },
                 );
@@ -2545,23 +2638,31 @@ fn back_up_only(ui: &Rc<Ui>) {
     );
 }
 
+#[derive(Clone, Copy)]
+enum StorageKind {
+    Bucket,
+    Dropbox,
+    Gdrive,
+}
+
 /// A computer lost or stolen, or a browser that stayed signed in: removed by
 /// `argv`, and cut off as far as the storage allows.
-fn cut_off(ui: &Rc<Ui>, argv: &[&str], on_dropbox: bool) {
-    let wait = move || {
-        if on_dropbox {
-            tr(
-                "Changing your keys, which uploads everything again. Dropbox then asks you in your browser to allow \
-                Omacloud once more.",
-            )
-        } else {
-            tr("Changing your keys, which uploads everything again.")
-        }
+fn cut_off(ui: &Rc<Ui>, argv: &[&str], storage: StorageKind) {
+    let wait = move || match storage {
+        StorageKind::Dropbox => tr(
+            "Changing your keys, which uploads everything again. Dropbox then asks you in your browser to allow \
+             Omacloud once more.",
+        ),
+        StorageKind::Gdrive => tr(
+            "Changing your keys, which uploads everything again. Google Drive then asks you in your browser to allow \
+             Omacloud once more.",
+        ),
+        StorageKind::Bucket => tr("Changing your keys, which uploads everything again."),
     };
-    let done = if on_dropbox {
-        tr("Removed. It's cut off once your other computers have switched")
-    } else {
-        tr("Removed. Now make a new key at your provider, and run omacloud bucket set-key")
+    let done = match storage {
+        StorageKind::Dropbox => tr("Removed. It's cut off once your other computers have switched"),
+        StorageKind::Gdrive => tr("Removed. Google Drive cut it off; allow Omacloud again on your other computers"),
+        StorageKind::Bucket => tr("Removed. Now make a new key at your provider, and run omacloud bucket set-key"),
     };
     let busy = waiting(ui, wait);
     let ui = ui.clone();

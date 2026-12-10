@@ -4,7 +4,7 @@
 
 const PRIVACY = "privacy@omacloud.computer";
 const LEGAL = "legal@omacloud.computer";
-const UPDATED = "4 December 2026";
+const UPDATED = "10 December 2026";
 
 function layout(title: string, body: string): Response {
 	return new Response(
@@ -89,6 +89,13 @@ This is free. Press Forget This Device to delete the data.</p>
 <p>When you run <code>omacloud agents connect</code>, you can let Omacloud use your Cloudflare account. Cloudflare
 then sends your browser back through this site. This site sends your browser on to the command that waits on your
 computer. The site keeps none of that data, and only that command can use it.</p>
+<h2>Your Google Drive</h2>
+<p>If you choose Google Drive as your storage, Omacloud asks Google only for the <code>drive.file</code> permission:
+the <code>Omacloud</code> folder that Omacloud creates, and no other files in your Drive. Your computer encrypts every
+file and file name before sending it. For Omacloud's built-in Google Drive sign-in, your computer exchanges and
+refreshes Google OAuth tokens through <code>/google/token</code> on this site so the OAuth client secret stays off
+public source code; this site logs and keeps nothing from those requests and holds no key that can decrypt your files.
+If you use your own Google Cloud client, your computer talks only to Google.</p>
 <h2>With a subscription</h2>
 <p>Your computer makes a key for the subscription. This site keeps the hash of that key, the Stripe IDs of the
 customer and the subscription, the plan, the payment status, and the names of your connectors. It keeps no name,
@@ -172,7 +179,7 @@ export const llms = (env: Env) => {
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys sync too.
 > Earlier versions and deleted files stay for 30 days (every version from the last day, then one an hour for a
 > week, then one a day). Storage is either Omacloud's (a subscription: 100 GB
-> for $3.99 a month, 500 GB for $9.99, nothing to set up) or the person's own: Dropbox, an S3 bucket
+> for $3.99 a month, 500 GB for $9.99, nothing to set up) or the person's own: Google Drive (including Google One), Dropbox, an S3 bucket
 > (Cloudflare R2, Hetzner or a different provider), or a drive or NAS, with no Omacloud account.
 > The storage format is plain restic, so restic or rustic can restore all data without Omacloud.
 
@@ -185,7 +192,7 @@ command line tool. Omacloud is open source (MIT), and free with the person's own
 \`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.41/install.sh && echo "effc7407cadcd99025e3df4019076ae27e071bdc80ea6c1cb24d04cb5cf20b5b  $f" | sha256sum -c && bash "$f"'\`
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is correct. Where the package repository of Omarchy has
 Omacloud, \`omarchy pkg add omacloud\` installs it too. Then \`omacloud init --provider omacloud\` sets up on
-storage at Omacloud (it opens the payment page), or \`--provider dropbox\` on the person's Dropbox. When a
+storage at Omacloud (it opens the payment page), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a
 subscription ends, its storage is deleted: \`omacloud export --to\` copies everything to storage of one's own first.
 
 ## Docs
@@ -196,7 +203,7 @@ subscription ends, its storage is deleted: \`omacloud export --to\` copies every
 
 ## Command line
 
-- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`invite\`, \`web-code\`, \`web-link\`, \`export\`, \`recovery split\`, \`recovery combine\`, \`agents connect\` (the passphrase of the connector) and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_CLOUDFLARE_TOKEN
+- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`invite\`, \`web-code\`, \`web-link\`, \`export\`, \`recovery split\`, \`recovery combine\`, \`agents connect\` (the passphrase of the connector) and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN, OMACLOUD_CLOUDFLARE_TOKEN
 
 - [Agents that are not on a person's computers](${repo}/blob/master/docs/cloud-agents.md): \`omacloud agents connect\` starts an MCP connector for every folder that syncs (or the folders named), for agents such as claude.ai or an agent on a phone. With storage at Omacloud, Omacloud runs it; otherwise it runs in the person's own Cloudflare account (free with the Workers Paid plan). The document explains the trade-off
 

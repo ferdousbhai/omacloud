@@ -51,7 +51,8 @@ expect "packaging" scripts/release-ci.sh
 expect "packaging" scripts/omarchy-pkgs.sh
 expect "packaging" scripts/verify-release.sh
 expect "sync" scripts/restic-compat.sh
-expect "sync" scripts/s3-sync.sh scripts/s3-choices.sh
+expect "sync" scripts/s3-sync.sh scripts/gdrive-sync.sh scripts/s3-choices.sh
+expect "sync connector" scripts/fake-gdrive.py
 expect "connector" scripts/connector.sh
 expect "connector" scripts/connector/run.mjs scripts/build-connector.sh
 expect "bar" scripts/bar-widget.sh scripts/bar-widget/qs/Ui/Bar.qml

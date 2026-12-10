@@ -186,21 +186,25 @@ impl Alerts {
 
     /// Say that the storage refuses this device's key: it retries, but only
     /// a person can give it a new one.
-    /// Said in the words for where the account is: Dropbox is allowed
-    /// again in a browser, a bucket is given its new key.
-    pub fn key_refused(&mut self, dropbox: bool) {
+    /// Said in the words for where the account is: Dropbox and Google Drive
+    /// are allowed again in a browser, a bucket is given its new key.
+    pub fn key_refused(&mut self, kind: &str) {
         if !std::mem::replace(&mut self.key_refused, true) {
-            self.show(
-                "This device can't reach your storage",
-                if dropbox {
+            let body = match kind {
+                "dropbox" => {
                     "Dropbox turned this device away. If Omacloud was allowed again from another device, run \
                      omacloud bucket set-key --here-only to allow it here too."
-                } else {
+                }
+                "gdrive" => {
+                    "Google Drive turned this device away. If Omacloud was allowed again from another device, run \
+                     omacloud bucket set-key --here-only to allow it here too."
+                }
+                _ => {
                     "Your bucket refused this device's key. If the key was changed while this device was away, \
                      run omacloud bucket set-key --here-only --access-key-id <new key id>."
-                },
-                "overview",
-            );
+                }
+            };
+            self.show("This device can't reach your storage", body, "overview");
         }
     }
 

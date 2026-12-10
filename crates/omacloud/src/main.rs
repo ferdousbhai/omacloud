@@ -21,6 +21,7 @@ mod cloudflare;
 mod doorbell;
 mod dropbox;
 mod fail;
+mod gdrive;
 mod loopback;
 mod mount;
 mod output;
@@ -35,7 +36,7 @@ use notify::{RecursiveMode, Watcher};
 use omacloud_core::{
     BucketCoordinator, Coordinator, DirCoordinator, Engine, KeyChange, Links, Membership, RepoSpec, SettingsSetup,
     Setup, account,
-    bucket::{clock_wrong, key_refused},
+    bucket::{clock_wrong, coordinator_beside, key_refused},
     bucket_key::Credentials,
     devices::{fingerprint, public_hex},
     head::{load_or_create_key, write_private},
@@ -116,7 +117,7 @@ enum Cmd {
         #[arg(value_enum)]
         page: Option<Page>,
     },
-    /// Set up this device: create the account in your Dropbox, a bucket or a folder
+    /// Set up this device: create the account in Google Drive, Dropbox, a bucket or a folder
     /// (`--provider ...`), or join one with the code from `omacloud join-code` or `omacloud
     /// invite` in OMACLOUD_JOIN_CODE (joining is then approved on a computer
     /// already in), or with the recovery code in OMACLOUD_RECOVERY_CODE and
@@ -350,7 +351,7 @@ enum Cmd {
 /// Where a bucket is: a provider's shorthand, or any S3 endpoint.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct BucketArgs {
-    /// Who keeps the files: `dropbox` (allowed in the browser), a bucket:
+    /// Who keeps the files: `gdrive` or `dropbox` (allowed in the browser), a bucket:
     /// `r2` (with --account), `hetzner` (with --location) or `s3` (with
     /// --endpoint), or `folder` (with --path)
     #[arg(long, value_enum)]
@@ -382,7 +383,7 @@ struct BucketArgs {
     /// asked for
     #[arg(long)]
     access_key_id: Option<String>,
-    /// A folder in the bucket or Dropbox app folder, if not all of it
+    /// A folder in the bucket, Google Drive or Dropbox app folder, if not all of it
     #[arg(long)]
     root: Option<String>,
     /// Keep the records that keep computers in step in this second bucket
@@ -518,6 +519,9 @@ enum Provider {
     /// up at a provider (`init` only)
     Omacloud,
     Dropbox,
+    /// Your own Google Drive (uses your Google One / Google Drive storage)
+    #[value(alias = "google-drive")]
+    Gdrive,
     R2,
     Hetzner,
     S3,
@@ -592,8 +596,9 @@ impl BucketArgs {
         let provider = self.provider.ok_or_else(|| {
             fail::usage("say where the files live").hint(
                 "give your bucket: `--provider r2 --account <id> --bucket <name> --access-key-id <id>` (or \
-                 `hetzner --location fsn1`, or `s3 --endpoint <url>`), `--provider dropbox`, or `--provider folder --path <folder>`; to set up with a code, put it in \
-                 OMACLOUD_JOIN_CODE. The Omacloud app walks through the same.",
+                 `hetzner --location fsn1`, or `s3 --endpoint <url>`), `--provider gdrive`, `--provider dropbox`, or \
+                 `--provider folder --path <folder>`; to set up with a code, put it in OMACLOUD_JOIN_CODE. The \
+                 Omacloud app walks through the same.",
             )
         })?;
         let (endpoint, region) = match provider {
@@ -620,6 +625,42 @@ impl BucketArgs {
                         .into_iter()
                         .map(|(k, v)| (k.to_string(), v))
                         .collect(),
+                });
+            }
+            Provider::Gdrive => {
+                if self.bucket.is_some()
+                    || self.access_key_id.is_some()
+                    || self.coordination_bucket.is_some()
+                    || self.endpoint.is_some()
+                    || self.account.is_some()
+                    || self.location.is_some()
+                {
+                    return Err(fail::usage(
+                        "Google Drive takes no bucket or key: it asks you to allow it in the browser",
+                    ));
+                }
+                let (client_id, client_secret, built_in) = gdrive::client_credentials()?;
+                let root = self
+                    .root
+                    .clone()
+                    .unwrap_or_else(|| omacloud_core::gdrive::DEFAULT_ROOT.to_string());
+                let mut options: BTreeMap<String, String> = [("root", root), ("client_id", client_id)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect();
+                if !client_secret.is_empty() {
+                    _ = options.insert("client_secret".into(), client_secret);
+                }
+                if let Some(api_url) = gdrive::api_override() {
+                    _ = options.insert("api_url".into(), api_url);
+                }
+                let (_, token_url, custom_token) = gdrive::oauth_endpoints(built_in);
+                if custom_token {
+                    _ = options.insert("token_url".into(), token_url);
+                }
+                return Ok(RepoSpec {
+                    repository: "gdrive".into(),
+                    options,
                 });
             }
             Provider::R2 => {
@@ -688,10 +729,10 @@ enum BucketCmd {
     /// Switch every computer to a new key. Make it at your provider first,
     /// and keep the old one until `bucket status` says every computer
     /// switched. The secret comes from OMACLOUD_SECRET_ACCESS_KEY, or is
-    /// asked for. On Dropbox it asks you to allow Omacloud again instead, and
-    /// the old token is revoked by itself
+    /// asked for. On Dropbox and Google Drive it asks you to allow Omacloud
+    /// again instead
     SetKey {
-        /// The new key's id; Dropbox asks you to allow it again instead
+        /// The new key's id; Dropbox and Google Drive ask you to allow it again instead
         #[arg(long)]
         access_key_id: Option<String>,
         /// This computer only, when the old key no longer works here
@@ -857,8 +898,8 @@ enum DevicesCmd {
         /// Also rotate the repository key, so the device can't read new data
         #[arg(long)]
         rotate: bool,
-        /// It's lost or stolen: rotate too, and on Dropbox change the token (it
-        /// asks you to allow Omacloud again) so it can't reach the storage either
+        /// It's lost or stolen: rotate too, and on Dropbox or Google Drive change
+        /// the token (it asks you to allow Omacloud again) so it can't reach the storage either
         #[arg(long)]
         lost: bool,
         /// Don't ask; needed where nobody can be asked
@@ -926,6 +967,10 @@ struct FolderChoice {
     /// Subfolders this device leaves out, by path in the account
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     exclude: std::collections::BTreeSet<String>,
+    /// Folders with a `.nosync` marker (kept by another sync) this device
+    /// explicitly chose to sync here too, by path in the account
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    include_held: std::collections::BTreeSet<String>,
 }
 
 /// What syncs by default, as iCloud's Desktop & Documents and Photos.
@@ -1196,8 +1241,11 @@ fn storage_gone(config: &Config) -> Option<&'static str> {
         return Some("Omacloud storage");
     }
     // before 0.0.18 a bucket's key was kept elsewhere
-    (config.coordinator == BUCKET && !config.repo.is_dropbox() && !config.repo.options.contains_key("access_key_id"))
-        .then_some("a bucket set up by an older version")
+    (config.coordinator == BUCKET
+        && !config.repo.is_dropbox()
+        && !config.repo.is_gdrive()
+        && !config.repo.options.contains_key("access_key_id"))
+    .then_some("a bucket set up by an older version")
 }
 
 /// What a computer on the network kept in its data directory: others' blobs
@@ -1256,17 +1304,14 @@ fn save(paths: &Paths, config: &Config) -> Result<()> {
     write_private(&paths.config, toml::to_string_pretty(config)?.as_bytes())
 }
 
-/// Where `config`'s computers keep in step: its bucket, or a shared
+/// Where `config`'s computers keep in step: its remote storage, or a shared
 /// directory.
 fn coordinator(config: &Config) -> Result<Arc<dyn Coordinator>> {
-    Ok(if config.coordinator == BUCKET {
-        Arc::new(BucketCoordinator::beside(
-            &config.repo,
-            config.coordination_bucket.as_deref(),
-        )?)
+    if config.coordinator == BUCKET {
+        coordinator_beside(&config.repo, config.coordination_bucket.as_deref())
     } else {
-        Arc::new(DirCoordinator::new(&config.coordinator)?)
-    })
+        Ok(Arc::new(DirCoordinator::new(&config.coordinator)?))
+    }
 }
 
 /// Whether a key just given reaches the storage, and it can hold an account.
@@ -1402,8 +1447,8 @@ impl WebCode {
         let mut e = engine(paths, &config)?;
         e.sync()?; // pick up any key rotation first
         let (spec, secret, _) = e.repository()?;
-        if !spec.is_remote() {
-            return Err(not_in_a_browser().into());
+        if !spec.supports_browser() {
+            return Err(not_in_a_browser(&spec).into());
         }
         let opt = |k: &str| spec.options.get(k).cloned().unwrap_or_default();
         let dropbox = spec.is_dropbox().then(|| DropboxKey {
@@ -1441,10 +1486,59 @@ impl WebCode {
 /// How long a web link opens anything.
 const WEB_LINK_VALID: Duration = Duration::from_secs(300);
 
-/// What an account in a folder is told when asked for a browser's way in.
-fn not_in_a_browser() -> CliError {
-    fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox")
-        .hint("this account's files are in neither; `omacloud mount` shows them on a computer")
+/// What storage an account can't open in a browser is told.
+fn not_in_a_browser(spec: &RepoSpec) -> CliError {
+    if spec.is_gdrive() {
+        fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox; Google Drive isn't supported there yet")
+            .hint("`omacloud mount` shows every file on a computer, and `omacloud agents connect` reaches them from an agent")
+    } else {
+        fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox")
+            .hint("this account's files are in neither; `omacloud mount` shows them on a computer")
+    }
+}
+
+/// How the connector for agents (`connector/files.js`) reaches `spec`'s storage.
+fn connector_storage(spec: &RepoSpec) -> Result<Value> {
+    if !spec.is_remote() {
+        return Err(
+            fail::unsupported("the connector for agents reads a bucket, Dropbox or Google Drive")
+                .hint("this account's files are in a local folder")
+                .into(),
+        );
+    }
+    let opt = |k: &str| spec.options.get(k).cloned().unwrap_or_default();
+    if spec.is_dropbox() {
+        return Ok(json!({
+            "dropbox": {
+                "app_key": opt("client_id"),
+                "refresh_token": opt("refresh_token"),
+                "root": opt("root"),
+            }
+        }));
+    }
+    if spec.is_gdrive() {
+        let mut gdrive = json!({
+            "client_id": opt("client_id"),
+            "client_secret": opt("client_secret"),
+            "refresh_token": opt("refresh_token"),
+            "root": opt("root"),
+        });
+        if let Some(api) = spec.options.get("api_url") {
+            gdrive["api_url"] = json!(api);
+        }
+        if let Some(token) = spec.options.get("token_url") {
+            gdrive["token_url"] = json!(token);
+        }
+        return Ok(json!({ "gdrive": gdrive }));
+    }
+    Ok(json!({
+        "endpoint": opt("endpoint"),
+        "bucket": opt("bucket"),
+        "root": opt("root").trim_matches('/'),
+        "region": opt("region"),
+        "key": opt("access_key_id"),
+        "secret": opt("secret_access_key"),
+    }))
 }
 
 /// Where Omacloud in a browser is served; `OMACLOUD_WEB_URL` names another
@@ -1603,6 +1697,7 @@ fn engine(paths: &Paths, config: &Config) -> Result<Engine> {
             skip: f.skip.clone(),
             local_names: xdg_names(&config.folder),
             exclude: f.exclude.clone(),
+            include_held: f.include_held.clone(),
         }),
     };
     let mut e = Engine::new(setup, coord)?;
@@ -1722,6 +1817,12 @@ fn init_target(
     }
     if repo.is_dropbox() {
         let refresh = dropbox::authorize()?;
+        _ = repo.options.insert("refresh_token".into(), refresh);
+    } else if repo.is_gdrive() {
+        let client_id = repo.options.get("client_id").cloned().unwrap_or_default();
+        let client_secret = repo.options.get("client_secret").cloned().unwrap_or_default();
+        let token_url = repo.options.get("token_url").cloned();
+        let refresh = gdrive::authorize(&client_id, &client_secret, token_url.as_deref())?;
         _ = repo.options.insert("refresh_token".into(), refresh);
     } else {
         let secret = match key_secret {
@@ -1889,7 +1990,7 @@ fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Op
     let creating = anchor.is_none();
     if creating && (recovery.is_some() || account.is_some()) {
         return Err(fail::setup("no_account", "this storage has no account in it")
-            .hint("check that it's the bucket or Dropbox the code is for")
+            .hint("check that it's the bucket, Dropbox or Google Drive the code is for")
             .into());
     }
     if let (Some(anchor), Some(code)) = (&anchor, &recovery) {
@@ -1924,6 +2025,8 @@ fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Op
         config.root = created.root;
         let place = if config.repo.is_dropbox() {
             "in your Dropbox".to_string()
+        } else if config.repo.is_gdrive() {
+            "in your Google Drive".to_string()
         } else {
             config
                 .repo
@@ -2158,7 +2261,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 }
                 if let Some(choice) = c.folders {
                     info!("folder choice changed");
-                    engine.set_folders(choice.add, choice.skip, choice.exclude);
+                    engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
                     folders_changed = true;
                 }
             }
@@ -2197,14 +2300,14 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         // the package list, at start and hourly; and any web link left
         // open past its minutes (the app that showed it was killed)
         if packages_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
-            if config.repo.is_remote()
+            if config.repo.supports_browser()
                 && let Err(e) = Links::beside(&config.repo).and_then(|links| links.clear_older(2 * WEB_LINK_VALID))
             {
                 warn!("closing old web links: {e:#}");
             }
             record_packages(config, &mut engine);
             _ = record_choices(paths, config, &mut engine);
-            if config.repo.is_remote()
+            if config.repo.supports_browser()
                 && let Err(e) = browsers_now(paths, &mut engine, config)
             {
                 warn!("listing the browsers that stay signed in: {e:#}");
@@ -2729,7 +2832,19 @@ fn run_sync(
         Err(e) if key_refused(&e) => {
             warn!("the storage refused this computer's key, will retry: {e:#}");
             if let Some(a) = alerts {
-                a.key_refused(engine.repository().is_ok_and(|(spec, ..)| spec.is_dropbox()));
+                let kind = engine
+                    .repository()
+                    .map(|(spec, ..)| {
+                        if spec.is_dropbox() {
+                            "dropbox"
+                        } else if spec.is_gdrive() {
+                            "gdrive"
+                        } else {
+                            "bucket"
+                        }
+                    })
+                    .unwrap_or("bucket");
+                a.key_refused(kind);
             }
             return Synced::Refused;
         }
@@ -2951,6 +3066,7 @@ fn run(cli: Cli) -> Out {
                             add,
                             skip,
                             exclude: std::collections::BTreeSet::new(),
+                            include_held: std::collections::BTreeSet::new(),
                         }),
                     )
                 }
@@ -3394,6 +3510,11 @@ fn run(cli: Cli) -> Out {
                     .hint("each person runs `omacloud init --provider dropbox` and signs in to their own Dropbox")
                     .into());
             }
+            if repo.is_gdrive() {
+                return Err(fail::usage("Google Drive needs no invite")
+                    .hint("each person runs `omacloud init --provider gdrive` and signs in to their own Google account")
+                    .into());
+            }
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("an invite (it holds the bucket's key)").into());
             }
@@ -3580,8 +3701,8 @@ fn run(cli: Cli) -> Out {
         }
         Cmd::WebLink { close: true, .. } => {
             let config = load(&paths)?;
-            if !config.repo.is_remote() {
-                return Err(not_in_a_browser().into());
+            if !config.repo.supports_browser() {
+                return Err(not_in_a_browser(&config.repo).into());
             }
             Links::beside(&config.repo)?.clear()?;
             Ok(Response::new(Value::Null, "web link closed"))
@@ -3669,6 +3790,18 @@ fn run(cli: Cli) -> Out {
                      RESTIC_PASSWORD='{password}' \\\n  \
                      restic -r rclone:dropbox:Apps/Omacloud{} restore latest --target <dir>",
                     spec.options.get("root").map_or("", |r| r.trim_end_matches('/'))
+                );
+                return Ok(Response::new(Value::Null, "export").human(out.trim_end()));
+            }
+            if spec.is_gdrive() {
+                say!(
+                    out,
+                    "# restore without omacloud: restic reads Google Drive through rclone (a remote you\n\
+                     # set up, here called gdrive), or copy it first with `omacloud export --to <folder>`\n\
+                     # (repository epoch {epoch})\n\
+                     RESTIC_PASSWORD='{password}' \\\n  \
+                     restic -r rclone:gdrive:{} restore latest --target <dir>",
+                    spec.options.get("root").map_or("Omacloud", |r| r.trim_matches('/'))
                 );
                 return Ok(Response::new(Value::Null, "export").human(out.trim_end()));
             }
@@ -3886,7 +4019,8 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                      `omacloud restore-machine --from {name} --replacing` still brings them"
                 );
             }
-            if lost && config.repo.is_dropbox() {
+            if lost && (config.repo.is_dropbox() || config.repo.is_gdrive()) {
+                let on_gdrive = config.repo.is_gdrive();
                 drop(e);
                 bucket(
                     paths,
@@ -3895,11 +4029,25 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                         here_only: false,
                     },
                 )
-                .map_err(|err| err.context(format!("{name} is removed; finish with `omacloud bucket set-key`")))?;
-                say!(
-                    out,
-                    "The old Dropbox token is revoked once your other computers have switched."
-                );
+                .map_err(|err| {
+                    let finish = if on_gdrive {
+                        format!("{name} is removed; finish with `omacloud bucket set-key --here-only`")
+                    } else {
+                        format!("{name} is removed; finish with `omacloud bucket set-key`")
+                    };
+                    err.context(finish)
+                })?;
+                if on_gdrive {
+                    say!(
+                        out,
+                        "The old Google Drive sign-in is revoked immediately. Run `omacloud bucket set-key --here-only` on your other computers."
+                    );
+                } else {
+                    say!(
+                        out,
+                        "The old Dropbox token is revoked once your other computers have switched."
+                    );
+                }
             } else if lost {
                 say!(
                     out,
@@ -3917,11 +4065,12 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
 
 /// The connector's modules, compiled in: its own (`connector/`) and the ones
 /// it shares with the browser page (`web/`). The one that runs comes first.
-const CONNECTOR: [(&str, &str); 7] = [
+const CONNECTOR: [(&str, &str); 8] = [
     ("worker.js", include_str!("../../../connector/worker.js")),
     ("files.js", include_str!("../../../connector/files.js")),
     ("mcp.js", include_str!("../../../connector/mcp.js")),
     ("oauth.js", include_str!("../../../connector/oauth.js")),
+    ("gdrive.js", include_str!("../../../connector/gdrive.js")),
     ("reader.js", include_str!("../../../web/reader.js")),
     ("s3.js", include_str!("../../../web/s3.js")),
     ("dropbox.js", include_str!("../../../web/dropbox.js")),
@@ -4085,7 +4234,11 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
             {
                 return Err(fail::usage("a connector's name is lowercase letters, digits and dashes").into());
             }
-            let (config, e, code) = WebCode::read(paths)?;
+            let config = load(paths)?;
+            let mut e = engine(paths, &config)?;
+            e.sync()?; // pick up any key rotation first
+            let (spec, secret, _) = e.repository()?;
+            let storage = connector_storage(&spec)?;
             // none named: every folder that syncs here (Desktop, Documents,
             // ...), or what's in the one folder that syncs whole; nothing
             // else of home, and no settings
@@ -4116,7 +4269,6 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
                 .iter()
                 .map(|f| granted_folder(&config, f))
                 .collect::<Result<Vec<_>>>()?;
-            let (_, secret, _) = e.repository()?;
             let until = (std::time::SystemTime::now() + Duration::from_secs(days.clamp(1, 366) * 86400))
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -4142,10 +4294,6 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
                 .map(|c| String::from_utf8_lossy(c).into_owned())
                 .collect::<Vec<_>>()
                 .join("-");
-            let mut storage = serde_json::to_value(&code)?;
-            for field in ["v", "password", "browsers"] {
-                _ = storage.as_object_mut().and_then(|o| o.remove(field));
-            }
             // the keys rest sealed under the passphrase: the settings alone,
             // wherever they're kept, open nothing (connector/oauth.js)
             let opener = Sha256::digest(format!("omacloud connector key 1{passphrase}").as_bytes());
@@ -4202,9 +4350,10 @@ fn agents(paths: &Paths, action: AgentsCmd) -> Out {
                 let modules = connector_modules()?;
                 let api = cloudflare::Api::with_leave()?;
                 // an account in R2 is in the Cloudflare account its address names
-                let in_r2 = code
-                    .endpoint
-                    .strip_prefix("https://")
+                let in_r2 = spec
+                    .options
+                    .get("endpoint")
+                    .and_then(|e| e.strip_prefix("https://"))
                     .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
                     .map(|account| account.trim_end_matches(".eu").to_string());
                 let account = api.account(account.or(in_r2).as_deref())?;
@@ -4934,10 +5083,9 @@ fn chosen(paths: &Paths, config: &Config, what: &str) -> Result<Chosen> {
     }
     let abs = match what.strip_prefix("~/") {
         Some(rest) => home_dir()?.join(rest),
-        // a folder of home by its name alone (`Work`), wherever this runs
-        None if !what.contains('/') && !what.starts_with('.') && config.folder.join(what).is_dir() => {
-            config.folder.join(what)
-        }
+        // a folder or subfolder of home by its name alone (`Work`, `Documents/Notes`),
+        // wherever this runs
+        None if !what.starts_with(['/', '.']) && config.folder.join(what).is_dir() => config.folder.join(what),
         None => absolute(Path::new(what))?,
     };
     let mut e = engine(paths, config)?;
@@ -4961,10 +5109,14 @@ fn chosen(paths: &Paths, config: &Config, what: &str) -> Result<Chosen> {
         .ok()
         .and_then(|rel| e.account_path(rel))
         .filter(|account| {
-            // a folder of home not synced yet (`~/Work`) is added like Music
+            // a folder of home not synced yet (`~/Work`, `~/iCloud Drive`) is added like Music,
+            // and a `.nosync` subfolder (`Documents/Notes`) is handled as a folder choice too
             let new_folder =
                 account.components().count() == 1 && !account.to_string_lossy().starts_with('.') && abs.is_dir();
-            config.folders.is_none() || in_account(account) || new_folder
+            let held_sub = account.components().count() == 2
+                && !account.to_string_lossy().starts_with('.')
+                && abs.join(omacloud_core::sync::HELD_MARKER).is_file();
+            config.folders.is_none() || in_account(account) || new_folder || held_sub
         });
     Ok(match in_folder {
         Some(account) => Chosen::InFolder(abs, account),
@@ -5014,10 +5166,17 @@ fn my_choices(paths: &Paths, config: &Config, e: &mut Engine) -> Value {
     let mut folders = serde_json::Map::new();
     if let Some(f) = &config.folders {
         _ = e.load_folders();
-        for (name, _) in e.folder_list() {
-            _ = folders.insert(name, json!("sync"));
+        let synced = e.folder_list();
+        for (name, _) in &synced {
+            _ = folders.insert(name.clone(), json!("sync"));
         }
-        for name in f.skip.iter().chain(&f.exclude) {
+        for name in &f.include_held {
+            let parent = name.split('/').next().unwrap_or("");
+            if synced.iter().any(|(n, _)| n == parent) && !f.exclude.contains(name) {
+                _ = folders.insert(name.clone(), json!("sync"));
+            }
+        }
+        for name in f.skip.iter().chain(&f.exclude).chain(e.held_folders()) {
             _ = folders.insert(name.clone(), json!("off"));
         }
     }
@@ -5559,6 +5718,8 @@ fn status(paths: &Paths) -> Out {
     let bucket_name = repo.options.get("bucket");
     let kind = if repo.is_dropbox() {
         "dropbox"
+    } else if repo.is_gdrive() {
+        "gdrive"
     } else if repo.is_remote() {
         "bucket"
     } else {
@@ -5600,6 +5761,11 @@ fn status(paths: &Paths) -> Out {
             repo.options.get("endpoint").map_or("", String::as_str)
         ),
         None if repo.is_dropbox() => say!(out, "storage  your Dropbox, its Apps/Omacloud folder"),
+        None if repo.is_gdrive() => say!(
+            out,
+            "storage  your Google Drive, its {} folder",
+            repo.options.get("root").map_or("Omacloud", |r| r.trim_matches('/'))
+        ),
         None => say!(out, "repo     {}", repo.repository),
     }
     match &st.base {
@@ -5668,6 +5834,17 @@ fn status(paths: &Paths) -> Out {
                 .map(here)
                 .collect();
             let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
+            let held: Vec<_> = held_folders(&config.folder, &local, &synced, f)
+                .into_iter()
+                .map(|(name, path, syncing, parent_synced)| {
+                    json!({
+                        "name": name,
+                        "path": path,
+                        "syncing": syncing,
+                        "parent_synced": parent_synced,
+                    })
+                })
+                .collect();
             json!({
                 "synced": synced.iter()
                     .map(|(name, path)| json!({ "name": name, "path": path }))
@@ -5678,6 +5855,7 @@ fn status(paths: &Paths) -> Out {
                     .iter()
                     .map(|n| here(n))
                     .collect::<Vec<_>>(),
+                "held": held,
             })
         }),
         "repo": {
@@ -5719,7 +5897,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     // though it's also another's name here (an account folder `Bilder`
     // where Pictures is `~/Bilder`)
     let known: std::collections::BTreeSet<String> = match &action {
-        FoldersCmd::Skip { .. } if config.folders.is_some() => {
+        FoldersCmd::Skip { .. } | FoldersCmd::Include { .. } if config.folders.is_some() => {
             let mut e = engine(paths, &config)?;
             e.load_folders()?;
             e.folder_list().into_iter().map(|(name, _)| name).collect()
@@ -5736,18 +5914,22 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     let (mut back, mut removing) = (None, None);
     // what's weighed is for choosing: not after every change
     let weigh = matches!(action, FoldersCmd::List);
+    let local = xdg_names(&config.folder);
+    let here_of = |name: &str| local.get(name).cloned().unwrap_or_else(|| name.to_string());
+    let held_marker = |p: &Path| p.join(omacloud_core::sync::HELD_MARKER).is_file();
     let changed = match action {
         FoldersCmd::List => false,
         FoldersCmd::Add { name } => {
             let name = folder_name(&config.folder, &name)?;
             back = Some(name.clone());
-            let here = xdg_names(&config.folder)
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            fs::create_dir_all(config.folder.join(here))?;
-            _ = choice.skip.remove(&name);
-            choice.add.insert(name)
+            let dir = config.folder.join(here_of(&name));
+            fs::create_dir_all(&dir)?;
+            let mut ch = choice.skip.remove(&name);
+            ch |= choice.add.insert(name.clone());
+            if held_marker(&dir) {
+                ch |= choice.include_held.insert(name);
+            }
+            ch
         }
         FoldersCmd::Skip { name } => {
             let given = name.trim();
@@ -5756,17 +5938,50 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
             } else {
                 folder_name(&config.folder, given)?
             };
-            _ = choice.add.remove(&name);
-            choice.skip.insert(name)
+            let dir = config.folder.join(here_of(&name));
+            let mut ch = choice.add.remove(&name);
+            ch |= choice.include_held.remove(&name);
+            if held_marker(&dir) {
+                ch
+            } else {
+                choice.skip.insert(name) || ch
+            }
         }
         FoldersCmd::Unskip { ref name } => {
             let name2 = folder_name(&config.folder, name)?;
-            let changed = choice.skip.remove(name.trim()) || choice.skip.remove(&name2);
+            let dir = config.folder.join(here_of(&name2));
+            let mut ch = choice.skip.remove(name.trim()) || choice.skip.remove(&name2);
+            if held_marker(&dir) {
+                ch |= choice.include_held.insert(name2.clone());
+            }
             back = Some(name2);
-            changed
+            ch
         }
-        FoldersCmd::Exclude { ref path } => choice.exclude.insert(subfolder(&config.folder, path)?),
-        FoldersCmd::Include { ref path } => choice.exclude.remove(&subfolder(&config.folder, path)?),
+        FoldersCmd::Exclude { ref path } => {
+            let p = subfolder(&config.folder, path)?;
+            let on_disk = account_on_disk(&config.folder, &local, &p);
+            let was_held = choice.include_held.remove(&p);
+            if held_marker(&on_disk) {
+                was_held
+            } else {
+                choice.exclude.insert(p) || was_held
+            }
+        }
+        FoldersCmd::Include { ref path } => {
+            let p = subfolder(&config.folder, path)?;
+            let parent = p.split('/').next().unwrap_or("");
+            if !known.contains(parent) {
+                return Err(fail::usage(format!("{parent} isn't synced on this computer"))
+                    .hint(format!("turn it on first: `omacloud choose {parent} sync`"))
+                    .into());
+            }
+            let on_disk = account_on_disk(&config.folder, &local, &p);
+            let mut ch = choice.exclude.remove(&p);
+            if held_marker(&on_disk) {
+                ch |= choice.include_held.insert(p);
+            }
+            ch
+        }
         FoldersCmd::Remove { ref name, yes } => {
             let name = folder_name(&config.folder, name)?;
             confirm(
@@ -5777,7 +5992,8 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
                 ),
             )?;
             removing = Some(name.clone());
-            choice.add.remove(&name)
+            let ch = choice.add.remove(&name);
+            choice.include_held.remove(&name) || ch
         }
     };
     if changed {
@@ -5798,16 +6014,26 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     for (_, dir) in &synced {
         say!(out, "{}", dir.display());
     }
-    let skipped = &config.folders.as_ref().expect("checked above").skip;
+    let choice = config.folders.as_ref().expect("checked above");
+    let skipped = &choice.skip;
     if !skipped.is_empty() {
         let list: Vec<&str> = skipped.iter().map(String::as_str).collect();
         say!(out, "skipped here: {}", list.join(", "));
     }
 
-    let excluded = &config.folders.as_ref().expect("checked above").exclude;
+    let excluded = &choice.exclude;
     if !excluded.is_empty() {
         let list: Vec<&str> = excluded.iter().map(String::as_str).collect();
         say!(out, "left out here: {}", list.join(", "));
+    }
+    let held = held_folders(&config.folder, &local, &synced, choice);
+    let held_off: Vec<&str> = held.iter().filter(|h| !h.2).map(|h| h.0.as_str()).collect();
+    if !held_off.is_empty() {
+        say!(out, "kept by another sync (off here): {}", held_off.join(", "));
+    }
+    let held_on: Vec<&str> = held.iter().filter(|h| h.2).map(|h| h.0.as_str()).collect();
+    if !held_on.is_empty() {
+        say!(out, "kept by another sync (syncing here too): {}", held_on.join(", "));
     }
     if !e.dropped_folders().is_empty() {
         let list: Vec<&str> = e.dropped_folders().iter().map(String::as_str).collect();
@@ -5831,6 +6057,13 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
             .iter()
             .map(|n| json!({ "name": n, "path": e.on_disk(Path::new(n)) }))
             .collect::<Vec<_>>(),
+        "held": held.iter().map(|(name, path, syncing, parent_synced)| json!({
+            "name": name,
+            "path": path,
+            "syncing": syncing,
+            "parent_synced": parent_synced,
+            "size": size(path),
+        })).collect::<Vec<_>>(),
         "excluded": excluded.iter().map(|p| json!({ "path": p, "size": size(&e.on_disk(Path::new(p))) })).collect::<Vec<_>>(),
         "removed_from_cloud": e.dropped_folders(),
         "changed": changed,
@@ -5881,8 +6114,97 @@ fn more_folders(home: &Path, synced: &[(String, PathBuf)], skip: &std::collectio
         .filter_map(|n| folder_name(home, &n).ok())
         .filter(|n| !USUAL_FOLDERS.contains(&n.as_str()))
         .filter(|n| !synced.iter().any(|(s, _)| s == n) && !skip.contains(n))
-        // another sync keeps it (`~/iCloud Drive`)
+        // another sync keeps it (`~/iCloud Drive`): listed under `held` instead
         .filter(|n| !home.join(n).join(omacloud_core::sync::HELD_MARKER).is_file())
+        .collect()
+}
+
+/// Where an account path (`Documents/Notes`) lives on disk under `home`,
+/// mapping its first component through XDG user dirs.
+fn account_on_disk(home: &Path, local: &BTreeMap<String, String>, account: &str) -> PathBuf {
+    match account.split_once('/') {
+        Some((first, rest)) => {
+            let here = local.get(first).map_or(first, String::as_str);
+            home.join(here).join(rest)
+        }
+        None => {
+            let here = local.get(account).map_or(account, String::as_str);
+            home.join(here)
+        }
+    }
+}
+
+/// Folders on this computer holding a `.nosync` marker (kept by another sync
+/// such as iCloud for Omarchy): `(account name, path on disk, syncing here,
+/// parent folder syncing here)`.
+fn held_folders(
+    home: &Path,
+    local: &BTreeMap<String, String>,
+    synced: &[(String, PathBuf)],
+    choice: &FolderChoice,
+) -> Vec<(String, PathBuf, bool, bool)> {
+    use omacloud_core::sync::HELD_MARKER;
+    let marked = |dir: &Path| dir.join(HELD_MARKER).is_file();
+    let is_synced = |top: &str| synced.iter().any(|(n, _)| n == top);
+    let mut out: BTreeMap<String, (PathBuf, bool, bool)> = BTreeMap::new();
+
+    for dir in home_folders(home) {
+        let Ok(name) = folder_name(home, &dir) else {
+            continue;
+        };
+        let path = home.join(&dir);
+        if marked(&path) {
+            let syncing = is_synced(&name);
+            _ = out.insert(name, (path, syncing, true));
+        }
+    }
+
+    let mut parents: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (name, path) in synced {
+        _ = parents.insert(name.clone(), path.clone());
+    }
+    let at_home = xdg_at_home(home);
+    for name in USUAL_FOLDERS
+        .iter()
+        .copied()
+        .filter(|u| !at_home.iter().any(|h| h == u))
+        .map(str::to_string)
+        .chain(choice.skip.iter().cloned())
+    {
+        _ = parents.entry(name.clone()).or_insert_with(|| {
+            let here = local.get(&name).map_or(name.as_str(), String::as_str);
+            home.join(here)
+        });
+    }
+    for (top, dir) in parents {
+        let parent_synced = is_synced(&top);
+        if marked(&dir) && !parent_synced {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(sub) = entry.file_name().into_string() else {
+                continue;
+            };
+            if sub.starts_with('.') {
+                continue;
+            }
+            let path = dir.join(&sub);
+            if marked(&path) {
+                let rel = format!("{top}/{sub}");
+                let syncing = parent_synced && choice.include_held.contains(&rel) && !choice.exclude.contains(&rel);
+                _ = out.insert(rel, (path, syncing, parent_synced));
+            }
+        }
+    }
+
+    out.into_iter()
+        .map(|(name, (path, syncing, parent_synced))| (name, path, syncing, parent_synced))
         .collect()
 }
 
@@ -5970,6 +6292,8 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
                 format!("every computer switched to key change {seq}; the old Dropbox token is revoked")
             } else if waiting == 0 && config.repo.is_dropbox() {
                 format!("every computer switched to key change {seq}; the computer that made it revokes the old token")
+            } else if waiting == 0 && config.repo.is_gdrive() {
+                format!("every computer switched to key change {seq}; the old Google Drive sign-in was already revoked")
             } else if waiting == 0 {
                 format!("every computer switched to key change {seq}; delete the old key at your provider")
             } else {
@@ -6008,7 +6332,29 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
                     .hint("allow Omacloud again for a new one")
                     .into());
                 }
-                Credentials::Dropbox { refresh_token }
+                Credentials::OAuth { refresh_token }
+            } else if config.repo.is_gdrive() {
+                let client_id = config.repo.options.get("client_id").cloned().unwrap_or_default();
+                let client_secret = config.repo.options.get("client_secret").cloned().unwrap_or_default();
+                let token_url = config.repo.options.get("token_url").cloned();
+                // Google's revoke endpoint invalidates every token previously issued
+                // to this client for this Google account, so revoke BEFORE minting the
+                // new token: the removed device is cut off immediately, and the new
+                // token starts a fresh grant.
+                if !here_only && let Some(old) = config.repo.options.get("refresh_token") {
+                    gdrive::revoke(old, token_url.as_deref())?;
+                }
+                let refresh_token = gdrive::authorize(&client_id, &client_secret, token_url.as_deref())?;
+                if !here_only && config.repo.options.get("refresh_token") == Some(&refresh_token) {
+                    return Err(CliError::new(
+                        "same_key",
+                        Kind::Usage,
+                        "Google Drive returned the token in use, which would cut nobody off",
+                    )
+                    .hint("allow Omacloud again for a new one")
+                    .into());
+                }
+                Credentials::OAuth { refresh_token }
             } else {
                 let access_key_id = access_key_id.ok_or_else(|| {
                     fail::usage("give the new key's id: --access-key-id").hint("make it at your provider")
@@ -6026,7 +6372,7 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
                     secret_access_key: read_key_secret()?,
                 }
             };
-            // does the new key reach the bucket, and may it write there?
+            // does the new key reach the storage, and may it write there?
             let mut trial = config.clone();
             trial.repo.set_key(&key);
             let coord = coordinator(&trial)?;
@@ -6041,8 +6387,9 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
                     "this computer uses the new key; it picks up the account's key change on the next sync",
                 ));
             }
-            // published with the old key, which still works
-            let mut e = engine(paths, &config)?;
+            // Google Drive already revoked the old token above, so publish with the new one.
+            let publisher = if config.repo.is_gdrive() { &trial } else { &config };
+            let mut e = engine(paths, publisher)?;
             if config.repo.is_dropbox() {
                 let old = config.repo.options.get("refresh_token").context("no Dropbox token")?;
                 write_private(&old_token, old.as_bytes())?;
@@ -6052,6 +6399,8 @@ fn bucket(paths: &Paths, action: BucketCmd) -> Out {
             save(paths, &trial)?;
             let after = if trial.repo.is_dropbox() {
                 "Once all have, the old token is revoked by itself, which cuts off a removed computer."
+            } else if trial.repo.is_gdrive() {
+                "The old Google Drive sign-in is already revoked, cutting off a removed computer. On your other computers, run `omacloud bucket set-key --here-only` to allow Google Drive again."
             } else {
                 "Keep the old key until all have, then delete it at your provider."
             };

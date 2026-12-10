@@ -17,7 +17,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -193,35 +193,50 @@ impl Links {
 /// repository (see [`crate::inbox`]).
 const INBOX: &str = "omacloud-inbox";
 
-/// The inbox in an account's bucket: sealed files a browser put there, and a
-/// `changed` object it rewrites after each, so a computer learns of one with
-/// a single read.
+enum InboxStore {
+    Opendal(opendal::Operator),
+    Gdrive(crate::gdrive::GdriveInbox),
+}
+
+/// The inbox in an account's storage: sealed files a browser or agent connector
+/// put there, and a `changed` object it rewrites after each, so a computer
+/// learns of one with a single read.
 pub struct Inbox {
-    op: opendal::Operator,
+    store: InboxStore,
     prefix: String,
 }
 
 impl Inbox {
     /// # Errors
     ///
-    /// If `repo` isn't in a bucket, or its options don't make an operator.
+    /// If `repo` isn't at a remote provider, or its options don't make a client.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
+        let prefix = repo.under_root(INBOX);
+        if repo.is_gdrive() {
+            let gdrive = crate::gdrive::GdriveInbox::new(repo, &prefix)?;
+            return Ok(Self {
+                store: InboxStore::Gdrive(gdrive),
+                prefix,
+            });
+        }
         let scheme = repo
             .repository
             .strip_prefix("opendal:")
-            .context("uploads from a browser need the repository in a bucket")?;
+            .context("uploads need the repository at a remote provider")?;
         let mut options = repo.options.clone();
-        let prefix = repo.under_root(INBOX);
         _ = options.insert("root".into(), prefix.clone());
         let _guard = runtime().enter();
         let op = opendal::Operator::via_iter(scheme, options)
             .with_context(|| format!("opening the {scheme} location for the inbox"))?
             .layer(deadline())
             .layer(RetryLayer::new().with_jitter());
-        Ok(Self { op, prefix })
+        Ok(Self {
+            store: InboxStore::Opendal(op),
+            prefix,
+        })
     }
 
-    /// The inbox's folder in the bucket, as a browser writes to it.
+    /// The inbox's folder in the storage, as a browser or connector writes to it.
     #[must_use]
     pub fn prefix(&self) -> &str {
         self.prefix.trim_matches('/')
@@ -233,53 +248,62 @@ impl Inbox {
     ///
     /// If the storage can't be reached.
     pub fn marker(&self) -> Result<Option<String>> {
-        match runtime().block_on(self.op.read(CHANGED)) {
-            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).context("reading the inbox's marker"),
+        match &self.store {
+            InboxStore::Gdrive(g) => g.marker(),
+            InboxStore::Opendal(op) => match runtime().block_on(op.read(CHANGED)) {
+                Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).context("reading the inbox's marker"),
+            },
         }
     }
 
-    /// The files waiting, each with when the bucket says it was written
-    /// (Unix seconds; a file the bucket gives no time for counts as written
+    /// The files waiting, each with when the storage says it was written
+    /// (Unix seconds; a file the storage gives no time for counts as written
     /// now, which no vouching outlasts).
     ///
     /// # Errors
     ///
     /// If the storage can't be reached.
     pub fn waiting(&self) -> Result<Vec<(String, u64)>> {
-        runtime().block_on(async {
-            let mut found = Vec::new();
-            for entry in self.op.list("/").await.context("listing the inbox")? {
-                let name = entry.path().to_string();
-                if name.ends_with('/') || name == CHANGED {
-                    continue;
+        match &self.store {
+            InboxStore::Gdrive(g) => g.waiting(),
+            InboxStore::Opendal(op) => runtime().block_on(async {
+                let mut found = Vec::new();
+                for entry in op.list("/").await.context("listing the inbox")? {
+                    let name = entry.path().to_string();
+                    if name.ends_with('/') || name == CHANGED {
+                        continue;
+                    }
+                    let meta = op.stat(&name).await.context("looking at an upload")?;
+                    let written = meta.last_modified().map_or(u64::MAX, |t| {
+                        u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
+                    });
+                    found.push((name, written));
                 }
-                let meta = self.op.stat(&name).await.context("looking at an upload")?;
-                let written = meta.last_modified().map_or(u64::MAX, |t| {
-                    u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
-                });
-                found.push((name, written));
-            }
-            Ok(found)
-        })
+                Ok(found)
+            }),
+        }
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached or the file is gone.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(runtime()
-            .block_on(self.op.read(name))
-            .context("reading an upload")?
-            .to_vec())
+        match &self.store {
+            InboxStore::Gdrive(g) => g.read(name),
+            InboxStore::Opendal(op) => Ok(runtime().block_on(op.read(name)).context("reading an upload")?.to_vec()),
+        }
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached.
     pub fn remove(&self, name: &str) -> Result<()> {
-        runtime().block_on(self.op.delete(name)).context("removing an upload")
+        match &self.store {
+            InboxStore::Gdrive(g) => g.remove(name),
+            InboxStore::Opendal(op) => runtime().block_on(op.delete(name)).context("removing an upload"),
+        }
     }
 }
 
@@ -379,7 +403,7 @@ impl Browsers {
 /// Parallel reads when catching up on a long history.
 const READERS: usize = 16;
 
-/// Whether `err` is the bucket refusing this computer's key: deleted at the
+/// Whether `err` is the storage refusing this computer's key: deleted at the
 /// provider, most likely after a key change this computer missed.
 #[must_use]
 pub fn key_refused(err: &anyhow::Error) -> bool {
@@ -387,7 +411,10 @@ pub fn key_refused(err: &anyhow::Error) -> bool {
     // time, and gets a 403 for it: that's no news about the key
     !clock_wrong(err)
         && err.chain().any(|e| {
-            e.downcast_ref::<opendal::Error>().is_some_and(|e| {
+            matches!(
+                e.downcast_ref::<crate::gdrive::GdriveError>(),
+                Some(crate::gdrive::GdriveError::KeyRefused(_))
+            ) || e.downcast_ref::<opendal::Error>().is_some_and(|e| {
                 // R2 answers a deleted key with a 401, which OpenDAL leaves
                 // unclassified; a 403 comes here as PermissionDenied
                 e.kind() == ErrorKind::PermissionDenied
@@ -411,7 +438,10 @@ pub fn clock_wrong(err: &anyhow::Error) -> bool {
 #[must_use]
 pub fn unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|e| {
-        e.downcast_ref::<opendal::Error>().is_some_and(|e| {
+        matches!(
+            e.downcast_ref::<crate::gdrive::GdriveError>(),
+            Some(crate::gdrive::GdriveError::Unreachable(_))
+        ) || e.downcast_ref::<opendal::Error>().is_some_and(|e| {
             e.is_temporary()
                 || e.kind() == ErrorKind::RateLimited
                 // a request that ran out of time ([`deadline`]), once the
@@ -419,6 +449,20 @@ pub fn unreachable(err: &anyhow::Error) -> bool {
                 || e.to_string().contains("timeout reached")
         })
     })
+}
+
+/// Coordinate beside `repo`: in Google Drive for a Google Drive repository, or
+/// in the bucket/Dropbox via [`BucketCoordinator`].
+///
+/// # Errors
+///
+/// If `repo` isn't at a remote provider, or its options don't make a client.
+pub fn coordinator_beside(repo: &RepoSpec, bucket: Option<&str>) -> Result<Arc<dyn Coordinator>> {
+    if repo.is_gdrive() {
+        Ok(Arc::new(crate::gdrive::GdriveCoordinator::beside(repo)?))
+    } else {
+        Ok(Arc::new(BucketCoordinator::beside(repo, bucket)?))
+    }
 }
 
 /// Why a bucket can't hold an account.

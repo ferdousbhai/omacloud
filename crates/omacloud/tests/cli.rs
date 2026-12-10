@@ -481,10 +481,10 @@ fn no_connector_for_agents_until_one_is_set_up() {
     let listed = json(&h.run("a", &["agents"]));
     assert_eq!(listed["data"]["agents"], serde_json::json!([]));
     _ = machine_error(&h.run("a", &["agents", "disconnect"]), "not_found", "not_found");
-    // a connector reads a bucket or a Dropbox, which this account isn't in
+    // a connector reads a bucket, Dropbox or Google Drive, which this account isn't in
     let (out, exit) = on_tty(h.cmd("a", &["agents", "connect", "A"]));
     assert_eq!(exit, 1, "{out}");
-    assert!(out.contains("reads a bucket or a Dropbox"), "{out}");
+    assert!(out.contains("reads a bucket, Dropbox or Google Drive"), "{out}");
     assert!(!h.path("a.d/agents.json").exists());
 }
 
@@ -1117,4 +1117,123 @@ fn the_cli_links_no_gtk_and_needs_no_display() {
         assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
         assert!(!stdout(&out).is_empty());
     }
+}
+
+#[test]
+fn gdrive_validates_arguments_and_needs_no_invite() {
+    let h = Home::new();
+    // refuses bucket flags
+    machine_error(
+        &h.cmd("a", &["init", "--provider", "gdrive", "--bucket", "b"])
+            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
+            .output()
+            .unwrap(),
+        "usage",
+        "usage",
+    );
+    // refuses invite (each person signs in to their own Google account)
+    machine_error(
+        &h.cmd("a", &["invite", "--provider", "gdrive"])
+            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
+            .output()
+            .unwrap(),
+        "usage",
+        "usage",
+    );
+    // also accepts the google-drive alias
+    machine_error(
+        &h.cmd("a", &["invite", "--provider", "google-drive"])
+            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
+            .output()
+            .unwrap(),
+        "usage",
+        "usage",
+    );
+}
+
+#[test]
+fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
+    let h = Home::new();
+    let home = h.path("home");
+    std::fs::create_dir_all(home.join("Documents/Notes/.icloud-notes")).unwrap();
+    std::fs::write(home.join("Documents/Notes/.nosync"), "").unwrap();
+    std::fs::write(home.join("Documents/Notes/.icloud-notes/state.json"), "local\n").unwrap();
+    std::fs::write(home.join("Documents/Notes/hello.md"), "# Hello\n").unwrap();
+    std::fs::create_dir_all(home.join("iCloud Drive")).unwrap();
+    std::fs::write(home.join("iCloud Drive/.nosync"), "").unwrap();
+    std::fs::write(home.join("iCloud Drive/deck.txt"), "slides\n").unwrap();
+
+    // home-folders mode (`--folder` omitted, HOME set to scratch home)
+    let mut init = h.cmd(
+        "a",
+        &[
+            "init",
+            "--repo",
+            h.path("repo").to_str().unwrap(),
+            "--coordinator",
+            h.path("coord").to_str().unwrap(),
+            "--device",
+            "a",
+            "--folders",
+            "Documents",
+        ],
+    );
+    init.env("HOME", &home);
+    let (out, exit) = on_tty(init);
+    assert_eq!(exit, 0, "{out}");
+
+    let run_in = |args: &[&str]| h.cmd("a", args).env("HOME", &home).output().unwrap();
+
+    // both held folders are listed under `held` and off by default
+    let list = json(&run_in(&["folders", "list"]));
+    let held = list["data"]["held"].as_array().unwrap();
+    assert_eq!(held.len(), 2, "{list}");
+    assert_eq!(held[0]["name"], "Documents/Notes");
+    assert_eq!(held[0]["syncing"], false);
+    assert_eq!(held[0]["parent_synced"], true);
+    assert_eq!(held[1]["name"], "iCloud Drive");
+    assert_eq!(held[1]["syncing"], false);
+    assert_eq!(held[1]["parent_synced"], true);
+
+    // opt into Documents/Notes and iCloud Drive
+    assert_eq!(code(&run_in(&["choose", "Documents/Notes", "sync"])), 0);
+    assert_eq!(code(&run_in(&["choose", "iCloud Drive", "sync"])), 0);
+    let st = json(&run_in(&["status"]));
+    let st_held = st["data"]["folders"]["held"].as_array().unwrap();
+    assert_eq!(st_held[0]["syncing"], true, "{st}");
+    assert_eq!(st_held[1]["syncing"], true, "{st}");
+    assert!(
+        st["data"]["folders"]["synced"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "iCloud Drive"),
+        "{st}"
+    );
+    // `.nosync` and `.icloud-notes/` remain on disk untouched
+    assert!(home.join("Documents/Notes/.nosync").is_file());
+    assert!(home.join("Documents/Notes/.icloud-notes/state.json").is_file());
+    assert!(home.join("iCloud Drive/.nosync").is_file());
+
+    // turning them back off returns them to held-off without populating skip/exclude
+    assert_eq!(code(&run_in(&["choose", "Documents/Notes", "off"])), 0);
+    assert_eq!(code(&run_in(&["choose", "iCloud Drive", "off"])), 0);
+    let list2 = json(&run_in(&["folders", "list"]));
+    assert_eq!(list2["data"]["held"][0]["syncing"], false, "{list2}");
+    assert_eq!(list2["data"]["held"][1]["syncing"], false, "{list2}");
+    assert!(
+        !list2["data"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "iCloud Drive"),
+        "{list2}"
+    );
+    assert_eq!(list2["data"]["excluded"], serde_json::json!([]), "{list2}");
+
+    // opting into a held subfolder whose parent isn't synced fails with a clear hint
+    assert_eq!(code(&run_in(&["choose", "Documents", "off"])), 0);
+    let e = machine_error(&run_in(&["choose", "Documents/Notes", "sync"]), "usage", "usage");
+    assert!(e["message"].as_str().unwrap().contains("Documents"), "{e}");
+    assert!(e["hint"].as_str().unwrap().contains("choose Documents sync"), "{e}");
 }

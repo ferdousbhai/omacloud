@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import worker from "../src/index.ts";
+import worker, { googleToken } from "../src/index.ts";
 
 // The assets as Cloudflare serves them: the browser page and one of its scripts.
 const assets = {
@@ -53,7 +53,7 @@ test("/install.sh sends to the latest release's installer", async () => {
 test("no page mentions what was dropped", async () => {
 	for (const path of ["/privacy", "/terms", "/llms.txt"]) {
 		const text = await (await get(path)).text();
-		assert.doesNotMatch(text, /google|waitlist|quota|turnstile|credit|holder|storage network|omacloud share|gateway/i, path);
+		assert.doesNotMatch(text, /google sign-in|waitlist|quota|turnstile|credit|holder|storage network|omacloud share|gateway/i, path);
 	}
 });
 
@@ -82,4 +82,85 @@ test("Cloudflare's sign-in comes back through here to the command that started i
 	assert.equal(back.headers.get("location"), "http://127.0.0.1:43121/callback?code=abc&state=43121.xyz");
 	for (const state of ["", "80.x", "evil.example", "99999.x", "43121x"]) assert.equal((await get(`/cloudflare/callback?code=abc&state=${state}`)).status, 400, state);
 	assert.match((await get("/logo.svg")).headers.get("content-type") ?? "", /svg/);
+});
+
+test("Google Drive token proxy injects client_secret only for Omacloud's client and loopback PKCE", async () => {
+	// disabled when the secret isn't configured
+	const off = await worker.fetch(new Request("https://omacloud.computer/google/token", { method: "POST", body: "" }) as never, env);
+	assert.equal(off.status, 404);
+
+	const gEnv = {
+		...env,
+		GOOGLE_DRIVE_CLIENT_ID: "cid.apps.googleusercontent.com",
+		GOOGLE_DRIVE_CLIENT_SECRET: "secret-only-on-worker",
+	} as unknown as Env;
+	const seen: URLSearchParams[] = [];
+	const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+		seen.push(new URLSearchParams(String(init?.body ?? "")));
+		return new Response(JSON.stringify({ access_token: "ya29.ok", expires_in: 3600 }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+	}) as typeof fetch;
+	const post = (body: Record<string, string>) =>
+		googleToken(
+			new Request("https://omacloud.computer/google/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams(body).toString(),
+			}),
+			gEnv,
+			fakeFetch,
+		);
+
+	// rejects wrong client_id, bad grant_type, missing PKCE verifier, or non-loopback redirect
+	assert.equal((await post({ client_id: "other", grant_type: "refresh_token", refresh_token: "r" })).status, 400);
+	assert.equal((await post({ client_id: "cid.apps.googleusercontent.com", grant_type: "client_credentials" })).status, 400);
+	assert.equal(
+		(
+			await post({
+				client_id: "cid.apps.googleusercontent.com",
+				grant_type: "authorization_code",
+				code: "c",
+				redirect_uri: "https://evil.example/gdrive",
+				code_verifier: "v",
+			})
+		).status,
+		400,
+	);
+	assert.equal(
+		(
+			await post({
+				client_id: "cid.apps.googleusercontent.com",
+				grant_type: "authorization_code",
+				code: "c",
+				redirect_uri: "http://127.0.0.1:43210/gdrive",
+			})
+		).status,
+		400,
+	);
+	assert.equal(seen.length, 0);
+
+	// forwards valid PKCE code exchange and refresh_token with client_secret injected
+	const r1 = await post({
+		client_id: "cid.apps.googleusercontent.com",
+		grant_type: "authorization_code",
+		code: "code-1",
+		redirect_uri: "http://127.0.0.1:43210/gdrive",
+		code_verifier: "verifier-1",
+	});
+	assert.equal(r1.status, 200);
+	assert.equal(r1.headers.get("cache-control"), "no-store");
+	assert.equal(seen[0].get("client_secret"), "secret-only-on-worker");
+	assert.equal(seen[0].get("code"), "code-1");
+	assert.equal(seen[0].get("code_verifier"), "verifier-1");
+
+	const r2 = await post({
+		client_id: "cid.apps.googleusercontent.com",
+		grant_type: "refresh_token",
+		refresh_token: "rt-1",
+	});
+	assert.equal(r2.status, 200);
+	assert.equal(seen[1].get("client_secret"), "secret-only-on-worker");
+	assert.equal(seen[1].get("refresh_token"), "rt-1");
 });

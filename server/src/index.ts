@@ -44,9 +44,89 @@ function accounts(env: Env): Paid | null {
 	};
 }
 
+// Stateless token exchange and refresh for Omacloud's built-in Google Drive
+// Desktop OAuth client. Google requires a client_secret alongside PKCE; keeping
+// it on this Worker keeps it out of the public source tree while keeping Arch
+// source builds reproducible. Nothing is stored or logged, and anyone using
+// their own Google Cloud project (OMACLOUD_GDRIVE_CLIENT_ID) talks straight to
+// Google without touching this endpoint.
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+function loopbackRedirect(uri: string): boolean {
+	try {
+		const u = new URL(uri);
+		const port = Number(u.port);
+		return (
+			u.protocol === "http:" &&
+			(u.hostname === "127.0.0.1" || u.hostname === "[::1]") &&
+			Number.isInteger(port) &&
+			port >= 1 &&
+			port <= 65535 &&
+			u.pathname === "/gdrive" &&
+			!u.search &&
+			!u.hash
+		);
+	} catch {
+		return false;
+	}
+}
+
+export async function googleToken(req: Request, env: Env, fetcher: typeof fetch = fetch): Promise<Response> {
+	if (!env.GOOGLE_DRIVE_CLIENT_ID || !env.GOOGLE_DRIVE_CLIENT_SECRET) {
+		return new Response("Not found\n", { status: 404 });
+	}
+	const bad = (error: string, error_description: string) =>
+		new Response(JSON.stringify({ error, error_description }), {
+			status: 400,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	const asked = new URLSearchParams(await req.text());
+	if (asked.get("client_id") !== env.GOOGLE_DRIVE_CLIENT_ID) {
+		return bad("invalid_client", "unknown client_id");
+	}
+	const grant = asked.get("grant_type") ?? "";
+	const forward = new URLSearchParams({
+		client_id: env.GOOGLE_DRIVE_CLIENT_ID,
+		client_secret: env.GOOGLE_DRIVE_CLIENT_SECRET,
+		grant_type: grant,
+	});
+	if (grant === "authorization_code") {
+		const code = asked.get("code") ?? "";
+		const redirect = asked.get("redirect_uri") ?? "";
+		const verifier = asked.get("code_verifier") ?? "";
+		if (!code || !verifier || !loopbackRedirect(redirect)) {
+			return bad("invalid_request", "code, code_verifier and a loopback /gdrive redirect_uri are required");
+		}
+		forward.set("code", code);
+		forward.set("redirect_uri", redirect);
+		forward.set("code_verifier", verifier);
+	} else if (grant === "refresh_token") {
+		const refresh = asked.get("refresh_token") ?? "";
+		if (!refresh) return bad("invalid_request", "refresh_token is required");
+		forward.set("refresh_token", refresh);
+	} else {
+		return bad("unsupported_grant_type", "only authorization_code and refresh_token are supported");
+	}
+	const res = await fetcher(GOOGLE_TOKEN_URL, {
+		method: "POST",
+		headers: { "content-type": "application/x-www-form-urlencoded" },
+		body: forward.toString(),
+	});
+	return new Response(await res.text(), {
+		status: res.status,
+		headers: {
+			"content-type": res.headers.get("content-type") ?? "application/json",
+			"cache-control": "no-store",
+		},
+	});
+}
+
 export default {
 	async fetch(req, env): Promise<Response> {
 		const url = new URL(req.url);
+		if (url.pathname === "/google/token" && req.method === "POST") {
+			return googleToken(req, env);
+		}
 		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/subscribe/")) {
 			const tier = accounts(env);
 			try {

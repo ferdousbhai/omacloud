@@ -79,10 +79,11 @@ gives it up, for the folders' sake and by your choice:
 
 ## How it works
 
-**Reading.** The Worker fetches from your bucket or Dropbox as the browser
-page does and decrypts there with the same reader (`crates/omacloud-web`),
-opened with the repository's key itself, so no password is worked out. It
-finds the newest version, and looks again when twenty seconds have passed.
+**Reading.** The Worker fetches from your bucket, Dropbox or Google Drive as
+the browser page does and decrypts there with the same reader
+(`crates/omacloud-web`), opened with the repository's key itself, so no password
+is worked out. It finds the newest version, and looks again when twenty seconds
+have passed.
 Paths are held to what was granted (`connector/files.js`): a folder above a
 granted one lists only the way down to it, and nothing hidden is shown.
 

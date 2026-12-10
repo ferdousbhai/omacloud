@@ -20,7 +20,7 @@ use crate::{
     epoch::{open, seal_to_holders},
 };
 
-/// A bucket's key, or what stands for one at Dropbox.
+/// A bucket's key, or an OAuth refresh token (Dropbox, Google Drive).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Credentials {
@@ -28,7 +28,7 @@ pub enum Credentials {
         access_key_id: String,
         secret_access_key: String,
     },
-    Dropbox {
+    OAuth {
         refresh_token: String,
     },
 }

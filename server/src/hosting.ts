@@ -13,7 +13,7 @@ export interface Cloud {
 }
 
 // the one that runs comes first
-const MODULES = ["worker.js", "files.js", "mcp.js", "oauth.js", "reader.js", "s3.js", "dropbox.js", "omacloud_web.wasm"];
+const MODULES = ["worker.js", "files.js", "mcp.js", "oauth.js", "gdrive.js", "reader.js", "s3.js", "dropbox.js", "omacloud_web.wasm"];
 const API = "https://api.cloudflare.com/client/v4";
 
 async function call(cloud: Cloud, net: typeof fetch, what: string, path: string, init: RequestInit): Promise<any> {

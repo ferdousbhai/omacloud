@@ -7,6 +7,8 @@ import { answer, unknownVersion } from "../../connector/mcp.js";
 import { seal, signed, signin, unauthorized, unseal } from "../../connector/oauth.js";
 // @ts-ignore: plain JavaScript
 import { Refused } from "../../connector/files.js";
+// @ts-ignore: plain JavaScript
+import { Gdrive } from "../../connector/gdrive.js";
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const b64 = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("base64url");
@@ -149,4 +151,68 @@ test("the protocol: tools listed and called, refusals said to the agent", async 
 	assert.match((await said("write_file", { path: "Documents/new.md", content: "hello" })).content[0].text, /^Sent Documents\/new\.md \(5 B\)/);
 	assert.equal((await said("write_file", { path: "Documents/new.md" })).isError, true);
 	assert.equal((await ask("tools/call", { name: "no_such_tool" })).error.code, -32602);
+});
+
+test("Google Drive connector backend lists, reads ranges and writes inbox objects", async () => {
+	const origFetch = globalThis.fetch;
+	const calls: { url: string; method: string; range?: string | null }[] = [];
+	const store = new Map<string, { id: string; name: string; mimeType: string; parents: string[]; data: Uint8Array; modifiedTime: string }>([
+		["f-root", { id: "f-root", name: "Omacloud", mimeType: "application/vnd.google-apps.folder", parents: ["root"], data: new Uint8Array(), modifiedTime: "2026-12-01T00:00:00Z" }],
+		["f-snaps", { id: "f-snaps", name: "snapshots", mimeType: "application/vnd.google-apps.folder", parents: ["f-root"], data: new Uint8Array(), modifiedTime: "2026-12-01T00:00:00Z" }],
+		["f-s1", { id: "f-s1", name: "aaaa1111", mimeType: "application/octet-stream", parents: ["f-snaps"], data: new TextEncoder().encode("0123456789"), modifiedTime: "2026-12-02T00:00:00Z" }],
+	]);
+	let nextId = 1;
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+		const method = init?.method ?? "GET";
+		const headers = new Headers(init?.headers);
+		calls.push({ url: url.pathname + url.search, method, range: headers.get("Range") });
+		if (url.pathname === "/oauth2/token") {
+			return new Response(JSON.stringify({ access_token: "at-1", expires_in: 3600 }), { status: 200 });
+		}
+		if (url.pathname === "/drive/v3/files" && method === "GET") {
+			const q = url.searchParams.get("q") ?? "";
+			const files = [...store.values()].filter((f) => {
+				if (q.includes("in parents") && !f.parents.some((p) => q.includes(`'${p}' in parents`))) return false;
+				const m = q.match(/name = '([^']+)'/);
+				if (m && f.name !== m[1]) return false;
+				if (q.includes("mimeType = 'application/vnd.google-apps.folder'") && f.mimeType !== "application/vnd.google-apps.folder") return false;
+				if (q.includes("mimeType != 'application/vnd.google-apps.folder'") && f.mimeType === "application/vnd.google-apps.folder") return false;
+				return true;
+			});
+			return new Response(JSON.stringify({ files }), { status: 200 });
+		}
+		if (url.pathname === "/drive/v3/files" && method === "POST") {
+			const meta = JSON.parse(String(init?.body ?? "{}"));
+			const id = `created-${nextId++}`;
+			store.set(id, { id, name: meta.name, mimeType: meta.mimeType, parents: meta.parents, data: new Uint8Array(), modifiedTime: "2026-12-03T00:00:00Z" });
+			return new Response(JSON.stringify({ id }), { status: 200 });
+		}
+		if (url.pathname.startsWith("/drive/v3/files/") && url.searchParams.get("alt") === "media") {
+			const id = url.pathname.slice("/drive/v3/files/".length);
+			const item = store.get(id);
+			if (!item) return new Response("not found", { status: 404 });
+			const r = headers.get("Range")?.match(/bytes=(\d+)-(\d+)/);
+			const body = r ? item.data.subarray(Number(r[1]), Number(r[2]) + 1) : item.data;
+			return new Response(body, { status: r ? 206 : 200 });
+		}
+		if (url.pathname === "/upload/drive/v3/files" && method === "POST") {
+			const id = `up-${nextId++}`;
+			store.set(id, { id, name: "uploaded", mimeType: "application/octet-stream", parents: ["created-1"], data: new Uint8Array(init?.body as Uint8Array), modifiedTime: "2026-12-03T00:00:00Z" });
+			return new Response(JSON.stringify({ id }), { status: 200 });
+		}
+		return new Response("unexpected", { status: 500 });
+	}) as typeof fetch;
+	try {
+		const gd = new Gdrive({ clientId: "cid", clientSecret: "sec", refreshToken: "rt", root: "/Omacloud", apiUrl: "https://drive.test", tokenUrl: "https://drive.test/oauth2/token" });
+		const listed = await gd.listed("snapshots");
+		assert.deepEqual(listed, [{ name: "aaaa1111", modified: "2026-12-02T00:00:00Z" }]);
+		const slice = await gd.read("snapshots/aaaa1111", 2, 4);
+		assert.equal(new TextDecoder().decode(slice), "2345");
+		assert.equal(calls.at(-1)?.range, "bytes=2-5");
+		await gd.put("Omacloud/omacloud-inbox/changed", new TextEncoder().encode("mark"));
+		assert.equal(calls.some((c) => c.url.startsWith("/upload/drive/v3/files") && c.method === "POST"), true);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
 });

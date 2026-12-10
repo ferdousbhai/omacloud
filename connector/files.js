@@ -8,6 +8,7 @@
 import * as reader from "../web/reader.js";
 import { Bucket } from "../web/s3.js";
 import { Dropbox } from "../web/dropbox.js";
+import { Gdrive } from "./gdrive.js";
 import { decode, hex } from "./oauth.js";
 
 // how long the newest version found is taken as still the newest
@@ -71,7 +72,16 @@ export class Files {
 		const s = this.config.storage;
 		const bucket = s.dropbox
 			? new Dropbox({ appKey: s.dropbox.app_key, refreshToken: s.dropbox.refresh_token, root: s.dropbox.root })
-			: new Bucket({ endpoint: s.endpoint, bucket: s.bucket, root: s.root, region: s.region, accessKeyId: s.key, secretAccessKey: s.secret });
+			: s.gdrive
+				? new Gdrive({
+						clientId: s.gdrive.client_id,
+						clientSecret: s.gdrive.client_secret,
+						refreshToken: s.gdrive.refresh_token,
+						root: s.gdrive.root,
+						apiUrl: s.gdrive.api_url,
+						tokenUrl: s.gdrive.token_url,
+					})
+				: new Bucket({ endpoint: s.endpoint, bucket: s.bucket, root: s.root, region: s.region, accessKeyId: s.key, secretAccessKey: s.secret });
 		await reader.loadModule(this.wasm);
 		reader.openKey(JSON.stringify(this.config.key));
 		try {

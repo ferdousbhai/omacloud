@@ -229,4 +229,33 @@ curl -fsSL "$address" | grep -q "Omacloud is allowed" || fail "the sign-in didn'
 wait "$asking" || fail "the command didn't finish once allowed: $(cat "$work/asked.out")"
 grep -q "https://omacloud-asked.me.workers.dev/mcp" "$work/asked.out" || fail "the connector isn't up after the sign-in: $(cat "$work/asked.out")"
 [ -e "$work/cf/upload.json" ] || fail "nothing was uploaded with the sign-in's token"
+
+# An account in Google Drive also works through the connector: read, search and write into omacloud-inbox
+: >"$work/gd-flags"
+export OMACLOUD_GDRIVE_CLIENT_ID=gd-client OMACLOUD_GDRIVE_CLIENT_SECRET=gd-secret OMACLOUD_GDRIVE_REFRESH_TOKEN=gd-rt-1
+python3 scripts/fake-gdrive.py "$work/gd-port" "$work/gd-flags" "$OMACLOUD_GDRIVE_CLIENT_ID" "$OMACLOUD_GDRIVE_CLIENT_SECRET" "$OMACLOUD_GDRIVE_REFRESH_TOKEN" &
+pids+=($!)
+for _ in $(seq 50); do [ -s "$work/gd-port" ] && break; sleep 0.1; done
+gd_endpoint=http://127.0.0.1:$(cat "$work/gd-port")
+export OMACLOUD_GDRIVE_API=$gd_endpoint OMACLOUD_GDRIVE_OAUTH=$gd_endpoint/oauth2
+mkdir -p "$work/G/Notes"
+echo "from google drive" >"$work/G/Notes/doc.md"
+on_tty "$OMACLOUD" --config "$work/g.toml" init --folder "$work/G" --provider gdrive --device g >/dev/null
+"$OMACLOUD" --config "$work/g.toml" --styled sync >/dev/null 2>&1
+export OMACLOUD_CONNECTOR=$work/bundle OMACLOUD_CONNECTOR_OUT=$work/gd-settings.json
+gd_shown=$(on_tty "$OMACLOUD" --config "$work/g.toml" agents connect Notes)
+PASSPHRASE=$(passphrase "$gd_shown")
+export PASSPHRASE
+[ "$(node scripts/connector/run.mjs "$work/bundle" "$work/gd-settings.json" read_file '{"path":"Notes/doc.md"}')" = "from google drive" ] \
+  || fail "Google Drive connector didn't read the file"
+sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$work/g.toml"
+"$OMACLOUD" --config "$work/g.toml" watch --poll 1 >"$work/gd-watch.log" 2>&1 &
+pids+=($!)
+node scripts/connector/run.mjs "$work/bundle" "$work/gd-settings.json" write_file '{"path":"Notes/doc.md","content":"edited via gdrive connector\n"}' \
+  | grep -q "^Sent Notes/doc.md" || fail "Google Drive connector didn't send the write"
+for _ in $(seq 120); do
+  [ "$(cat "$work/G/Notes/doc.md")" = "edited via gdrive connector" ] && break
+  sleep 1
+done
+[ "$(cat "$work/G/Notes/doc.md")" = "edited via gdrive connector" ] || { cat "$work/gd-watch.log"; fail "Google Drive daemon didn't take the edit in"; }
 echo "connector: passed"

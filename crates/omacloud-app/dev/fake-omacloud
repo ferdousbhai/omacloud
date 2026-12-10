@@ -45,6 +45,10 @@ def account():
             'skipped': [folder('Music')],
             'others': [folder('Videos')],
             'more': [folder('Projects'), folder('Recipes')],
+            'held': [
+                {'name': 'Documents/Notes', 'path': f'{HOME}/Documents/Notes', 'syncing': False, 'parent_synced': True},
+                {'name': 'iCloud Drive', 'path': f'{HOME}/iCloud Drive', 'syncing': False, 'parent_synced': True},
+            ],
         },
         'this_device': {'name': ME, 'role': 'member'},
         'requests': [{'name': ASKING, 'fingerprint': fingerprint(4)}],
@@ -99,9 +103,15 @@ def change(a, call):
         case ['folders', 'skip' | 'unskip' | 'add' as verb, name]:
             # `add` takes a path as well
             name = name.rsplit('/', 1)[-1]
-            for kind in folders:
+            for kind in ('synced', 'skipped', 'others', 'more'):
                 folders[kind] = [f for f in folders[kind] if f['name'] != name]
             folders['skipped' if verb == 'skip' else 'synced'].append(folder(name))
+            synced_names = {f['name'] for f in folders['synced']}
+            for h in folders.get('held', []):
+                if '/' in h['name']:
+                    h['parent_synced'] = h['name'].split('/', 1)[0] in synced_names
+                    if not h['parent_synced']:
+                        h['syncing'] = False
         case ['settings', 'on' | 'off' as word]:
             settings['on'] = word == 'on'
         case ['settings', 'resolve', path, *_]:
@@ -115,11 +125,15 @@ def change(a, call):
             a['devices'] = [d for d in a['devices'] if d['fingerprint'] != print_]
             a['removed'] += [{'name': d['name'], 'fingerprint': print_} for d in gone]
         case ['choose', name, word]:
+            held = next((h for h in folders.get('held', []) if h['name'] == name), None)
+            if held is not None:
+                held['syncing'] = word == 'sync'
             items = a['choices']['items']
             if not any(item['name'] == name for item in items):
                 # a file chosen in the file chooser: new, and off on the other computer
                 name = name.removeprefix(HOME + '/') if HOME else name
-                items.append({'name': name, 'kind': 'files', 'choices': {ME: word, OTHER: 'off'}})
+                kind = 'folders' if held is not None else 'files'
+                items.append({'name': name, 'kind': kind, 'choices': {ME: word, OTHER: 'off'}})
             for item in items:
                 if item['name'] == name:
                     item['choices'][ME] = word

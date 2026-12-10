@@ -95,12 +95,12 @@ takes its place. Retiring the old one afterwards is `devices revoke` with the
 owner's `--yes`.
 
 **Add a family member.** Each person gets an account of their own, never a
-share of the owner's. With Dropbox, they set up on their own computer with
-their own Dropbox (`omacloud init --provider dropbox`, in their terminal).
-With a bucket, the owner makes them a bucket and key (docs/providers.md), and
-runs `omacloud invite --provider ...` with those details in their own terminal;
-the family member runs `omacloud init` with that code in `OMACLOUD_JOIN_CODE`,
-and keeps the recovery code it shows them alone.
+share of the owner's. With Google Drive or Dropbox, they set up on their own
+computer with their own account (`omacloud init --provider gdrive` or `--provider
+dropbox`, in their terminal). With a bucket, the owner makes them a bucket and
+key (docs/providers.md), and runs `omacloud invite --provider ...` with those
+details in their own terminal; the family member runs `omacloud init` with that
+code in `OMACLOUD_JOIN_CODE`, and keeps the recovery code it shows them alone.
 
 **A computer is lost or stolen.** `omacloud devices list` to find it, then the
 owner runs `omacloud devices revoke FINGERPRINT --lost`; the rest is in
@@ -108,7 +108,8 @@ owner runs `omacloud devices revoke FINGERPRINT --lost`; the rest is in
 
 ## Setup (only when requested)
 
-Storage is Omacloud's (the simplest, a subscription), the owner's own Dropbox, or an S3 bucket: Cloudflare R2,
+Storage is Omacloud's (the simplest, a subscription), the owner's own Google Drive
+(uses their Google One / Drive storage) or Dropbox, or an S3 bucket: Cloudflare R2,
 Hetzner or any other with create-only writes, or a folder on a drive or NAS of theirs
 (https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md). Agree on device name, folders, and whether
 to sync settings first.
@@ -118,8 +119,9 @@ to sync settings first.
   omacloud` (`--plan 500gb` for more) in their own terminal, pays on the page it opens,
   and is shown the recovery code once. Say first that the storage is deleted when the
   subscription ends. Never start one unasked.
-- New account: on Dropbox, the owner runs `omacloud init --provider dropbox` in their
-  own terminal, allows Omacloud in the browser, and is shown the recovery code once.
+- New account: on Google Drive or Dropbox, the owner runs `omacloud init --provider
+  gdrive` or `omacloud init --provider dropbox` in their own terminal, allows Omacloud
+  in the browser, and is shown the recovery code once.
   With a bucket, the owner makes a private one and a key at their provider, then
   runs `omacloud init --provider r2 --account <id> --bucket <name> --access-key-id
   <id>` (or `hetzner --location fsn1`, or `s3 --endpoint <url>`) in their own
@@ -170,8 +172,11 @@ put it there or take it out.
 
 Removing a lost computer: `devices revoke --lost`. On Dropbox that's all: it asks to
 allow Omacloud again, and the old token is revoked once every computer has switched.
-With a bucket, also make a new key at the provider, run `bucket set-key`, then delete
-the old key once `bucket status` says every computer switched. Each step needs the owner.
+On Google Drive, the old sign-in is revoked right away (cutting off the lost computer
+immediately) and it asks to allow Omacloud again; run `bucket set-key --here-only` on
+the other computers so they sign in again too. With a bucket, also make a new key at
+the provider, run `bucket set-key`, then delete the old key once `bucket status` says
+every computer switched. Each step needs the owner.
 
 The owner must retain the recovery code privately. Commands that print a
 secret (`init` creating an account, `join-code`, `invite`, `web-code`, `web-link`, `export`,
@@ -203,7 +208,12 @@ and `rotate` need `--yes`, which needs the owner's authority.
 
 Folder controls: `choose Music sync` (a name or a path in home, like `~/Work`;
 `folders list` gives the ones not syncing yet as `more`), `choose Pictures off`,
-`choose Documents/Notes off` for a subfolder. Syncing a new folder adds it to every
+`choose Documents/Notes off` for a subfolder. Folders with a `.nosync` marker
+(iCloud for Omarchy's `Documents/Notes`, `Documents/Reminders`, `iCloud Drive`;
+listed under `held` in `folders list` and `status`) stay off by default, and can
+optionally be turned on per computer with `choose Documents/Notes sync` or
+`choose "iCloud Drive" sync` (leave them off on other computers that also sync
+them with iCloud; `.nosync` and `.icloud-notes/` never sync). Syncing a new folder adds it to every
 computer; off leaves this device's files in place and stops syncing them here, and
 other devices keep syncing it. Explain scope before changing it.
 
@@ -217,9 +227,13 @@ its files, each stops syncing it, and earlier versions go within 30 days. Ask th
 user first; `choose Documents sync` brings it back from what's on that device. Off
 keeps the cloud's copy; only `folders remove` takes it out.
 
-Dropbox: `init --provider dropbox` needs someone at a browser to allow it once, or a
-refresh token already allowed in OMACLOUD_DROPBOX_REFRESH_TOKEN. Each person uses their
-own Dropbox, so `invite` doesn't apply; `bucket set-key` needs no key id there.
+Google Drive and Dropbox: `init --provider gdrive` (uses Google One / Google Drive
+storage; optional BYO OAuth via `OMACLOUD_GDRIVE_CLIENT_ID` and
+`OMACLOUD_GDRIVE_CLIENT_SECRET`, or a token in `OMACLOUD_GDRIVE_REFRESH_TOKEN`) and
+`init --provider dropbox` (or `OMACLOUD_DROPBOX_REFRESH_TOKEN`) each need someone at
+a browser to allow once. Each person uses their own account, so `invite` doesn't
+apply; `bucket set-key` needs no key id there. Omacloud in a browser doesn't open
+Google Drive accounts yet (`mount` and `agents connect` do).
 
 Settings: `settings resolve PATH --keep local|remote|each`. What syncs per computer:
 `choose` shows every computer's; `choose WHAT sync|backup|off` changes this
@@ -232,8 +246,9 @@ remote settings. Follow the applicable desktop configuration skill when editing
 Omarchy config directly.
 
 Leaving: `omacloud export` prints the plain restic command that restores from the
-storage, with the repository password (and a bucket's key; Dropbox goes through rclone); `--to <folder>` copies the
-repository to a folder first. It prints secrets: the owner runs it.
+storage, with the repository password (and a bucket's key; Google Drive and Dropbox go
+through rclone); `--to <folder>` copies the repository to a folder first. It prints
+secrets: the owner runs it.
 
 Machine migration: `packages restore --from NAME` previews package installation;
 `--yes` runs pacman. `restore-machine --from NAME` is broader: settings, files,

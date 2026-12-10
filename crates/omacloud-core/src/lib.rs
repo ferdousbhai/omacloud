@@ -13,6 +13,7 @@ pub mod bucket_key;
 pub mod chromium;
 pub mod devices;
 pub mod epoch;
+pub mod gdrive;
 pub mod head;
 pub mod ignore;
 pub mod inbox;
@@ -26,8 +27,9 @@ pub mod theme;
 pub mod throttle;
 pub mod wifi;
 
-pub use bucket::{Browsers, BucketCoordinator, Inbox, Links};
+pub use bucket::{Browsers, BucketCoordinator, Inbox, Links, coordinator_beside};
 pub use devices::{Anchor, DeviceChain, DeviceError, JoinRequest, fingerprint};
+pub use gdrive::{GdriveBackend, GdriveCoordinator};
 pub use head::{Coordinator, DirCoordinator, Head, HeadError, HeadTracker};
 pub use ignore::Ignores;
 

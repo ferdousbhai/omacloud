@@ -16,8 +16,9 @@ how it protects your data.
 
 Storage is your choice. Omacloud can keep it for you: 100 GB for $3.99 a
 month or 500 GB for $9.99, with nothing to set up ([below](#storage-at-omacloud)).
-Or use your own: your Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any
-other provider with create-only writes, or a folder on a drive or NAS of yours
+Or use your own: your Google Drive (including a Google One subscription), your
+Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any other provider with
+create-only writes, or a folder on a drive or NAS of yours
 ([docs/providers.md](docs/providers.md)). Then you pay your provider, if
 anything, and Omacloud is free. Either way the storage holds only what your
 computers encrypted. Your family and friends each get an account of their own
@@ -105,10 +106,12 @@ omacloud init --provider omacloud              # 100 GB; --plan 500gb for 500 GB
 It opens Stripe's payment page, and setting up goes on by itself once the
 subscription is paid for ([below](#storage-at-omacloud)).
 
-Or use your own Dropbox: click Set Up With Dropbox, or run this and allow
+Or use your own Google Drive (with your Google One storage) or Dropbox: click
+Set Up With Google Drive or Set Up With Dropbox, or run one of these and allow
 Omacloud in your browser:
 
 ```sh
+omacloud init --provider gdrive
 omacloud init --provider dropbox
 ```
 
@@ -212,9 +215,10 @@ for it to close.
 
 ## Family and friends
 
-Each person gets an account of their own. On Dropbox they run `omacloud init --provider
-dropbox` on their computer and sign in to their own Dropbox, with no invite needed. With
-buckets, each has a bucket of their own, and you can do the setting up. Sharing one
+Each person gets an account of their own. On Google Drive or Dropbox they run
+`omacloud init --provider gdrive` or `omacloud init --provider dropbox` on their
+computer and sign in to their own account, with no invite needed. With buckets,
+each has a bucket of their own, and you can do the setting up. Sharing one
 account wouldn't do: every computer of an account reads all its files and Wi-Fi keys.
 Separate storage also means a computer that's lost or infected can't reach anyone else's backups.
 
@@ -256,8 +260,13 @@ project of their own ([docs/providers.md](docs/providers.md)).
   computer, as on iCloud. So does a folder of home, or a folder directly in
   one, holding a file named `.nosync`: another program keeps it in sync there
   (iCloud for Omarchy puts one in `~/Documents/Notes`, `~/Documents/Reminders`
-  and `~/iCloud Drive` while iCloud keeps them). When that file goes, the folder
-  joins the others' copies and nothing on either side is deleted.
+  and `~/iCloud Drive` while iCloud keeps them). To also sync one with Omacloud
+  while keeping iCloud on, turn it on in Overview under Other syncs or run
+  `omacloud choose Documents/Notes sync` (or `omacloud choose "iCloud Drive" sync`).
+  That choice is per computer — other computers with `.nosync` leave it off so
+  two syncs don't fight, and `.nosync` and `.icloud-notes/` never sync. When
+  `.nosync` goes (`icloud leave`), the folder joins the others' copies and
+  nothing on either side is deleted.
 - **Move from iCloud:** with iCloud for Omarchy installed, the app's menu has
   Move from iCloud…, which hands Notes, Reminders, iCloud Drive or Photos to Omacloud
   for good on this computer (`icloud leave`). Optional: nothing is
@@ -425,7 +434,7 @@ thing Omacloud's own server keeps for someone who doesn't subscribe, and Forget 
 
 Leaving needs nothing from Omacloud: `omacloud export` prints the command that
 has plain restic or rustic restore everything from your storage, with the
-repository's password (and the bucket's key; Dropbox goes through rclone), and `omacloud export --to <folder>` copies the
+repository's password (and the bucket's key; Google Drive and Dropbox go through rclone), and `omacloud export --to <folder>` copies the
 repository to a folder first.
 
 ## A lost computer
@@ -434,7 +443,10 @@ Remove it under Devices and choose It's Lost or Stolen (or `omacloud devices rev
 <fingerprint> --lost`, which asks first; `--yes` where nobody can be asked). It can't
 sync anymore, and everything moves to a new encryption key only the remaining computers
 get. On Dropbox that's all: Dropbox asks you to allow Omacloud again, and the old token
-is revoked by itself once your other computers have switched.
+is revoked by itself once your other computers have switched. On Google Drive, Google
+revokes the old sign-in right away (cutting off the lost computer immediately) and asks
+you to allow Omacloud again; run `omacloud bucket set-key --here-only` on your other
+computers to allow it there too.
 
 A bucket's key takes two more steps, as the removed computer still holds it:
 

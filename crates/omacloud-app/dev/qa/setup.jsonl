@@ -27,6 +27,12 @@
 {"do":"click","role":"button","name":"Back"}
 {"do":"wait","role":"button","name":"Add This Computer","visible":false}
 
+# Google Drive opens What to Sync, and Back returns to setup.
+{"do":"click","role":"button","name":"Set Up With Google Drive"}
+{"do":"wait","role":"button","name":"Continue","visible":true}
+{"do":"click","role":"button","name":"Back"}
+{"do":"wait","role":"button","name":"Continue","visible":false}
+
 # Dropbox, with one more folder. A recovery code that cannot be one is refused before anything runs.
 {"do":"click","role":"button","name":"Set Up With Dropbox"}
 {"do":"wait","role":"button","name":"Continue","visible":true}

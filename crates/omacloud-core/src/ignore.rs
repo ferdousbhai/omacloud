@@ -22,6 +22,8 @@ const FOLDER_FILE: &str = ".omacloudignore";
 /// computer.
 const DEFAULTS: &[&str] = &[
     "*.nosync",
+    // iCloud for Omarchy's Notes sync engine keeps per-computer state in the vault.
+    ".icloud-notes/",
     ".~omacloud-*",
     "*.swp",
     "*.swx",
@@ -114,7 +116,15 @@ mod tests {
         yes("photos/raw.nosync", true);
         yes("photos/raw.nosync/img.cr3", false);
         yes("cache.db.nosync", false);
+        yes(".nosync", false);
+        yes("Documents/Notes/.nosync", false);
         no("nosync.md", false);
+        // iCloud Notes' local engine state stays on this computer when the vault syncs
+        yes("Documents/Notes/.icloud-notes", true);
+        yes("Documents/Notes/.icloud-notes/state.json", false);
+        yes("Documents/Notes/.icloud-notes/background.json", false);
+        no("Documents/Notes/Groceries.md", false);
+        no("Documents/Notes/attachments/pic.png", false);
         Ok(())
     }
 }

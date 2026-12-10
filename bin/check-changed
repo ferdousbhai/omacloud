@@ -42,6 +42,7 @@ bin/**                             all        # the check, and these rules
 vendor/**                          all        # patched rustic and OpenDAL, built into omacloud-core
 server/package-lock.json           all        # a lockfile
 scripts/fake-s3.py                 all        # the stand-in bucket the checks on storage share
+scripts/fake-gdrive.py             sync,connector  # the stand-in Google Drive for gdrive-sync.sh and connector.sh
 
 # The crates. The CLI is built from omacloud-core and omacloud-web; the app from neither, and it runs the
 # CLI only as dev/fake-omacloud in its QA, so a change to one doesn't reach the other's checks.
@@ -70,6 +71,7 @@ install.sh                         packaging  # scripts/tests/installer.py; the 
 # Each script with the check that runs it. A script that isn't listed is everything.
 scripts/restic-compat.sh           sync
 scripts/s3-sync.sh                 sync
+scripts/gdrive-sync.sh             sync
 scripts/s3-choices.sh              sync
 scripts/hosted-storage.sh          sync
 scripts/hosted/**                  sync

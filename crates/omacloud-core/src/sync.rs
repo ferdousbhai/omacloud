@@ -173,6 +173,11 @@ pub struct Folders {
     /// Subfolders this device leaves out, by their path in the account
     /// (`Documents/Notes`).
     pub exclude: BTreeSet<String>,
+    /// Folders holding a [`HELD_MARKER`] (`.nosync`) that this device
+    /// explicitly chose to sync anyway (`Documents/Notes`, `iCloud Drive`),
+    /// by path in the account. Per computer: other computers with `.nosync`
+    /// still leave them out unless they opt in too.
+    pub include_held: BTreeSet<String>,
 }
 
 /// Settings sync for a device (see [`crate::settings`]).
@@ -653,13 +658,21 @@ impl Engine {
 
     /// Change which folders sync here (after `omacloud folders` edited the
     /// config); takes effect on the next sync.
-    pub fn set_folders(&mut self, add: BTreeSet<String>, skip: BTreeSet<String>, exclude: BTreeSet<String>) {
+    pub fn set_folders(
+        &mut self,
+        add: BTreeSet<String>,
+        skip: BTreeSet<String>,
+        exclude: BTreeSet<String>,
+        include_held: BTreeSet<String>,
+    ) {
         if let Some(f) = self.folders.as_mut() {
             f.add = add;
             f.skip = skip;
             f.exclude = exclude;
+            f.include_held = include_held;
             // dropped folders go now; new ones come with the next refresh
             self.synced.retain(|n| !f.skip.contains(n));
+            self.held = self.find_held();
         }
     }
 
@@ -671,12 +684,21 @@ impl Engine {
     }
 
     /// The folders syncing here: account name, and where it is here.
+    /// Top-level folders held out by another sync ([`HELD_MARKER`]) are left out.
     #[must_use]
     pub fn folder_list(&self) -> Vec<(String, PathBuf)> {
         self.synced
             .iter()
+            .filter(|n| !self.held.contains(*n))
             .map(|n| (n.clone(), self.on_disk(Path::new(n))))
             .collect()
+    }
+
+    /// Folders currently held out by another sync ([`HELD_MARKER`]) on this
+    /// computer, by path in the account.
+    #[must_use]
+    pub fn held_folders(&self) -> &BTreeSet<String> {
+        &self.held
     }
 
     /// Read the account's folders from the last synced version, without
@@ -686,12 +708,16 @@ impl Engine {
     ///
     /// If the repository can't be opened.
     pub fn load_folders(&mut self) -> Result<()> {
-        if self.folders.is_none() || self.state.base.is_none() {
+        if self.folders.is_none() {
             return Ok(());
         }
-        let repo = self.open_repo()?;
-        let base = self.base_tree()?;
-        self.refresh_synced(&repo, base)
+        if self.state.base.is_some() {
+            let repo = self.open_repo()?;
+            let base = self.base_tree()?;
+            self.refresh_synced(&repo, base)?;
+        }
+        self.held = self.find_held();
+        Ok(())
     }
 
     /// What `base` has that's left out here: folders and subfolders this
@@ -834,8 +860,10 @@ impl Engine {
     }
 
     /// The folders holding a [`HELD_MARKER`]: a synced folder of home (or,
-    /// syncing one folder, one in it), or a folder directly in one.
+    /// syncing one folder, one in it), or a folder directly in one, unless
+    /// this device explicitly opted to sync it anyway (`include_held`).
     fn find_held(&self) -> BTreeSet<String> {
+        let allowed = |path: &str| self.folders.as_ref().is_some_and(|f| f.include_held.contains(path));
         let marked = |dir: &Path| dir.join(HELD_MARKER).is_file();
         let dirs_in = |dir: &Path| -> Vec<String> {
             let Ok(entries) = fs::read_dir(dir) else {
@@ -855,13 +883,14 @@ impl Engine {
         let mut out = BTreeSet::new();
         for top in tops {
             let dir = self.on_disk(Path::new(&top));
-            if marked(&dir) {
+            if marked(&dir) && !allowed(&top) {
                 _ = out.insert(top);
                 continue;
             }
             for sub in dirs_in(&dir) {
-                if marked(&dir.join(&sub)) {
-                    _ = out.insert(format!("{top}/{sub}"));
+                let rel = format!("{top}/{sub}");
+                if marked(&dir.join(&sub)) && !allowed(&rel) {
+                    _ = out.insert(rel);
                 }
             }
         }
@@ -3047,8 +3076,9 @@ impl Engine {
                     .is_some_and(|c| self.state.dropped.contains(&*c.as_os_str().to_string_lossy()))
             });
         }
-        // a folder another device added syncs here too
+        // a folder another device added syncs here too (unless `.nosync` holds it here)
         self.refresh_synced(repo, Some(snap.tree))?;
+        self.held = self.find_held();
         let mut remote = BTreeMap::new();
         diff(repo, self.base_tree()?, Some(snap.tree), Path::new(""), &mut remote)?;
         // a folder coming back meets the account as a new computer does: what

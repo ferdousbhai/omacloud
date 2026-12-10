@@ -32,10 +32,10 @@ and restores it. What this page leaves out is listed at the end.
 
 ### Where the account is
 
-A bucket account's location is a `RepoSpec` (`omacloud-core/src/repo.rs`):
-an OpenDAL scheme (`opendal:s3` or `opendal:dropbox`) and options,
-`root` among them. Everything below lives under `root`
-(`RepoSpec::under_root`: `<root>/<name>`).
+A remote account's location is a `RepoSpec` (`omacloud-core/src/repo.rs`):
+an OpenDAL scheme (`opendal:s3` or `opendal:dropbox`), or `gdrive` for Google
+Drive (`omacloud-core/src/gdrive.rs`), and options, `root` among them. Everything
+below lives under `root` (`RepoSpec::under_root`: `<root>/<name>`).
 
 - S3 (R2, Hetzner, any S3): `bucket` and `endpoint` as given at `init`;
   `root` only if `--root` was given, else the top of the bucket
@@ -43,6 +43,8 @@ an OpenDAL scheme (`opendal:s3` or `opendal:dropbox`) and options,
 - Dropbox: `root` defaults to `/Omacloud`, inside the Omacloud app's folder
   (`main.rs`, `Provider::Dropbox`; the app folder is `Apps/Omacloud`, see
   [providers.md](providers.md)).
+- Google Drive: `root` defaults to `/Omacloud`, a folder in My Drive created
+  under the `drive.file` scope (`main.rs`, `Provider::Gdrive`).
 
 ```
 <root>/
@@ -137,11 +139,16 @@ Sources: `bucket.rs`, `impl Coordinator for BucketCoordinator`, `CHANGED`,
 `CHECK`, `check`.
 
 Create-only means `If-None-Match: *` on S3, Dropbox's add mode on Dropbox
-(`bucket.rs`, `write_new`; `vendor/opendal-service-dropbox/OMACLOUD.md`):
-the storage refuses a name that exists. A log append is refused unless its
-seq is one past the last (`append_seq`). Every create-only write, grant,
-request and request removal rewrites `changed`; `synced/` and `key-acks/`
-writes don't (`create`, `put`, `put_quietly`, `touch`).
+(`bucket.rs`, `write_new`; `vendor/opendal-service-dropbox/OMACLOUD.md`), or a
+pre-generated Drive file ID via `files.generateIds` on Google Drive (`gdrive.rs`,
+`GdriveCoordinator::append_seq`): `account.json`'s `appProperties` carry the
+initial IDs (`heads_next`, `devices_next`, `epochs_next`, `keys_next`,
+`changed_id`), and each log entry carries the next entry's ID in
+`appProperties.next_id`, so Google Drive refuses a second create with the same
+ID (409 Conflict). The storage refuses a position that exists. A log append is
+refused unless its seq is one past the last (`append_seq`). Every create-only
+write, grant, request and request removal rewrites `changed`; `synced/` and
+`key-acks/` writes don't (`create`, `put`, `put_quietly`, `touch`).
 
 Finding the last entry of a log: list it, take the highest seq, refuse if
 the highest is above the count (a gap: anyone with the bucket's key can

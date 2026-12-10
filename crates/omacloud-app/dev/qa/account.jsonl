@@ -33,6 +33,12 @@
 {"do":"click","role":"list-item","name":"Add a folder from your home"}
 {"do":"set","role":"switch","name":"Recipes","checked":true}
 {"do":"wait","role":"switch","name":"Recipes","checked":true}
+{"do":"set","role":"switch","name":"iCloud Drive","checked":true}
+{"do":"wait","toasts":["Syncing"]}
+{"do":"wait","role":"switch","name":"iCloud Drive","checked":true}
+{"do":"set","role":"switch","name":"iCloud Drive","checked":false}
+{"do":"wait","toasts":["Stopped syncing here"]}
+{"do":"wait","role":"switch","name":"iCloud Drive","checked":false}
 {"do":"set","role":"switch","name":"Omarchy settings","checked":false}
 {"do":"wait","toasts":["Omarchy settings stay here"]}
 {"do":"wait","role":"switch","name":"Omarchy settings","checked":false}

@@ -32,16 +32,28 @@ pub struct RepoSpec {
 const LOCAL_OPTIONS: &[&str] = &["bandwidth", "connections"];
 
 impl RepoSpec {
-    /// At a provider (through OpenDAL: S3 or Dropbox), as opposed to a local path.
+    /// At a provider (S3, Dropbox or Google Drive), as opposed to a local path.
     #[must_use]
     pub fn is_remote(&self) -> bool {
-        self.repository.starts_with("opendal:")
+        self.repository.starts_with("opendal:") || self.is_gdrive()
     }
 
     /// In someone's Dropbox.
     #[must_use]
     pub fn is_dropbox(&self) -> bool {
         self.repository == "opendal:dropbox"
+    }
+
+    /// In someone's Google Drive.
+    #[must_use]
+    pub fn is_gdrive(&self) -> bool {
+        self.repository == "gdrive"
+    }
+
+    /// Whether Omacloud in a browser (`omacloud.computer/files/`) opens this storage.
+    #[must_use]
+    pub fn supports_browser(&self) -> bool {
+        self.repository.starts_with("opendal:")
     }
 
     /// The path of `name` directly under this location's root in its bucket.
@@ -63,7 +75,7 @@ impl RepoSpec {
                     .options
                     .insert("secret_access_key".into(), secret_access_key.clone());
             }
-            Credentials::Dropbox { refresh_token } => {
+            Credentials::OAuth { refresh_token } => {
                 _ = self.options.insert("refresh_token".into(), refresh_token.clone());
             }
         }
@@ -85,6 +97,10 @@ impl RepoSpec {
     fn raw_backends(&self) -> Result<RepositoryBackends> {
         let mut options = self.options.clone();
         _ = options.remove("bandwidth");
+        if self.is_gdrive() {
+            let backend = crate::gdrive::GdriveBackend::new(&options)?;
+            return Ok(RepositoryBackends::new(Arc::new(backend), None));
+        }
         if self.is_dropbox() {
             // Dropbox is slow per request (a pull reads each file with at
             // least one), and limits writes more than reads: enough at once

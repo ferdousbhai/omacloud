@@ -38,6 +38,8 @@ pub fn open_browser(url: &str) {
         "OMACLOUD_SECRET_ACCESS_KEY",
         "OMACLOUD_DROPBOX_AUTH_CODE",
         "OMACLOUD_DROPBOX_REFRESH_TOKEN",
+        "OMACLOUD_GDRIVE_CLIENT_SECRET",
+        "OMACLOUD_GDRIVE_REFRESH_TOKEN",
         "OMACLOUD_CLOUDFLARE_TOKEN",
     ] {
         open.env_remove(var);
