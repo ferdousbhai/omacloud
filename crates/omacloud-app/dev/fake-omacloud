@@ -175,7 +175,7 @@ args = sys.argv[1:]
 if args[:1] == ['--config']:
     args = args[2:]
 JSON = '--json' in args
-args = [a for a in args if a != '--json']
+args = [a for a in args if a not in ('--json', '--')]
 SECRETS = ('OMACLOUD_RECOVERY_CODE', 'OMACLOUD_JOIN_CODE', 'OMACLOUD_SECRET_ACCESS_KEY')
 secrets = [name for name in SECRETS if name in os.environ]
 with open(STATE / 'calls.log', 'a') as log:

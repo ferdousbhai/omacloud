@@ -6,7 +6,6 @@ Item {
   property string text: ""
   property bool active: false
   property bool dimmed: false
-  property int horizontalMargin: 0
   property string tooltipText: ""
   signal pressed(int mouseButton)
 }

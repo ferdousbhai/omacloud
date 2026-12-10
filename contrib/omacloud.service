@@ -1,15 +1,18 @@
 [Unit]
 Description=Keep the omacloud folder in sync
 Documentation=https://github.com/ferdousbhai/omacloud
-After=network-online.target
 # the package enables this for every user; it runs for those who set up
 # omacloud (`omacloud init`)
-ConditionPathExists=%h/.config/omacloud/config.toml
+ConditionPathExists=%E/omacloud/config.toml
 
 [Service]
 ExecStart=/usr/bin/omacloud watch
+KillMode=process
 Restart=on-failure
 RestartSec=10
+# exit code 75: planned restart after an upgrade or config change
+SuccessExitStatus=75
+RestartForceExitStatus=75
 # exit code 2: removed from the account, the coordinator served a history
 # this device refuses, or set up on storage Omacloud no longer uses; a human
 # has to look, so don't restart into it

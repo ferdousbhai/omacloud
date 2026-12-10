@@ -19,23 +19,35 @@ BarWidget {
   // The daemon says the same again every 30 seconds; a line this old, in
   // seconds, was left by one that was killed.
   readonly property int oldAfter: 120
-  readonly property string folder: Quickshell.env("XDG_RUNTIME_DIR") + "/omacloud"
+  readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR")
+  readonly property string folder: runtimeDir ? runtimeDir + "/omacloud" : ""
 
-  // { state, text, at } as `omacloud watch` last wrote it
+  // { state, text, at, sticky? } as `omacloud watch` last wrote it
   property var said: ({})
   property bool fresh: false
   readonly property string state_: fresh && said.state ? said.state : "stopped"
 
   function read(text) {
-    try { root.said = JSON.parse(text) } catch (e) { root.said = {} }
-    var left = root.said.at !== undefined ? root.said.at + root.oldAfter - Date.now() / 1000 : 0
+    try {
+      const parsed = JSON.parse(text)
+      root.said = (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : {}
+    } catch (e) {
+      root.said = {}
+    }
+    if (root.said.sticky === true) {
+      root.fresh = true
+      old.stop()
+      return
+    }
+    var at = (typeof root.said.at === "number" && isFinite(root.said.at)) ? root.said.at : null
+    var left = at !== null ? at + root.oldAfter - Date.now() / 1000 : 0
     root.fresh = left > 0
     // Nothing tells of a daemon that was killed, so the line's own age has
     // to: one timer, set for the moment this line goes old, which a living
     // daemon's next line sets again long before it runs out. A daemon that
     // said it stopped has no more to say, and nothing waits for it.
     if (root.fresh && root.said.state !== "stopped") {
-      old.interval = Math.ceil(left * 1000)
+      old.interval = Math.max(1000, Math.min(Math.ceil(left * 1000), root.oldAfter * 1000))
       old.restart()
     } else {
       old.stop()
@@ -48,13 +60,13 @@ BarWidget {
   // which at login may be after the bar starts: so the folder is made here
   // first, once, and reading the file again sets the watch anew.
   Process {
-    running: true
+    running: root.folder !== ""
     command: ["mkdir", "-p", "-m", "700", root.folder]
     onExited: file.reload()
   }
   FileView {
     id: file
-    path: root.folder + "/bar.json"
+    path: root.folder ? root.folder + "/bar.json" : ""
     watchChanges: true
     printErrors: false
     onLoaded: root.read(file.text())
@@ -99,7 +111,7 @@ BarWidget {
       ? strings.t("daemon." + root.said.text, root.said.text)
       : strings.t("daemon.not running")))
     onPressed: function(mouseButton) {
-      if (root.bar) root.bar.run("omacloud open")
+      if (mouseButton === Qt.LeftButton && root.bar) root.bar.run("omacloud open")
     }
   }
 }

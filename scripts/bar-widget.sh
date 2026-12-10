@@ -66,6 +66,10 @@ gdk=()
 if command -v broadwayd >/dev/null; then
   XDG_RUNTIME_DIR="$work/run" broadwayd --unixsocket "$work/run/web" :47 >/dev/null 2>&1 &
   broadway=$!
+  for _ in $(seq 30); do
+    [ -S "$work/run/web" ] && break
+    sleep 0.1
+  done
   gdk=(GDK_BACKEND=broadway BROADWAY_DISPLAY=:47)
 fi
 env -u WAYLAND_DISPLAY -u DISPLAY HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_CACHE_HOME="$work/home/cache" \
@@ -123,11 +127,21 @@ shows 5 'synced | Omacloud: up to date'
 # and one that stops says so itself.
 say stopped 'not running'
 shows 5 'stopped | Omacloud: not running'
-# A line that is no JSON reads as no daemon, not as the one before.
+# A line that is no JSON, or JSON null, reads as no daemon, not as the one before.
 say synced 'up to date'
 shows 5 'synced | Omacloud: up to date'
 printf 'half a li' >"$work/run/omacloud/bar.json"
 shows 5 'stopped | Omacloud: not running'
+say synced 'up to date'
+shows 5 'synced | Omacloud: up to date'
+printf 'null' >"$work/run/omacloud/bar.json"
+shows 5 'stopped | Omacloud: not running'
+
+# A sticky stop alert stays shown even after oldAfter has passed.
+printf '{"state":"attention","text":"stopped: open Omacloud to see why","at":%s,"sticky":true}' $(($(date +%s) - 300)) \
+  >"$work/run/omacloud/bar.json.part"
+mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
+shows 5 'attention | Omacloud: stopped: open Omacloud to see why'
 
 # Markup in a line is shown as text, never read as a tag by the bar's tooltip.
 say attention '<img src=x>'

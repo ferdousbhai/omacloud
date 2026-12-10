@@ -19,12 +19,13 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{Command, Stdio},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use omui::gtk::{self, gio, glib, prelude::*};
@@ -137,7 +138,6 @@ impl Failure {
             ),
             "settings_off" => tr("This travels with settings sync, which is off here. Turn it on under Omarchy."),
             "already_set_up" => tr("This computer is already set up."),
-            "cancelled" => tr("Cancelled"),
             _ => return None,
         };
         Some(text)
@@ -147,7 +147,14 @@ impl Failure {
     fn english(&self) -> String {
         let mut hint = self.hint.chars();
         match hint.next() {
-            Some(first) => format!("{}. {}{}", self.message, first.to_uppercase(), hint.as_str()),
+            Some(first) => {
+                let sep = if self.message.ends_with(['.', '!', '?']) {
+                    " "
+                } else {
+                    ". "
+                };
+                format!("{}{sep}{}{}", self.message, first.to_uppercase(), hint.as_str())
+            }
             None => self.message.clone(),
         }
     }
@@ -160,19 +167,25 @@ impl Failure {
 }
 
 /// `argv` as a command: `omacloud ...` means the CLI with this app's config.
-fn command(argv: &[String], env: &[(String, String)]) -> Command {
+fn command(argv: &[String], env: &[(String, String)], json: bool) -> Command {
     let (program, args) = argv.split_first().expect("a program to run");
     let mut cmd = if program == "omacloud" {
         let mut c = Command::new(std::env::var("OMACLOUD_BIN").unwrap_or_else(|_| program.clone()));
         if let Ok(config) = std::env::var("OMACLOUD_CONFIG") {
             c.arg("--config").arg(config);
         }
+        if json {
+            c.arg("--json");
+        }
         c
     } else {
         Command::new(program)
     };
-    cmd.args(args)
-        .env("RUST_LOG", "warn")
+    cmd.args(args);
+    if json && program != "omacloud" {
+        cmd.arg("--json");
+    }
+    cmd.env("RUST_LOG", "warn")
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null());
     cmd
@@ -200,7 +213,7 @@ fn text_failure(stderr: &[u8], program: &str) -> Failure {
 /// Run another program to completion: its stdout, or the last line of
 /// stderr on failure.
 fn run(argv: &[String]) -> Result<String, Failure> {
-    let out = command(argv, &[])
+    let out = command(argv, &[], false)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -214,8 +227,7 @@ fn run(argv: &[String]) -> Result<String, Failure> {
 /// Run `omacloud ...` (or another program with the same contract) with
 /// `--json`: the result's `data`, or its error.
 fn cli(argv: &[String], env: &[(String, String)]) -> Result<Value, Failure> {
-    let out = command(argv, env)
-        .arg("--json")
+    let out = command(argv, env, true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -288,9 +300,10 @@ fn pty() -> std::io::Result<(File, OwnedFd)> {
 fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure> {
     let no_terminal = |e: std::io::Error| Failure::local("app-terminal", e.to_string());
     let (mut master, slave) = pty().map_err(no_terminal)?;
-    let mut cmd = command(argv, env);
+    let mut cmd = command(argv, env, false);
     let stdin = slave.try_clone().map_err(no_terminal)?;
-    cmd.stdin(Stdio::from(stdin))
+    cmd.env("OMACLOUD_ERROR_FORMAT", "json")
+        .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(slave))
         .stderr(Stdio::piped());
     let mut child = cmd
@@ -311,9 +324,14 @@ fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure>
     });
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
-    // EIO once the child closed the terminal
-    while let Ok(n @ 1..) = master.read(&mut buf) {
-        out.extend_from_slice(&buf[..n]);
+    // EIO once the child closed the terminal; retry on EINTR
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
     let status = child
         .wait()
@@ -322,7 +340,10 @@ fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure>
     if status.success() {
         return Ok(String::from_utf8_lossy(&out).replace('\r', ""));
     }
-    let mut failure = text_failure(&errors, &argv[0]);
+    let mut failure = match envelope(b"", &errors, &argv[0]) {
+        Err(f) => f,
+        Ok(_) => text_failure(&errors, &argv[0]),
+    };
     failure.omacloud = argv[0] == "omacloud";
     Err(failure)
 }
@@ -365,6 +386,18 @@ fn tty_then(argv: &[&str], env: Vec<(String, String)>, then: impl FnOnce(Result<
     in_background(move || cli_tty(&argv, &env), then);
 }
 
+/// How long a folder size measured by `du` stays fresh before re-measuring.
+const SIZE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct InFlight {
+    sync: Cell<bool>,
+    web_link: Cell<bool>,
+    join_code: Cell<bool>,
+    icloud: Cell<bool>,
+    restore: Cell<bool>,
+}
+
 struct Ui {
     window: gtk::ApplicationWindow,
     stack: gtk::Stack,
@@ -383,9 +416,15 @@ struct Ui {
     /// The last `omacloud status`: the pages are drawn from it, after each
     /// change and again after a switch of language.
     status: RefCell<Option<Result<Value, Failure>>>,
-    /// Each folder's size as `du` last measured it, so that a page drawn
-    /// again shows it at once.
-    sizes: RefCell<HashMap<String, u64>>,
+    /// Generation counter for `refresh()`, so older out-of-order responses are ignored.
+    refresh_gen: Cell<u64>,
+    /// In-flight guards for async actions that shouldn't double-open dialogs or pile up.
+    busy: InFlight,
+    /// Each folder's size as `du` last measured it (with timestamp), so that a page drawn
+    /// again shows it at once without re-running `du` on every redraw.
+    sizes: RefCell<HashMap<String, (u64, Instant)>>,
+    /// Paths currently being weighed by a background `du`.
+    sizing: RefCell<HashSet<String>>,
     /// The desktop's file chooser, through its portal (the scripted QA answers in the portal's place).
     picker: Rc<dyn omui::FilePicker>,
 }
@@ -402,20 +441,19 @@ impl Ui {
         self.shell.toast(text);
     }
 
-    /// Run an action, say how it went, and show the new state.
-    fn act(self: &Rc<Self>, argv: &[&str], done: &str) {
-        self.act_env(argv, Vec::new(), done);
+    fn is_open(&self) -> bool {
+        self.window.application().is_some()
     }
 
-    /// [`Ui::act`], with secrets passed through the environment.
-    fn act_env(self: &Rc<Self>, argv: &[&str], env: Vec<(String, String)>, done: &str) {
+    /// Run an action, say how it went, and show the new state.
+    fn act(self: &Rc<Self>, argv: &[&str], done: &str) {
         let (ui, done) = (self.clone(), done.to_string());
         let then = move |r: Result<(), Failure>| {
             ui.toast(&r.map_or_else(|e| e.shown(), |()| done));
             ui.refresh();
         };
         if argv.first() == Some(&"omacloud") {
-            cli_then(argv, env, move |r| then(r.map(drop)));
+            cli_then(argv, Vec::new(), move |r| then(r.map(drop)));
         } else {
             run_then(argv, move |r| then(r.map(drop)));
         }
@@ -430,11 +468,16 @@ impl Ui {
         // A command that outlived the window (`in_background`) has no page
         // to draw again, and asking for the status would only keep the app
         // from ending. A closed window has left its application.
-        if self.window.application().is_none() {
+        if !self.is_open() {
             return;
         }
+        let seq = self.refresh_gen.get().wrapping_add(1);
+        self.refresh_gen.set(seq);
         let ui = self.clone();
         cli_then(&["omacloud", "status"], Vec::new(), move |status| {
+            if ui.refresh_gen.get() != seq || !ui.is_open() {
+                return;
+            }
             if let Ok(s) = &status
                 && s["set_up"] == Value::Bool(false)
                 && let Some(kind) = s["storage_gone"].as_str()
@@ -482,7 +525,7 @@ impl Ui {
                 } else {
                     (focus_path(root), None)
                 };
-                put(&self.overview, &overview(self, &s));
+                put(&self.overview, &overview(self, &s, again));
                 put(&self.devices, &devices(self, &s));
                 put(&self.settings, &settings(self, &s));
                 put(&self.secrets, &secrets(self, &s));
@@ -509,7 +552,10 @@ impl Ui {
                     &self.secrets,
                     &self.recovery,
                 ] {
-                    put(page, &not_set_up(&why).widget);
+                    put(
+                        page,
+                        &EmptyState::new(Some(name::CLOUD), &tr("Nothing to show yet"), Some(&why)).widget,
+                    );
                 }
             }
         }
@@ -690,8 +736,14 @@ fn shortcuts(app: &gtk::Application, ui: &Rc<Ui>) {
     }
     // The tabs and Sync now are hidden through setup, and so are their keys.
     add(ui, "sync", None, |ui, _| {
-        if ui.header.is_visible() {
-            ui.act(&["omacloud", "sync"], &tr("Synced"));
+        if ui.header.is_visible() && !ui.busy.sync.replace(true) {
+            let ui = ui.clone();
+            let done = tr("Synced");
+            cli_then(&["omacloud", "sync"], Vec::new(), move |r| {
+                ui.busy.sync.set(false);
+                ui.toast(&r.map_or_else(|e| e.shown(), |_| done));
+                ui.refresh();
+            });
         }
     });
     add(ui, "page", Some(glib::VariantTy::STRING), |ui, page| {
@@ -792,11 +844,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     if has_menu {
         let menu = gio::Menu::new();
         fill_menu(&menu);
-        let button = gtk::MenuButton::builder()
-            .icon_name(name::MENU)
-            .has_frame(false)
-            .menu_model(&menu)
-            .build();
+        let button = omui::icon_menu_button(name::MENU, "", &menu);
         bind_tooltip(&button, "Main menu");
         i18n::on_change(&button, move || fill_menu(&menu));
         header.pack_end(&button);
@@ -826,7 +874,10 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         setting_up: Cell::new(false),
         setup_nav: RefCell::new(None),
         status: RefCell::new(None),
+        refresh_gen: Cell::new(0),
+        busy: InFlight::default(),
         sizes: RefCell::default(),
+        sizing: RefCell::default(),
         picker: Rc::new(omui::PortalFilePicker::new()),
     });
     shortcuts(app, &ui);
@@ -1115,14 +1166,14 @@ fn text(v: &Value) -> String {
     }
 }
 
+fn array(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
 fn row(title: &str, subtitle: &str) -> Row {
     let row = Row::new(title, subtitle);
     row.set_subtitle_selectable(true);
     row
-}
-
-fn group(title: &str, description: &str) -> Group {
-    Group::new(title, description)
 }
 
 /// A page of groups, as wide as a column of settings reads well.
@@ -1136,10 +1187,6 @@ fn button(label: &str, class: Option<&str>) -> gtk::Button {
         b.add_css_class(c);
     }
     b
-}
-
-fn not_set_up(why: &str) -> EmptyState {
-    EmptyState::new(Some(name::CLOUD), &tr("Nothing to show yet"), Some(why))
 }
 
 /// Makes `child` the dialog's own widget, for one that only shows something:
@@ -1197,6 +1244,9 @@ fn run_init(ui: &Rc<Ui>, args: Vec<String>, env: Vec<(String, String)>, wait: im
             busy.force_close();
             // set up: keep it syncing from now on, not from the next login
             run_then(&["systemctl", "--user", "start", "omacloud"], |_| {});
+            if !ui2.is_open() {
+                return;
+            }
             let code = out
                 .lines()
                 .find_map(|l| l.strip_prefix("recovery code: "))
@@ -1247,7 +1297,7 @@ fn show_recovery_code(ui: &Rc<Ui>, code: String) {
     // typed back, so nobody clicks past the one chance to keep it
     let (check_row, check) = omui::entry_row("", "");
     check_row.set_title_translated("Type its last four characters");
-    let typed_back = group("", "");
+    let typed_back = Group::new("", "");
     typed_back.add(&check_row.widget);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     body.append(&label);
@@ -1417,7 +1467,7 @@ fn step(nav: Option<&Nav>, title: &str, content: &impl IsA<gtk::Widget>, action:
 
 /// For someone who lost every computer: out of the way of everyone else.
 fn recovery_group() -> (Group, gtk::PasswordEntry) {
-    let g = group("", "");
+    let g = Group::new("", "");
     let more = ExpanderRow::new(&tr("Lost every computer?"), "");
     let (row, code) = omui::password_row(&tr("Recovery code"));
     more.add_row(&row.widget);
@@ -1438,7 +1488,7 @@ fn recovery_env(ui: &Rc<Ui>, entry: &gtk::PasswordEntry) -> Option<Vec<(String, 
     }
 }
 
-fn gdrive_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
+fn oauth_step(ui: &Rc<Ui>, nav: &Nav, provider: &'static str, wait: fn() -> String) -> gtk::Box {
     let (page, column) = page();
     let (what, sync_args) = choose_what_syncs(ui);
     column.append(&what.widget);
@@ -1450,34 +1500,23 @@ fn gdrive_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         let Some(env) = recovery_env(&ui, &rescue) else {
             return;
         };
-        let mut args = vec!["--provider".to_string(), "gdrive".to_string()];
+        let mut args = vec!["--provider".to_string(), provider.to_string()];
         args.extend(sync_args());
-        run_init(&ui, args, env, || {
-            tr("Allow Omacloud in Google Drive in your browser. Setting up can then take a minute.")
-        });
+        run_init(&ui, args, env, wait);
     });
     step(Some(nav), &tr("What to Sync"), &page, Some(&connect))
 }
 
+fn gdrive_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
+    oauth_step(ui, nav, "gdrive", || {
+        tr("Allow Omacloud in Google Drive in your browser. Setting up can then take a minute.")
+    })
+}
+
 fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
-    let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui);
-    column.append(&what.widget);
-    let (rescue_group, rescue) = recovery_group();
-    column.append(&rescue_group.widget);
-    let connect = button(&tr("Continue"), Some("suggested-action"));
-    let ui = ui.clone();
-    connect.connect_clicked(move |_| {
-        let Some(env) = recovery_env(&ui, &rescue) else {
-            return;
-        };
-        let mut args = vec!["--provider".to_string(), "dropbox".to_string()];
-        args.extend(sync_args());
-        run_init(&ui, args, env, || {
-            tr("Allow Omacloud in Dropbox in your browser. Setting up can then take a minute.")
-        });
-    });
-    step(Some(nav), &tr("What to Sync"), &page, Some(&connect))
+    oauth_step(ui, nav, "dropbox", || {
+        tr("Allow Omacloud in Dropbox in your browser. Setting up can then take a minute.")
+    })
 }
 
 /// The plans with storage, as `init --plan` names them.
@@ -1486,7 +1525,7 @@ const STORAGE_PLANS: [&str; 2] = ["100gb", "500gb"];
 fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
     // the page's title says what it is
-    let storage = group(
+    let storage = Group::new(
         "",
         &tr(
             "Nothing to set up at a provider. Your files are encrypted here first, so Omacloud can't read them. It's a \
@@ -1525,7 +1564,7 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
     let (what, sync_args) = choose_what_syncs(ui);
-    let create = group(
+    let create = Group::new(
         &tr("Your bucket"),
         &tr("Make a private bucket and a key that reaches it at your provider, then give them here."),
     );
@@ -1620,7 +1659,7 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
     let (what, sync_args) = choose_what_syncs(ui);
-    let join = group(
+    let join = Group::new(
         &tr("Your code"),
         &tr(
             "On your other computer, open Omacloud, go to Devices and click Show Join Code, then paste it here. \
@@ -1685,10 +1724,10 @@ fn synced_when(t: u64) -> String {
     }
 }
 
-fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
+fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let (page, column) = page();
 
-    let sync = group("", "");
+    let sync = Group::new("", "");
     let search = row(
         &tr("Find files by meaning"),
         &tr("Optional Recall · searches folders selected in Recall settings"),
@@ -1698,7 +1737,14 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     launch.connect_clicked(move |_| {
         let ui = ui2.clone();
         omui::background(
-            || Command::new("recall").arg("toggle").status(),
+            || {
+                Command::new("recall")
+                    .arg("toggle")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            },
             move |result| {
                 if !matches!(result, Ok(Ok(status)) if status.success()) {
                     ui.toast(&tr("Recall is unavailable. Use Open on a sync folder to browse files."));
@@ -1711,7 +1757,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let mut folder_groups = Vec::new();
     let mut folder_group_row = None;
     if folders.is_object() {
-        folder_groups = what_syncs(ui, s);
+        folder_groups = what_syncs(ui, s, again);
     } else {
         let folder = text(&s["folder"]);
         let folder_row = row(&tr("Folder"), &folder);
@@ -1776,7 +1822,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     for g in &folder_groups {
         column.append(&g.widget);
     }
-    let files = group(
+    let files = Group::new(
         &tr("Your files"),
         &tr("Anything named like name.nosync stays on this computer only."),
     );
@@ -1812,7 +1858,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     ] {
         details.add_row(&row(&title, &value).widget);
     }
-    let more = group("", "");
+    let more = Group::new("", "");
     more.add(&details.widget);
     column.append(&more.widget);
     page
@@ -1822,7 +1868,7 @@ fn overview(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
 /// last version back where it was.
 fn show_deleted(ui: &Rc<Ui>) {
     let (page, column) = page();
-    let list = Rc::new(group("", ""));
+    let list = Rc::new(Group::new("", ""));
     column.append(&list.widget);
     let dialog = Dialog::new(Some(""), None);
     dialog.set_heading_translated("Recently Deleted");
@@ -1879,7 +1925,8 @@ fn show_deleted(ui: &Rc<Ui>) {
             }
             let put = button("", Some("flat"));
             i18n::bind_label(&put, "Put Back");
-            let (ui, group, rw2) = (ui.clone(), list.clone(), rw.clone());
+            // weak refs break the list -> row -> button -> list/row cycle
+            let (ui, group, rw2) = (ui.clone(), Rc::downgrade(&list), rw.widget.downgrade());
             let (path, version) = (text(&f["path"]), f["version"].to_string());
             // Not made insensitive while it runs: GTK takes the keyboard from a button that is, and from one that
             // is removed, to nowhere. So a press while one runs does nothing, and the keyboard is moved on to the
@@ -1891,12 +1938,14 @@ fn show_deleted(ui: &Rc<Ui>) {
                 }
                 let (ui, list, rw, busy) = (ui.clone(), group.clone(), rw2.clone(), busy.clone());
                 cli_then(
-                    &["omacloud", "restore", &path, "--at", &version, "--to", &path],
+                    &["omacloud", "restore", "--at", &version, "--to", &path, "--", &path],
                     Vec::new(),
                     move |r| match r {
                         Ok(_) => {
-                            hand_on_focus(&rw.widget);
-                            list.remove(&rw.widget);
+                            if let (Some(list), Some(rw)) = (list.upgrade(), rw.upgrade()) {
+                                hand_on_focus(&rw);
+                                list.remove(&rw);
+                            }
                             ui.toast(&tr("Put back"));
                         }
                         Err(e) => {
@@ -1958,7 +2007,11 @@ fn secs_since(t: u64) -> u64 {
 fn short_path(path: &str) -> String {
     std::env::var("HOME")
         .ok()
-        .and_then(|h| path.strip_prefix(&h).map(|rest| format!("~{rest}")))
+        .and_then(|h| {
+            let h = h.trim_end_matches('/');
+            let rest = path.strip_prefix(h)?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
+        })
         .unwrap_or_else(|| path.to_string())
 }
 
@@ -1980,24 +2033,56 @@ fn human(bytes: u64) -> String {
 }
 
 /// Show `path` and, once measured, its size as `row`'s subtitle.
-fn subtitle_with_size(ui: &Rc<Ui>, row: &Row, path: &str) {
+/// Skips spawning `du` on language-only redraws (`again`), when a recent measurement
+/// is cached, or when one is already in flight; runs off the main thread without
+/// holding the application alive on close.
+fn subtitle_with_size(ui: &Rc<Ui>, row: &Row, path: &str, again: bool) {
     let shown = short_path(path);
     let with_size = move |bytes: u64| tr!("{} · {}", shown, human(bytes));
-    match ui.sizes.borrow().get(path) {
-        Some(bytes) => row.set_subtitle(&with_size(*bytes)),
+    let cached = ui.sizes.borrow().get(path).copied();
+    match cached {
+        Some((bytes, _)) => row.set_subtitle(&with_size(bytes)),
         None => row.set_subtitle(&short_path(path)),
     }
-    if !std::path::Path::new(path).is_dir() {
+    if again || cached.is_some_and(|(_, at)| at.elapsed() < SIZE_TTL) {
+        return;
+    }
+    if !ui.sizing.borrow_mut().insert(path.to_string()) {
         return;
     }
     let (row, ui, key) = (row.clone(), ui.clone(), path.to_string());
-    run_then(&["du", "-sb", path], move |r| {
-        if let Some(bytes) = r
-            .ok()
-            .and_then(|out| out.split_whitespace().next()?.parse::<u64>().ok())
-        {
-            ui.sizes.borrow_mut().insert(key, bytes);
-            row.set_subtitle(&with_size(bytes));
+    let path_owned = path.to_string();
+    glib::MainContext::default().spawn_local(async move {
+        let bytes = gio::spawn_blocking(move || {
+            std::path::Path::new(&path_owned)
+                .is_dir()
+                .then(|| {
+                    Command::new("du")
+                        .args(["-sb", "--", &path_owned])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .split_whitespace()
+                                .next()?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                })
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        ui.sizing.borrow_mut().remove(&key);
+        if let Some(bytes) = bytes {
+            ui.sizes.borrow_mut().insert(key, (bytes, Instant::now()));
+            if row.widget.root().is_some() {
+                row.set_subtitle(&with_size(bytes));
+            }
         }
     });
 }
@@ -2029,9 +2114,13 @@ fn phone_button(ui: &Rc<Ui>) -> gtk::Button {
 /// its browser with nothing typed. The link works for five minutes, and
 /// closes with this dialog.
 fn show_web_link(ui: &Rc<Ui>) {
+    if ui.busy.web_link.replace(true) {
+        return;
+    }
     let ui2 = ui.clone();
     // it opens the account's files: printed only to a terminal
     tty_then(&["omacloud", "web-link", "--keep"], Vec::new(), move |r| {
+        ui2.busy.web_link.set(false);
         let link = match r {
             Err(e) => return ui2.toast(&e.shown()),
             Ok(out) => out
@@ -2041,6 +2130,15 @@ fn show_web_link(ui: &Rc<Ui>) {
                 .trim()
                 .to_string(),
         };
+        if !ui2.is_open() {
+            if !link.is_empty() {
+                cli_then(&["omacloud", "web-link", "--close"], Vec::new(), |_| {});
+            }
+            return;
+        }
+        if link.is_empty() {
+            return ui2.toast(&tr("Couldn't draw the link"));
+        }
         let Ok(code) = qrcode::QrCode::with_error_correction_level(&link, qrcode::EcLevel::L) else {
             return ui2.toast(&tr("Couldn't draw the link"));
         };
@@ -2105,29 +2203,28 @@ const OMARCHY_FOLDERS: [&str; 6] = ["Desktop", "Documents", "Pictures", "Music",
 /// What syncs on this computer, each with a switch, as iCloud lists what it
 /// keeps in step: every folder, Omarchy's usual ones first and a person's
 /// own after, all alike; and Omarchy settings.
-fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
-    let empty = Vec::new();
+fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
     let folders = &s["folders"];
-    let held = folders["held"].as_array().unwrap_or(&empty);
-    let held_top: std::collections::HashSet<String> = held
+    let held = array(&folders["held"]);
+    let held_top: HashSet<String> = held
         .iter()
         .map(|h| text(&h["name"]))
         .filter(|n| !n.contains('/'))
         .collect();
     let mut rows: Vec<(String, String, &'static str)> = Vec::new();
-    for f in folders["synced"].as_array().unwrap_or(&empty) {
+    for f in array(&folders["synced"]) {
         let name = text(&f["name"]);
         if !held_top.contains(&name) {
             rows.push((name, text(&f["path"]), "synced"));
         }
     }
-    for f in folders["skipped"].as_array().unwrap_or(&empty) {
+    for f in array(&folders["skipped"]) {
         let name = text(&f["name"]);
         if !held_top.contains(&name) {
             rows.push((name, text(&f["path"]), "skipped"));
         }
     }
-    for f in folders["others"].as_array().unwrap_or(&empty) {
+    for f in array(&folders["others"]) {
         let name = text(&f["name"]);
         if !held_top.contains(&name) {
             rows.push((name, text(&f["path"]), "off"));
@@ -2142,7 +2239,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
             let name = name2.clone();
             if want {
                 let verb = if state == "skipped" { "unskip" } else { "add" };
-                ui2.act(&["omacloud", "folders", verb, &name], &tr("Syncing"));
+                ui2.act(&["omacloud", "folders", verb, "--", &name], &tr("Syncing"));
             } else {
                 let ui3 = ui2.clone();
                 let ui4 = ui2.clone();
@@ -2161,18 +2258,22 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
                 dialog.set_close_response("cancel");
                 dialog.connect_response(move |_, id| {
                     if id == "skip" {
-                        ui3.act(&["omacloud", "folders", "skip", &name], &tr("Stopped syncing here"));
+                        ui3.act(
+                            &["omacloud", "folders", "skip", "--", &name],
+                            &tr("Stopped syncing here"),
+                        );
                     } else {
-                        ui4.refresh();
+                        // reset the switch visually from cached status without a network round-trip
+                        ui4.render(false);
                     }
                 });
                 dialog.present(&ui2.window);
             }
         });
-        subtitle_with_size(ui, &r, &path);
+        subtitle_with_size(ui, &r, &path, again);
         r
     };
-    let folders_group = group(
+    let folders_group = Group::new(
         &tr("Folders"),
         &tr("Each one is the same on all your computers that sync it."),
     );
@@ -2183,14 +2284,14 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
         folders_group.add(&folder_row(r).widget);
     }
     // every other folder of home, a switch each
-    let more = folders["more"].as_array().unwrap_or(&empty);
+    let more = array(&folders["more"]);
     if !more.is_empty() {
         let x = ExpanderRow::new(&tr("Add a folder from your home"), "");
         for f in more {
             let (name, ui2) = (text(&f["name"]), ui.clone());
             let name2 = name.clone();
             let r = switch_row(&name, false, move |_| {
-                ui2.act(&["omacloud", "folders", "add", &name2], &tr("Syncing"));
+                ui2.act(&["omacloud", "folders", "add", "--", &name2], &tr("Syncing"));
             });
             r.set_subtitle(&short_path(&text(&f["path"])));
             x.add_row(&r.widget);
@@ -2203,7 +2304,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
     // folders kept in sync by another app (`.nosync`, such as iCloud for
     // Omarchy's Notes, Reminders and iCloud Drive): off by default, opt in here
     if !held.is_empty() {
-        let other = group(
+        let other = Group::new(
             &tr("Other syncs"),
             &tr("Synced by another app, so off by default. Leave off on other computers that run that app."),
         );
@@ -2220,9 +2321,9 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
                     } else {
                         tr("Stopped syncing here")
                     };
-                    ui2.act(&["omacloud", "choose", &name2, word], &toast);
+                    ui2.act(&["omacloud", "choose", "--", &name2, word], &toast);
                 });
-                subtitle_with_size(ui, &r, &path);
+                subtitle_with_size(ui, &r, &path, again);
                 other.add(&r.widget);
             } else {
                 let parent = name.split('/').next().unwrap_or("").to_string();
@@ -2230,7 +2331,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
                 let b = button(&tr!("Sync ~/{}", parent), Some("flat"));
                 let (ui2, parent2) = (ui.clone(), parent);
                 b.connect_clicked(move |_| {
-                    ui2.act(&["omacloud", "choose", &parent2, "sync"], &tr("Syncing"));
+                    ui2.act(&["omacloud", "choose", "--", &parent2, "sync"], &tr("Syncing"));
                 });
                 r.add_suffix(&b);
                 other.add(&r.widget);
@@ -2240,7 +2341,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
     }
 
     // Omarchy settings, beside the folders, as iCloud lists more than files
-    let settings_group = group(&tr("Settings"), "");
+    let settings_group = Group::new(&tr("Settings"), "");
     let settings_on = s["settings"]["on"].as_bool().unwrap_or(false);
     let ui2 = ui.clone();
     let settings = switch_row(&tr("Omarchy settings"), settings_on, move |want| {
@@ -2265,8 +2366,10 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value) -> Vec<Group> {
 /// switches for the usual folders and Omarchy settings, with their sizes.
 /// Returns the group and what to add to `omacloud init`.
 fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
-    let g = group(&tr("What to sync"), &tr("You can change these any time."));
+    let g = Group::new(&tr("What to sync"), &tr("You can change these any time."));
     let home = std::env::var("HOME").unwrap_or_default();
+    let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let dirs = std::fs::read_to_string(format!("{config_home}/user-dirs.dirs")).unwrap_or_default();
     // where this computer keeps each (a German one's Documents is Dokumente)
     // None when this computer points the folder at home itself, as Omarchy
     // does with Desktop: there's nothing to sync
@@ -2275,7 +2378,6 @@ fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
             "Downloads" => "DOWNLOAD".to_string(),
             other => other.to_uppercase(),
         };
-        let dirs = std::fs::read_to_string(format!("{home}/.config/user-dirs.dirs")).unwrap_or_default();
         let set = dirs
             .lines()
             .find_map(|l| l.trim().strip_prefix(&format!("XDG_{key}_DIR=")).map(str::to_string))
@@ -2299,7 +2401,7 @@ fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
             continue;
         };
         let (row, switch) = omui::switch_row(name, "", on);
-        subtitle_with_size(ui, &row, &path);
+        subtitle_with_size(ui, &row, &path, false);
         g.add(&row.widget);
         switches.push((name, switch));
     }
@@ -2322,12 +2424,10 @@ fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
 
 fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let (page, column) = page();
-    let empty = Vec::new();
-    let list = |k: &str| s[k].as_array().unwrap_or(&empty).clone();
 
-    let requests = list("requests");
+    let requests = array(&s["requests"]);
     if !requests.is_empty() {
-        let g = group(
+        let g = Group::new(
             &tr("Asking to join"),
             &tr("Approve a device only if it shows the same fingerprint."),
         );
@@ -2361,7 +2461,7 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     }
 
     let me = &s["this_device"];
-    let g = group(
+    let g = Group::new(
         &tr("Devices"),
         &if me["role"] == "waiting" {
             tr("This device is waiting for approval.")
@@ -2380,7 +2480,7 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         Some("gdrive") => StorageKind::Gdrive,
         _ => StorageKind::Bucket,
     };
-    for d in list("devices") {
+    for d in array(&s["devices"]) {
         let (name, fp) = (text(&d["name"]), text(&d["fingerprint"]));
         let rw = row(&name, &fp);
         if d["this"].as_bool() == Some(true) {
@@ -2429,9 +2529,9 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     }
     column.append(&g.widget);
 
-    let browsers = list("browsers");
+    let browsers = array(&s["browsers"]);
     if !browsers.is_empty() {
-        let g = group(
+        let g = Group::new(
             &tr("Browsers that stay signed in"),
             &tr("A phone or another device that opens your files in its browser without a new code each time."),
         );
@@ -2475,9 +2575,9 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
 
     column.append(&each_computer(ui, &s["choices"]).widget);
 
-    let removed = list("removed");
+    let removed = array(&s["removed"]);
     if !removed.is_empty() {
-        let g = group(&tr("Removed"), "");
+        let g = Group::new(&tr("Removed"), "");
         for d in removed {
             g.add(&row(&text(&d["name"]), &text(&d["fingerprint"])).widget);
         }
@@ -2508,14 +2608,13 @@ fn each_computer(ui: &Rc<Ui>, choices: &Value) -> Group {
         "off" => name::UNAVAILABLE,
         _ => name::QUESTION,
     };
-    let g = group(
+    let g = Group::new(
         &tr("What each computer keeps"),
         &tr("Synced: the same on every computer. Backed up only: kept from that computer, not synced. Off: neither."),
     );
     let me = text(&choices["this_device"]);
-    let empty = Vec::new();
-    let items = choices["items"].as_array().unwrap_or(&empty);
-    for device in choices["devices"].as_array().unwrap_or(&empty) {
+    let items = array(&choices["items"]);
+    for device in array(&choices["devices"]) {
         let device = text(device);
         let here = device == me;
         let x = ExpanderRow::new(&device, &if here { tr("This computer") } else { String::new() });
@@ -2584,7 +2683,7 @@ fn each_computer(ui: &Rc<Ui>, choices: &Value) -> Group {
                 let ui = ui.clone();
                 pick.connect_selected_notify(move |p| {
                     if let Some(w) = WORDS.get(p.selected() as usize) {
-                        ui.act(&["omacloud", "choose", &name, w], &tr("Changed here"));
+                        ui.act(&["omacloud", "choose", "--", &name, w], &tr("Changed here"));
                     }
                 });
                 r.add_suffix(&pick);
@@ -2627,7 +2726,7 @@ fn back_up_only(ui: &Rc<Ui>) {
             Ok(files) => {
                 if let Some(path) = files.first() {
                     ui2.act(
-                        &["omacloud", "choose", &path.to_string_lossy(), "backup"],
+                        &["omacloud", "choose", "--", &path.to_string_lossy(), "backup"],
                         &tr("Backed up only"),
                     );
                 }
@@ -2675,25 +2774,42 @@ fn cut_off(ui: &Rc<Ui>, argv: &[&str], storage: StorageKind) {
 
 /// A join code for adding another computer to this account.
 fn show_join_code(ui: &Rc<Ui>) {
+    if ui.busy.join_code.replace(true) {
+        return;
+    }
     let ui2 = ui.clone();
     // it lets a computer into the account: printed only to a terminal
-    tty_then(&["omacloud", "join-code"], Vec::new(), move |r| match r {
-        Err(e) => ui2.toast(&e.shown()),
-        Ok(out) => show_text(
-            &ui2,
-            || tr("Join code"),
-            || {
-                tr(
-                    "On the new computer, install Omacloud, open it, and paste this under Add this computer to your \
-                     account. Then approve it here. Pass the code only to your own computers, and not through chat \
-                     or email.",
-                )
-            },
-            out.lines()
-                .find(|l| l.starts_with("omacloud-join-"))
-                .unwrap_or_default()
-                .trim(),
-        ),
+    tty_then(&["omacloud", "join-code"], Vec::new(), move |r| {
+        ui2.busy.join_code.set(false);
+        if !ui2.is_open() {
+            return;
+        }
+        match r {
+            Err(e) => ui2.toast(&e.shown()),
+            Ok(out) => {
+                let code = out
+                    .lines()
+                    .find(|l| l.starts_with("omacloud-join-"))
+                    .unwrap_or_default()
+                    .trim();
+                if code.is_empty() {
+                    ui2.toast(&Failure::local("app-silent", "omacloud").shown());
+                    return;
+                }
+                show_text(
+                    &ui2,
+                    || tr("Join code"),
+                    || {
+                        tr(
+                            "On the new computer, install Omacloud, open it, and paste this under Add this computer to your \
+                             account. Then approve it here. Pass the code only to your own computers, and not through chat \
+                             or email.",
+                        )
+                    },
+                    code,
+                );
+            }
+        }
     });
 }
 
@@ -2707,7 +2823,7 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let (page, column) = page();
     let st = &s["settings"];
     let on = st["on"].as_bool().unwrap_or(false);
-    let g = group(
+    let g = Group::new(
         &tr("Omarchy settings"),
         &tr(
             "The shared files in Omarchy's dots manifest (bindings, look and feel, terminals, shell), AI agents' \
@@ -2716,28 +2832,24 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
              files sync with them, encrypted.",
         ),
     );
-    let (switch_row, switch) = omui::switch_row(&tr("Sync settings on this device"), "", on);
-    {
-        let ui = ui.clone();
-        switch.connect_active_notify(move |sw| {
-            if sw.is_active() {
-                ui.act(&["omacloud", "settings", "on"], &tr("Settings sync is on"));
-            } else {
-                ui.act(&["omacloud", "settings", "off"], &tr("Settings sync is off"));
-            }
-        });
-    }
-    g.add(&switch_row.widget);
+    let ui2 = ui.clone();
+    let sw = switch_row(&tr("Sync settings on this device"), on, move |want| {
+        if want {
+            ui2.act(&["omacloud", "settings", "on"], &tr("Settings sync is on"));
+        } else {
+            ui2.act(&["omacloud", "settings", "off"], &tr("Settings sync is off"));
+        }
+    });
+    g.add(&sw.widget);
     // why it stands down is the CLI's, in its English
     if let Some(why) = st["dormant"].as_str().filter(|_| on) {
         g.add(&row(&tr("Standing down"), why).widget);
     }
     column.append(&g.widget);
 
-    let empty_groups = Vec::new();
-    let groups = st["groups"].as_array().unwrap_or(&empty_groups);
+    let groups = array(&st["groups"]);
     if on && !groups.is_empty() {
-        let g = group(
+        let g = Group::new(
             &tr("What syncs"),
             &tr(
                 "Edits on two computers merge. Chromium's are written in while it's closed; history, passwords, \
@@ -2750,11 +2862,10 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         column.append(&g.widget);
     }
 
-    let empty = Vec::new();
-    let held = st["held"].as_array().unwrap_or(&empty);
+    let held = array(&st["held"]);
     if !held.is_empty() {
         let home = std::env::var("HOME").unwrap_or_default();
-        let g = group(
+        let g = Group::new(
             &tr("Changed on two computers"),
             &tr(
                 "These changed here and on another computer in ways that don't merge. This computer keeps its \
@@ -2775,7 +2886,7 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
                 let (ui, path) = (ui.clone(), path.clone());
                 b.connect_clicked(move |_| {
                     ui.act(
-                        &["omacloud", "settings", "resolve", &path, "--keep", keep],
+                        &["omacloud", "settings", "resolve", "--keep", keep, "--", &path],
                         &tr("Resolved"),
                     );
                 });
@@ -2815,9 +2926,8 @@ fn setting_group(ui: &Rc<Ui>, item: &Value) -> gtk::ListBoxRow {
         item["group"].as_str().unwrap_or_default(),
         item["state"].as_str().unwrap_or_default(),
     );
-    let empty = Vec::new();
-    let install = item["install"].as_array().unwrap_or(&empty);
-    let not_synced = item["not_synced"].as_array().unwrap_or(&empty);
+    let install = array(&item["install"]);
+    let not_synced = array(&item["not_synced"]);
     let tag = gtk::Label::new(Some(&state));
     tag.add_css_class("dim-label");
     if install.is_empty() && not_synced.is_empty() {
@@ -2830,7 +2940,7 @@ fn setting_group(ui: &Rc<Ui>, item: &Value) -> gtk::ListBoxRow {
     for i in install {
         let r = row(&text(&i["name"]), &text(&i["url"]));
         let b = button(&tr("Install"), Some("flat"));
-        let argv: Vec<String> = i["command"].as_array().unwrap_or(&empty).iter().map(text).collect();
+        let argv: Vec<String> = array(&i["command"]).iter().map(text).collect();
         let ui = ui.clone();
         b.connect_clicked(move |_| {
             // Chromium opens the extension's page in that profile, where
@@ -2862,14 +2972,14 @@ fn setting_group(ui: &Rc<Ui>, item: &Value) -> gtk::ListBoxRow {
 fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let (page, column) = page();
     if s["settings"]["on"].as_bool() != Some(true) {
-        let g = group(
+        let g = Group::new(
             &tr("Secrets"),
             &tr("ssh and gpg keys and tokens travel with settings sync. Turn it on under Omarchy."),
         );
         column.append(&g.widget);
         return page;
     }
-    let g = group(
+    let g = Group::new(
         &tr("This device"),
         &tr(
             "Seal ~/.ssh, ~/.gnupg and token files (or what ~/.config/omacloud/secrets lists) so they travel with \
@@ -2894,9 +3004,8 @@ fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     g.add(&rw.widget);
     column.append(&g.widget);
 
-    let empty = Vec::new();
-    let saved = s["secrets"].as_array().unwrap_or(&empty);
-    let g = group(
+    let saved = array(&s["secrets"]);
+    let g = Group::new(
         &tr("Saved"),
         &if saved.is_empty() {
             tr("No device has saved its secrets yet.")
@@ -2922,7 +3031,7 @@ fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
 fn code_entry() -> (Group, gtk::PasswordEntry) {
     let (row, entry) = omui::password_row("");
     row.set_title_translated("Recovery code");
-    let list = group("", "");
+    let list = Group::new("", "");
     list.add(&row.widget);
     (list, entry)
 }
@@ -2937,6 +3046,9 @@ fn change_word(action: &str) -> String {
 }
 
 fn restore_secrets(ui: &Rc<Ui>, device: &str) {
+    if ui.busy.restore.get() {
+        return;
+    }
     let (list, entry) = code_entry();
     let dialog = Dialog::new(Some(""), Some(""));
     {
@@ -2956,22 +3068,21 @@ fn restore_secrets(ui: &Rc<Ui>, device: &str) {
     entry.set_activates_default(true);
     let (ui2, device) = (ui.clone(), device.to_string());
     dialog.connect_response(move |_, id| {
-        if id != "next" {
+        if id != "next" || ui2.busy.restore.replace(true) {
             return;
         }
         let code = entry.text().to_string();
         let env = vec![("OMACLOUD_RECOVERY_CODE".to_string(), code.clone())];
         let (ui3, device2) = (ui2.clone(), device.clone());
-        cli_then(
-            &["omacloud", "secrets", "restore", "--from", &device],
-            env,
-            move |r| match r {
+        cli_then(&["omacloud", "secrets", "restore", "--from", &device], env, move |r| {
+            ui3.busy.restore.set(false);
+            if !ui3.is_open() {
+                return;
+            }
+            match r {
                 Err(e) => ui3.toast(&e.shown()),
                 Ok(data) => {
-                    let empty = Vec::new();
-                    let changes: Vec<(String, String)> = data["changes"]
-                        .as_array()
-                        .unwrap_or(&empty)
+                    let changes: Vec<(String, String)> = array(&data["changes"])
                         .iter()
                         .map(|c| (text(&c["action"]), text(&c["path"])))
                         .collect();
@@ -3007,8 +3118,8 @@ fn restore_secrets(ui: &Rc<Ui>, device: &str) {
                         },
                     );
                 }
-            },
-        );
+            }
+        });
     });
     dialog.present(&ui.window);
 }
@@ -3016,7 +3127,7 @@ fn restore_secrets(ui: &Rc<Ui>, device: &str) {
 fn recovery() -> gtk::ScrolledWindow {
     let (page, column) = page();
     column.append(
-        &group(
+        &Group::new(
             &tr("If you lose everything"),
             &tr(
                 "If you lose your recovery code and every computer, your files can't be recovered. Keep a copy of \
@@ -3038,22 +3149,33 @@ fn icloud_command() -> Option<&'static str> {
 }
 
 fn icloud_command_in(path: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt as _;
     let path = path?;
-    ["icloud", "icloud-session"]
-        .into_iter()
-        .find(|bin| std::env::split_paths(path).any(|d| d.join(bin).is_file()))
+    ["icloud", "icloud-session"].into_iter().find(|bin| {
+        std::env::split_paths(path)
+            .any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    })
 }
 
 /// Move from iCloud: iCloud for Omarchy's Notes, Reminders and iCloud Drive
 /// handed to Omacloud (`icloud leave`). Optional and for good, so nothing is
 /// chosen at the start, and leaving waits for the word `leave`.
 fn move_from_icloud(ui: &Rc<Ui>) {
+    if ui.busy.icloud.replace(true) {
+        return;
+    }
     let ui = ui.clone();
     // gone since the window opened: running it says so
     let icloud = icloud_command().unwrap_or("icloud");
-    cli_then(&[icloud, "leave", "--dry-run"], Vec::new(), move |r| match r {
-        Ok(data) => leave_dialog(&ui, &data, icloud),
-        Err(e) => ui.toast(&e.shown()),
+    cli_then(&[icloud, "leave", "--dry-run"], Vec::new(), move |r| {
+        ui.busy.icloud.set(false);
+        if !ui.is_open() {
+            return;
+        }
+        match r {
+            Ok(data) => leave_dialog(&ui, &data, icloud),
+            Err(e) => ui.toast(&e.shown()),
+        }
     });
 }
 
@@ -3061,14 +3183,14 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
     let home = std::env::var("HOME").unwrap_or_default();
     let (page, column) = page();
     // Everything it says follows a switch of language while it is open.
-    let intro = group("", "");
+    let intro = Group::new("", "");
     intro.set_description_translated(
         "Optional. Each app you choose syncs with iCloud a last time; then Omacloud syncs its folder and the app \
          stops using iCloud on this computer, for good. iCloud keeps its copy as it is: nothing there is deleted. \
          Do this on each of your computers.",
     );
     column.append(&intro.widget);
-    let apps = group("", "");
+    let apps = Group::new("", "");
     apps.set_title_translated("Apps");
     let dialog = Dialog::new(Some(""), None);
     dialog.set_heading_translated("Move from iCloud");
@@ -3088,21 +3210,18 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
     let (confirm_row, confirm) = omui::entry_row("", "");
     confirm_row.set_title_translated("Type leave to confirm");
     let update = {
-        // weak: the dialog owns what calls this
-        let (chosen, dialog, confirm) = (chosen.clone(), dialog.downgrade(), confirm.clone());
+        // weak: the dialog owns `confirm` and `confirm`'s signal handler owns `update`
+        let (chosen, dialog, confirm) = (chosen.clone(), dialog.downgrade(), confirm.downgrade());
         Rc::new(move || {
-            if let Some(dialog) = dialog.upgrade() {
+            if let (Some(dialog), Some(confirm)) = (dialog.upgrade(), confirm.upgrade()) {
                 dialog.set_response_enabled("leave", !chosen.borrow().is_empty() && confirm.text().trim() == "leave");
             }
         })
     };
-    let empty = Vec::new();
-    for app in data["apps"].as_array().unwrap_or(&empty) {
+    for app in array(&data["apps"]) {
         let (word, name, state) = (text(&app["app"]), text(&app["name"]), text(&app["state"]));
         let folder = text(&app["folder"]);
-        let shown = folder
-            .strip_prefix(&home)
-            .map_or_else(|| folder.clone(), |rest| format!("~{rest}"));
+        let shown = short_path(&folder);
         let ready = state == "ready";
         if state == "not_installed" {
             continue;
@@ -3150,37 +3269,46 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
             let top = folder
                 .strip_prefix(&format!("{home}/"))
                 .and_then(|rest| rest.split('/').next())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_default()
                 .to_string();
-            let b = button("", Some("flat"));
-            {
-                let top = top.clone();
-                i18n::bind(&b, move |b| b.set_label(&tr!("Sync ~/{}", top)));
-            }
-            let (ui2, dialog2) = (ui.clone(), dialog.downgrade());
-            b.connect_clicked(move |_| {
-                let (ui3, dialog3) = (ui2.clone(), dialog2.clone());
-                let path = format!("{}/{top}", std::env::var("HOME").unwrap_or_default());
-                cli_then(&["omacloud", "folders", "add", &path], Vec::new(), move |r| match r {
-                    Ok(_) => {
-                        if let Some(dialog) = dialog3.upgrade() {
-                            dialog.force_close();
-                        }
-                        ui3.refresh();
-                        move_from_icloud(&ui3);
-                    }
-                    Err(e) => ui3.toast(&e.shown()),
+            if !top.is_empty() {
+                let b = button("", Some("flat"));
+                {
+                    let top = top.clone();
+                    i18n::bind(&b, move |b| b.set_label(&tr!("Sync ~/{}", top)));
+                }
+                let (ui2, dialog2) = (ui.clone(), dialog.downgrade());
+                b.connect_clicked(move |_| {
+                    let (ui3, dialog3) = (ui2.clone(), dialog2.clone());
+                    let path = format!("{}/{top}", std::env::var("HOME").unwrap_or_default());
+                    cli_then(
+                        &["omacloud", "folders", "add", "--", &path],
+                        Vec::new(),
+                        move |r| match r {
+                            Ok(_) => {
+                                if let Some(dialog) = dialog3.upgrade() {
+                                    dialog.force_close();
+                                }
+                                ui3.refresh();
+                                move_from_icloud(&ui3);
+                            }
+                            Err(e) => ui3.toast(&e.shown()),
+                        },
+                    );
                 });
-            });
-            r.add_suffix(&b);
-            r.widget.set_sensitive(true);
+                r.add_suffix(&b);
+                r.widget.set_sensitive(true);
+            } else {
+                r.widget.set_sensitive(false);
+            }
         } else {
             r.widget.set_sensitive(false);
         }
         apps.add(&r.widget);
     }
     column.append(&apps.widget);
-    let last = group("", "");
+    let last = Group::new("", "");
     {
         let update = update.clone();
         confirm.connect_changed(move |_| update());
@@ -3218,7 +3346,6 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
 /// What `icloud leave` did, in a sentence. The apps are Apple's
 /// names, as they are; why one didn't leave is iCloud for Omarchy's English.
 fn leave_outcome(d: &Value) -> String {
-    let empty = Vec::new();
     let names = |app: &str| {
         match app {
             "notes" => "Notes",
@@ -3229,12 +3356,7 @@ fn leave_outcome(d: &Value) -> String {
         }
         .to_string()
     };
-    let left: Vec<String> = d["left"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .map(|l| names(&text(&l["app"])))
-        .collect();
+    let left: Vec<String> = array(&d["left"]).iter().map(|l| names(&text(&l["app"]))).collect();
     let failed = d["failed"]
         .is_object()
         .then(|| (names(&text(&d["failed"]["app"])), text(&d["failed"]["message"])));
@@ -3412,34 +3534,50 @@ mod tests {
     fn cli_tty_returns_with_the_cli_not_with_what_it_started() {
         let dir = std::env::temp_dir().join(format!("omacloud-app-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("omacloud");
+        let bin = dir.join("stand-in-cli");
+        let pidfile = dir.join("bg.pid");
         std::fs::write(
             &bin,
-            "#!/bin/sh\n\
-             sleep 5 </dev/null >/dev/null 2>&1 &\n\
-             [ -t 0 ] && [ -t 1 ] && echo 'on a terminal'\n\
-             read answer\n\
-             echo \"answer: [$answer]\"\n\
-             case \"$1\" in fail) echo 'error: it broke' >&2; echo 'hint: do this' >&2; exit 3;; esac\n\
-             echo the-secret\n",
+            format!(
+                "#!/bin/sh\n\
+                 sleep 3 </dev/null >/dev/null 2>&1 &\n\
+                 echo $! >> '{}'\n\
+                 [ -t 0 ] && [ -t 1 ] && echo 'on a terminal'\n\
+                 read answer\n\
+                 echo \"answer: [$answer]\"\n\
+                 case \"$1\" in\n\
+                   fail) echo 'error: it broke' >&2; echo 'hint: do this' >&2; exit 3;;\n\
+                   fail-json) echo '{{\"ok\":false,\"error\":{{\"code\":\"key_refused\",\"kind\":\"setup\",\"message\":\"bad key\",\"hint\":\"check it\"}}}}' >&2; exit 1;;\n\
+                 esac\n\
+                 echo the-secret\n",
+                pidfile.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // SAFETY: the only test here that reads the environment or spawns
-        unsafe {
-            std::env::set_var("OMACLOUD_BIN", &bin);
-            std::env::remove_var("OMACLOUD_CONFIG");
-        }
+        let bin_str = bin.to_string_lossy().into_owned();
 
         let start = Instant::now();
         let out =
-            super::cli_tty(&super::owned(&["omacloud", "recovery"]), &[]).unwrap_or_else(|e| panic!("{}", e.shown()));
-        assert!(start.elapsed() < Duration::from_secs(3), "waited {:?}", start.elapsed());
+            super::cli_tty(&[bin_str.clone(), "recovery".into()], &[]).unwrap_or_else(|e| panic!("{}", e.shown()));
+        assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
         assert_eq!(out, "on a terminal\nanswer: []\nthe-secret\n");
 
-        let e = super::cli_tty(&super::owned(&["omacloud", "fail"]), &[]).err().unwrap();
+        let e = super::cli_tty(&[bin_str.clone(), "fail".into()], &[]).err().unwrap();
         assert_eq!(e.shown(), "it broke. Do this");
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let ej = super::cli_tty(&[bin_str, "fail-json".into()], &[]).err().unwrap();
+        assert_eq!(ej.code, "key_refused");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // clean up the background sleep children spawned by the test
+        if let Ok(pids) = std::fs::read_to_string(&pidfile) {
+            for line in pids.lines() {
+                if let Ok(pid) = line.trim().parse::<libc::pid_t>() {
+                    // SAFETY: sending SIGTERM to our own child sleep process
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                }
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3561,8 +3699,15 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(old.join("icloud-session"), "").unwrap();
+        std::fs::set_permissions(old.join("icloud-session"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(new.join("icloud"), "").unwrap();
+        std::fs::set_permissions(new.join("icloud"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // non-executable files on PATH are ignored
+        let nonexec = root.join("nonexec");
+        std::fs::create_dir_all(&nonexec).unwrap();
+        std::fs::write(nonexec.join("icloud"), "").unwrap();
         let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
+        assert_eq!(super::icloud_command_in(Some(&path(&[&nonexec]))), None);
         assert_eq!(super::icloud_command_in(Some(&path(&[&new]))), Some("icloud"));
         assert_eq!(super::icloud_command_in(Some(&path(&[&old]))), Some("icloud-session"));
         assert_eq!(super::icloud_command_in(Some(&path(&[&old, &new]))), Some("icloud"));
