@@ -28,25 +28,89 @@ struct World {
     recovery_code: String,
 }
 
+struct WorldTemplate {
+    _tmp: TempDir,
+    repo_dir: PathBuf,
+    coord_dir: PathBuf,
+    a_key: [u8; 32],
+    root: String,
+    recovery_code: String,
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else {
+            _ = fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+fn template_a() -> &'static WorldTemplate {
+    static TEMPLATE: std::sync::OnceLock<WorldTemplate> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let coord_dir = tmp.path().join("coord");
+        let repo = RepoSpec {
+            repository: repo_dir.to_string_lossy().into_owned(),
+            options: BTreeMap::new(),
+        };
+        let coord = DirCoordinator::new(&coord_dir).unwrap();
+        let key = SigningKey::generate(&mut rand::rng());
+        let created = account::create(&coord, &repo, &key, "a").unwrap();
+        WorldTemplate {
+            _tmp: tmp,
+            repo_dir,
+            coord_dir,
+            a_key: key.to_bytes(),
+            root: created.root,
+            recovery_code: created.recovery_code,
+        }
+    })
+}
+
 impl World {
     fn new(devices: &[&str]) -> Result<Self> {
         let tmp = tempfile::tempdir()?;
+        let repo_dir = tmp.path().join("repo");
+        let coord_dir = tmp.path().join("coord");
         let repo = RepoSpec {
-            repository: tmp.path().join("repo").to_string_lossy().into_owned(),
+            repository: repo_dir.to_string_lossy().into_owned(),
             options: BTreeMap::new(),
         };
-        let coord = Arc::new(DirCoordinator::new(tmp.path().join("coord"))?);
-        let keys: BTreeMap<String, SigningKey> = devices
-            .iter()
-            .map(|d| (d.to_string(), SigningKey::generate(&mut rand::rng())))
-            .collect();
+        let first = devices[0];
+        let (keys, root, recovery_code) = if first == "a" {
+            let t = template_a();
+            copy_dir_all(&t.repo_dir, &repo_dir)?;
+            copy_dir_all(&t.coord_dir, &coord_dir)?;
+            let mut keys = BTreeMap::new();
+            _ = keys.insert("a".to_string(), SigningKey::from_bytes(&t.a_key));
+            for d in &devices[1..] {
+                _ = keys.insert((*d).to_string(), SigningKey::generate(&mut rand::rng()));
+            }
+            (keys, t.root.clone(), t.recovery_code.clone())
+        } else {
+            let coord = DirCoordinator::new(&coord_dir)?;
+            let keys: BTreeMap<String, SigningKey> = devices
+                .iter()
+                .map(|d| ((*d).to_string(), SigningKey::generate(&mut rand::rng())))
+                .collect();
+            let created = account::create(&coord, &repo, &keys[first], first)?;
+            (keys, created.root, created.recovery_code)
+        };
+        let coord = Arc::new(DirCoordinator::new(&coord_dir)?);
         // the first device creates the account, the others join with the
         // recovery code; names starting with "outsider" stay out
-        let first = devices[0];
-        let created = account::create(coord.as_ref(), &repo, &keys[first], first)?;
         for d in &devices[1..] {
             if !d.starts_with("outsider") {
-                account::join_with_recovery(coord.as_ref(), &created.recovery_code, &keys[*d], d)?;
+                _ = account::join_with_recovery(coord.as_ref(), &recovery_code, &keys[*d], d)?;
             }
         }
         Ok(Self {
@@ -54,8 +118,8 @@ impl World {
             repo,
             coord,
             keys,
-            root: created.root,
-            recovery_code: created.recovery_code,
+            root,
+            recovery_code,
         })
     }
 
@@ -610,74 +674,109 @@ fn concurrent_devices_converge_without_losing_writes() -> Result<()> {
     Ok(())
 }
 
-/// Contents of every file at every head: a fresh device syncs to each head
-/// in turn through a coordinator that stops there.
+/// Contents of every file at every head, read directly through `Engine::browse`
+/// with a single `Engine` whose prefix coordinator advances one head at a time.
 fn all_snapshot_contents(w: &World) -> Result<BTreeSet<String>> {
+    fn walk(b: &omacloud_core::browse::Browse, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+        for entry in b.list(dir)? {
+            let path = dir.join(&entry.name);
+            match entry.kind {
+                omacloud_core::browse::Kind::Dir => walk(b, &path, out)?,
+                omacloud_core::browse::Kind::File => {
+                    let f = b.open(&path)?;
+                    let bytes = b.read(&f, 0, usize::try_from(entry.size)?)?;
+                    _ = out.insert(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                omacloud_core::browse::Kind::Symlink => {
+                    _ = out.insert(format!("->{}", b.link(&path)?.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     let mut out = BTreeSet::new();
     let heads = w.coord.since(0)?;
+    let limit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prefix = Arc::new(Prefix {
+        heads: heads.clone(),
+        limit: limit.clone(),
+        inner: w.coord.clone(),
+    });
+    let dir = w.tmp.path().join("replay-browse");
+    fs::create_dir_all(&dir)?;
+    let member = w.keys.keys().next().unwrap().clone();
+    let mut e = Engine::new(w.setup(&member, dir, None), prefix)?;
     for n in 1..=heads.len() {
-        // a coordinator that stops at head n, to materialize that version
-        let prefix = Arc::new(Prefix(heads[..n].to_vec(), w.coord.clone()));
-        let dir = w.tmp.path().join(format!("replay-{n}"));
-        fs::create_dir_all(&dir)?;
-        // a member's key: the replay only pulls, it never pushes
-        let member = w.keys.keys().next().unwrap().clone();
-        let mut e = Engine::new(w.setup(&member, dir.clone(), None), prefix)?;
-        e.sync()?;
-        out.extend(digest(&dir).into_values());
-        fs::remove_dir_all(&dir)?;
+        limit.store(n, std::sync::atomic::Ordering::Relaxed);
+        let b = e.browse()?;
+        walk(&b, Path::new(""), &mut out)?;
     }
     Ok(out)
 }
 
-/// The first heads of a real coordinator; everything else passes through.
-struct Prefix(Vec<Head>, Arc<DirCoordinator>);
+/// The first `limit` heads of a real coordinator; everything else passes through.
+struct Prefix {
+    heads: Vec<Head>,
+    limit: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<DirCoordinator>,
+}
+
+impl Prefix {
+    fn visible(&self) -> &[Head] {
+        let n = self
+            .limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(self.heads.len());
+        &self.heads[..n]
+    }
+}
 
 impl Coordinator for Prefix {
     fn head(&self) -> Result<Option<Head>> {
-        Ok(self.0.last().cloned())
+        Ok(self.visible().last().cloned())
     }
     fn since(&self, after: u64) -> Result<Vec<Head>> {
-        Ok(self.0.iter().filter(|h| h.seq > after).cloned().collect())
+        Ok(self.visible().iter().filter(|h| h.seq > after).cloned().collect())
     }
     fn append(&self, _: &Head) -> Result<bool> {
         Ok(false)
     }
     fn device_head(&self) -> Result<Option<DeviceEntry>> {
-        self.1.device_head()
+        self.inner.device_head()
     }
     fn devices_since(&self, after: u64) -> Result<Vec<DeviceEntry>> {
-        self.1.devices_since(after)
+        self.inner.devices_since(after)
     }
     fn append_device(&self, e: &DeviceEntry) -> Result<bool> {
-        self.1.append_device(e)
+        self.inner.append_device(e)
     }
     fn anchor(&self) -> Result<Option<Anchor>> {
-        self.1.anchor()
+        self.inner.anchor()
     }
     fn set_anchor(&self, a: &Anchor) -> Result<bool> {
-        self.1.set_anchor(a)
+        self.inner.set_anchor(a)
     }
     fn epochs(&self) -> Result<Vec<EpochRecord>> {
-        self.1.epochs()
+        self.inner.epochs()
     }
     fn append_epoch(&self, r: &EpochRecord) -> Result<bool> {
-        self.1.append_epoch(r)
+        self.inner.append_epoch(r)
     }
     fn grants(&self, device: &str) -> Result<Vec<Grant>> {
-        self.1.grants(device)
+        self.inner.grants(device)
     }
     fn put_grant(&self, g: &Grant) -> Result<()> {
-        self.1.put_grant(g)
+        self.inner.put_grant(g)
     }
     fn requests(&self) -> Result<Vec<JoinRequest>> {
-        self.1.requests()
+        self.inner.requests()
     }
     fn request(&self, r: &JoinRequest) -> Result<()> {
-        self.1.request(r)
+        self.inner.request(r)
     }
     fn remove_request(&self, d: &str) -> Result<()> {
-        self.1.remove_request(d)
+        self.inner.remove_request(d)
     }
 }
 
@@ -1165,14 +1264,17 @@ fn settings_back_on_lose_nothing() -> Result<()> {
     write(&ha, bindings, "one\n");
     write(&ha, tmux, "one\n");
     let m = "shared .config/hypr/bindings.lua\nshared .bashrc\n";
+    let skipping = |groups: &[&str]| -> Result<omacloud_core::settings::Manifest> {
+        let groups: std::collections::BTreeSet<String> = groups.iter().map(ToString::to_string).collect();
+        Ok(omacloud_core::settings::Manifest::parse(m)?.skipping(&groups))
+    };
     let (mut a, mut b) = (w.engine_with_manifest("a", m)?, w.engine_with_manifest("b", m)?);
     a.sync()?;
     b.sync()?;
 
     // a leaves the desktop group out; it changes on both meanwhile
     drop(a);
-    let apps: std::collections::BTreeSet<String> = ["apps".to_string()].into();
-    let mut a = w.engine_with_parsed("a", omacloud_core::settings::Manifest::parse(m)?.skipping(&apps))?;
+    let mut a = w.engine_with_parsed("a", skipping(&["apps"])?)?;
     a.sync()?;
     write(&ha, bindings, "a's\n");
     a.notice([ha.join(bindings)]);
@@ -1196,41 +1298,25 @@ fn settings_back_on_lose_nothing() -> Result<()> {
     assert_eq!(fs::read_to_string(ha.join(bindings))?, "a's\n");
     assert_eq!(fs::read_to_string(hb.join(bindings))?, "b's\n");
     assert_eq!(a.settings_status().held, [PathBuf::from(bindings)]);
-    Ok(())
-}
-
-/// One group of several left out coming back overwrites nothing either.
-#[test]
-fn a_settings_group_back_among_others_loses_nothing() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (ha, hb) = (w.home("a"), w.home("b"));
-    let bindings = ".config/hypr/bindings.lua";
-    write(&ha, bindings, "one\n");
-    write(&ha, ".bashrc", "one\n");
-    let m = "shared .config/hypr/bindings.lua\nshared .bashrc\n";
-    let (mut a, mut b) = (w.engine_with_manifest("a", m)?, w.engine_with_manifest("b", m)?);
+    a.resolve_setting(Path::new(bindings), false)?;
     a.sync()?;
     b.sync()?;
-    let skipping = |groups: &[&str]| -> Result<omacloud_core::settings::Manifest> {
-        let groups: std::collections::BTreeSet<String> = groups.iter().map(ToString::to_string).collect();
-        Ok(omacloud_core::settings::Manifest::parse(m)?.skipping(&groups))
-    };
+
+    // Leaving several groups out and bringing only one back also overwrites nothing.
     drop(a);
     let mut a = w.engine_with_parsed("a", skipping(&["apps", "shell"])?)?;
     a.sync()?;
-    write(&ha, bindings, "a's\n");
-    write(&hb, bindings, "b's\n");
+    write(&ha, bindings, "a's-2\n");
+    write(&hb, bindings, "b's-2\n");
     b.notice([hb.join(bindings)]);
     b.sync()?;
     a.sync()?;
-
-    // apps comes back, shell stays out: each keeps its own until someone chooses
     drop(a);
     let mut a = w.engine_with_parsed("a", skipping(&["shell"])?)?;
     a.sync()?;
     b.sync()?;
-    assert_eq!(fs::read_to_string(ha.join(bindings))?, "a's\n");
-    assert_eq!(fs::read_to_string(hb.join(bindings))?, "b's\n");
+    assert_eq!(fs::read_to_string(ha.join(bindings))?, "a's-2\n");
+    assert_eq!(fs::read_to_string(hb.join(bindings))?, "b's-2\n");
     assert_eq!(a.settings_status().held, [PathBuf::from(bindings)]);
     Ok(())
 }
@@ -1439,11 +1525,13 @@ fn a_computer_set_up_again_is_asked_about_its_own_settings() -> Result<()> {
 fn settings_that_already_differ_lose_nothing_when_computers_first_meet() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (ha, hb) = (w.home("a"), w.home("b"));
-    let (differs, same, only_a, only_b) = (
+    let (differs, same, only_a, only_b, a_longer, b_longer) = (
         ".config/hypr/bindings.lua",
         ".config/starship.toml",
         ".config/tmux/tmux.conf",
         ".config/btop/btop.conf",
+        ".bashrc",
+        ".inputrc",
     );
     write(&ha, differs, "a's bindings\n");
     write(&hb, differs, "b's bindings\n");
@@ -1451,6 +1539,10 @@ fn settings_that_already_differ_lose_nothing_when_computers_first_meet() -> Resu
     write(&hb, same, "the same\n");
     write(&ha, only_a, "only a\n");
     write(&hb, only_b, "only b\n");
+    write(&ha, a_longer, "one\nadded on a\ntwo\n");
+    write(&hb, a_longer, "one\ntwo\n");
+    write(&ha, b_longer, "one\ntwo\n");
+    write(&hb, b_longer, "one\ntwo\nadded on b\n");
     let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
     a.sync()?;
     b.sync()?;
@@ -1460,6 +1552,15 @@ fn settings_that_already_differ_lose_nothing_when_computers_first_meet() -> Resu
     assert_eq!(fs::read_to_string(hb.join(only_a))?, "only a\n");
     assert_eq!(fs::read_to_string(ha.join(only_b))?, "only b\n");
     assert_eq!(fs::read_to_string(hb.join(same))?, "the same\n");
+    // what is the other's plus lines: the longer one is taken either way, with the replaced one backed up
+    for h in [&ha, &hb] {
+        assert_eq!(fs::read_to_string(h.join(a_longer))?, "one\nadded on a\ntwo\n");
+        assert_eq!(fs::read_to_string(h.join(b_longer))?, "one\ntwo\nadded on b\n");
+    }
+    let kept: Vec<String> = fs::read_dir(w.tmp.path().join("b-backups/history"))?
+        .filter_map(|e| fs::read_to_string(e.ok()?.path().join(a_longer)).ok())
+        .collect();
+    assert_eq!(kept, ["one\ntwo\n"]);
     // what differs stays as each had it, until someone chooses
     assert_eq!(fs::read_to_string(ha.join(differs))?, "a's bindings\n");
     assert_eq!(fs::read_to_string(hb.join(differs))?, "b's bindings\n");
@@ -1474,43 +1575,12 @@ fn settings_that_already_differ_lose_nothing_when_computers_first_meet() -> Resu
     Ok(())
 }
 
-/// Meeting for the first time with a setting that is the other computer's
-/// plus some lines: the longer one is taken either way, nobody is asked, and
-/// the replaced one is kept in the backups.
-#[test]
-fn a_setting_with_only_added_lines_is_taken_when_computers_first_meet() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (ha, hb) = (w.home("a"), w.home("b"));
-    let (a_longer, b_longer) = (".config/tmux/tmux.conf", ".config/btop/btop.conf");
-    write(&ha, a_longer, "one\nadded on a\ntwo\n");
-    write(&hb, a_longer, "one\ntwo\n");
-    write(&ha, b_longer, "one\ntwo\n");
-    write(&hb, b_longer, "one\ntwo\nadded on b\n");
-    let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
-    a.sync()?;
-    b.sync()?;
-    a.sync()?;
-
-    for h in [&ha, &hb] {
-        assert_eq!(fs::read_to_string(h.join(a_longer))?, "one\nadded on a\ntwo\n");
-        assert_eq!(fs::read_to_string(h.join(b_longer))?, "one\ntwo\nadded on b\n");
-    }
-    assert!(a.settings_status().held.is_empty());
-    assert!(b.settings_status().held.is_empty());
-    // b's shorter version of the first went to its backups
-    let kept: Vec<String> = fs::read_dir(w.tmp.path().join("b-backups/history"))?
-        .filter_map(|e| fs::read_to_string(e.ok()?.path().join(a_longer)).ok())
-        .collect();
-    assert_eq!(kept, ["one\ntwo\n"]);
-    Ok(())
-}
-
 #[test]
 fn settings_stand_down_next_to_a_dotfile_manager() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
+    let w = World::new(&["a", "b", "c"])?;
     let (ha, hb) = (w.home("a"), w.home("b"));
     write(&ha, ".bashrc", "from a\n");
-    // b manages its dotfiles with links: omacloud leaves them alone
+    // b manages its dotfiles with links: omacloud leaves them alone and can idle
     fs::create_dir_all(&hb)?;
     write(&hb, "dotfiles/bashrc", "b's own\n");
     std::os::unix::fs::symlink(hb.join("dotfiles/bashrc"), hb.join(".bashrc"))?;
@@ -1518,8 +1588,13 @@ fn settings_stand_down_next_to_a_dotfile_manager() -> Result<()> {
     a.sync()?;
     b.sync()?;
     assert!(b.settings_status().dormant.is_some());
+    assert!(!b.has_pending());
     assert_eq!(fs::read_to_string(hb.join(".bashrc"))?, "b's own\n");
     assert!(fs::symlink_metadata(hb.join(".bashrc"))?.file_type().is_symlink());
+    // c has settings off entirely and idles after syncing too
+    let mut c = w.engine("c")?;
+    c.sync()?;
+    assert!(!c.has_pending());
     Ok(())
 }
 
@@ -1706,13 +1781,19 @@ fn chosen_home_folders_sync_in_place() -> Result<()> {
     a.sync()?;
     assert_eq!(fs::read_to_string(ha.join("Documents/cv.md"))?, "cv v2\n");
 
-    // emptying a folder deletes its files, not the folder, anywhere
-    fs::remove_file(hb.join("Music/song.flac"))?;
+    // emptying or removing a folder locally deletes its files, not the folder from the account
+    fs::remove_dir_all(hb.join("Music"))?;
     b.notice([hb.join("Music/song.flac")]);
     b.sync()?;
     a.sync()?;
     assert!(!ha.join("Music/song.flac").exists());
-    assert!(ha.join("Music").is_dir() && hb.join("Music").is_dir());
+    assert!(ha.join("Music").is_dir());
+    assert!(a.dropped_folders().is_empty() && b.dropped_folders().is_empty());
+    let f = write(&ha, "Music/encore.flac", "do\n");
+    a.notice([f]);
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(hb.join("Music/encore.flac"))?, "do\n");
     Ok(())
 }
 
@@ -1984,30 +2065,6 @@ fn a_subfolder_left_out_and_taken_back() -> Result<()> {
         assert_eq!(fs::read_to_string(home.join("Documents/Notes/theirs"))?, "from b\n");
         assert_eq!(fs::read_to_string(home.join("Documents/Notes/shared"))?, "from a\n");
     }
-    Ok(())
-}
-
-/// Emptying a folder is an ordinary delete of its files, not its removal.
-#[test]
-fn a_folder_emptied_is_not_a_folder_removed() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (ha, hb) = (w.home("a"), w.home("b"));
-    let f = write(&ha, "Pictures/cat", "meow\n");
-    let mut a = w.engine_home("a", &["Pictures"], &[])?;
-    let mut b = w.engine_home("b", &["Pictures"], &[])?;
-    a.sync()?;
-    b.sync()?;
-    fs::remove_dir_all(ha.join("Pictures"))?;
-    a.notice([f]);
-    a.sync()?;
-    b.sync()?;
-    assert!(!hb.join("Pictures/cat").exists());
-    assert!(a.dropped_folders().is_empty() && b.dropped_folders().is_empty());
-    let f = write(&hb, "Pictures/dog", "woof\n");
-    b.notice([f]);
-    b.sync()?;
-    a.sync()?;
-    assert_eq!(fs::read_to_string(ha.join("Pictures/dog"))?, "woof\n");
     Ok(())
 }
 
@@ -2603,35 +2660,6 @@ fn wifi_networks_merge_and_deletes_travel_from_who_had_them() -> Result<()> {
 }
 
 #[test]
-fn new_dotfiles_sync_and_a_missing_one_is_no_delete() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (ha, hb) = (w.home("a"), w.home("b"));
-    write(&ha, ".gitconfig", "[user]\n\tname = A\n");
-    write(&ha, ".config/nvim/lua/plugins/theme.lua", "return {}\n");
-    write(&ha, ".config/fish/fish_variables", "machine state\n");
-    write(&ha, ".npmrc", "//registry.example.com/:_authToken=x\n");
-    write(&hb, ".inputrc", "set bell-style none\n");
-    let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
-    a.sync()?;
-    b.sync()?;
-    a.sync()?;
-    assert_eq!(fs::read_to_string(hb.join(".gitconfig"))?, "[user]\n\tname = A\n");
-    assert!(hb.join(".config/nvim/lua/plugins/theme.lua").is_file());
-    assert!(!hb.join(".config/fish/fish_variables").exists());
-    assert!(!hb.join(".npmrc").exists());
-    // b never had .gitconfig's history before; a lacked .inputrc: both arrive
-    assert_eq!(fs::read_to_string(ha.join(".inputrc"))?, "set bell-style none\n");
-    let shell = b
-        .settings_status()
-        .groups
-        .into_iter()
-        .find(|g| g.group == "shell")
-        .unwrap();
-    assert_eq!(shell.state, "synced");
-    Ok(())
-}
-
-#[test]
 fn a_network_saved_since_the_last_look_is_never_forgotten() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (na, nb) = (FakeNm::default(), FakeNm::default());
@@ -2691,9 +2719,6 @@ fn one_network_two_keys_each_computer_keeps_its_own() -> Result<()> {
     let mut b = w.engine_with_apps("b", &nb)?;
     b.sync()?;
     assert_eq!(nb.psk("Home").as_deref(), Some("new-key"));
-    // a computer that doesn't have it takes the synced key
-    let w2 = w.engine_with_apps("b", &nb)?;
-    drop(w2);
     // and a key changed on one later travels, after a backup of the old
     let nb2 = nb.clone();
     let mut b = w.engine_with_apps("b", &nb2)?;
@@ -2736,6 +2761,20 @@ fn a_network_that_cant_be_read_is_neither_forgotten_nor_doubled() -> Result<()> 
     a.sync()?;
     b.sync()?;
     assert_eq!(nb.ssids(), ["Home", "Office"]); // not a second Office
+    // a network this computer can't take isn't tried on every sync
+    b.sync()?;
+    let asked = nb.asked.load(std::sync::atomic::Ordering::Relaxed);
+    b.sync()?;
+    b.sync()?;
+    assert_eq!(nb.asked.load(std::sync::atomic::Ordering::Relaxed), asked);
+    let wifi = b
+        .settings_status()
+        .groups
+        .into_iter()
+        .find(|g| g.group == "wifi")
+        .unwrap();
+    assert_ne!(wifi.state, "waiting");
+    assert!(wifi.not_synced.iter().any(|n| n.starts_with("Office")));
     // Home turns unreadable on a: b keeps it
     na.hide_key("Home");
     let mut a = w.engine_with_apps("a", &na)?;
@@ -2995,21 +3034,6 @@ fn codex_trust_stays_put_while_its_settings_travel() -> Result<()> {
 }
 
 #[test]
-fn with_settings_off_or_standing_down_the_daemon_can_idle() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let mut a = w.engine("a")?;
-    a.sync()?;
-    assert!(!a.has_pending());
-    // b stands down next to a dotfile manager
-    fs::create_dir_all(w.home("b").join(".git"))?;
-    let mut b = w.engine_with_apps("b", &FakeNm::default())?;
-    b.sync()?;
-    assert!(b.settings_status().dormant.is_some());
-    assert!(!b.has_pending());
-    Ok(())
-}
-
-#[test]
 fn the_default_engine_kept_here_isnt_written_again_and_again() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (ca, cb) = (
@@ -3056,32 +3080,6 @@ fn the_default_engine_kept_here_isnt_written_again_and_again() -> Result<()> {
 }
 
 #[test]
-fn a_network_this_computer_cant_take_isnt_tried_every_sync() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (na, nb) = (FakeNm::default(), FakeNm::default());
-    omacloud_core::wifi::Manager::add(&na, &network("Cafe", "k"))?;
-    omacloud_core::wifi::Manager::add(&nb, &network("Cafe", "k"))?;
-    nb.hide_key("Cafe");
-    let (mut a, mut b) = (w.engine_with_apps("a", &na)?, w.engine_with_apps("b", &nb)?);
-    a.sync()?;
-    b.sync()?;
-    b.sync()?;
-    let asked = nb.asked.load(std::sync::atomic::Ordering::Relaxed);
-    b.sync()?;
-    b.sync()?;
-    assert_eq!(nb.asked.load(std::sync::atomic::Ordering::Relaxed), asked);
-    let wifi = b
-        .settings_status()
-        .groups
-        .into_iter()
-        .find(|g| g.group == "wifi")
-        .unwrap();
-    assert_ne!(wifi.state, "waiting");
-    assert!(wifi.not_synced.iter().any(|n| n.starts_with("Cafe")));
-    Ok(())
-}
-
-#[test]
 fn a_network_in_use_goes_once_disconnected() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (na, nb) = (FakeNm::default(), FakeNm::default());
@@ -3108,10 +3106,26 @@ fn a_network_in_use_goes_once_disconnected() -> Result<()> {
         .unwrap();
     assert_eq!(wifi.state, "waiting");
     assert!(wifi.detail.contains("in use"), "{}", wifi.detail);
+    // repeated syncs while held cost no extra NetworkManager looks
+    let asked = nb.asked.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..5 {
+        b.sync()?;
+    }
+    assert_eq!(nb.asked.load(std::sync::atomic::Ordering::Relaxed), asked);
+    // while the forget is held, newer changes still land on b
+    omacloud_core::wifi::Manager::add(&na, &network("Office", "o"))?;
+    let mut a = w.engine_with_apps("a", &na)?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(nb.ssids(), ["Cafe", "Home", "Office"]);
+    // a minute on (a new look), still connected: still held
+    let mut b = w.engine_with_apps("b", &nb)?;
+    b.sync()?;
+    assert_eq!(nb.ssids(), ["Cafe", "Home", "Office"]);
     // disconnected: the next sync forgets it
     nb.in_use.lock().unwrap().clear();
     b.sync()?;
-    assert_eq!(nb.ssids(), ["Home"]);
+    assert_eq!(nb.ssids(), ["Home", "Office"]);
     Ok(())
 }
 
@@ -3245,53 +3259,6 @@ impl World {
 }
 
 #[test]
-fn a_write_that_fails_for_now_is_tried_again() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (pa, pb) = (FlakyApp::default(), FlakyApp::default());
-    *pa.state.lock().unwrap() = serde_json::json!({"v": 1});
-    *pb.state.lock().unwrap() = serde_json::json!({"v": 1});
-    let mut a = w.engine_with_group("a", Arc::new(pa.clone()))?;
-    let mut b = w.engine_with_group("b", Arc::new(pb.clone()))?;
-    a.sync()?;
-    b.sync()?;
-    *pa.state.lock().unwrap() = serde_json::json!({"v": 2});
-    a.sync()?;
-    // the app opens just as b writes: not a refusal
-    pb.fail.store(1, std::sync::atomic::Ordering::Relaxed);
-    b.sync()?;
-    assert_eq!(*pb.state.lock().unwrap(), serde_json::json!({"v": 1}));
-    b.sync()?;
-    assert_eq!(*pb.state.lock().unwrap(), serde_json::json!({"v": 2}));
-    Ok(())
-}
-
-#[test]
-fn a_held_forget_costs_no_more_than_a_look_a_minute() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (na, nb) = (FakeNm::default(), FakeNm::default());
-    for nm in [&na, &nb] {
-        omacloud_core::wifi::Manager::add(nm, &network("Home", "k"))?;
-        omacloud_core::wifi::Manager::add(nm, &network("Cafe", "c"))?;
-    }
-    let (mut a, mut b) = (w.engine_with_apps("a", &na)?, w.engine_with_apps("b", &nb)?);
-    a.sync()?;
-    b.sync()?;
-    omacloud_core::wifi::Manager::forget(&na, &na.uuid("Cafe"))?;
-    nb.in_use.lock().unwrap().push(nb.uuid("Cafe"));
-    let mut a = w.engine_with_apps("a", &na)?;
-    a.sync()?;
-    let mut b = w.engine_with_apps("b", &nb)?;
-    b.sync()?;
-    let asked = nb.asked.load(std::sync::atomic::Ordering::Relaxed);
-    for _ in 0..10 {
-        b.sync()?;
-    }
-    assert_eq!(nb.asked.load(std::sync::atomic::Ordering::Relaxed), asked);
-    assert_eq!(nb.ssids(), ["Cafe", "Home"]);
-    Ok(())
-}
-
-#[test]
 fn a_held_forget_outlives_a_refusal_beside_it() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (na, nb) = (FakeNm::default(), FakeNm::default());
@@ -3322,41 +3289,6 @@ fn a_held_forget_outlives_a_refusal_beside_it() -> Result<()> {
 }
 
 #[test]
-fn while_a_forget_is_held_newer_changes_still_land() -> Result<()> {
-    let w = World::new(&["a", "b"])?;
-    let (na, nb) = (FakeNm::default(), FakeNm::default());
-    for nm in [&na, &nb] {
-        omacloud_core::wifi::Manager::add(nm, &network("Home", "k"))?;
-        omacloud_core::wifi::Manager::add(nm, &network("Cafe", "c"))?;
-    }
-    let (mut a, mut b) = (w.engine_with_apps("a", &na)?, w.engine_with_apps("b", &nb)?);
-    a.sync()?;
-    b.sync()?;
-    omacloud_core::wifi::Manager::forget(&na, &na.uuid("Cafe"))?;
-    nb.in_use.lock().unwrap().push(nb.uuid("Cafe"));
-    let mut a = w.engine_with_apps("a", &na)?;
-    a.sync()?;
-    let mut b = w.engine_with_apps("b", &nb)?;
-    b.sync()?; // held: b is on Cafe
-    assert_eq!(nb.ssids(), ["Cafe", "Home"]);
-    // a saves a new network: it lands on b while b stays connected
-    omacloud_core::wifi::Manager::add(&na, &network("Office", "o"))?;
-    let mut a = w.engine_with_apps("a", &na)?;
-    a.sync()?;
-    b.sync()?;
-    assert_eq!(nb.ssids(), ["Cafe", "Home", "Office"]);
-    // a minute on (a new look), still connected: still held
-    let mut b = w.engine_with_apps("b", &nb)?;
-    b.sync()?;
-    assert_eq!(nb.ssids(), ["Cafe", "Home", "Office"]);
-    // disconnected: the same engine's next sync forgets it
-    nb.in_use.lock().unwrap().clear();
-    b.sync()?;
-    assert_eq!(nb.ssids(), ["Home", "Office"]);
-    Ok(())
-}
-
-#[test]
 fn a_write_that_keeps_failing_backs_off_with_one_backup() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let (pa, pb) = (FlakyApp::default(), FlakyApp::default());
@@ -3366,7 +3298,20 @@ fn a_write_that_keeps_failing_backs_off_with_one_backup() -> Result<()> {
     let mut b = w.engine_with_group("b", Arc::new(pb.clone()))?;
     a.sync()?;
     b.sync()?;
+    // a transient failure is retried on the next sync
     *pa.state.lock().unwrap() = serde_json::json!({"v": 2});
+    a.sync()?;
+    pb.fail.store(1, std::sync::atomic::Ordering::Relaxed);
+    b.sync()?;
+    assert_eq!(*pb.state.lock().unwrap(), serde_json::json!({"v": 1}));
+    b.sync()?;
+    assert_eq!(*pb.state.lock().unwrap(), serde_json::json!({"v": 2}));
+
+    // a persistent failure backs off after two tries with a single backup
+    let history = w.tmp.path().join("b-merged/backups/history");
+    _ = fs::remove_dir_all(&history);
+    pb.tries.store(0, std::sync::atomic::Ordering::Relaxed);
+    *pa.state.lock().unwrap() = serde_json::json!({"v": 3});
     a.sync()?;
     pb.fail.store(1000, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..8 {
@@ -3374,7 +3319,7 @@ fn a_write_that_keeps_failing_backs_off_with_one_backup() -> Result<()> {
     }
     // once, once more at the next sync, then not for a while
     assert_eq!(pb.tries.load(std::sync::atomic::Ordering::Relaxed), 2);
-    let copies = fs::read_dir(w.tmp.path().join("b-merged/backups/history"))?.count();
+    let copies = fs::read_dir(&history)?.count();
     assert_eq!(copies, 1);
     let item = b
         .settings_status()
@@ -3467,10 +3412,7 @@ fn a_noisy_file_is_held_to_its_turn_while_the_rest_goes_up() -> Result<()> {
     let w = World::new(&["a", "b"])?;
     let mut a = w.engine("a")?;
     let mut b = w.engine("b")?;
-    a.set_noisy_timing(
-        std::time::Duration::from_millis(1500),
-        std::time::Duration::from_secs(3),
-    );
+    a.set_noisy_timing(Duration::from_secs(60), Duration::from_secs(60));
     // something rewrites a file over and over: past ten pushes in the hour it's noisy, once
     for n in 1..=11 {
         let f = write(&w.dir("a"), "app.state", &"x".repeat(n));
@@ -3513,7 +3455,8 @@ fn a_noisy_file_is_held_to_its_turn_while_the_rest_goes_up() -> Result<()> {
     assert!(here.values().any(|v| v == "from b"), "and b's arrived: {here:?}");
 
     // its turn comes: it goes up
-    std::thread::sleep(std::time::Duration::from_millis(1600));
+    a.set_noisy_timing(Duration::from_millis(20), Duration::from_secs(60));
+    std::thread::sleep(Duration::from_millis(30));
     let f = write(&w.dir("a"), "app.state", "its turn");
     a.notice([f]);
     if a.noisy_due() || a.has_pending() {
@@ -3523,7 +3466,8 @@ fn a_noisy_file_is_held_to_its_turn_while_the_rest_goes_up() -> Result<()> {
     assert_eq!(fs::read_to_string(w.dir("b").join("app.state"))?, "its turn");
 
     // quiet long enough, it's an ordinary file again
-    std::thread::sleep(std::time::Duration::from_millis(3100));
+    a.set_noisy_timing(Duration::from_millis(20), Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(30));
     _ = a.noisy_due();
     assert!(a.noisy().is_empty());
     Ok(())

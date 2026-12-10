@@ -23,18 +23,28 @@ FUNCTIONS = ('build', 'check', 'package')
 IGNORED = re.compile(r'^\s*(cd \S+|export RUSTUP_TOOLCHAIN=stable);?$')
 
 
-def read(pkgbuild, expression):
-    """Evaluate a bash expression after sourcing a PKGBUILD."""
-    return subprocess.run(['bash', '--noprofile', '--norc', '-c', f'source "$1" && {expression}', '_', str(pkgbuild)],
-                          check=True, capture_output=True, text=True).stdout
-
-
 def describe(pkgbuild):
-    fields = {name: read(pkgbuild, f'printf "%s\\n" "${{{name}[@]}}"').splitlines() for name in ARRAYS}
+    """Extract all arrays and functions from a PKGBUILD in a single bash call."""
+    parts = ['source "$1"']
+    for name in ARRAYS:
+        parts.append(f'printf "===ARRAY {name}===\\n"; printf "%s\\n" "${{{name}[@]}}"')
     for name in FUNCTIONS:
-        # declare -f prints the body without comments, in a fixed layout.
-        body = read(pkgbuild, f'declare -f {name}').splitlines()
-        fields[f'{name}()'] = [line for line in body if not IGNORED.match(line)]
+        parts.append(f'printf "===FUNC {name}()===\\n"; declare -f {name}')
+    out = subprocess.run(
+        ['bash', '--noprofile', '--norc', '-c', '; '.join(parts), '_', str(pkgbuild)],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    fields, current, is_func = {}, None, False
+    for line in out.splitlines():
+        if line.startswith('===ARRAY ') and line.endswith('==='):
+            current, is_func = line[9:-3], False
+            fields[current] = []
+        elif line.startswith('===FUNC ') and line.endswith('==='):
+            current, is_func = line[8:-3], True
+            fields[current] = []
+        elif current is not None:
+            if not (is_func and IGNORED.match(line)):
+                fields[current].append(line)
     return fields
 
 

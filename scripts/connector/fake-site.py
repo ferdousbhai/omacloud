@@ -16,6 +16,8 @@ log.mkdir(parents=True, exist_ok=True)
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+
     def log_message(self, *args):
         pass
 

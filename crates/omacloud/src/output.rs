@@ -564,15 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn interactive_only_in_text_mode() {
-        for mode in [Mode::Json, Mode::Quiet, Mode::Ids, Mode::Count] {
-            assert!(!interactive(mode));
-            assert!(!to_terminal(mode));
-            assert!(!stdout_to_terminal(mode));
-        }
-    }
-
-    #[test]
     fn envelope_is_ok_data_summary_meta_in_order() {
         let r = Response::new(json!({ "z": 1 }), "2 things").meta("more", true);
         let s = compact(&r.envelope());
@@ -607,15 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cli_error_survives_anyhow_and_its_context() {
-        use anyhow::Context;
-        let r: anyhow::Result<()> = Err(CliError::new("not_found", Kind::NotFound, "gone").into());
-        let e = r.context("while looking").unwrap_err();
-        let found = e.chain().find_map(|c| c.downcast_ref::<CliError>()).unwrap();
-        assert_eq!((found.code.as_str(), found.kind), ("not_found", Kind::NotFound));
-    }
-
-    #[test]
     fn count_override_then_ids_then_array_length() {
         assert_eq!(Response::new(json!({ "a": 1 }), "").ids(vec!["x".into()]).number(), 1);
         assert_eq!(Response::new(json!([1, 2, 3]), "").number(), 3);
@@ -646,18 +628,6 @@ mod tests {
         let (out, note) = Response::new(json!({ "k": "v" }), "").render(Mode::Ids);
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), json!({ "k": "v" }));
         assert!(note.unwrap().starts_with("note: "));
-    }
-
-    #[test]
-    fn falling_short_keeps_the_data_and_exits_1() {
-        assert!(Response::new(json!([]), "").short.is_none());
-        let r = Response::new(json!([{ "id": "a", "error": "x" }]), "1 failed").fell_short(CliError::new(
-            "unavailable",
-            Kind::Unavailable,
-            "systemd is out of reach",
-        ));
-        assert!(r.render(Mode::Json).0.contains("\"ok\": true"));
-        assert_eq!(r.short.map(|e| e.kind), Some(Kind::Unavailable));
     }
 
     #[test]

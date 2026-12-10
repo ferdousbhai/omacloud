@@ -4556,7 +4556,7 @@ mod tests {
     }
 
     #[test]
-    fn same_as_finds_any_difference() {
+    fn content_comparison_bounds_memory_and_stops_reading_at_a_difference() {
         let same = |file: &[u8], blobs: &[&[u8]]| {
             let mut w = SameAs::new(file);
             blobs.iter().all(|b| w.write_all(b).is_ok()) && w.at_end().unwrap()
@@ -4566,15 +4566,12 @@ mod tests {
         assert!(!same(b"hello world", &[b"hello", b" there"]));
         assert!(!same(b"hello world", &[b"hello"])); // file is longer
         assert!(!same(b"hello", &[b"hello", b" world"])); // file is shorter
-    }
 
-    #[test]
-    fn content_comparison_bounds_memory_and_stops_reading_at_a_difference() {
-        let data = vec![7u8; 4 * 1024 * 1024];
-        let mut same = SameAs::new(io::Cursor::new(&data));
-        same.write_all(&data).unwrap();
-        assert!(same.buf.capacity() <= COMPARE_BUFFER);
-        assert!(same.at_end().unwrap());
+        let data = vec![7u8; 2 * COMPARE_BUFFER];
+        let mut w = SameAs::new(io::Cursor::new(&data));
+        w.write_all(&data).unwrap();
+        assert!(w.buf.capacity() <= COMPARE_BUFFER);
+        assert!(w.at_end().unwrap());
 
         let mut changed = data.clone();
         changed[0] = 8;

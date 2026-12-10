@@ -18,6 +18,7 @@ work=$(mktemp -d)
 pids=()
 cleanup() {
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
   rm -rf "${work:?}"
 }
 trap cleanup EXIT
@@ -54,6 +55,7 @@ oc a subscribe --plan 500gb | grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}
 # (written as it comes: `tr` in on_tty would hold it back until the end)
 SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a/config.toml" init --provider omacloud --folder "$work/A" --device a)" /dev/null </dev/null >"$work/init.raw" 2>&1 &
 waiting=$!
+pids+=("$waiting")
 for _ in $(seq 100); do grep -q "/subscribe/" "$work/init.raw" && break; sleep 0.1; done
 tr -d '\r' <"$work/init.raw" >"$work/init"
 grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=100gb" "$work/init" || fail "setting up unpaid shows no address to pay at: $(cat "$work/init")"
@@ -105,7 +107,7 @@ for config in "$work/b/config.toml"; do
   sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
   grep -qx 'pause_on_battery_below = 0' "$config" || fail "no battery threshold in $config"
 done
-"$OMACLOUD" --config "$work/b/config.toml" watch >"$work/b.log" 2>&1 &
+"$OMACLOUD" --config "$work/b/config.toml" watch --poll 1 >"$work/b.log" 2>&1 &
 daemon=$!
 pids+=("$daemon")
 for _ in $(seq 100); do grep -q "the storage at Omacloud is full" "$work/b.log" && break; sleep 0.2; done

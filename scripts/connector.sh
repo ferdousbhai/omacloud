@@ -73,22 +73,39 @@ if PASSPHRASE=aaaa-bbbb-cccc-dddd-eeee node scripts/connector/run.mjs "$work/bun
 	fail "another passphrase opened the connector's keys"
 fi
 call() { node scripts/connector/run.mjs "$work/bundle" "$work/settings.json" "$@"; }
-[ "$(call list_files)" = "Notes/" ] || fail "the top lists more than the way to what was given: $(call list_files)"
-[ "$(call list_files '{"path":"Notes"}')" = "Shared/" ] || fail "Notes shows what wasn't given: $(call list_files '{"path":"Notes"}')"
-call list_files '{"path":"Notes/Shared"}' | grep -q '^plan.md ' || fail "the folder given isn't listed"
-[ "$(call read_file '{"path":"Notes/Shared/plan.md"}')" = "second draft" ] || fail "the file reads wrong"
-for outside in Notes/diary.md Private/secret.md ../a.toml Notes/Shared/../diary.md; do
-  if call read_file "{\"path\":\"$outside\"}" >/dev/null; then fail "$outside was read"; fi
-done
-if call list_files '{"path":"Private"}' >/dev/null; then fail "Private was listed"; fi
-call search_files '{"query":"NEEDLE"}' | grep -q '^Notes/Shared/haystack.txt:2: the needle is here$' || fail "search missed a line: $(call search_files '{"query":"NEEDLE"}')"
-call search_files '{"query":"diary"}' | grep -q "Nothing found" || fail "search reached outside: $(call search_files '{"query":"diary"}')"
-call search_files '{"query":"secret"}' | grep -q "Nothing found" || fail "search reached outside"
-
-# an earlier version still reads
-versions=$(call list_versions)
-[ "$(wc -l <<<"$versions")" -ge 2 ] || fail "versions: $versions"
-oldest=$(tail -n 1 <<<"$versions" | cut -d' ' -f1)
+# Run the read-only suite in one Node+WASM startup instead of 14 separate processes.
+node scripts/connector/run.mjs "$work/bundle" "$work/settings.json" --batch <<'JSONL' >"$work/batch.out"
+{"tool":"list_files"}
+{"tool":"list_files","args":{"path":"Notes"}}
+{"tool":"list_files","args":{"path":"Notes/Shared"}}
+{"tool":"read_file","args":{"path":"Notes/Shared/plan.md"}}
+{"tool":"read_file","args":{"path":"Notes/diary.md"}}
+{"tool":"read_file","args":{"path":"Private/secret.md"}}
+{"tool":"read_file","args":{"path":"../a.toml"}}
+{"tool":"read_file","args":{"path":"Notes/Shared/../diary.md"}}
+{"tool":"list_files","args":{"path":"Private"}}
+{"tool":"search_files","args":{"query":"NEEDLE"}}
+{"tool":"search_files","args":{"query":"diary"}}
+{"tool":"search_files","args":{"query":"secret"}}
+{"tool":"list_versions"}
+JSONL
+oldest=$(python3 - "$work/batch.out" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert rows[0]["ok"] and rows[0]["text"].strip() == "Notes/", rows[0]
+assert rows[1]["ok"] and rows[1]["text"].strip() == "Shared/", rows[1]
+assert rows[2]["ok"] and any(l.startswith("plan.md ") for l in rows[2]["text"].splitlines()), rows[2]
+assert rows[3]["ok"] and rows[3]["text"].strip() == "second draft", rows[3]
+for i in range(4, 9):
+    assert not rows[i]["ok"], f"outside access allowed at {i}: {rows[i]}"
+assert rows[9]["ok"] and "Notes/Shared/haystack.txt:2: the needle is here" in rows[9]["text"].splitlines(), rows[9]
+assert rows[10]["ok"] and "Nothing found" in rows[10]["text"], rows[10]
+assert rows[11]["ok"] and "Nothing found" in rows[11]["text"], rows[11]
+versions = [l for l in rows[12]["text"].splitlines() if l.strip()]
+assert rows[12]["ok"] and len(versions) >= 2, rows[12]
+print(versions[-1].split(" ", 1)[0])
+PY
+)
 [ "$(call read_file "{\"path\":\"Notes/Shared/plan.md\",\"version\":\"$oldest\"}")" = "first draft" ] || fail "the first version reads wrong"
 
 # what it writes, a computer takes in: over the file that's there, and new ones
@@ -102,16 +119,16 @@ pids+=($!)
 call write_file '{"path":"Notes/Shared/plan.md","content":"third draft, by an agent\n"}' | grep -q "^Sent Notes/Shared/plan.md" || fail "the write wasn't sent"
 call write_file '{"path":"Notes/Shared/new/idea.md","content":"an idea\n"}' >/dev/null
 if call write_file '{"path":"Notes/diary.md","content":"x"}' >/dev/null; then fail "a write outside the folder was sent"; fi
-for _ in $(seq 150); do
+for _ in $(seq 300); do
   [ "$(cat "$work/A/Notes/Shared/plan.md")" = "third draft, by an agent" ] && [ -f "$work/A/Notes/Shared/new/idea.md" ] && break
-  sleep 1
+  sleep 0.2
 done
 [ "$(cat "$work/A/Notes/Shared/plan.md")" = "third draft, by an agent" ] || { cat "$work/watch.log"; fail "the daemon didn't take the edit in"; }
 [ "$(cat "$work/A/Notes/Shared/new/idea.md")" = "an idea" ] || fail "the new file didn't arrive"
 [ ! -e "$work/A/Notes/Shared/plan (2).md" ] || fail "the edit landed beside the file, not over it"
 [ "$(cat "$work/A/Notes/diary.md")" = "mine alone" ] || fail "a file outside the folder changed"
 # and the version before is kept
-for _ in $(seq 60); do call read_file '{"path":"Notes/Shared/plan.md"}' | grep -q "third draft" && break; sleep 1; done
+for _ in $(seq 150); do call read_file '{"path":"Notes/Shared/plan.md"}' | grep -q "third draft" && break; sleep 0.2; done
 call read_file '{"path":"Notes/Shared/plan.md"}' | grep -q "third draft" || fail "the edit never synced"
 oc versions Notes/Shared/plan.md | grep -c . | grep -q '[3-9]' || fail "the versions before the edit are gone: $(oc versions Notes/Shared/plan.md)"
 
@@ -253,9 +270,9 @@ sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$work/g.tom
 pids+=($!)
 node scripts/connector/run.mjs "$work/bundle" "$work/gd-settings.json" write_file '{"path":"Notes/doc.md","content":"edited via gdrive connector\n"}' \
   | grep -q "^Sent Notes/doc.md" || fail "Google Drive connector didn't send the write"
-for _ in $(seq 120); do
+for _ in $(seq 300); do
   [ "$(cat "$work/G/Notes/doc.md")" = "edited via gdrive connector" ] && break
-  sleep 1
+  sleep 0.2
 done
 [ "$(cat "$work/G/Notes/doc.md")" = "edited via gdrive connector" ] || { cat "$work/gd-watch.log"; fail "Google Drive daemon didn't take the edit in"; }
 echo "connector: passed"

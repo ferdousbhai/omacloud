@@ -65,16 +65,19 @@ pub fn client_credentials() -> Result<(String, String, bool), fail::CliError> {
 /// Omacloud's built-in client routes token exchange/refresh through
 /// `<site>/google/token`; a user-supplied client talks directly to Google.
 pub fn oauth_endpoints(built_in: bool) -> (String, String, bool) {
-    if let Ok(base) = std::env::var("OMACLOUD_GDRIVE_OAUTH")
-        && !base.is_empty()
-    {
+    let override_base = std::env::var("OMACLOUD_GDRIVE_OAUTH").ok().filter(|s| !s.is_empty());
+    oauth_endpoints_with(built_in, override_base.as_deref(), &crate::plan::site())
+}
+
+fn oauth_endpoints_with(built_in: bool, override_base: Option<&str>, site: &str) -> (String, String, bool) {
+    if let Some(base) = override_base {
         let base = base.trim_end_matches('/');
         return (format!("{base}/auth"), format!("{base}/token"), true);
     }
     if built_in {
         return (
             DEFAULT_AUTH_URL.to_string(),
-            format!("{}/google/token", crate::plan::site()),
+            format!("{}/google/token", site.trim_end_matches('/')),
             true,
         );
     }
@@ -187,15 +190,18 @@ fn exchange(token_url: &str, client_id: &str, client_secret: &str, fields: &[(&s
 }
 
 fn revoke_url(token_url: Option<&str>) -> String {
+    let override_base = std::env::var("OMACLOUD_GDRIVE_OAUTH").ok().filter(|s| !s.is_empty());
+    revoke_url_with(token_url, override_base.as_deref())
+}
+
+fn revoke_url_with(token_url: Option<&str>, override_base: Option<&str>) -> String {
     if let Some(url) = token_url
         && (url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost"))
         && let Some(prefix) = url.strip_suffix("/token")
     {
         return format!("{prefix}/revoke");
     }
-    if let Ok(base) = std::env::var("OMACLOUD_GDRIVE_OAUTH")
-        && !base.is_empty()
-    {
+    if let Some(base) = override_base {
         return format!("{}/revoke", base.trim_end_matches('/'));
     }
     DEFAULT_REVOKE_URL.to_string()
@@ -226,18 +232,22 @@ mod tests {
     #[test]
     fn revoke_url_follows_token_url() {
         assert_eq!(
-            revoke_url(Some("https://oauth2.googleapis.com/token")),
+            revoke_url_with(Some("https://oauth2.googleapis.com/token"), None),
             "https://oauth2.googleapis.com/revoke"
         );
         assert_eq!(
-            revoke_url(Some("http://127.0.0.1:9999/oauth2/token")),
+            revoke_url_with(Some("http://127.0.0.1:9999/oauth2/token"), None),
             "http://127.0.0.1:9999/oauth2/revoke"
         );
         // the omacloud.computer token proxy doesn't proxy revoke: Google's
         // revoke endpoint needs no client_secret and is called directly
         assert_eq!(
-            revoke_url(Some("https://omacloud.computer/google/token")),
+            revoke_url_with(Some("https://omacloud.computer/google/token"), None),
             "https://oauth2.googleapis.com/revoke"
+        );
+        assert_eq!(
+            revoke_url_with(None, Some("http://127.0.0.1:8888/oauth")),
+            "http://127.0.0.1:8888/oauth/revoke"
         );
     }
 
@@ -245,11 +255,11 @@ mod tests {
     fn built_in_client_uses_site_token_proxy_and_keeps_secret_out_of_source() {
         assert!(!DEFAULT_CLIENT_ID.is_empty());
         assert!(DEFAULT_CLIENT_ID.ends_with(".apps.googleusercontent.com"));
-        let (auth, token, persist) = oauth_endpoints(true);
+        let (auth, token, persist) = oauth_endpoints_with(true, None, "https://omacloud.computer");
         assert_eq!(auth, DEFAULT_AUTH_URL);
-        assert!(token.ends_with("/google/token"), "{token}");
+        assert_eq!(token, "https://omacloud.computer/google/token");
         assert!(persist);
-        let (auth2, token2, persist2) = oauth_endpoints(false);
+        let (auth2, token2, persist2) = oauth_endpoints_with(false, None, "https://omacloud.computer");
         assert_eq!(auth2, DEFAULT_AUTH_URL);
         assert_eq!(token2, DEFAULT_TOKEN_URL);
         assert!(!persist2);

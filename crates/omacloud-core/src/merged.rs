@@ -417,14 +417,16 @@ mod tests {
         fs::write(&src, "one")?;
         let rel = Path::new("chromium/Default/Web Data");
         back_up(&backups, rel, &src)?;
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Move the first backup to an earlier second so later calls would land in a new directory if not deduplicated.
+        let history = backups.join("history");
+        let first = fs::read_dir(&history)?.next().unwrap()?.path();
+        fs::rename(&first, history.join("20200101-000000"))?;
         back_up(&backups, rel, &src)?;
         back_up_bytes(&backups, rel, b"one")?;
-        assert_eq!(fs::read_dir(backups.join("history"))?.count(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(fs::read_dir(&history)?.count(), 1);
         fs::write(&src, "two")?;
         back_up(&backups, rel, &src)?;
-        assert_eq!(fs::read_dir(backups.join("history"))?.count(), 2);
+        assert_eq!(fs::read_dir(&history)?.count(), 2);
         Ok(())
     }
 }

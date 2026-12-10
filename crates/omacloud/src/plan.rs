@@ -31,6 +31,15 @@ pub fn site() -> String {
         .to_string()
 }
 
+fn save_key(path: &Path, key: &str) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    write_private(path, key.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
 impl Plan {
     fn with(key: String) -> Option<Self> {
         let client = http_client(Duration::from_secs(30)).ok()?;
@@ -57,7 +66,7 @@ impl Plan {
             return Ok(plan);
         }
         let key = hex::encode(rand::random::<[u8; 32]>());
-        write_private(path, key.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+        save_key(path, &key)?;
         Self::with(key).context("making a client for omacloud.computer")
     }
 
@@ -69,7 +78,7 @@ impl Plan {
     /// If it isn't one, or can't be written.
     pub fn adopt(path: &Path, key: &str) -> Result<Self> {
         anyhow::ensure!(is_valid_key(key), "that isn't a key of omacloud.computer's");
-        write_private(path, key.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+        save_key(path, key)?;
         Self::with(key.to_string()).context("making a client for omacloud.computer")
     }
 

@@ -37,12 +37,19 @@ REFRESH_TOKENS: dict[str, int] = {}
 ACCESS_TOKENS: dict[str, int] = {}
 AUTH_CODES: dict[str, tuple[str, str]] = {}
 FILES: dict[str, dict] = {}
+BY_PARENT: dict[str, set[str]] = {}
 USED_IDS: set[str] = set()
 UPLOADS: dict[str, dict] = {}
 READS = [0]
 SEQ = [0]
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
+RE_PARENTS = re.compile(r"'((?:\\.|[^'\\])*)'\s+in\s+parents")
+RE_NAME = re.compile(r"name\s*=\s*'((?:\\.|[^'\\])*)'")
+RE_MIME_EQ = re.compile(r"mimeType\s*=\s*'((?:\\.|[^'\\])*)'")
+RE_MIME_NE = re.compile(r"mimeType\s*!=\s*'((?:\\.|[^'\\])*)'")
+RE_BOUNDARY = re.compile(r'boundary=("?)([^";\s]+)\1')
+RE_RANGE = re.compile(r"bytes=(\d+)-(\d*)")
 
 
 def now_rfc3339() -> str:
@@ -63,26 +70,42 @@ def unescape_q(s: str) -> str:
     return s.replace("\\'", "'").replace("\\\\", "\\")
 
 
-def matches_query(item: dict, q: str) -> bool:
+def parse_query(q: str):
     if not q:
-        return True
-    if "trashed = false" in q and item.get("trashed"):
-        return False
-    m_parents = re.findall(r"'((?:\\.|[^'\\])*)'\s+in\s+parents", q)
-    if m_parents:
-        wanted = {unescape_q(p) for p in m_parents}
-        if not (wanted & set(item.get("parents", []))):
-            return False
-    m_name = re.search(r"name\s*=\s*'((?:\\.|[^'\\])*)'", q)
-    if m_name and item.get("name") != unescape_q(m_name.group(1)):
-        return False
-    m_mime_eq = re.search(r"mimeType\s*=\s*'((?:\\.|[^'\\])*)'", q)
-    if m_mime_eq and item.get("mimeType") != unescape_q(m_mime_eq.group(1)):
-        return False
-    m_mime_ne = re.search(r"mimeType\s*!=\s*'((?:\\.|[^'\\])*)'", q)
-    if m_mime_ne and item.get("mimeType") == unescape_q(m_mime_ne.group(1)):
-        return False
-    return True
+        return False, None, None, None, None
+    not_trashed = "trashed = false" in q
+    m_parents = RE_PARENTS.findall(q)
+    parents = {unescape_q(p) for p in m_parents} if m_parents else None
+    m_name = RE_NAME.search(q)
+    name = unescape_q(m_name.group(1)) if m_name else None
+    m_mime_eq = RE_MIME_EQ.search(q)
+    mime_eq = unescape_q(m_mime_eq.group(1)) if m_mime_eq else None
+    m_mime_ne = RE_MIME_NE.search(q)
+    mime_ne = unescape_q(m_mime_ne.group(1)) if m_mime_ne else None
+    return not_trashed, parents, name, mime_eq, mime_ne
+
+
+def query_files(q: str) -> list[dict]:
+    not_trashed, parents, name, mime_eq, mime_ne = parse_query(q)
+    if parents is not None:
+        candidate_ids: set[str] = set()
+        for p in parents:
+            candidate_ids.update(BY_PARENT.get(p, ()))
+        candidates = (FILES[fid] for fid in candidate_ids if fid in FILES)
+    else:
+        candidates = FILES.values()
+    out = []
+    for item in candidates:
+        if not_trashed and item.get("trashed"):
+            continue
+        if name is not None and item.get("name") != name:
+            continue
+        if mime_eq is not None and item.get("mimeType") != mime_eq:
+            continue
+        if mime_ne is not None and item.get("mimeType") == mime_ne:
+            continue
+        out.append(file_meta(item))
+    return out
 
 
 def file_meta(item: dict) -> dict:
@@ -103,7 +126,7 @@ def file_meta(item: dict) -> dict:
 
 
 def parse_multipart(content_type: str, raw: bytes) -> tuple[dict, bytes]:
-    m = re.search(r'boundary=("?)([^";\s]+)\1', content_type)
+    m = RE_BOUNDARY.search(content_type)
     if not m:
         raise ValueError("missing multipart boundary")
     boundary = m.group(2).encode()
@@ -119,6 +142,7 @@ def parse_multipart(content_type: str, raw: bytes) -> tuple[dict, bytes]:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass
@@ -161,10 +185,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer_json(
                     403,
                     {"error": {"code": 403, "errors": [{"reason": "userRateLimitExceeded"}]}},
+                    {"Retry-After": "0"},
                 )
                 return False
             if n % 15 == 7:
-                self.answer_json(503, {"error": {"code": 503, "message": "Backend Error"}})
+                self.answer_json(503, {"error": {"code": 503, "message": "Backend Error"}}, {"Retry-After": "0"})
                 return False
         return True
 
@@ -191,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
                 "data": data,
             }
             FILES[file_id] = item
+            for p in item["parents"]:
+                BY_PARENT.setdefault(p, set()).add(file_id)
         self.answer_json(200, file_meta(item))
 
     def do_GET(self):
@@ -222,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             page_size = max(1, min(1000, int(one("pageSize") or "100")))
             offset = int(one("pageToken") or "0")
             with LOCK:
-                matched = [file_meta(it) for it in FILES.values() if matches_query(it, q)]
+                matched = query_files(q)
             if "createdTime" in one("orderBy"):
                 matched.sort(key=lambda it: (it["createdTime"], it["id"]))
             else:
@@ -244,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             if item is None:
                 return self.answer_json(404, {"error": {"code": 404, "message": "File not found"}})
             if one("alt") == "media":
-                wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+                wanted = RE_RANGE.fullmatch(self.headers.get("Range", ""))
                 if wanted:
                     start = int(wanted.group(1))
                     end = int(wanted.group(2)) if wanted.group(2) else len(data) - 1
@@ -373,7 +400,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             file_id = url.path.removeprefix("/drive/v3/files/")
             with LOCK:
-                existed = FILES.pop(file_id, None) is not None
+                old = FILES.pop(file_id, None)
+                existed = old is not None
+                if old is not None:
+                    for p in old.get("parents", []):
+                        s = BY_PARENT.get(p)
+                        if s is not None:
+                            s.discard(file_id)
             return self.answer(204 if existed else 404)
         self.answer_json(404, {"error": {"code": 404, "message": f"unknown DELETE {url.path}"}})
 

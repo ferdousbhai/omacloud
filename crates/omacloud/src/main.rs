@@ -1098,9 +1098,18 @@ fn prefix_chars(s: &str, n: usize) -> &str {
     }
 }
 
-/// Single-quote `s` safely for POSIX shells.
+/// Quote `s` safely for POSIX shells, leaving plain safe words unquoted.
 fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// Preserve an outer recovery instruction even when `err` carries a `CliError`
@@ -1167,8 +1176,20 @@ struct Paths {
 impl Paths {
     fn new(config: Option<PathBuf>) -> Result<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME not set")?;
-        let xdg = |var: &str, fallback: &str| std::env::var_os(var).map_or_else(|| home.join(fallback), PathBuf::from);
-        let standard = xdg("XDG_CONFIG_HOME", ".config").join("omacloud/config.toml");
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+        Self::resolve(config, &home, xdg_config.as_deref(), xdg_data.as_deref())
+    }
+
+    fn resolve(
+        config: Option<PathBuf>,
+        home: &Path,
+        xdg_config: Option<&Path>,
+        xdg_data: Option<&Path>,
+    ) -> Result<Self> {
+        let config_home = xdg_config.map_or_else(|| home.join(".config"), Path::to_path_buf);
+        let data_home = xdg_data.map_or_else(|| home.join(".local/share"), Path::to_path_buf);
+        let standard = config_home.join("omacloud/config.toml");
         // the default by where it is, not its name: a test's config.toml
         // elsewhere must never reach the real account's data
         let config = config
@@ -1179,7 +1200,7 @@ impl Paths {
         Ok(Self {
             // a custom config file gets its own data directory beside it
             data: if default {
-                xdg("XDG_DATA_HOME", ".local/share").join("omacloud")
+                data_home.join("omacloud")
             } else {
                 config.with_extension("d")
             },
@@ -2315,7 +2336,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let mut alerts = config
         .notifications
         .then(|| alerts::Alerts::new((!paths.is_default()).then_some(paths.config.as_path())));
-    let mut uploads = uploads::Uploads::new(&config.repo);
+    let mut uploads = uploads::Uploads::new(&config.repo, poll);
     let mut bar = bar::Bar::new(&paths.data, paths.is_default());
     // in Omarchy's bar from the first run on, as its other sync shows there;
     // once only, so taking it out stays taken out. One that failed isn't
@@ -2329,8 +2350,12 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             Err(e) => info!("not in the bar: {e:#}"),
         }
     }
-    let config_mtime = || fs::metadata(&paths.config).and_then(|m| m.modified()).ok();
-    let ignore_mtime = || fs::metadata(paths.ignore()).and_then(|m| m.modified()).ok();
+    let stamp = |p: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len(), m.ino()))
+    };
+    let config_mtime = || stamp(&paths.config);
+    let ignore_mtime = || stamp(&paths.ignore());
     let mut config_seen = config_mtime();
     let mut ignore_seen = ignore_mtime();
     let mut current_folders = config.folders.clone();
@@ -6861,7 +6886,12 @@ mod tests {
 
     #[test]
     fn cli_helpers_handle_quoting_utf8_and_ignore_escapes() {
-        assert_eq!(sh_quote("simple"), "'simple'");
+        assert_eq!(sh_quote("simple"), "simple");
+        assert_eq!(
+            sh_quote("rclone:gdrive:Omacloud/omacloud-e1"),
+            "rclone:gdrive:Omacloud/omacloud-e1"
+        );
+        assert_eq!(sh_quote(""), "''");
         assert_eq!(sh_quote("it's $(bad)"), "'it'\\''s $(bad)'");
         assert_eq!(prefix_chars("héllo_world", 8), "héllo_wo");
         assert_eq!(prefix_chars("short", 8), "short");
@@ -6872,5 +6902,21 @@ mod tests {
         assert_eq!(classified.code, "dropbox_not_allowed");
         assert!(classified.message.contains("laptop is removed"));
         assert!(classified.message.contains("refused"));
+    }
+
+    #[test]
+    fn a_config_named_config_toml_elsewhere_keeps_its_own_data() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        let default_paths = Paths::resolve(None, &home, None, None)?;
+        assert!(default_paths.is_default());
+        assert_eq!(default_paths.data, home.join(".local/share/omacloud"));
+
+        let elsewhere = tmp.path().join("elsewhere/config.toml");
+        let custom = Paths::resolve(Some(elsewhere.clone()), &home, None, None)?;
+        assert!(!custom.is_default());
+        assert_eq!(custom.config, elsewhere);
+        assert_eq!(custom.data, tmp.path().join("elsewhere/config.d"));
+        Ok(())
     }
 }

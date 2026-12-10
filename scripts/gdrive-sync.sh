@@ -96,6 +96,7 @@ for round in 1 2 3; do
   echo "b $round" >"$work/B/docs/race-b-$round"
   oc a sync >/dev/null &
   racer=$!
+  pids+=("$racer")
   oc b sync >/dev/null
   wait "$racer"
 done

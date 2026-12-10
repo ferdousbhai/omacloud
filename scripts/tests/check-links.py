@@ -84,5 +84,5 @@ with tempfile.TemporaryDirectory() as directory:
 LINE = 'scripts/check-links.sh 2.39 "$pkgdir/usr/bin/omacloud" "$pkgdir/usr/lib/omacloud/omacloud-app"'
 for recipe in ('pkgbuild/PKGBUILD', 'packaging/omarchy-pkgs/omacloud/PKGBUILD'):
     assert f'  {LINE}' in (ROOT / recipe).read_text().splitlines(), f'{recipe} does not run the link check in package()'
-assert 'scripts/check-links.sh 2.39 target/debug/omacloud target/debug/omacloud-app' in (ROOT / 'bin/check').read_text()
+assert 'scripts/check-links.sh 2.39 "$target/debug/omacloud" "$target/debug/omacloud-app"' in (ROOT / 'bin/check').read_text()
 print('the recipes and bin/check run it: passed')

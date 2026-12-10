@@ -23,6 +23,8 @@ const KEEP_BAD: u64 = 24 * 3600;
 
 pub struct Uploads {
     inbox: Inbox,
+    /// Minimum interval between inbox marker checks (capped at [`LOOK_EVERY`]).
+    look_every: Duration,
     /// The marker as last acted on; the outer `None` before the first look.
     seen: Option<Option<String>>,
     /// Inbox entry names left for another computer under this `(marker, folders)` pair,
@@ -34,12 +36,15 @@ pub struct Uploads {
 
 impl Uploads {
     /// For an account at a provider; `None` for one kept in a folder.
-    pub fn new(repo: &RepoSpec) -> Option<Self> {
+    /// Honors faster daemon `--poll` intervals while keeping the default 60 s cadence at `--poll 30`.
+    pub fn new(repo: &RepoSpec, poll: Duration) -> Option<Self> {
+        let look_every = poll.saturating_mul(2).clamp(Duration::from_secs(1), LOOK_EVERY);
         repo.is_remote()
             .then(|| Inbox::beside(repo).ok())
             .flatten()
             .map(|inbox| Self {
                 inbox,
+                look_every,
                 seen: None,
                 skipped_for: None,
                 skipped: HashSet::new(),
@@ -52,7 +57,7 @@ impl Uploads {
     /// the whole of `root`. A failure is only logged: the next look tries
     /// again.
     pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: Option<&[String]>) {
-        if self.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+        if self.looked.is_some_and(|t| t.elapsed() < self.look_every) {
             return;
         }
         self.looked = Some(Instant::now());

@@ -27,10 +27,14 @@ BUCKETS: dict[str, dict[str, bytes]] = {}
 READS = [0]
 KEYS_FILE = ""
 CORS = os.environ.get("FAKE_S3_CORS", "")
+RE_AUTH = re.compile(r"Credential=([^/]+)/")
+RE_QUERY_AUTH = re.compile(r"X-Amz-Credential=([^%/&]+)")
+RE_RANGE = re.compile(r"bytes=(\d+)-(\d*)")
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *_):
         pass
@@ -55,8 +59,8 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         """The bucket, key and query; None when refused (answered already)."""
         length_read = self.command == "PUT"
-        found = re.search(r"Credential=([^/]+)/", self.headers.get("Authorization", "")) or re.search(
-            r"X-Amz-Credential=([^%/&]+)", urlsplit(self.path).query
+        found = RE_AUTH.search(self.headers.get("Authorization", "")) or RE_QUERY_AUTH.search(
+            urlsplit(self.path).query
         )
         with open(KEYS_FILE) as f:
             good = f.read().split()
@@ -123,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             return self.error_xml(404, "NoSuchKey")
         headers = {"ETag": '"x"', "Last-Modified": "Wed, 04 Nov 2026 00:00:00 GMT", "Accept-Ranges": "bytes"}
-        wanted = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        wanted = RE_RANGE.fullmatch(self.headers.get("Range", ""))
         if wanted and self.command == "GET":
             start = int(wanted.group(1))
             end = int(wanted.group(2)) if wanted.group(2) else len(data) - 1

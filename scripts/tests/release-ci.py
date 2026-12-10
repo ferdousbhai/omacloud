@@ -46,7 +46,7 @@ def check(failure=''):
                     archive.write(path, path.name)
         commands = {
             'gh': '''#!/usr/bin/python3
-import base64, os, pathlib, shutil, sys
+import base64, os, pathlib, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 args = sys.argv[1:]
 with open(root / 'calls', 'a') as log: log.write('gh ' + ' '.join(args) + '\\n')
@@ -55,8 +55,6 @@ if os.environ['FAILURE'] == 'flaky' and args[0] in ('api', 'run'):
     tried = root / ('tried-' + base64.urlsafe_b64encode(' '.join(args).encode()).decode()[:200])
     if not tried.exists():
         tried.touch()
-        if args[:2] == ['run', 'download']:
-            pathlib.Path(args[args.index('--dir') + 1]).mkdir(parents=True)
         sys.exit(1)
 if args[0] == 'api':
     if args[1].endswith('/artifacts'):
@@ -124,6 +122,7 @@ for name in db files; do
   ln -s "$database.$name.tar.gz.sig" "$database.$name.sig"
 done
 ''',
+            'sleep': '#!/bin/sh\nexit 0\n',
         }
         for name, body in commands.items():
             executable = root / 'bin' / name

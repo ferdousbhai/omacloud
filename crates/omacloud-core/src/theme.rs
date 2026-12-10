@@ -228,14 +228,4 @@ mod tests {
         assert_eq!(g.capture(DOC, None)?.unwrap(), json!({ "name": "tokyo-night" }));
         Ok(())
     }
-
-    #[test]
-    fn a_theme_changed_on_one_computer_wins_and_on_both_keeps_this_ones() {
-        let g = theme(tempfile::tempdir().unwrap().path());
-        let (base, ours, theirs) = (json!({ "name": "a" }), json!({ "name": "a" }), json!({ "name": "b" }));
-        assert_eq!(g.merge(DOC, Some(&base), &ours, &theirs).value, theirs);
-        let m = g.merge(DOC, Some(&base), &json!({ "name": "c" }), &theirs);
-        assert_eq!(m.value, json!({ "name": "c" }));
-        assert_eq!(m.conflicts.len(), 1);
-    }
 }

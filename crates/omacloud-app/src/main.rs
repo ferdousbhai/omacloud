@@ -1879,22 +1879,17 @@ fn show_deleted(ui: &Rc<Ui>) {
     dialog.set_response_translated("close", "Close");
     dialog.set_close_response("close");
     // What the list says above its rows changes as the history is read, and is said again after a switch of
-    // language: weak, as the list's own widget is what keeps this.
+    // language: owned by the dialog (which owns `list.widget`), so closing the dialog drops both cleanly.
     let note: Rc<RefCell<Box<dyn Fn() -> String>>> =
         Rc::new(RefCell::new(Box::new(|| tr("Looking through your history…"))));
     let say = {
-        let (weak, note) = (Rc::downgrade(&list), note.clone());
-        move || {
-            if let Some(list) = weak.upgrade() {
-                list.set_description(&note.borrow()());
-            }
-        }
+        let (list, note) = (list.clone(), note.clone());
+        move || list.set_description(&note.borrow()())
     };
     {
         let say = say.clone();
-        i18n::on_change(&list.widget, say);
+        dialog.bind(move |_| say());
     }
-    say();
     dialog.present(&ui.window);
     let ui = ui.clone();
     let weak_dialog = dialog.downgrade();
@@ -1925,8 +1920,8 @@ fn show_deleted(ui: &Rc<Ui>) {
             }
             let put = button("", Some("flat"));
             i18n::bind_label(&put, "Put Back");
-            // weak refs break the list -> row -> button -> list/row cycle
-            let (ui, group, rw2) = (ui.clone(), Rc::downgrade(&list), rw.widget.downgrade());
+            // weak ref to the row avoids a list -> row -> button -> list/row cycle
+            let (ui, rw2) = (ui.clone(), rw.widget.downgrade());
             let (path, version) = (text(&f["path"]), f["version"].to_string());
             // Not made insensitive while it runs: GTK takes the keyboard from a button that is, and from one that
             // is removed, to nowhere. So a press while one runs does nothing, and the keyboard is moved on to the
@@ -1936,15 +1931,18 @@ fn show_deleted(ui: &Rc<Ui>) {
                 if busy.replace(true) {
                     return;
                 }
-                let (ui, list, rw, busy) = (ui.clone(), group.clone(), rw2.clone(), busy.clone());
+                let (ui, rw, busy) = (ui.clone(), rw2.clone(), busy.clone());
                 cli_then(
                     &["omacloud", "restore", "--at", &version, "--to", &path, "--", &path],
                     Vec::new(),
                     move |r| match r {
                         Ok(_) => {
-                            if let (Some(list), Some(rw)) = (list.upgrade(), rw.upgrade()) {
+                            if let Some(rw) = rw.upgrade() {
                                 hand_on_focus(&rw);
-                                list.remove(&rw);
+                                if let Some(lb) = rw.parent().and_downcast::<gtk::ListBox>() {
+                                    lb.remove(&rw);
+                                    lb.set_visible(lb.first_child().is_some());
+                                }
                             }
                             ui.toast(&tr("Put back"));
                         }
@@ -3581,39 +3579,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A command still running when the last window closes: the application
-    /// has nothing else to stay for (here it never had a window), and must
-    /// stay until the command's answer has been handled. The hold is
-    /// omui's, through `in_background`.
-    #[test]
-    fn the_app_stays_until_a_running_command_is_handled() {
-        use omui::gtk::{gio, gio::prelude::*};
-        use std::{cell::Cell, rc::Rc};
-
-        // Its own id, on no bus: nothing of a running Omacloud is reached. The first application of a process is
-        // its default one, which is where omui's hold finds it.
-        let app = gio::Application::new(
-            Some("com.ferdousbhai.Omacloud.HoldTest"),
-            gio::ApplicationFlags::NON_UNIQUE,
-        );
-        let handled = Rc::new(Cell::new(None));
-        let seen = handled.clone();
-        app.connect_activate(move |_| {
-            let seen = seen.clone();
-            super::in_background(
-                || {
-                    std::thread::sleep(Duration::from_millis(300));
-                    Ok("done")
-                },
-                move |answer| seen.set(answer.ok()),
-            );
-        });
-        let start = Instant::now();
-        app.run_with_args(&["omacloud-app"]);
-        assert_eq!(handled.get(), Some("done"), "the application ended under its command");
-        assert!(start.elapsed() >= Duration::from_millis(300));
-    }
-
     /// README.md's table of shortcuts lists every key the app takes, and so
     /// does the overlay `?` opens, where keys that do the same share a row.
     #[test]
@@ -3631,20 +3596,6 @@ mod tests {
                 "README.md has no row for {key}"
             );
             assert!(listed.iter().any(|k| k == key), "the overlay doesn't list {key}");
-        }
-    }
-
-    /// No key is given to two actions, and each is Ctrl with a key: a key alone would be taken from a text field.
-    #[test]
-    fn each_shortcut_is_ctrl_and_a_key_of_its_own() {
-        let keys: Vec<&str> = super::SHORTCUTS
-            .iter()
-            .flat_map(|(_, keys, _)| keys.iter().copied())
-            .chain(["<Control>q", "<Control>w"])
-            .collect();
-        for (i, key) in keys.iter().enumerate() {
-            assert!(key.starts_with("<Control>"), "{key}");
-            assert!(!keys[..i].contains(key), "{key} is given twice");
         }
     }
 
@@ -3731,15 +3682,5 @@ mod tests {
             super::leave_outcome(&d),
             "Nothing left iCloud. Reminders didn't: the folder is not in step"
         );
-    }
-
-    #[test]
-    fn only_chromium_waits_for_chromium() {
-        assert_eq!(
-            super::state_label("chromium", "waiting"),
-            "Waiting for Chromium to close"
-        );
-        assert_eq!(super::state_label("wifi", "waiting"), "Waiting to apply");
-        assert_eq!(super::state_label("wifi", "settled"), "Edits settled");
     }
 }

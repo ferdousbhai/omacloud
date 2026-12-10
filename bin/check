@@ -13,6 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+target=${CARGO_TARGET_DIR:-target}
 
 changed=0 list=0 base=()
 for arg; do
@@ -74,28 +75,55 @@ if want rust; then
   cargo test --locked --workspace
 fi
 
+# Scratch logs for parallel phases (app QA and end-to-end checks), cleaned up on any exit.
+logs=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${logs:?}"' EXIT
+
 # The app is built for its QA, and that build is the one whose links are checked.
 if want app || want rust; then
-  cargo build --locked -q -p omacloud-app --features qa
+  cargo build --locked -q --workspace --bin omacloud-app --features omacloud-app/qa
 fi
 if want app; then
   step "the app, driven through its scripted QA (needs gtk4-broadwayd)"
-  for script in crates/omacloud-app/dev/qa/*.jsonl; do
-    echo "$script"
-    # Each command with its answer, shown only when one fails.
-    if ! transcript=$(crates/omacloud-app/dev/qa.sh target/debug/omacloud-app "$script" 2>&1); then
-      printf '%s\n' "$transcript"
-      exit 1
+  # Resolve omui's QA runner once instead of running cargo metadata per script.
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  omui_manifest=$(cargo metadata --locked --offline --format-version 1 --filter-platform "$host" \
+    --manifest-path crates/omacloud-app/Cargo.toml | jq -r '.packages[] | select(.name == "omui") | .manifest_path')
+  OMUI_QA=$(dirname -- "$omui_manifest")/dev/qa.sh
+  export OMUI_QA
+  # Run QA scripts in a bounded parallel pool, largest scripts first (longest-job-first).
+  cpus=$(nproc 2>/dev/null || echo 4)
+  qa_jobs=$((cpus / 2))
+  ((qa_jobs < 2)) && qa_jobs=2
+  ((qa_jobs > 4)) && qa_jobs=4
+  mapfile -t qa_scripts < <(stat -c '%s %n' crates/omacloud-app/dev/qa/*.jsonl | sort -rn | cut -d' ' -f2-)
+  qa_pids=()
+  mkdir -p "$logs/qa"
+  for i in "${!qa_scripts[@]}"; do
+    while (($(jobs -rp | wc -l) >= qa_jobs)); do
+      wait -n || true
+    done
+    crates/omacloud-app/dev/qa.sh "$target/debug/omacloud-app" "${qa_scripts[$i]}" >"$logs/qa/$i" 2>&1 &
+    qa_pids+=($!)
+  done
+  qa_failed=0
+  for i in "${!qa_scripts[@]}"; do
+    echo "${qa_scripts[$i]}"
+    if ! wait "${qa_pids[$i]}"; then
+      cat "$logs/qa/$i"
+      echo "FAILED: ${qa_scripts[$i]}" >&2
+      qa_failed=1
     fi
   done
+  [[ $qa_failed == 0 ]] || exit 1
 fi
 
 if want rust || want sync || want connector; then
-  cargo build --locked -q -p omacloud
+  cargo build --locked -q --workspace --bin omacloud
 fi
 if want rust; then
   step "the programs link only what every Omarchy computer has (scripts/check-links.sh)"
-  scripts/check-links.sh 2.39 target/debug/omacloud target/debug/omacloud-app
+  scripts/check-links.sh 2.39 "$target/debug/omacloud" "$target/debug/omacloud-app"
 fi
 # A check that is skipped where its tool is missing proves nothing when it passes, so without restic this fails:
 # NO_RESTIC=1 says the restore was left out on purpose, on a machine that has none. CI installs restic.
@@ -121,8 +149,6 @@ server() { cd server && { [[ -d node_modules ]] || npm ci; } && npm run check; }
 
 # The rest stand alone, each with folders and ports of its own, and most of their time is waiting on daemons: side by
 # side they take as long as the slowest. Each one's output is shown whole, in this order, when it's done.
-logs=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${logs:?}"' EXIT
 names=() pids=()
 beside() {
   local name=$1
@@ -134,15 +160,15 @@ if want bar; then
   beside "the bar widget, linted and run on the daemon's line (needs quickshell and qmllint)" scripts/bar-widget.sh
 fi
 if want sync; then
-  [[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh target/debug/omacloud
-  beside "an account in a bucket" scripts/s3-sync.sh target/debug/omacloud
-  beside "an account in Google Drive" scripts/gdrive-sync.sh target/debug/omacloud
-  beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh target/debug/omacloud
-  beside "an account in storage Omacloud runs, and back into it with the recovery code" scripts/hosted-storage.sh target/debug/omacloud
+  [[ ${NO_RESTIC:-} == 1 ]] || beside "restore with plain restic" scripts/restic-compat.sh "$target/debug/omacloud"
+  beside "an account in a bucket" scripts/s3-sync.sh "$target/debug/omacloud"
+  beside "an account in Google Drive" scripts/gdrive-sync.sh "$target/debug/omacloud"
+  beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh "$target/debug/omacloud"
+  beside "an account in storage Omacloud runs, and back into it with the recovery code" scripts/hosted-storage.sh "$target/debug/omacloud"
 fi
 if want connector; then
   beside "the connector for agents, on stand-ins for the storage and for Cloudflare (needs node and Rust's wasm32 target)" \
-    scripts/connector.sh target/debug/omacloud
+    scripts/connector.sh "$target/debug/omacloud"
 fi
 if want server; then beside "server" server; fi
 # The scripts' syntax is checked whatever changed.

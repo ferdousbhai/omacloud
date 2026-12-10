@@ -16,9 +16,12 @@ OMACLOUD=${1:-target/debug/omacloud}
 OMACLOUD=$(realpath "$OMACLOUD")
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
-server=
+server= daemon=
 cleanup() {
-  [ -n "$server" ] && kill "$server" 2>/dev/null || true
+  for pid in "$daemon" "$server"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
   rm -rf "${work:?}"
 }
 trap cleanup EXIT
@@ -185,11 +188,15 @@ if [ -n "${S3_KEY2:-}" ]; then
   done
   # a daemon running when its key changes restarts into the new one
   ended=0
-  timeout 30 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >/dev/null 2>&1 &
+  timeout 30 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >"$work/a-watch.log" 2>&1 &
   daemon=$!
-  sleep 2
+  for _ in $(seq 50); do
+    grep -q "watching " "$work/a-watch.log" 2>/dev/null && break
+    sleep 0.1
+  done
   OMACLOUD_SECRET_ACCESS_KEY=$S3_SECRET oc a bucket set-key --access-key-id "$S3_KEY" --here-only >/dev/null
   wait "$daemon" || ended=$?
+  daemon=
   [ "$ended" = 75 ] || { echo "the daemon went on with the old key: it ended with $ended"; exit 1; }
   OMACLOUD_SECRET_ACCESS_KEY=$S3_SECRET2 oc a bucket set-key --access-key-id "$S3_KEY2" --here-only >/dev/null
   if [ -n "$keys" ]; then

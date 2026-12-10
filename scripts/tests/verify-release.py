@@ -47,7 +47,7 @@ INSTALLER
             path.chmod(0o755)
         docker = root / 'docker'
         docker.write_text('''#!/usr/bin/python3
-import json, os, pathlib, subprocess, sys
+import json, os, subprocess, sys
 args = sys.argv[1:]
 with open(os.environ['TEST_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\\n')

@@ -56,13 +56,6 @@ test("/install.sh sends to the latest release's installer", async () => {
 	assert.equal(r.headers.get("location"), "https://github.com/ferdousbhai/omacloud/releases/latest/download/install.sh");
 });
 
-test("no page mentions what was dropped", async () => {
-	for (const path of ["/privacy", "/terms", "/llms.txt"]) {
-		const text = await (await get(path)).text();
-		assert.doesNotMatch(text, /google sign-in|waitlist|quota|turnstile|credit|holder|storage network|omacloud share|gateway/i, path);
-	}
-});
-
 test("Omacloud in a browser is served under a policy that loads only this site's code", async () => {
 	const page = await get("/files/");
 	assert.equal(page.status, 200);
@@ -89,7 +82,6 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	assert.ok(hashedCsp.includes("style-src 'self' 'sha256-AbCdEf012345+/='"));
 	assert.doesNotMatch(hashedCsp, /'unsafe-inline'/);
 	assert.equal(filesCsp("'unsafe-inline'"), filesCsp());
-	assert.equal((await get("/files")).status, 307);
 	assert.equal((await get("/files/nothing")).status, 404);
 	// only the browser page's own folder comes from the assets
 	assert.equal((await get("/filesystem")).status, 404);

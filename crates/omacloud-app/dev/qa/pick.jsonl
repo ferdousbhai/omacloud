@@ -20,4 +20,6 @@
 {"do":"picker","fail":"lost"}
 {"do":"click","role":"button","name":"Choose…"}
 {"do":"wait","toasts":["The desktop's file chooser stopped while it was open."]}
-{"do":"quit"}
+# Ctrl+Q closes the window and ends the app; waiting for a button no page has fails if the window stays open.
+{"do":"key","keys":"<Control>q"}
+{"do":"wait","role":"button","name":"The window stayed open","visible":true}

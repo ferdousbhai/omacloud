@@ -53,7 +53,7 @@ fn reads_what_the_engine_wrote() {
     fs::create_dir_all(folder.join("Notes")).unwrap();
     fs::write(folder.join("Notes/song.txt"), "la la").unwrap();
     // large and repetitive: several blobs, compressed
-    let big: Vec<u8> = (0..6_000_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+    let big: Vec<u8> = (0..2_500_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
     fs::write(folder.join("big.bin"), &big).unwrap();
     let mut engine = Engine::new(
         Setup {

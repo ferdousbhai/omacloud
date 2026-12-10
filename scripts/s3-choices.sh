@@ -43,17 +43,16 @@ json() { local dev=$1; shift; HOME=$work/h$dev "$OMACLOUD" --config "$work/$dev.
 # wait for a condition: the daemons sync on their own, or this fails
 until_ok() {
   local what=$1; shift
-  for _ in $(seq 120); do
+  for _ in $(seq 300); do
     "$@" 2>/dev/null && { echo "$what: ok"; return; }
-    sleep 0.5
+    sleep 0.2
   done
   echo "$what: not within a minute"; tail -n 8 "$work/a.log" "$work/b.log"; json b folders list || true; exit 1
 }
 has() { [ "$(cat "$1")" = "$2" ]; }
-stays_absent() {
-  sleep 8
-  [ ! -e "$1" ] || { echo "$1 should have stayed out"; exit 1; }
-}
+count_in() { local n; n=$(grep -c "$1" "$2" 2>/dev/null) || true; printf '%s' "${n:-0}"; }
+choice_reloads() { count_in 'folder choice changed' "$work/a.log"; }
+choice_reloads_gt() { [ "$(choice_reloads)" -gt "$1" ]; }
 
 echo hello >"$work/ha/Pictures/cat"
 echo keep >"$work/ha/Documents/Notes/note"
@@ -90,27 +89,35 @@ rm "$B/Pictures/cat"
 until_ok "a delete travels" test ! -e "$A/Pictures/cat"
 
 # a folder skipped: the files stay, and neither side's changes cross
+n=$(choice_reloads)
 oc a folders skip Documents >/dev/null
-sleep 3
+until_ok "a noticed skipping Documents" choice_reloads_gt "$n"
+pulls_before=$(count_in 'pull head ' "$work/a.log")
+pulled_more() { [ "$(count_in 'pull head ' "$work/a.log")" -gt "$pulls_before" ]; }
 echo "a alone" >"$A/Documents/while-off"
 echo "b's" >"$B/Documents/from-b"
-stays_absent "$A/Documents/from-b"
+# b pushes from-b and a pulls that head while skipping Documents; wait for a to complete that cycle.
+until_ok "a pulled past b's Documents change" pulled_more
+[ ! -e "$A/Documents/from-b" ] || { echo "$A/Documents/from-b should have stayed out"; exit 1; }
 [ ! -e "$B/Documents/while-off" ] || { echo "a skipped folder sent a file"; exit 1; }
 has "$A/Documents/top" top
 echo "skipping holds: ok"
 
 # and taken back: both computers end with both files
+n=$(choice_reloads)
 oc a folders unskip Documents >/dev/null
+until_ok "a noticed unskipping Documents" choice_reloads_gt "$n"
 until_ok "a folder back takes in others' files" has "$A/Documents/from-b" "b's"
 until_ok "a folder back sends its own" has "$B/Documents/while-off" "a alone"
 
 # a subfolder left out
+n=$(choice_reloads)
 oc a folders exclude Documents/Notes >/dev/null
-sleep 3
+until_ok "a noticed excluding Documents/Notes" choice_reloads_gt "$n"
 echo private >"$A/Documents/Notes/private"
 echo more >"$A/Documents/more"
 until_ok "the rest of the folder keeps syncing" has "$B/Documents/more" more
-stays_absent "$B/Documents/Notes/private"
+[ ! -e "$B/Documents/Notes/private" ] || { echo "$B/Documents/Notes/private should have stayed out"; exit 1; }
 echo "a subfolder left out stays out: ok"
 oc a folders include Documents/Notes >/dev/null
 until_ok "a subfolder taken back syncs" has "$B/Documents/Notes/private" private
@@ -124,7 +131,9 @@ until_ok "the other computer hears of a removal" removed_at b
 has "$A/Documents/Notes/private" private
 has "$B/Documents/Notes/private" private
 echo "only b" >"$B/Documents/only-b"
-stays_absent "$A/Documents/only-b"
+echo "canary-3b" >"$B/Pictures/canary-3b"
+until_ok "b synced past removal" has "$A/Pictures/canary-3b" "canary-3b"
+[ ! -e "$A/Documents/only-b" ] || { echo "$A/Documents/only-b should have stayed out"; exit 1; }
 echo "pictures still" >"$A/Pictures/still"
 until_ok "other folders go on" has "$B/Pictures/still" "pictures still"
 

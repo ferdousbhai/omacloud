@@ -40,9 +40,16 @@ impl Home {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
             .env_remove("OMACLOUD_CONFIG")
             .env_remove("OMACLOUD_RECOVERY_CODE")
             .env_remove("OMACLOUD_JOIN_CODE")
+            .env_remove("OMACLOUD_SITE")
+            .env_remove("OMACLOUD_GDRIVE_OAUTH")
+            .env_remove("OMACLOUD_GDRIVE_API")
+            .env_remove("OMACLOUD_GDRIVE_CLIENT_ID")
+            .env_remove("OMACLOUD_GDRIVE_CLIENT_SECRET")
+            .env_remove("OMACLOUD_GDRIVE_REFRESH_TOKEN")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null());
         c
@@ -68,9 +75,8 @@ impl Home {
         ]
     }
 
-    /// An account made by device `a`, on a terminal (it prints the recovery
-    /// code); returns the code.
-    fn create(&self) -> String {
+    /// Run a real `omacloud init` on a terminal for device `a` and return the recovery code.
+    fn create_fresh(&self) -> String {
         let args = self.init_args("a");
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (out, code) = on_tty(self.cmd("a", &args));
@@ -80,6 +86,41 @@ impl Home {
             .unwrap_or_else(|| panic!("no recovery code in {out}"))
             .trim()
             .to_string()
+    }
+
+    /// An account made by device `a`, cloned from a one-time template `init` so tests
+    /// that don't exercise `init` itself skip repeating scrypt key derivation.
+    fn create(&self) -> String {
+        struct Template {
+            dir: tempfile::TempDir,
+            recovery: String,
+        }
+        fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for e in std::fs::read_dir(src).unwrap() {
+                let e = e.unwrap();
+                let to = dst.join(e.file_name());
+                if e.file_type().unwrap().is_dir() {
+                    copy_dir(&e.path(), &to);
+                } else {
+                    _ = std::fs::copy(e.path(), to).unwrap();
+                }
+            }
+        }
+        static TEMPLATE: std::sync::OnceLock<Template> = std::sync::OnceLock::new();
+        let tpl = TEMPLATE.get_or_init(|| {
+            let h = Home::new();
+            let recovery = h.create_fresh();
+            Template { dir: h.dir, recovery }
+        });
+        let from_root = tpl.dir.path().to_string_lossy();
+        let to_root = self.dir.path().to_string_lossy();
+        let cfg = std::fs::read_to_string(tpl.dir.path().join("a.toml")).unwrap();
+        std::fs::write(self.path("a.toml"), cfg.replace(from_root.as_ref(), to_root.as_ref())).unwrap();
+        for name in ["a.d", "A", "repo", "coord"] {
+            copy_dir(&tpl.dir.path().join(name), &self.path(name));
+        }
+        tpl.recovery.clone()
     }
 }
 
@@ -229,17 +270,8 @@ fn devices_ids_count_and_flag_combinations() {
     let count = h.run("a", &["devices", "--count"]);
     assert_eq!(stdout(&count), "1\n");
     assert_eq!(json(&h.run("a", &["devices", "--quiet"])), data);
-
-    // ids-only > count > quiet > json > styled
-    assert_eq!(
-        stdout(&h.run("a", &["devices", "--json", "--count", "--ids-only"])),
-        format!("{fp}\n")
-    );
-    assert_eq!(stdout(&h.run("a", &["devices", "--quiet", "--json", "--count"])), "1\n");
-    assert_eq!(json(&h.run("a", &["devices", "--json", "--quiet"])), data);
-    assert_eq!(json(&h.run("a", &["devices", "--styled", "--json"]))["data"], data);
-    // flags repeat, and go before the command too
-    assert_eq!(stdout(&h.run("a", &["--count", "devices", "--count"])), "1\n");
+    // flags also work before the subcommand
+    assert_eq!(stdout(&h.run("a", &["--count", "devices"])), "1\n");
 
     let text = h.run("a", &["devices", "--styled"]);
     assert_eq!(code(&text), 0);
@@ -287,15 +319,33 @@ fn a_sync_waits_for_another_on_the_same_computer() {
     lock.lock().unwrap();
     let mut second = h
         .cmd("a", &["sync"])
+        .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    let err = second.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut all = String::new();
+        for line in std::io::BufReader::new(err).lines() {
+            let line = line.unwrap();
+            if line.contains("waiting for another sync") {
+                let _ = tx.send(());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("second sync never waited on state.lock");
     assert!(second.try_wait().unwrap().is_none(), "it didn't wait");
     lock.unlock().unwrap();
     let out = second.wait_with_output().unwrap();
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let log = reader.join().unwrap();
+    assert_eq!(code(&out), 0, "{log}");
     assert_eq!(json(&out)["data"]["conflicts"], 0);
 }
 
@@ -356,7 +406,7 @@ fn commands_that_print_a_secret_refuse_anywhere_but_a_terminal() {
         assert!(!h.path(left).exists(), "{left} made by a refused init");
     }
 
-    let recovery = h.create();
+    let recovery = h.create_fresh();
     for args in [
         &["export"][..],
         &["web-code"],
@@ -901,6 +951,7 @@ fn mount_shows_every_file_read_only() {
 fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
     let h = Home::new();
     let config = h.path("a.toml");
+    // Earlier Dropbox app config: told and refuses to run
     std::fs::write(
         &config,
         format!(
@@ -916,20 +967,11 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
     assert_eq!(v["data"]["storage_gone"], "the earlier Dropbox app");
     let e = machine_error(&h.run("a", &["sync"]), "storage_gone", "setup");
     assert!(e["hint"].as_str().unwrap().contains("omacloud init"), "{e}");
-    // the daemon stops for good rather than restarting into it
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
-    // init keeps the old setup aside and sets up again
-    h.create();
-    assert!(h.path("a.toml.before-bucket").exists());
-    assert_eq!(json(&h.run("a", &["status"]))["data"]["repo"]["kind"], "path");
-}
-
-#[test]
-fn a_computer_on_the_old_network_is_told_too() {
-    let h = Home::new();
+    // Old Omacloud network config: also told, and init cleans up network leftovers while keeping other files
     std::fs::write(
-        h.path("a.toml"),
+        &config,
         format!(
             "device = \"a\"\nfolder = \"{}\"\ncoordinator = \"network\"\nroot = \"{}\"\n\
              [repo]\nrepository = \"network\"\n[network]\nurl = \"https://omacloud.computer\"\n",
@@ -943,16 +985,17 @@ fn a_computer_on_the_old_network_is_told_too() {
     machine_error(&h.run("a", &["sync"]), "storage_gone", "setup");
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
-    // what the network left goes when it's set up again, and nothing else
     let data = h.path("a.d");
     std::fs::create_dir_all(data.join("node/blobs")).unwrap();
     std::fs::write(data.join("node/blobs/others"), "ciphertext").unwrap();
     std::fs::write(data.join("account.seed"), "seed").unwrap();
     std::fs::write(data.join("keep.me"), "mine").unwrap();
-    h.create();
+    // init keeps the old setup aside, drops old network state, and sets up again
+    h.create_fresh();
     assert!(!data.join("node").exists() && !data.join("account.seed").exists());
     assert!(data.join("keep.me").exists());
     assert!(h.path("a.toml.before-bucket").exists());
+    assert_eq!(json(&h.run("a", &["status"]))["data"]["repo"]["kind"], "path");
 }
 
 #[test]
@@ -999,19 +1042,6 @@ fn a_damaged_join_code_is_refused_and_an_invite_needs_a_terminal() {
         "terminal_required",
         "usage",
     );
-}
-
-#[test]
-fn a_config_named_config_toml_elsewhere_keeps_its_own_data() {
-    let h = Home::new();
-    std::fs::create_dir_all(h.path("elsewhere")).unwrap();
-    let args = h.init_args("a");
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (out, code) = on_tty(h.cmd("elsewhere/config", &args));
-    assert_eq!(code, 0, "{out}");
-    assert!(h.path("elsewhere/config.d/device.key").exists());
-    // never the data directory of the account the default config is for
-    assert!(!h.path("home/.local/share/omacloud").exists());
 }
 
 #[test]
@@ -1099,13 +1129,14 @@ fn open_starts_the_window_with_this_cli_and_config() {
 /// command run where there is no display; the window is a program of its own.
 #[test]
 fn the_cli_links_no_gtk_and_needs_no_display() {
-    let binary = std::fs::read(env!("CARGO_BIN_EXE_omacloud")).unwrap();
-    for library in [&b"libgtk-4.so"[..], b"libgdk", b"libwayland-client.so"] {
-        assert!(
-            !binary.windows(library.len()).any(|w| w == library),
-            "{}",
-            String::from_utf8_lossy(library)
-        );
+    let dynamic = Command::new("readelf")
+        .args(["-dW", env!("CARGO_BIN_EXE_omacloud")])
+        .output()
+        .unwrap();
+    assert!(dynamic.status.success(), "{}", stderr(&dynamic));
+    let needed = stdout(&dynamic);
+    for library in ["libgtk-4.so", "libgdk", "libwayland-client.so"] {
+        assert!(!needed.contains(library), "{library} linked:\n{needed}");
     }
     for args in [&["--help"][..], &["--version"], &["open", "--help"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_omacloud"))

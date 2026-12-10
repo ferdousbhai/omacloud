@@ -34,7 +34,7 @@ def account():
     made_up = {
         'set_up': True,
         'daemon': True,
-        'synced_at': int(time.time()) - 120,
+        'synced_at': int(time.time()) - 150,
         'synced_head': 412,
         'epoch': 3,
         'account': 'b3f1c2d49a7e',
@@ -114,7 +114,8 @@ def change(a, call):
                         h['syncing'] = False
         case ['settings', 'on' | 'off' as word]:
             settings['on'] = word == 'on'
-        case ['settings', 'resolve', path, *_]:
+        case ['settings', 'resolve', *rest]:
+            path = rest[-1] if rest[:1] == ['--keep'] else (rest[0] if rest else '')
             settings['held'] = [held for held in settings['held'] if not path.endswith(held)]
         case ['devices', 'approve', print_]:
             asked = [r for r in a['requests'] if r['fingerprint'] == print_]
@@ -190,7 +191,7 @@ match args:
     case ['init', *_]:
         secret('a recovery code')
         # Setup takes a while: long enough to see what the app shows meanwhile.
-        time.sleep(2.5)
+        time.sleep(float(os.environ.get('OMACLOUD_FAKE_INIT_DELAY', '2.5')))
         (STATE / 'state').write_text('account')
         if 'OMACLOUD_JOIN_CODE' in os.environ:
             print(f"asked to join the account\n\nthis device's fingerprint: {fingerprint(2)}\n")

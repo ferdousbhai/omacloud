@@ -154,10 +154,9 @@ mod tests {
 
     #[test]
     fn small_transfers_add_up_to_the_rate() {
-        // 100 KB/s: after a second of credit, 30 transfers of 10 KB take
-        // about two seconds more
+        // 1 MB/s: 30 transfers of 10 KB reserve 290 ms of slots
         let b = Bucket {
-            rate: 100_000,
+            rate: 1_000_000,
             next: Mutex::new(Instant::now()),
         };
         let t = Instant::now();
@@ -165,7 +164,7 @@ mod tests {
             b.take(10_000);
         }
         let took = t.elapsed();
-        assert!(took >= Duration::from_millis(1900), "took {took:?}");
-        assert!(took < Duration::from_millis(3200), "took {took:?}");
+        assert!(took >= Duration::from_millis(240), "took {took:?}");
+        assert!(took < Duration::from_millis(1200), "took {took:?}");
     }
 }

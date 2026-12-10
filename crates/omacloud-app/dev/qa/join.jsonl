@@ -2,11 +2,24 @@
 # dev/qa.sh target/debug/omacloud-app dev/qa/join.jsonl [directory for the shots]
 # state: new
 
-# The keyboard starts in the code's field.
-{"do":"wait","role":"button","name":"I Already Use Omacloud","visible":true}
+# The keyboard starts in the code's field; setup shortcuts work and hidden account shortcuts do nothing.
+{"do":"wait","role":"button","name":"Set Up With Dropbox","visible":true}
 {"do":"click","role":"button","name":"I Already Use Omacloud"}
+{"do":"wait","role":"button","name":"Add This Computer","visible":true}
 {"do":"wait","focus":{"role":"text-box","name":"Join code"}}
-{"do":"type","text":"omacloud-join-mQ3xT7vK2pLs9dRw"}
+{"do":"key","keys":"<Control>2"}
+{"do":"key","keys":"<Control>r"}
+{"do":"key","keys":"<Control>Return"}
+{"do":"wait","toasts":["Paste the join code or invite"]}
+{"do":"wait","role":"button","name":"Add This Computer","visible":true}
+# In a field `?` is typed, and F1 still lists the keys.
+{"do":"type","text":"?","role":"text-box","name":"Join code"}
+{"do":"wait","dialog":null}
+{"do":"key","keys":"F1"}
+{"do":"wait","dialog":"Keyboard shortcuts"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+{"do":"type","text":"omacloud-join-mQ3xT7vK2pLs9dRw","role":"text-box","name":"Join code"}
 {"do":"click","role":"button","name":"Add This Computer"}
 {"do":"wait","dialog":"One Moment"}
 

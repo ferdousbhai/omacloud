@@ -6,6 +6,7 @@ name: ci
 # other run, and then it also tests on a native ARM runner and builds the packages.
 on:
   push:
+    branches: ['**']
   workflow_dispatch:
   schedule:
     - cron: "17 4 * * *"
@@ -85,8 +86,8 @@ jobs:
         with:
           key: deps-opt2
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - run: cargo build --locked -p omacloud -p omacloud-app
       - run: cargo test --locked --workspace
+      - run: cargo build --locked --workspace --bin omacloud --bin omacloud-app
 
   packages:
     if: github.event_name == 'workflow_dispatch'

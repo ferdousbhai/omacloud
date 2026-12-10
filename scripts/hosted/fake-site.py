@@ -21,6 +21,8 @@ QUOTA = 100_000_000_000
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+
     def log_message(self, *args):
         pass
 
