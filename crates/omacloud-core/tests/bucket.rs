@@ -1,8 +1,19 @@
-//! The coordinator in the user's own bucket, on OpenDAL's filesystem
-//! service (the S3 path runs in scripts/s3-sync.sh): the whole account flow
-//! with no service.
+//! The coordinator in the user's own bucket, on an in-process S3 stand-in
+//! (exercising OpenDAL's real S3 service, `If-None-Match: *` create-only PUTs,
+//! ListObjectsV2, HEAD, GET and DELETE with no external process).
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
@@ -11,13 +22,267 @@ use omacloud_core::{
     devices::public_hex,
 };
 
-fn key() -> SigningKey {
-    SigningKey::generate(&mut rand::rng())
+/// Minimal path-style S3 server supporting what `BucketCoordinator` uses:
+/// GET, HEAD, PUT (with `If-None-Match: *`), DELETE, and ListObjectsV2.
+struct FakeS3 {
+    endpoint: String,
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    addr: std::net::SocketAddr,
 }
 
-fn coordinator(dir: &Path) -> Result<Arc<BucketCoordinator>> {
-    let opts: BTreeMap<String, String> = [("root".to_string(), dir.to_string_lossy().into_owned())].into();
-    Ok(Arc::new(BucketCoordinator::new("fs", &opts)?))
+impl FakeS3 {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let store = Arc::clone(&objects);
+        let flag = Arc::clone(&stop);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    let store = Arc::clone(&store);
+                    let flag = Arc::clone(&flag);
+                    thread::spawn(move || handle_conn(stream, store, flag));
+                }
+            }
+        });
+        Ok(Self {
+            endpoint: format!("http://{addr}"),
+            objects,
+            stop,
+            addr,
+        })
+    }
+
+    fn coordinator(&self) -> Result<Arc<BucketCoordinator>> {
+        let opts: BTreeMap<String, String> = [
+            ("bucket".into(), "test".into()),
+            ("region".into(), "us-east-1".into()),
+            ("endpoint".into(), self.endpoint.clone()),
+            ("access_key_id".into(), "key-one".into()),
+            ("secret_access_key".into(), "secret-one".into()),
+            ("root".into(), "/coordination".into()),
+        ]
+        .into();
+        Ok(Arc::new(BucketCoordinator::new("s3", &opts)?))
+    }
+
+    fn put_raw(&self, key: &str, data: Vec<u8>) {
+        self.objects.lock().unwrap().insert(format!("coordination/{key}"), data);
+    }
+
+    fn remove_raw(&self, key: &str) {
+        self.objects.lock().unwrap().remove(&format!("coordination/{key}"));
+    }
+
+    fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&format!("coordination/{key}"))
+            .cloned()
+    }
+}
+
+impl Drop for FakeS3 {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn parse_query(q: &str) -> BTreeMap<String, String> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(p), String::new()),
+        })
+        .collect()
+}
+
+fn write_resp(stream: &mut TcpStream, status: &str, headers: &[(&str, &str)], body: &[u8], send_body: bool) -> bool {
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() {
+        return false;
+    }
+    if send_body && !body.is_empty() && stream.write_all(body).is_err() {
+        return false;
+    }
+    stream.flush().is_ok()
+}
+
+fn handle_conn(stream: TcpStream, store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>, stop: Arc<AtomicBool>) {
+    let _ = stream.set_nodelay(true);
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    while !stop.load(Ordering::Relaxed) {
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let mut parts = req_line.split_whitespace();
+        let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+            break;
+        };
+        let mut content_length = 0usize;
+        let mut if_none_match = None;
+        let mut close = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                match k.as_str() {
+                    "content-length" => content_length = v.parse().unwrap_or(0),
+                    "if-none-match" => if_none_match = Some(v.to_string()),
+                    "connection" if v.eq_ignore_ascii_case("close") => close = true,
+                    _ => {}
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            break;
+        }
+        let (path_raw, query_raw) = target.split_once('?').unwrap_or((target, ""));
+        let trimmed = path_raw.trim_start_matches('/');
+        let key = trimmed
+            .split_once('/')
+            .map(|(_, k)| percent_decode(k))
+            .unwrap_or_default();
+        let ok = match method {
+            "PUT" => {
+                let mut map = store.lock().unwrap();
+                if if_none_match.as_deref() == Some("*") && map.contains_key(&key) {
+                    write_resp(
+                        &mut writer,
+                        "412 Precondition Failed",
+                        &[("Content-Type", "application/xml")],
+                        b"<Error><Code>PreconditionFailed</Code></Error>",
+                        true,
+                    )
+                } else {
+                    map.insert(key, body);
+                    write_resp(&mut writer, "200 OK", &[("ETag", "\"x\"")], b"", true)
+                }
+            }
+            "DELETE" => {
+                store.lock().unwrap().remove(&key);
+                write_resp(&mut writer, "204 No Content", &[], b"", true)
+            }
+            "GET" | "HEAD" if key.is_empty() => {
+                let q = parse_query(query_raw);
+                let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
+                let delimiter = q.get("delimiter").map(String::as_str).unwrap_or("");
+                let after = q
+                    .get("continuation-token")
+                    .or_else(|| q.get("start-after"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let map = store.lock().unwrap();
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                let mut seen_prefixes = std::collections::BTreeSet::new();
+                for (name, data) in map.iter() {
+                    if !name.starts_with(prefix) || name.as_str() <= after {
+                        continue;
+                    }
+                    let rest = &name[prefix.len()..];
+                    if !delimiter.is_empty()
+                        && let Some(pos) = rest.find(delimiter)
+                    {
+                        let common = format!("{prefix}{}{delimiter}", &rest[..pos]);
+                        if seen_prefixes.insert(common.clone()) {
+                            xml.push_str(&format!(
+                                "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                                xml_escape(&common)
+                            ));
+                        }
+                        continue;
+                    }
+                    xml.push_str(&format!(
+                        "<Contents><Key>{}</Key><Size>{}</Size><LastModified>2026-11-04T00:00:00.000Z</LastModified><ETag>x</ETag></Contents>",
+                        xml_escape(name),
+                        data.len()
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+                write_resp(
+                    &mut writer,
+                    "200 OK",
+                    &[("Content-Type", "application/xml")],
+                    xml.as_bytes(),
+                    method != "HEAD",
+                )
+            }
+            "GET" | "HEAD" => {
+                let data = store.lock().unwrap().get(&key).cloned();
+                match data {
+                    Some(bytes) => write_resp(
+                        &mut writer,
+                        "200 OK",
+                        &[("ETag", "\"x\""), ("Last-Modified", "Wed, 04 Nov 2026 00:00:00 GMT")],
+                        &bytes,
+                        method != "HEAD",
+                    ),
+                    None => write_resp(
+                        &mut writer,
+                        "404 Not Found",
+                        &[("Content-Type", "application/xml")],
+                        b"<Error><Code>NoSuchKey</Code></Error>",
+                        method != "HEAD",
+                    ),
+                }
+            }
+            _ => write_resp(&mut writer, "405 Method Not Allowed", &[], b"", true),
+        };
+        if !ok || close {
+            break;
+        }
+    }
+}
+
+fn key() -> SigningKey {
+    SigningKey::generate(&mut rand::rng())
 }
 
 fn repo_in(dir: &Path) -> RepoSpec {
@@ -57,24 +322,24 @@ fn an_account_with_no_service() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let t = tmp.path();
     let repo = repo_in(t);
-    let coord_dir = t.join("coordination");
+    let s3 = FakeS3::start()?;
     let (ka, kb, kc) = (key(), key(), key());
 
-    let created = account::create(coordinator(&coord_dir)?.as_ref(), &repo, &ka, "a")?;
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
     let root = created.root.clone();
-    let mut a = engine(coordinator(&coord_dir)?, &root, "a", &ka, &repo, &t.join("A"))?;
+    let mut a = engine(s3.coordinator()?, &root, "a", &ka, &repo, &t.join("A"))?;
     fs::write(t.join("A/hello.txt"), "hi\n")?;
     a.sync()?;
 
     // b joins with the recovery code, c by approval
-    account::join_with_recovery(coordinator(&coord_dir)?.as_ref(), &created.recovery_code, &kb, "b")?;
-    let mut b = engine(coordinator(&coord_dir)?, &root, "b", &kb, &repo, &t.join("B"))?;
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+    let mut b = engine(s3.coordinator()?, &root, "b", &kb, &repo, &t.join("B"))?;
     b.sync()?;
     assert_eq!(fs::read_to_string(t.join("B/hello.txt"))?, "hi\n");
-    account::request(coordinator(&coord_dir)?.as_ref(), &kc, "c")?;
+    account::request(s3.coordinator()?.as_ref(), &kc, "c")?;
     let req = a.requests()?.pop().expect("c's request");
     a.approve(&req)?;
-    let mut c = engine(coordinator(&coord_dir)?, &root, "c", &kc, &repo, &t.join("C"))?;
+    let mut c = engine(s3.coordinator()?, &root, "c", &kc, &repo, &t.join("C"))?;
     c.sync()?;
     fs::write(t.join("C/from-c.txt"), "c\n")?;
     c.notice(["from-c.txt".into()]);
@@ -83,7 +348,7 @@ fn an_account_with_no_service() -> Result<()> {
     assert_eq!(fs::read_to_string(t.join("A/from-c.txt"))?, "c\n");
 
     // two devices racing for the same position: the bucket lets one in
-    let (x, y) = (coordinator(&coord_dir)?, coordinator(&coord_dir)?);
+    let (x, y) = (s3.coordinator()?, s3.coordinator()?);
     let latest = x.head()?.expect("a head");
     let hx = Head::next_in(&ka, Some(&latest), &latest.snapshot, 3, 0);
     let hy = Head::next_in(&kb, Some(&latest), &latest.snapshot, 3, 0);
@@ -110,8 +375,8 @@ fn an_account_with_no_service() -> Result<()> {
     assert!(format!("{err:#}").contains("removed"), "{err:#}");
     // a computer joining after the change came with a key of its own
     let kd = key();
-    account::join_with_recovery(coordinator(&coord_dir)?.as_ref(), &created.recovery_code, &kd, "d")?;
-    let mut d = engine(coordinator(&coord_dir)?, &root, "d", &kd, &repo, &t.join("D"))?;
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kd, "d")?;
+    let mut d = engine(s3.coordinator()?, &root, "d", &kd, &repo, &t.join("D"))?;
     assert_eq!(d.key_change_since(0)?, KeyChange::CaughtUp(1));
 
     assert_eq!(a.rotate()?.epoch, 1);
@@ -125,7 +390,7 @@ fn an_account_with_no_service() -> Result<()> {
         secret_access_key: "old-secret".into(),
     };
     let rogue = omacloud_core::bucket_key::KeyRecord::new(&kb, 2, &before, &old_key)?;
-    assert!(coordinator(&coord_dir)?.append_key_record(&rogue)?);
+    assert!(s3.coordinator()?.append_key_record(&rogue)?);
     let err = c.key_change_since(1).unwrap_err();
     assert!(format!("{err:#}").contains("older device list"), "{err:#}");
     Ok(())
@@ -136,12 +401,12 @@ fn a_write_others_need_moves_the_change_marker() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let t = tmp.path();
     let repo = repo_in(t);
-    let coord_dir = t.join("coordination");
+    let s3 = FakeS3::start()?;
     let ka = key();
-    let created = account::create(coordinator(&coord_dir)?.as_ref(), &repo, &ka, "a")?;
-    let mut a = engine(coordinator(&coord_dir)?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
     a.sync()?;
-    let watcher = coordinator(&coord_dir)?;
+    let watcher = s3.coordinator()?;
     let before = watcher.marker()?;
     assert!(before.is_some());
     // nothing written: the same marker
@@ -153,7 +418,7 @@ fn a_write_others_need_moves_the_change_marker() -> Result<()> {
     assert!(a.sync()?.pushed > 0);
     let after_push = watcher.marker()?;
     assert_ne!(after_push, before);
-    account::request(coordinator(&coord_dir)?.as_ref(), &key(), "b")?;
+    account::request(s3.coordinator()?.as_ref(), &key(), "b")?;
     assert_ne!(watcher.marker()?, after_push);
     Ok(())
 }
@@ -161,8 +426,8 @@ fn a_write_others_need_moves_the_change_marker() -> Result<()> {
 /// The check every new account's bucket gets, on storage that does it right.
 #[test]
 fn a_bucket_that_refuses_a_second_create_passes_the_check() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let c = coordinator(&tmp.path().join("coordination"))?;
+    let s3 = FakeS3::start()?;
+    let c = s3.coordinator()?;
     c.check()?;
     // again: it cleans up after itself
     c.check()?;
@@ -177,22 +442,22 @@ fn a_stray_entry_far_ahead_is_refused() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let t = tmp.path();
     let repo = repo_in(t);
-    let coord_dir = t.join("coordination");
+    let s3 = FakeS3::start()?;
     let ka = key();
-    let created = account::create(coordinator(&coord_dir)?.as_ref(), &repo, &ka, "a")?;
-    let mut a = engine(coordinator(&coord_dir)?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
     fs::write(t.join("A/hello.txt"), "hi\n")?;
     a.sync()?;
-    let head = fs::read(coord_dir.join("heads/00000000000000000001.json"))?;
+    let head = s3.get_raw("heads/00000000000000000001.json").expect("head 1");
     for seq in [u64::MAX, 1 << 40] {
-        let stray = coord_dir.join(format!("heads/{seq}.json"));
-        fs::write(&stray, &head)?;
+        let key = format!("heads/{seq}.json");
+        s3.put_raw(&key, head.clone());
         // a computer starting fresh lists the log
-        let c = coordinator(&coord_dir)?;
+        let c = s3.coordinator()?;
         assert!(c.head().is_err());
         assert!(c.since(0).is_err());
-        fs::remove_file(stray)?;
+        s3.remove_raw(&key);
     }
-    assert!(coordinator(&coord_dir)?.head()?.is_some());
+    assert!(s3.coordinator()?.head()?.is_some());
     Ok(())
 }

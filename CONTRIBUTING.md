@@ -27,8 +27,7 @@ revision pinned in `crates/omacloud-app/Cargo.toml`. After changing `server/`, r
 ## Storage backend features
 
 Builds include two OpenDAL services, S3 for buckets and Dropbox (patched, see
-`vendor/opendal-service-dropbox/OMACLOUD.md`); the coordinator's tests add
-its filesystem service as a dev-dependency. Local repository paths (development and tests) need none. Other OpenDAL
+`vendor/opendal-service-dropbox/OMACLOUD.md`). Local repository paths (development and tests) need none. Other OpenDAL
 providers, REST and rclone are left out, to keep their protocol stacks out
 of the build; the manifest-only patch that allows it is documented in
 `vendor/rustic_backend/OMACLOUD.md`.
@@ -53,7 +52,7 @@ S3_BUCKET=... S3_BUCKET2=... S3_BUCKET3=... S3_BUCKET4=... scripts/s3-sync.sh
 ```
 
 The buckets must be empty. `crates/omacloud-core/tests/bucket.rs` runs the
-coordinator on OpenDAL's filesystem service.
+coordinator against an in-process S3 stand-in.
 
 ## End to end scripts
 

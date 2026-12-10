@@ -16,14 +16,14 @@ sha2.workspace = true
 reqwest.workspace = true
 anyhow.workspace = true
 serde.workspace = true
-toml.workspace = true
+toml_edit.workspace = true
 notify.workspace = true
 clap.workspace = true
 log.workspace = true
 env_logger.workspace = true
 hex.workspace = true
 libc.workspace = true
-serde_json = { workspace = true }
+serde_json.workspace = true
 fuser.workspace = true
 
 [dev-dependencies]

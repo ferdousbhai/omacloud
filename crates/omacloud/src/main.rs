@@ -1219,7 +1219,7 @@ fn read_config(paths: &Paths) -> Result<Config> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(fail::not_set_up().into()),
         other => other.with_context(|| format!("reading {}", paths.config.display()))?,
     };
-    Ok(toml::from_str(&text)?)
+    Ok(toml_edit::de::from_str(&text)?)
 }
 
 /// What a config kept its files on, if that's storage Omacloud dropped: the
@@ -1301,7 +1301,7 @@ fn save(paths: &Paths, config: &Config) -> Result<()> {
     if let Some(dir) = paths.config.parent() {
         fs::create_dir_all(dir)?;
     }
-    write_private(&paths.config, toml::to_string_pretty(config)?.as_bytes())
+    write_private(&paths.config, toml_edit::ser::to_string_pretty(config)?.as_bytes())
 }
 
 /// Where `config`'s computers keep in step: its remote storage, or a shared

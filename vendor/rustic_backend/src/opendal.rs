@@ -10,10 +10,12 @@ use std::{
 use bytes::Bytes;
 use bytesize::ByteSize;
 use log::{error, trace, warn};
+#[cfg(feature = "throttle")]
+use opendal::layers::ThrottleLayer;
 use opendal::{
     Entry, Metadata,
     blocking::{Operator, StdReader},
-    layers::{ConcurrentLimitLayer, LoggingLayer, RetryLayer, ThrottleLayer, TimeoutLayer},
+    layers::{ConcurrentLimitLayer, LoggingLayer, RetryLayer, TimeoutLayer},
     options::{ListOptions, ReadOptions},
 };
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -171,7 +173,18 @@ impl OpenDALBackend {
             .layer(RetryLayer::new().with_max_times(max_retries).with_jitter());
 
         if let Some(Throttle { bandwidth, burst }) = throttle {
-            operator = operator.layer(ThrottleLayer::new(bandwidth, burst));
+            #[cfg(feature = "throttle")]
+            {
+                operator = operator.layer(ThrottleLayer::new(bandwidth, burst));
+            }
+            #[cfg(not(feature = "throttle"))]
+            {
+                let _ = (bandwidth, burst);
+                return Err(RusticError::new(
+                    ErrorKind::Unsupported,
+                    "OpenDAL throttling requires the `throttle` feature.",
+                ));
+            }
         }
 
         if let Some(connections) = connections {

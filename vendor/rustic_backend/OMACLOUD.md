@@ -1,7 +1,9 @@
 # Vendored rustic_backend
 
 crates.io rustic_backend 0.7.0, with its OpenDAL service selection moved
-from unconditional dependency features into `full-services`. Two source
+from unconditional dependency features into `full-services`, and OpenDAL's
+`layers-throttle` moved into `throttle` (Omacloud throttles in `throttle.rs`,
+so `governor` and its duplicate `rand` stay out of the build). Two source
 changes, marked `Omacloud:` in `src/opendal.rs`: creating a repository on
 Dropbox skips making the 256 `data/` subfolders, which Dropbox rate-limits
 when made at once and makes anyway when a file is uploaded into them; and

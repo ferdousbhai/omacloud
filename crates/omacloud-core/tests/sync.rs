@@ -539,7 +539,6 @@ fn settle(e: &mut Engine) -> Result<()> {
 /// must be in some snapshot (as the file or a conflict copy).
 #[test]
 fn concurrent_devices_converge_without_losing_writes() -> Result<()> {
-    let _ = env_logger::builder().is_test(true).try_init();
     let w = World::new(&["x", "y"])?;
     let mut engines = vec![w.engine("x")?, w.engine("y")?];
     // every file here is rewritten far more than a noisy one: this is about
