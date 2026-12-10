@@ -29,6 +29,7 @@ pkgver() {
 
 prepare() {
   # Only committed files: a release build never picks up local leftovers.
+  rm -rf "$srcdir/$pkgname"
   mkdir -p "$srcdir/$pkgname"
   git -C "$startdir/.." archive HEAD | tar -x -C "$srcdir/$pkgname"
   cd "$srcdir/$pkgname"
@@ -40,9 +41,9 @@ build() {
   cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-  # dependency sources sit under the builder's home: name them neutrally,
+  # dependency and crate sources sit under the builder's home: name them neutrally,
   # so the binaries carry no username and rebuild the same anywhere
-  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
   cargo build --frozen --release -p omacloud -p omacloud-app
 }
 
@@ -50,6 +51,7 @@ check() {
   cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
   cargo test --frozen --release -p omacloud-core --lib
 }
 

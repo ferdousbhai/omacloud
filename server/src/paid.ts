@@ -100,7 +100,7 @@ export interface Paid {
 // room over, and Omacloud running the connector for agents with it.
 // `connector` (the connector alone, $4) is sold no more and kept for a
 // subscription that has it.
-export const PLANS: Record<string, { cents: number; bytes: number; sold: boolean }> = {
+const PLANS: Record<string, { cents: number; bytes: number; sold: boolean }> = {
 	"100gb": { cents: 399, bytes: 100e9, sold: true },
 	"500gb": { cents: 999, bytes: 500e9, sold: true },
 	connector: { cents: 400, bytes: 0, sold: false },
@@ -146,7 +146,7 @@ async function hmac(secret: string, words: string): Promise<string> {
 
 // Whether a subscriber's standing still gets them the service: Stripe keeps
 // trying a failed payment for a while (`past_due`) before it gives up.
-export const active = (s: Subscriber | null): s is Subscriber => !!s && ["active", "trialing", "past_due"].includes(s.status);
+const active = (s: Subscriber | null): s is Subscriber => !!s && ["active", "trialing", "past_due"].includes(s.status);
 
 // The id of the subscriber a request's key names, if it carries one.
 async function who(req: Request): Promise<string | null> {
@@ -161,8 +161,8 @@ async function stripe(p: Paid, path: string, params?: Record<string, string>): P
 		headers: { authorization: `Bearer ${p.stripeKey}`, ...(params ? { "content-type": "application/x-www-form-urlencoded" } : {}) },
 		body: params ? new URLSearchParams(params) : undefined,
 	});
-	const said = (await response.json()) as Record<string, unknown>;
-	if (!response.ok) throw new Error(`Stripe refused ${path}: ${(said.error as { message?: string })?.message ?? response.status}`);
+	const said = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+	if (!response.ok || !said) throw new Error(`Stripe refused ${path}: ${(said?.error as { message?: string })?.message ?? response.status}`);
 	return said;
 }
 
@@ -209,8 +209,8 @@ async function sweep(p: Paid): Promise<void> {
 async function webhook(p: Paid, req: Request): Promise<Response> {
 	const body = await req.text();
 	const header = req.headers.get("stripe-signature") ?? "";
-	const at = header.match(/(?:^|,)t=(\d+)/)?.[1] ?? "";
-	const given = [...header.matchAll(/(?:^|,)v1=([0-9a-f]+)/g)].map((m) => m[1]);
+	const at = header.match(/(?:^|,)\s*t=(\d+)/)?.[1] ?? "";
+	const given = [...header.matchAll(/(?:^|,)\s*v1=([0-9a-f]+)/g)].map((m) => m[1]);
 	const expected = await hmac(p.stripeWebhookSecret, `${at}.${body}`);
 	if (!at || Math.abs(p.now() - Number(at)) > 300 || !given.some((g) => same(g, expected))) return refuse(400, "not_stripe", "this isn't signed by Stripe");
 	const event = JSON.parse(body) as { type: string; data: { object: Record<string, any> } };
@@ -218,14 +218,19 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	if (event.type === "checkout.session.completed" && /^[0-9a-f]{64}$/.test(o.client_reference_id ?? "") && o.subscription) {
 		const was = await p.store.subscriber(o.client_reference_id);
 		const plan = typeof o.metadata?.plan === "string" && o.metadata.plan in PLANS ? o.metadata.plan : "connector";
-		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status: "active", until: was?.until ?? 0, plan });
+		const until = was && was.subscription === String(o.subscription) ? was.until : 0;
+		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status: "active", until, plan });
 	}
 	if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
-		const s = (await p.store.bySubscription(String(o.id))) ?? (o.metadata?.subscriber ? await p.store.subscriber(o.metadata.subscriber) : null);
-		if (s) {
+		const subId = String(o.id);
+		const bySub = await p.store.bySubscription(subId);
+		const s = bySub ?? (o.metadata?.subscriber ? await p.store.subscriber(o.metadata.subscriber) : null);
+		// Never let a stale webhook for an older subscription overwrite or tear down a newer active one.
+		if (s && (bySub || !s.subscription || s.subscription === subId || !active(s))) {
 			const status = event.type.endsWith("deleted") ? "canceled" : String(o.status);
 			const until = Number(o.current_period_end ?? o.items?.data?.[0]?.current_period_end ?? s.until);
-			const now = { ...s, subscription: String(o.id), status, until };
+			const plan = typeof o.metadata?.plan === "string" && o.metadata.plan in PLANS ? o.metadata.plan : s.plan;
+			const now = { ...s, subscription: subId, status, until, plan };
 			await p.store.putSubscriber(now);
 			if (!active(now)) await end(p, s.id);
 		}
@@ -238,7 +243,7 @@ const challengeFor = async (p: Paid, exp: number, nonce: string) => `${exp}.${no
 
 // A passkey's proof (WebAuthn's assertion) checked against the key kept at
 // its registration: that it answers this site's own fresh challenge, here.
-export async function proves(p: Paid, key: Passkey, proof: { authenticator_data: string; client_data: string; signature: string }): Promise<boolean> {
+async function proves(p: Paid, key: Passkey, proof: { authenticator_data: string; client_data: string; signature: string }): Promise<boolean> {
 	try {
 		const clientBytes = decode(proof.client_data);
 		const client = JSON.parse(new TextDecoder().decode(clientBytes)) as { type: string; challenge: string; origin: string };
@@ -371,7 +376,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		const plan = sold(asked.plan) ? asked.plan : null;
 		if (!plan || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
 		if (plan === (subscriber.plan ?? "connector")) return json({ plan, changed: false });
-		if (kept && !kept.ended && p.buckets) {
+		if (kept && !kept.ended) {
 			const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
 			if (held.bytes > PLANS[plan].bytes) {
 				return refuse(409, "too_full", `the storage holds ${Math.ceil(held.bytes / 1e9)} GB, more than that plan's`);
@@ -518,6 +523,10 @@ export function d1Store(db: D1Database): Store {
 			)
 			.then(() => {
 				schemaReady = true;
+			})
+			.catch((err) => {
+				ready = undefined;
+				throw err;
 			}));
 	};
 	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());

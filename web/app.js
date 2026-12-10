@@ -8,7 +8,11 @@ const $ = (id) => document.getElementById(id);
 const status = (words) => ($("signin-status").textContent = words);
 
 let browserMod;
-const loadBrowser = () => (browserMod ??= import("./browser.js"));
+const loadBrowser = () =>
+	(browserMod ??= import("./browser.js").catch((e) => {
+		browserMod = undefined;
+		throw e;
+	}));
 
 async function run(work) {
 	try {

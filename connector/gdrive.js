@@ -2,7 +2,10 @@
 // read theirs: listing a folder, reading a file or a range of one, and writing
 // one object for an upload (used by the connector for agents).
 
+import { hex } from "./oauth.js";
+
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+const MULTIPART_LIMIT = 5 * 1024 * 1024;
 const escapeQ = (s) => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 
 export class Gdrive {
@@ -16,6 +19,7 @@ export class Gdrive {
 		this.tokenUrl = tokenUrl || "https://oauth2.googleapis.com/token";
 		this.access = "";
 		this.until = 0;
+		this.refreshing = null;
 		this.folders = new Map();
 		this.files = new Map();
 	}
@@ -29,20 +33,36 @@ export class Gdrive {
 	}
 
 	// a short-lived token from the long-lived one, renewed a minute early
-	async token() {
-		if (Date.now() < this.until) return this.access;
-		const params = new URLSearchParams({
-			grant_type: "refresh_token",
-			refresh_token: this.refreshToken,
-			client_id: this.clientId,
+	async token(force = false) {
+		if (!force && Date.now() < this.until) return this.access;
+		this.refreshing ??= (async () => {
+			const params = new URLSearchParams({
+				grant_type: "refresh_token",
+				refresh_token: this.refreshToken,
+				client_id: this.clientId,
+			});
+			if (this.clientSecret) params.set("client_secret", this.clientSecret);
+			const response = await this.fetch(this.tokenUrl, { method: "POST", body: params });
+			if (!response.ok) throw new Error("Google Drive refused this sign-in.");
+			const said = await response.json();
+			this.access = said.access_token;
+			this.until = Date.now() + ((said.expires_in ?? 3600) - 60) * 1000;
+			return this.access;
+		})().finally(() => {
+			this.refreshing = null;
 		});
-		if (this.clientSecret) params.set("client_secret", this.clientSecret);
-		const response = await this.fetch(this.tokenUrl, { method: "POST", body: params });
-		if (!response.ok) throw new Error("Google Drive refused this sign-in.");
-		const said = await response.json();
-		this.access = said.access_token;
-		this.until = Date.now() + ((said.expires_in ?? 3600) - 60) * 1000;
-		return this.access;
+		return this.refreshing;
+	}
+
+	// Authenticated request with a single retry on 401 (expired/revoked access token).
+	async authed(url, init = {}) {
+		const run = async (force) =>
+			this.fetch(url, {
+				...init,
+				headers: { ...(init.headers ?? {}), Authorization: `Bearer ${await this.token(force)}` },
+			});
+		const response = await run(false);
+		return response.status === 401 ? run(true) : response;
 	}
 
 	async listQuery(q, fields, orderBy) {
@@ -52,9 +72,7 @@ export class Gdrive {
 			const params = new URLSearchParams({ q, spaces: "drive", pageSize: "1000", fields });
 			if (orderBy) params.set("orderBy", orderBy);
 			if (pageToken) params.set("pageToken", pageToken);
-			const response = await this.fetch(`${this.apiUrl}/drive/v3/files?${params}`, {
-				headers: { Authorization: `Bearer ${await this.token()}` },
-			});
+			const response = await this.authed(`${this.apiUrl}/drive/v3/files?${params}`);
 			if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 			const page = await response.json();
 			out.push(...(page.files ?? []));
@@ -86,9 +104,9 @@ export class Gdrive {
 			let found = (await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id")).map((f) => f.id);
 			if (!found.length) {
 				if (!create) return null;
-				const response = await this.fetch(`${this.apiUrl}/drive/v3/files?fields=id`, {
+				const response = await this.authed(`${this.apiUrl}/drive/v3/files?fields=id`, {
 					method: "POST",
-					headers: { Authorization: `Bearer ${await this.token()}`, "Content-Type": "application/json" },
+					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ name: seg, mimeType: FOLDER_MIME, parents: [parents[0]] }),
 				});
 				if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
@@ -140,15 +158,15 @@ export class Gdrive {
 
 	// a file of the repository, or `length` bytes of it from `offset`
 	async read(name, offset, length) {
+		if (length === 0) return new Uint8Array(0);
 		const clean = String(name).replace(/^\/+/, "");
-		const headers = { Authorization: `Bearer ${await this.token()}` };
-		if (length) headers.Range = `bytes=${offset}-${offset + length - 1}`;
+		const headers = length !== undefined ? { Range: `bytes=${offset}-${offset + length - 1}` } : {};
 		let id = await this.resolveFile(clean);
-		let response = await this.fetch(`${this.apiUrl}/drive/v3/files/${id}?alt=media`, { headers });
+		let response = await this.authed(`${this.apiUrl}/drive/v3/files/${id}?alt=media`, { headers });
 		if (response.status === 404) {
 			this.files.delete(clean);
 			id = await this.resolveFile(clean);
-			response = await this.fetch(`${this.apiUrl}/drive/v3/files/${id}?alt=media`, { headers });
+			response = await this.authed(`${this.apiUrl}/drive/v3/files/${id}?alt=media`, { headers });
 		}
 		if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 		return new Uint8Array(await response.arrayBuffer());
@@ -164,31 +182,49 @@ export class Gdrive {
 		const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
 		const q = `(${clause}) and name = '${escapeQ(name)}' and mimeType != '${FOLDER_MIME}' and trashed = false`;
 		const existing = await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id");
+		const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 		if (existing.length) {
-			const response = await this.fetch(`${this.apiUrl}/upload/drive/v3/files/${existing[0].id}?uploadType=media`, {
+			const response = await this.authed(`${this.apiUrl}/upload/drive/v3/files/${existing[0].id}?uploadType=media`, {
 				method: "PATCH",
-				headers: { Authorization: `Bearer ${await this.token()}`, "Content-Type": "application/octet-stream" },
-				body: bytes,
+				headers: { "Content-Type": "application/octet-stream" },
+				body: raw,
 			});
 			if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 			return;
 		}
-		const boundary = `omacloud-${[...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+		if (raw.length > MULTIPART_LIMIT) {
+			const init = await this.authed(`${this.apiUrl}/upload/drive/v3/files?uploadType=resumable&fields=id`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json; charset=UTF-8",
+					"X-Upload-Content-Type": "application/octet-stream",
+					"X-Upload-Content-Length": String(raw.length),
+				},
+				body: JSON.stringify({ name, parents: [parents[0]] }),
+			});
+			if (!init.ok) throw new Error(`Google Drive answered ${init.status}.`);
+			const location = init.headers.get("location");
+			if (!location) throw new Error("Google Drive gave no resumable upload location.");
+			const uploaded = await this.fetch(location, {
+				method: "PUT",
+				headers: { "Content-Type": "application/octet-stream" },
+				body: raw,
+			});
+			if (!uploaded.ok) throw new Error(`Google Drive answered ${uploaded.status}.`);
+			return;
+		}
+		const boundary = `omacloud-${hex(crypto.getRandomValues(new Uint8Array(12)))}`;
 		const meta = new TextEncoder().encode(
 			`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [parents[0]] })}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
 		);
 		const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
-		const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 		const body = new Uint8Array(meta.length + raw.length + tail.length);
 		body.set(meta, 0);
 		body.set(raw, meta.length);
 		body.set(tail, meta.length + raw.length);
-		const response = await this.fetch(`${this.apiUrl}/upload/drive/v3/files?uploadType=multipart&fields=id`, {
+		const response = await this.authed(`${this.apiUrl}/upload/drive/v3/files?uploadType=multipart&fields=id`, {
 			method: "POST",
-			headers: {
-				Authorization: `Bearer ${await this.token()}`,
-				"Content-Type": `multipart/related; boundary=${boundary}`,
-			},
+			headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
 			body,
 		});
 		if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);

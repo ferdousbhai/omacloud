@@ -3,6 +3,7 @@
 //! endian), a status byte (0 done, 1 failed) and the content or the error's
 //! words. The page frees both with `dealloc`.
 
+use std::alloc::{Layout, alloc as raw_alloc, dealloc as raw_dealloc};
 use std::cell::RefCell;
 
 use crate::{Reader, Result};
@@ -11,11 +12,15 @@ thread_local! {
     static READER: RefCell<Option<Reader>> = const { RefCell::new(None) };
 }
 
+fn layout(len: usize) -> Layout {
+    Layout::from_size_align(len.max(1), 1).expect("allocation too large")
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
+    // SAFETY: layout has non-zero size and alignment 1
+    let ptr = unsafe { raw_alloc(layout(len)) };
+    assert!(!ptr.is_null(), "out of memory");
     ptr
 }
 
@@ -25,7 +30,10 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
 /// length (content plus 5).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
-    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+    if !ptr.is_null() {
+        // SAFETY: matches the layout used in `alloc`
+        unsafe { raw_dealloc(ptr, layout(len)) };
+    }
 }
 
 fn answer(result: Result<Vec<u8>>) -> *mut u8 {
@@ -33,8 +41,15 @@ fn answer(result: Result<Vec<u8>>) -> *mut u8 {
         Ok(content) => (0, content),
         Err(e) => (1, e.into_bytes()),
     };
+    let (status, content) = match u32::try_from(content.len())
+        .ok()
+        .and_then(|_| content.len().checked_add(5))
+    {
+        Some(_) => (status, content),
+        None => (1, b"response too large".to_vec()),
+    };
     let ptr = alloc(content.len() + 5);
-    let len = u32::try_from(content.len()).unwrap_or(u32::MAX).to_le_bytes();
+    let len = u32::try_from(content.len()).expect("checked above").to_le_bytes();
     // within the allocation just made
     unsafe {
         ptr.copy_from_nonoverlapping(len.as_ptr(), 4);
@@ -175,7 +190,9 @@ pub unsafe extern "C" fn upload(
         let nonce: [u8; 16] = unsafe { bytes(nonce, nonce_len) }
             .try_into()
             .map_err(|_| "a nonce is 16 bytes".to_string())?;
-        let mtime = unsafe { text(mtime, mtime_len) }?.parse().unwrap_or(0);
+        let mtime = unsafe { text(mtime, mtime_len) }?
+            .parse()
+            .map_err(|_| "mtime must be a number".to_string())?;
         crate::upload::make(
             r,
             unsafe { bytes(seed, seed_len) },

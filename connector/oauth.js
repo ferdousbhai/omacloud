@@ -14,7 +14,7 @@
 // So whoever holds the settings alone, the account they rest in included,
 // reads nothing.
 
-export const encode = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const encode = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 export const decode = (words) => Uint8Array.from(atob(words.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 const utf8 = new TextEncoder();
 export const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -49,7 +49,9 @@ export async function seal(secret, said) {
 // What a sealed thing says, if the mark is this connector's, it's of `kind`
 // and it hasn't run out; else `null`.
 export async function unseal(secret, sealed, kind) {
-	const [body, given] = String(sealed ?? "").split(".");
+	const parts = String(sealed ?? "").split(".");
+	if (parts.length !== 2) return null;
+	const [body, given] = parts;
 	if (!body || !given || !same(given, await mark(secret, body))) return null;
 	try {
 		const said = JSON.parse(new TextDecoder().decode(decode(body)));
@@ -61,10 +63,11 @@ export async function unseal(secret, sealed, kind) {
 
 // Where an agent may be sent back to: its own https address, or this
 // computer (Claude Code and the like listen on one for a moment).
+const isLoopback = (url) => url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 function returnable(uri) {
 	try {
 		const url = new URL(uri);
-		return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+		return url.protocol === "https:" || isLoopback(url);
 	} catch {
 		return false;
 	}
@@ -73,7 +76,9 @@ function returnable(uri) {
 function sameReturn(registered, given) {
 	try {
 		const [a, b] = [new URL(registered), new URL(given)];
-		if (a.protocol === "http:" && b.protocol === "http:" && a.hostname === b.hostname && a.pathname === b.pathname) return true;
+		if (isLoopback(a) && isLoopback(b) && a.hostname === b.hostname && a.pathname === b.pathname && a.search === b.search && !a.username && !b.username) {
+			return true;
+		}
 		return registered === given;
 	} catch {
 		return false;
@@ -110,7 +115,7 @@ ${wrong ? '<p class="wrong">That isn\'t the passphrase.</p>' : ""}
 			headers: {
 				"content-type": "text/html; charset=utf-8",
 				"cache-control": "no-store",
-				"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'none'",
+				"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*; frame-ancestors 'none'; base-uri 'none'",
 				"referrer-policy": "no-referrer",
 				"x-frame-options": "DENY",
 			},
@@ -189,8 +194,9 @@ export async function signin(request, config) {
 			});
 		if (asked.get("grant_type") === "authorization_code") {
 			const code = await unseal(config.secret, asked.get("code"), "code");
-			if (!code || code.c !== asked.get("client_id") || code.r !== asked.get("redirect_uri")) return refuse("invalid_grant", "the code is wrong, used elsewhere or run out");
-			const proof = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(asked.get("code_verifier") ?? ""))));
+			const verifier = asked.get("code_verifier") ?? "";
+			if (!code || !verifier || code.c !== asked.get("client_id") || code.r !== asked.get("redirect_uri")) return refuse("invalid_grant", "the code is wrong, used elsewhere or run out");
+			const proof = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(verifier))));
 			if (!same(proof, code.ch)) return refuse("invalid_grant", "the code's proof doesn't match");
 			return tokens(code.k);
 		}

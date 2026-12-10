@@ -13,13 +13,21 @@ const loose = (text) =>
 
 export const bytesOf = (base64url) => Uint8Array.from(atob(base64url.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
+function allowedOrigin(raw) {
+	const url = new URL(raw);
+	const here = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+	if (url.protocol !== "https:" && !(url.protocol === "http:" && here)) return null;
+	return url.host ? url : null;
+}
+
 // What a web code says, as the page uses it: { endpoint, bucket, root,
 // region, key, secret, password }, or for an account in Dropbox { dropbox:
 // { appKey, refreshToken, root }, password }; null if it names neither.
 export function account(said) {
 	try {
 		const text = (name) => (typeof said[name] === "string" ? said[name] : "");
-		const upload = uploadKey(said.upload) ? { upload: uploadKey(said.upload) } : {};
+		const parsedUpload = uploadKey(said.upload);
+		const upload = parsedUpload ? { upload: parsedUpload } : {};
 		// where a browser that stays signed in says so, beside the repository
 		const browsers = text("browsers") ? { browsers: text("browsers").replace(/^\/+|\/+$/g, "") } : {};
 		// the account's key at this site: with it a passkey made here can be
@@ -31,9 +39,10 @@ export function account(said) {
 			const dropbox = { appKey: box.app_key, refreshToken: box.refresh_token, root: typeof box.root === "string" ? box.root : "" };
 			return { dropbox, password: text("password"), ...browsers, ...plan, ...upload };
 		}
-		if (!text("bucket") || !new URL(text("endpoint")).host) return null;
+		const endpoint = allowedOrigin(text("endpoint"));
+		if (!text("bucket") || !endpoint) return null;
 		return {
-			endpoint: new URL(text("endpoint")).origin,
+			endpoint: endpoint.origin,
 			bucket: text("bucket"),
 			root: text("root"),
 			region: text("region") || "auto",
@@ -53,7 +62,15 @@ export function account(said) {
 // in the bucket, the session's signing key, and a computer's word for it.
 function uploadKey(said) {
 	try {
-		if (typeof said?.inbox !== "string" || !said.inbox || typeof said.endorsement !== "object") return null;
+		if (
+			typeof said?.inbox !== "string" ||
+			!said.inbox ||
+			!said.endorsement ||
+			typeof said.endorsement !== "object" ||
+			Array.isArray(said.endorsement)
+		) {
+			return null;
+		}
 		const seed = bytesOf(said.seed);
 		if (seed.length !== 32) return null;
 		return { inbox: said.inbox.replace(/^\/+|\/+$/g, ""), seed, endorsement: JSON.stringify(said.endorsement) };

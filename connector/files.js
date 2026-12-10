@@ -18,6 +18,21 @@ const NEWEST = 3;
 const TREES_KEPT = 2000;
 const text = new TextDecoder();
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+const ts = (t) => (t ? Date.parse(t) || 0 : 0);
+
+// Bounded concurrency so Workers don't exhaust simultaneous subrequest limits.
+async function each(items, work, atOnce = 6) {
+	const results = new Array(items.length);
+	let next = 0;
+	const run = async () => {
+		while (next < items.length) {
+			const i = next++;
+			results[i] = await work(items[i]);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, run));
+	return results;
+}
 
 // The settings' sealed part (`storage`, `key`, `upload`), opened with what a
 // signed-in agent's token carries; throws if that isn't what sealed it.
@@ -69,27 +84,38 @@ export class Files {
 
 	async open() {
 		if (this.bucket) return;
-		const s = this.config.storage;
-		const bucket = s.dropbox
-			? new Dropbox({ appKey: s.dropbox.app_key, refreshToken: s.dropbox.refresh_token, root: s.dropbox.root })
-			: s.gdrive
-				? new Gdrive({
-						clientId: s.gdrive.client_id,
-						clientSecret: s.gdrive.client_secret,
-						refreshToken: s.gdrive.refresh_token,
-						root: s.gdrive.root,
-						apiUrl: s.gdrive.api_url,
-						tokenUrl: s.gdrive.token_url,
-					})
-				: new Bucket({ endpoint: s.endpoint, bucket: s.bucket, root: s.root, region: s.region, accessKeyId: s.key, secretAccessKey: s.secret });
-		await reader.loadModule(this.wasm);
-		reader.openKey(JSON.stringify(this.config.key));
-		try {
-			reader.file(await bucket.read("config"));
-		} catch {
-			throw new Refused(outOfDate);
-		}
-		this.bucket = bucket;
+		this.opening ??= (async () => {
+			const s = this.config.storage;
+			const bucket = s.dropbox
+				? new Dropbox({ appKey: s.dropbox.app_key, refreshToken: s.dropbox.refresh_token, root: s.dropbox.root })
+				: s.gdrive
+					? new Gdrive({
+							clientId: s.gdrive.client_id,
+							clientSecret: s.gdrive.client_secret,
+							refreshToken: s.gdrive.refresh_token,
+							root: s.gdrive.root,
+							apiUrl: s.gdrive.api_url,
+							tokenUrl: s.gdrive.token_url,
+						})
+					: new Bucket({ endpoint: s.endpoint, bucket: s.bucket, root: s.root, region: s.region, accessKeyId: s.key, secretAccessKey: s.secret });
+			await reader.loadModule(this.wasm);
+			reader.openKey(JSON.stringify(this.config.key));
+			let stored;
+			try {
+				stored = await bucket.read("config");
+			} catch (e) {
+				throw new Refused(`The storage didn't answer: ${e.message}`);
+			}
+			try {
+				reader.file(stored);
+			} catch {
+				throw new Refused(outOfDate);
+			}
+			this.bucket = bucket;
+		})().finally(() => {
+			this.opening = null;
+		});
+		await this.opening;
 	}
 
 	async blob(id) {
@@ -107,7 +133,7 @@ export class Files {
 
 	// The snapshots, newest first by when the storage says each was written.
 	async written() {
-		return (await this.bucket.listed("snapshots")).sort((a, b) => b.modified.localeCompare(a.modified));
+		return (await this.bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified) || a.name.localeCompare(b.name));
 	}
 
 	async snapshot(name) {
@@ -125,14 +151,21 @@ export class Files {
 			throw new Refused(`The storage didn't answer: ${e.message}`);
 		}
 		if (!written.length) throw new Refused(outOfDate);
-		if (written[0].name !== this.newest) {
+		// Track all snapshots tied at the newest timestamp so same-second writes aren't missed.
+		const topModified = written[0].modified;
+		const topSig = written
+			.filter((file) => file.modified === topModified)
+			.map((file) => file.name)
+			.sort()
+			.join(",");
+		if (topSig !== this.newest) {
 			const fresh = (await this.bucket.list("index")).filter((name) => !this.indexes.has(name));
-			await Promise.all(fresh.map(async (name) => (reader.addIndex(await this.bucket.read(`index/${name}`)), this.indexes.add(name))));
+			await each(fresh, async (name) => (reader.addIndex(await this.bucket.read(`index/${name}`)), this.indexes.add(name)));
 			const cut = written[Math.min(NEWEST, written.length) - 1].modified;
 			const names = written.filter((file, i) => i < NEWEST || file.modified === cut).map((file) => file.name);
-			const snapshots = await Promise.all(names.map((name) => this.snapshot(name)));
-			this.root = snapshots.reduce((a, b) => (a && a.time > b.time ? a : b), null);
-			this.newest = written[0].name;
+			const snapshots = await each(names, (name) => this.snapshot(name));
+			this.root = snapshots.reduce((a, b) => (a && ts(a.time) > ts(b.time) ? a : b), null);
+			this.newest = topSig;
 		}
 		this.at = Date.now();
 		return this.root;
@@ -176,11 +209,7 @@ export class Files {
 			.map((n) => ({ name: n.name, type: n.type === "dir" ? "folder" : "file", size: n.size ?? 0, modified: n.mtime ?? "" }));
 	}
 
-	// A file's bytes from `offset`, at most `length` of them, and its whole size.
-	async read(path, offset = 0, length = Infinity, version) {
-		const { names, node, within } = await this.find(path, version);
-		if (node.type === "dir") throw new Refused(`${names.join("/")} is a folder: list it with \`list_files\`.`);
-		if (!within) throw new Refused(`${names.join("/")} is outside the folders this connector was given.`);
+	async readNode(node, offset = 0, length = Infinity) {
 		const chunks = [];
 		let seen = 0;
 		let taken = 0;
@@ -200,10 +229,18 @@ export class Files {
 		return { bytes: out, size: node.size ?? taken, modified: node.mtime ?? "" };
 	}
 
+	// A file's bytes from `offset`, at most `length` of them, and its whole size.
+	async read(path, offset = 0, length = Infinity, version) {
+		const { names, node, within } = await this.find(path, version);
+		if (node.type === "dir") throw new Refused(`${names.join("/")} is a folder: list it with \`list_files\`.`);
+		if (!within) throw new Refused(`${names.join("/")} is outside the folders this connector was given.`);
+		return this.readNode(node, offset, length);
+	}
+
 	// Files under `path` whose name holds `query`, or (text files, small ones,
 	// while time lasts) a line that does. `done` is false if it stopped early.
 	async search(query, path, { until, most = 60 } = {}) {
-		const wanted = String(query).toLowerCase();
+		const wanted = String(query ?? "").toLowerCase();
 		if (!wanted) throw new Refused("Say what to look for.");
 		const start = await this.find(path);
 		if (start.node.type !== "dir") throw new Refused(`${start.names.join("/")} is a file.`);
@@ -223,7 +260,7 @@ export class Files {
 				const where = here.join("/");
 				if (n.name.toLowerCase().includes(wanted)) found.push({ path: where });
 				else if ((n.size ?? 0) <= 256 * 1024 && /\.(md|txt|csv|json|toml|ya?ml|org|rst|tex|html?|xml|ini|conf|log|sh|py|js|ts|rs|go|c|h|java|rb|lua|sql)$/i.test(n.name)) {
-					const lines = text.decode((await this.read(where)).bytes).split("\n");
+					const lines = text.decode((await this.readNode(n)).bytes).split("\n");
 					const line = lines.findIndex((l) => l.toLowerCase().includes(wanted));
 					if (line >= 0) found.push({ path: where, line: line + 1, text: lines[line].trim().slice(0, 200) });
 				}
@@ -237,9 +274,9 @@ export class Files {
 	async versions(most = 20) {
 		await this.latest();
 		const written = (await this.written()).slice(0, most);
-		const snapshots = await Promise.all(written.map((file) => this.snapshot(file.name)));
+		const snapshots = await each(written, (file) => this.snapshot(file.name));
 		return snapshots
-			.sort((a, b) => (a.time < b.time ? 1 : -1))
+			.sort((a, b) => ts(b.time) - ts(a.time))
 			.map((s) => ({ version: s.name.slice(0, 8), made: s.time, by: s.hostname ?? "" }));
 	}
 
@@ -252,7 +289,7 @@ export class Files {
 		const names = parts(path);
 		if (!names.length || !reach(this.folders, names).within) throw new Refused(`${names.join("/") || "That"} is outside the folders this connector was given.`);
 		await this.open();
-		const seed = Uint8Array.from(atob(upload.seed.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+		const seed = decode(upload.seed);
 		const sealed = reader.upload(seed, JSON.stringify(upload.endorsement), names.join("/"), Date.now(), random(16), content);
 		const inbox = upload.inbox.replace(/^\/+|\/+$/g, "");
 		await this.bucket.put(`${inbox}/${hex(random(12))}`, sealed);

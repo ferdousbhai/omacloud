@@ -11,7 +11,7 @@ export interface Buckets {
 	account: string;
 }
 
-export interface BucketKey {
+interface BucketKey {
 	id: string;
 	secret: string;
 }

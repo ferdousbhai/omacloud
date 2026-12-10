@@ -57,7 +57,7 @@ export class Bucket {
 		const now = new Date().toISOString().replace(/[-:]|\.\d+/g, "");
 		const day = now.slice(0, 8);
 		const scope = `${day}/${this.region}/s3/aws4_request`;
-		const path = "/" + [this.bucket, ...key.split("/").filter((p, i, all) => p || i < all.length - 1)].map(encode).join("/");
+		const path = "/" + [this.bucket, ...key.split("/").filter(Boolean)].map(encode).join("/");
 		const params = {
 			...query,
 			"X-Amz-Algorithm": "AWS4-HMAC-SHA256",
@@ -126,7 +126,8 @@ export class Bucket {
 
 	// a file of the repository, or `length` bytes of it from `offset`
 	async read(name, offset, length) {
-		const init = length ? { headers: { Range: `bytes=${offset}-${offset + length - 1}` } } : undefined;
+		if (length === 0) return new Uint8Array(0);
+		const init = length !== undefined ? { headers: { Range: `bytes=${offset}-${offset + length - 1}` } } : undefined;
 		const response = await this.fetch(await this.url(this.root + name), init);
 		return new Uint8Array(await response.arrayBuffer());
 	}

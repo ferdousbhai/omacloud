@@ -38,7 +38,11 @@ function accounts(env: Env): Paid | null {
 		cloud: {
 			token: env.CLOUDFLARE_API_TOKEN,
 			account: env.CLOUDFLARE_ACCOUNT,
-			module: async (name) => (await env.ASSETS.fetch(new Request(`https://assets.invalid/connector/${name}`))).arrayBuffer(),
+			module: async (name) => {
+				const res = await env.ASSETS.fetch(new Request(`https://assets.invalid/connector/${name}`));
+				if (!res.ok) throw new Error(`missing connector module ${name} (${res.status})`);
+				return res.arrayBuffer();
+			},
 		},
 		// plans with storage, once there's a token that may make buckets
 		buckets: env.CLOUDFLARE_STORAGE_TOKEN ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
@@ -62,6 +66,8 @@ function loopbackRedirect(uri: string): boolean {
 		return (
 			u.protocol === "http:" &&
 			(u.hostname === "127.0.0.1" || u.hostname === "[::1]") &&
+			!u.username &&
+			!u.password &&
 			Number.isInteger(port) &&
 			port >= 1 &&
 			port <= 65535 &&
@@ -114,11 +120,19 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 	} else {
 		return bad("unsupported_grant_type", "only authorization_code and refresh_token are supported");
 	}
-	const res = await fetcher(GOOGLE_TOKEN_URL, {
-		method: "POST",
-		headers: { "content-type": "application/x-www-form-urlencoded" },
-		body: forward.toString(),
-	});
+	let res: Response;
+	try {
+		res = await fetcher(GOOGLE_TOKEN_URL, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: forward.toString(),
+		});
+	} catch {
+		return new Response(JSON.stringify({ error: "temporarily_unavailable", error_description: "Google did not answer" }), {
+			status: 502,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	}
 	return new Response(res.body, {
 		status: res.status,
 		headers: {
@@ -175,9 +189,17 @@ export default {
 			// a code only that command can use (PKCE), so nothing is kept or
 			// usable here.
 			if (url.pathname === "/cloudflare/callback") {
-				const port = Number((url.searchParams.get("state") ?? "").split(".")[0]);
+				const rawPort = (url.searchParams.get("state") ?? "").split(".")[0];
+				const port = /^\d+$/.test(rawPort) ? Number(rawPort) : NaN;
 				if (!Number.isInteger(port) || port < 1024 || port > 65535) return new Response("This isn't a sign-in Omacloud started.\n", { status: 400 });
-				return Response.redirect(`http://127.0.0.1:${port}/callback${url.search}`, 302);
+				return new Response(null, {
+					status: 302,
+					headers: {
+						location: `http://127.0.0.1:${port}/callback${url.search}`,
+						"cache-control": "no-store",
+						"referrer-policy": "no-referrer",
+					},
+				});
 			}
 			if (url.pathname === "/files" || url.pathname.startsWith("/files/")) return files(req, env, url);
 			// the latest release's installer: what it installs it checks

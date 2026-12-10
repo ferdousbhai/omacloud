@@ -7,10 +7,6 @@
 //! Sealed as the repository seals its files (AES-256-CTR with Poly1305-AES),
 //! so the page needs no cipher of its own.
 
-use aes256ctr_poly1305aes::{
-    Aes256CtrPoly1305Aes,
-    aead::{Aead, Nonce},
-};
 use sha2::{Digest, Sha512};
 
 use crate::{Key, Result};
@@ -36,10 +32,9 @@ fn key(seed: &[u8]) -> Result<Key> {
 ///
 /// If the seed isn't [`SEED`] bytes.
 pub fn seal(seed: &[u8], nonce: [u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
-    let sealed = Aes256CtrPoly1305Aes::new((&key(seed)?.0).into())
-        .encrypt(Nonce::<Aes256CtrPoly1305Aes>::from_slice(&nonce), plain)
-        .map_err(|_| "sealing failed".to_string())?;
-    Ok([&nonce[..], &sealed].concat())
+    key(seed)?
+        .encrypt(nonce, plain)
+        .map_err(|_| "sealing failed".to_string())
 }
 
 /// Open what [`seal`] made.

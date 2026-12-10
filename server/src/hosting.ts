@@ -52,7 +52,7 @@ export async function deployConnector(cloud: Cloud, net: typeof fetch, script: s
 		form.set(name, new File([bytes], name, { type }));
 	}
 	await call(cloud, net, "the connector", `scripts/${script}`, { method: "PUT", body: form });
-	const [, { subdomain }] = await Promise.all([
+	const [, subResult] = await Promise.all([
 		call(cloud, net, "giving the connector its address", `scripts/${script}/subdomain`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
@@ -60,6 +60,10 @@ export async function deployConnector(cloud: Cloud, net: typeof fetch, script: s
 		}),
 		call(cloud, net, "saying the workers.dev name", "subdomain", { method: "GET" }),
 	]);
+	const subdomain = subResult?.subdomain;
+	if (typeof subdomain !== "string" || !subdomain) {
+		throw new Error("Cloudflare returned no workers.dev subdomain");
+	}
 	return `https://${script}.${subdomain}.workers.dev`;
 }
 

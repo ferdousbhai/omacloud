@@ -144,6 +144,8 @@ impl Reader {
         let log_n = file.n.checked_ilog2().filter(|l| 1 << l == file.n);
         let params = log_n
             .and_then(|l| u8::try_from(l).ok())
+            // cap scrypt work parameters so a malicious key file cannot OOM/DoS the browser or Worker
+            .filter(|&l| l <= 22 && file.r >= 1 && file.r <= 64 && file.p >= 1 && file.p <= 16)
             .and_then(|l| scrypt::Params::new(l, file.r, file.p).ok())
             .ok_or("the key file's settings are damaged")?;
         let mut user = [0; 64];
@@ -265,5 +267,18 @@ impl Reader {
             return Err("the blob isn't what its id says".into());
         }
         Ok(plain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rejects_excessive_scrypt_parameters() {
+        let bad = br#"{"N":16777216,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", bad).is_err());
+        let bad_r = br#"{"N":32768,"r":1000,"p":1,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", bad_r).is_err());
     }
 }

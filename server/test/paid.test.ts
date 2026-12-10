@@ -364,3 +364,26 @@ test("d1Store initializes schema once across requests and counts passkeys in SQL
 	assert.equal(batches, 1);
 	assert.ok(queries.some((q) => q.includes("SELECT COUNT(*) AS n FROM passkeys")));
 });
+
+test("stale webhook for an old subscription does not cancel a newer active subscription", async () => {
+	const { p, asked } = tier();
+	p.buckets = { token: "r2", account: "acct" };
+	await fromStripe(p, "checkout.session.completed", {
+		client_reference_id: id,
+		customer: "cus_1",
+		subscription: "sub_new",
+		metadata: { plan: "100gb" },
+	});
+	await call(p, "/api/storage", { method: "POST", key });
+	// A delayed deleted webhook for an old subscription that carries the same subscriber metadata
+	await fromStripe(p, "customer.subscription.deleted", {
+		id: "sub_old",
+		status: "canceled",
+		metadata: { subscriber: id },
+	});
+	const standing = await said(await call(p, "/api/subscription", { key }));
+	assert.equal(standing.active, true);
+	assert.equal(standing.plan, "100gb");
+	assert.equal((await p.store.storage(id))?.ended, 0);
+	assert.ok(!asked.some((a) => a.url.includes("/tokens/") && a.method === "DELETE"));
+});

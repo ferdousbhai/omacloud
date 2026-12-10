@@ -58,9 +58,10 @@ for path in Cargo.toml CHANGELOG.md install.sh README.md; do
   content=$(retry 60 gh api "repos/$repository/contents/$path?ref=$source_commit" --jq .content)
   base64 --decode <<< "$content" > "$staging/$path"
 done
+version_re=${version//./\\.}
 grep -qxF "version = \"$version\"" "$staging/Cargo.toml" \
   || { echo "The requested version does not match master." >&2; exit 1; }
-grep -q "^## $version\([ (]\|$\)" "$staging/CHANGELOG.md" \
+grep -q "^## ${version_re}\([ (]\|$\)" "$staging/CHANGELOG.md" \
   || { echo "The changelog does not contain $version." >&2; exit 1; }
 # The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
 # holds that to the tree's file). The release it names is this one, or an earlier one that published this same file.
@@ -139,7 +140,7 @@ PY
     || { echo "The exported signing key has no user ID; not releasing." >&2; exit 1; }
 done
 cp "$staging/install.sh" "$assets/install.sh"
-awk -v v="## $version" '$0 ~ "^"v"([ (]|$)" {on=1; next} /^## / && on {exit} on' "$staging/CHANGELOG.md" > "$staging/notes.md"
+awk -v v="## ${version_re}" '$0 ~ "^"v"([ (]|$)" {on=1; next} /^## / && on {exit} on' "$staging/CHANGELOG.md" > "$staging/notes.md"
 # The install command checks the installer before running it as root: this release's file, by its SHA-256, in a
 # file of root's own that it then runs.
 cat >> "$staging/notes.md" <<NOTES

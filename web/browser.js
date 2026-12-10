@@ -49,9 +49,10 @@ const KINDS = {
 	),
 };
 const ending = (name) => (name.includes(".") ? name.split(".").pop().toLowerCase() : "");
+const ts = (t) => (t ? Date.parse(t) || 0 : 0);
 function kindOf(name) {
 	const end = ending(name);
-	for (const [kind, types] of Object.entries(KINDS)) if (types[end]) return { kind, type: types[end] };
+	for (const [kind, types] of Object.entries(KINDS)) if (Object.hasOwn(types, end)) return { kind, type: types[end] };
 	return { kind: "other", type: "application/octet-stream" };
 }
 
@@ -347,11 +348,11 @@ async function readIndexes() {
 }
 
 async function newest() {
-	written = (await bucket.listed("snapshots")).sort((a, b) => b.modified.localeCompare(a.modified));
+	written = (await bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified));
 	const cut = written[Math.min(NEWEST, written.length) - 1]?.modified;
 	const names = written.filter((file, i) => i < NEWEST || file.modified === cut).map((file) => file.name);
 	const snapshots = await each(names, async (name) => ({ name, ...reader.file(await bucket.read(`snapshots/${name}`)) }));
-	const latest = snapshots.reduce((a, b) => (a && a.time > b.time ? a : b), null);
+	const latest = snapshots.reduce((a, b) => (a && ts(a.time) > ts(b.time) ? a : b), null);
 	latestName = latest?.name ?? "";
 	return latest;
 }
@@ -393,20 +394,25 @@ const folderPath = () =>
 // any file does.
 async function send(files, where = folderPath()) {
 	if (!uploader || !where) throw new Error("Open one of your folders first. Then upload.");
+	for (const file of files) {
+		if (file.size > UPLOAD_LIMIT) throw new Error(`${file.name} is larger than ${human(UPLOAD_LIMIT)}. A browser cannot upload a file of this size.`);
+	}
 	const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 	const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 	let sent = 0;
-	for (const file of files) {
-		if (file.size > UPLOAD_LIMIT) throw new Error(`${file.name} is larger than ${human(UPLOAD_LIMIT)}. A browser cannot upload a file of this size.`);
-		say(`Uploading ${file.name}…`);
-		const content = new Uint8Array(await file.arrayBuffer());
-		const sealed = reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, random(16), content);
-		await bucket.put(`${uploader.inbox}/${hex(random(12))}`, sealed);
-		pending.push({ type: "file", name: file.name, where, size: file.size, mtime: new Date(file.lastModified).toISOString(), pending: true });
-		sent++;
+	try {
+		for (const file of files) {
+			say(`Uploading ${file.name}…`);
+			const content = new Uint8Array(await file.arrayBuffer());
+			const sealed = reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, random(16), content);
+			await bucket.put(`${uploader.inbox}/${hex(random(12))}`, sealed);
+			pending.push({ type: "file", name: file.name, where, size: file.size, mtime: new Date(file.lastModified).toISOString(), pending: true });
+			sent++;
+		}
+	} finally {
+		// one read tells a computer something is waiting, even if a later file in the batch failed
+		if (sent > 0) await bucket.put(`${uploader.inbox}/changed`, random(16));
 	}
-	// one read tells a computer something is waiting
-	await bucket.put(`${uploader.inbox}/changed`, random(16));
 	show();
 	say(`Uploaded ${sent} ${sent === 1 ? "file" : "files"}. ${sent === 1 ? "It shows" : "They show"} here after one of your computers receives ${sent === 1 ? "it" : "them"}.`);
 	watchForVersion();
@@ -453,7 +459,10 @@ function leaveHome() {
 // once, when a place that shows files from everywhere is first opened.
 let everything;
 function allFiles() {
-	everything ??= filesUnder(trail[0].tree, "", true);
+	everything ??= filesUnder(trail[0].tree, "", true).catch((e) => {
+		everything = undefined;
+		throw e;
+	});
 	return everything;
 }
 async function filesUnder(tree, where, top = false) {
@@ -481,7 +490,7 @@ async function gone(was, is, where, top, out) {
 		if (node.type === "dir") {
 			if (now?.type === "dir") await gone(node.subtree, now.subtree, path, false, out);
 			else for (const file of await filesUnder(node.subtree, path)) out.push(file);
-		} else if (node.type === "file" && !now) out.push({ ...node, where });
+		} else if (node.type === "file" && (!now || now.type !== "file")) out.push({ ...node, where });
 	}
 }
 
@@ -492,7 +501,7 @@ async function stillThere(where, name) {
 		tree = (await readTree(tree)).find((n) => n.name === part && n.type === "dir")?.subtree;
 		if (!tree) return false;
 	}
-	return (await readTree(tree)).some((n) => n.name === name);
+	return (await readTree(tree)).some((n) => n.name === name && n.type === "file");
 }
 
 // Files deleted in the time the account keeps versions for (a month): each
@@ -501,7 +510,7 @@ let deletedFiles;
 function allDeleted() {
 	deletedFiles ??= (async () => {
 		const snapshots = await each(written, async (file) => reader.file(await bucket.read(`snapshots/${file.name}`)));
-		snapshots.sort((a, b) => a.time.localeCompare(b.time));
+		snapshots.sort((a, b) => ts(a.time) - ts(b.time));
 		const found = new Map();
 		for (let i = 0; i + 1 < snapshots.length; i++) {
 			const out = [];
@@ -511,7 +520,10 @@ function allDeleted() {
 		const candidates = [...found.values()];
 		const present = await each(candidates, (file) => stillThere(file.where, file.name), 8);
 		return candidates.filter((_, i) => !present[i]);
-	})();
+	})().catch((e) => {
+		deletedFiles = undefined;
+		throw e;
+	});
 	return deletedFiles;
 }
 
@@ -525,7 +537,9 @@ const PLACES = {
 	deleted: { title: "Recently Deleted", empty: "No files were deleted in the last 30 days.", files: allDeleted },
 };
 
+let navGen = 0;
 async function openPlace(name) {
+	const mine = ++navGen;
 	place = name;
 	placeSort = "date";
 	say("Loading…");
@@ -533,7 +547,7 @@ async function openPlace(name) {
 	$("path").replaceChildren(el("span", { textContent: PLACES[name].title }));
 	$("items").replaceChildren();
 	const files = await PLACES[name].files();
-	if (place !== name) return;
+	if (navGen !== mine || place !== name) return;
 	nodes = files;
 	selected = null;
 	$("filter").value = "";
@@ -577,9 +591,12 @@ function mark(name) {
 }
 
 async function open() {
+	const mine = ++navGen;
 	place = null;
 	say("Loading…");
-	nodes = visible(await readTree(trail[trail.length - 1].tree));
+	const loaded = visible(await readTree(trail[trail.length - 1].tree));
+	if (navGen !== mine) return;
+	nodes = loaded;
 	selected = null;
 	$("filter").value = "";
 	mark(trail.length === 1 ? "Browse" : trail[1].name);
@@ -607,7 +624,7 @@ const when = (node) => (node.mtime ? dateFmt.format(new Date(node.mtime)) : "");
 
 const orders = {
 	name: (a, b) => nameCollator.compare(a.name, b.name),
-	date: (a, b) => (b.mtime || "").localeCompare(a.mtime || ""),
+	date: (a, b) => ts(b.mtime) - ts(a.mtime),
 	size: (a, b) => (b.size || 0) - (a.size || 0),
 };
 
@@ -738,6 +755,7 @@ async function look(node) {
 		art.innerHTML = sheet(ending(node.name).slice(0, 4).toUpperCase());
 		body.replaceChildren(el("div", { className: "none" }, art, el("p", { textContent: words })));
 	};
+	if (looking?.url) URL.revokeObjectURL(looking.url);
 	looking = { node, url: null };
 	const mine = looking;
 	$("look-name").textContent = node.name;
@@ -749,7 +767,11 @@ async function look(node) {
 	none("Loading…");
 	const blob = await readFile(node);
 	if (looking !== mine) return;
-	if (kind === "text") return body.replaceChildren(el("pre", { textContent: await blob.text() }));
+	if (kind === "text") {
+		const text = await blob.text();
+		if (looking !== mine) return;
+		return body.replaceChildren(el("pre", { textContent: text }));
+	}
 	mine.url = URL.createObjectURL(blob);
 	const shows = {
 		image: () => el("img", { src: mine.url, alt: node.name }),
@@ -791,7 +813,7 @@ export async function follow({ seed, address }) {
 	await connect($("connect"));
 }
 
-// Delegated item clicks & double-clicks (avoids per-row listener closures).
+// Delegated item clicks (avoids per-row listener closures; second click, including double-click, opens).
 const itemOf = (event) => {
 	const row = event.target.closest(".item[data-index]");
 	return row ? { row, node: shownNodes[Number(row.dataset.index)] } : null;
@@ -801,10 +823,6 @@ $("items").addEventListener("click", (event) => {
 	if (!hit?.node) return;
 	if (coarsePointer.matches || hit.node === selected) return act(() => activate(hit.node));
 	choose(hit.node, hit.row);
-});
-$("items").addEventListener("dblclick", (event) => {
-	const hit = itemOf(event);
-	if (hit?.node) act(() => activate(hit.node));
 });
 
 $("putback").addEventListener("click", () => selected && act(() => putBack(selected)));

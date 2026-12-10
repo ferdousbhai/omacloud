@@ -17,6 +17,7 @@ import { signed, signin, unauthorized } from "./oauth.js";
 
 // One per running copy of the Worker: the indexes read stay read.
 let files;
+let filesPromise;
 let config;
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -51,7 +52,13 @@ export default {
 		}
 		if (!files) {
 			try {
-				files = new Files({ ...config, ...(await unlock(config, token.k, wasm)) }, wasm);
+				filesPromise ??= unlock(config, token.k, wasm)
+					.then((opened) => (files = new Files({ ...config, ...opened }, wasm)))
+					.catch((e) => {
+						filesPromise = undefined;
+						throw e;
+					});
+				await filesPromise;
 			} catch {
 				// a token that doesn't open these keys: sign in again
 				return unauthorized(request);

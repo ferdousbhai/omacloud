@@ -102,7 +102,8 @@ export async function keep(account, name) {
 	}
 	record.sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, words));
 	// what `share` would need, should the person choose it
-	if (account.plan && made) Object.assign(record, { publicKey: new Uint8Array(made.response.getPublicKey()), alg: made.response.getPublicKeyAlgorithm() });
+	const pub = made?.response?.getPublicKey?.();
+	if (account.plan && pub) Object.assign(record, { publicKey: new Uint8Array(pub), alg: made.response.getPublicKeyAlgorithm() });
 	await store("readwrite", (s) => s.put(record, RECORD));
 	return { id, lock: record.lock, name };
 }
@@ -170,10 +171,11 @@ export async function anywhere() {
 // device's passwords, opening nothing; the device's settings remove it.)
 export async function forget(plan) {
 	if (!able()) return;
-	try {
-		const record = await store("readonly", (s) => s.get(RECORD));
-		if (plan && record?.anywhere) await site(`/api/passkeys/${b64(record.credential)}`, { method: "DELETE", headers: { authorization: `Bearer ${plan}` } });
-	} catch {}
+	const record = await store("readonly", (s) => s.get(RECORD));
+	if (plan && record?.anywhere) {
+		const res = await site(`/api/passkeys/${b64(record.credential)}`, { method: "DELETE", headers: { authorization: `Bearer ${plan}` } });
+		if (!res.ok) throw new Error("omacloud.computer did not remove the passkey data. Try again later.");
+	}
 	await store("readwrite", (s) => s.delete(RECORD));
 }
 

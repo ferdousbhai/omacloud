@@ -39,7 +39,7 @@ export class Dropbox {
 				if (!response.ok) throw new Error("Dropbox refused this sign-in. Make a new link or code on your computer.");
 				const said = await response.json();
 				this.access = said.access_token;
-				this.until = Date.now() + (said.expires_in - 60) * 1000;
+				this.until = Date.now() + ((said.expires_in ?? 3600) - 60) * 1000;
 				return this.access;
 			} finally {
 				this._refreshing = null;
@@ -54,8 +54,12 @@ export class Dropbox {
 			headers: { Authorization: `Bearer ${await this.token()}`, "Content-Type": "application/json" },
 			body: JSON.stringify(args),
 		});
-		// a folder that isn't there lists as empty
-		if (response.status === 409) return null;
+		// a folder that isn't there lists as empty; other 409 errors surface
+		if (response.status === 409) {
+			const err = await response.json().catch(() => null);
+			if (err?.error_summary?.includes("path/not_found")) return null;
+			throw new Error(`Dropbox answered 409${err?.error_summary ? `: ${err.error_summary}` : "."}`);
+		}
 		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
 		return response.json();
 	}
@@ -80,11 +84,12 @@ export class Dropbox {
 
 	// a file of the repository, or `length` bytes of it from `offset`
 	async read(name, offset, length) {
+		if (length === 0) return new Uint8Array(0);
 		const headers = {
 			Authorization: `Bearer ${await this.token()}`,
 			"Dropbox-API-Arg": header({ path: `${this.root}/${name}` }),
 		};
-		if (length) headers.Range = `bytes=${offset}-${offset + length - 1}`;
+		if (length !== undefined) headers.Range = `bytes=${offset}-${offset + length - 1}`;
 		const response = await this.fetch("https://content.dropboxapi.com/2/files/download", { method: "POST", headers });
 		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
 		return new Uint8Array(await response.arrayBuffer());

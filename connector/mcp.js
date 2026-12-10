@@ -16,7 +16,7 @@ const SEARCH_MS = 20_000;
 const path = { type: "string", description: "Path from the top of the synced folders, like Documents/Notes/plan.md" };
 const version = { type: "string", description: "An earlier version to look in, from list_versions; leave out for the newest" };
 
-export const TOOLS = [
+const TOOLS = [
 	{
 		name: "list_files",
 		description: "List a folder of the person's Omacloud files. With no path, lists the folders this connector was given.",
@@ -71,7 +71,7 @@ async function run(name, args, files) {
 			if (bytes.subarray(0, 8192).includes(0)) return `${args.path} isn't text (${size(whole)}): it can't be read here.`;
 			// a part may end inside a character: it ends at the last whole one
 			let end = bytes.length;
-			if (offset + end < whole) {
+			if (end > 0 && offset + end < whole) {
 				let lead = end - 1;
 				while (lead > 0 && (bytes[lead] & 0xc0) === 0x80) lead--;
 				const needs = bytes[lead] >= 0xf0 ? 4 : bytes[lead] >= 0xe0 ? 3 : bytes[lead] >= 0xc0 ? 2 : 1;
@@ -109,7 +109,8 @@ export async function answer(message, files, info) {
 	if (typeof message !== "object" || message === null || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
 		return error(message?.id, -32600, "not a request");
 	}
-	const { id, method, params = {} } = message;
+	const { id, method } = message;
+	const params = message.params && typeof message.params === "object" ? message.params : {};
 	if (id === undefined) return null;
 	switch (method) {
 		case "initialize":

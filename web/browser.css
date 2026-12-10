@@ -121,6 +121,9 @@
 }
 #lock,
 #home-lock,
+#home-stay,
+#home-anywhere,
+#home-forget,
 #upload,
 #putback,
 #download,
@@ -131,6 +134,9 @@
 }
 #lock:hover,
 #home-lock:hover,
+#home-stay:hover,
+#home-anywhere:hover,
+#home-forget:hover,
 #upload:hover,
 #putback:hover:enabled,
 #download:hover:enabled,

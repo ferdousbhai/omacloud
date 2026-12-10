@@ -19,24 +19,41 @@ export async function load(url) {
 // the same from a module already at hand, where there's no address to fetch
 // (a Worker imports it)
 export async function loadModule(module) {
-	wasm ??= (await WebAssembly.instantiate(module)).exports;
+	if (wasm) return;
+	loading ??= WebAssembly.instantiate(module)
+		.then((r) => (wasm = r.exports))
+		.catch((e) => {
+			loading = null;
+			throw e;
+		});
+	await loading;
 }
 
 function call(name, ...args) {
-	const given = args.map((arg) => {
-		const bytes = typeof arg === "string" ? text.encode(arg) : arg;
-		const at = wasm.alloc(bytes.length);
-		new Uint8Array(wasm.memory.buffer).set(bytes, at);
-		return [at, bytes.length];
-	});
-	const answer = wasm[name](...given.flat());
-	for (const [at, length] of given) wasm.dealloc(at, length);
+	const given = [];
+	let answer = 0;
+	try {
+		for (const arg of args) {
+			const bytes = typeof arg === "string" ? text.encode(arg) : arg;
+			const at = wasm.alloc(bytes.length) >>> 0;
+			new Uint8Array(wasm.memory.buffer).set(bytes, at);
+			given.push([at, bytes.length]);
+		}
+		answer = wasm[name](...given.flat()) >>> 0;
+	} finally {
+		for (const [at, length] of given) wasm.dealloc(at, length);
+	}
 	// memory may have grown during the call: look at it afresh
 	const memory = new Uint8Array(wasm.memory.buffer);
 	const length = new DataView(wasm.memory.buffer).getUint32(answer, true);
-	const failed = memory[answer + 4];
-	const content = memory.slice(answer + 5, answer + 5 + length);
-	wasm.dealloc(answer, length + 5);
+	let content;
+	let failed;
+	try {
+		failed = memory[answer + 4];
+		content = memory.slice(answer + 5, answer + 5 + length);
+	} finally {
+		wasm.dealloc(answer, length + 5);
+	}
 	if (failed) throw new Error(words.decode(content));
 	return content;
 }
