@@ -148,6 +148,8 @@ fn shared_http() -> &'static Client {
     HTTP.get_or_init(|| {
         Client::builder()
             .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
+            // as for every storage (rustic_backend::opendal::http_transport)
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("HTTP client for Google Drive")
     })

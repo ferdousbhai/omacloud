@@ -83,6 +83,7 @@ fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -
     let _guard = runtime().enter();
     let mut op = opendal::Operator::via_iter(scheme, options)
         .with_context(|| format!("opening the {scheme} location for {dir}"))?
+        .with_context(opendal::OperationContext::new().with_http_transport(rustic_backend::opendal::http_transport()))
         .layer(deadline());
     if with_retry {
         op = op.layer(RetryLayer::new().with_jitter());

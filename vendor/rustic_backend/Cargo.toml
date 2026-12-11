@@ -91,6 +91,8 @@ throttle = ["opendal/layers-throttle"]
 merge = ["dep:conflate"]
 opendal = [
     "dep:opendal",
+    "dep:opendal-http-transport-reqwest",
+    "dep:reqwest",
     "dep:rayon",
     "dep:tokio",
     "tokio/rt-multi-thread",
@@ -156,6 +158,12 @@ version = "0.2.19"
 
 [dependencies.log]
 version = "0.4.29"
+
+[dependencies.opendal-http-transport-reqwest]
+version = "0.58.1"
+features = ["rustls"]
+optional = true
+default-features = false
 
 [dependencies.rand]
 version = "0.10.0"

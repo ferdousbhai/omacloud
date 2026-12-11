@@ -183,9 +183,15 @@ pub fn is_unverified(e: &anyhow::Error) -> bool {
         || e.downcast_ref::<EpochError>().is_some()
 }
 
-/// A connection that couldn't be made or was lost.
+/// A connection that couldn't be made or was lost: as the system says it, or
+/// as the HTTP client does when it gave up first (its connect timeout).
 fn network_failure(e: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind as K;
+    if e.downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_connect() || e.is_timeout())
+    {
+        return true;
+    }
     e.downcast_ref::<std::io::Error>().is_some_and(|e| {
         matches!(
             e.kind(),

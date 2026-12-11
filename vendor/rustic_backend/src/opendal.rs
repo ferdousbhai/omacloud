@@ -99,6 +99,24 @@ impl FromStr for Throttle {
     }
 }
 
+/// Omacloud: the HTTP client of every request to storage, OpenDAL's own with
+/// a connect timeout. A connection that isn't made in ten seconds is given up,
+/// and tried again by the retries, instead of waited on for the system's two
+/// minutes, as on Wi-Fi with no internet behind it. A request already
+/// connected, such as a slow upload, isn't affected.
+pub fn http_transport() -> opendal::HttpTransporter {
+    static TRANSPORT: OnceLock<opendal::HttpTransporter> = OnceLock::new();
+    TRANSPORT
+        .get_or_init(|| {
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_default();
+            opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))
+        })
+        .clone()
+}
+
 impl OpenDALBackend {
     /// Create a new openDAL backend.
     ///
@@ -162,6 +180,7 @@ impl OpenDALBackend {
                 .attach_context("path", path.as_ref().to_string())
                 .attach_context("schema", scheme.to_string())
             })?
+            .with_context(opendal::OperationContext::new().with_http_transport(http_transport()))
             // Omacloud: a request on a connection that died is given up and
             // tried again, not waited on forever. Ten minutes, as a pack on
             // a slow line goes up in one call.
