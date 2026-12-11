@@ -56,12 +56,11 @@ const GO_MODE_DIR: u32 = 0x8000_0000;
 /// Bound on re-pushing files that changed while being uploaded, per sync.
 const MAX_ROUNDS: usize = 8;
 /// A file modified this recently may still be rewritten within the same
-/// timestamp tick, invisibly to a size and mtime check.
+/// timestamp tick, invisibly to a size and mtime check: see [`racy_window`].
 const RACY_WINDOW: Duration = Duration::from_secs(2);
-/// Racy files larger than this are pushed again instead of compared.
-const MAX_COMPARE: u64 = 64 << 20;
-/// Extra buffer used to compare a repository blob with the local file.
-const COMPARE_BUFFER: usize = 64 * 1024;
+/// The same where mtimes keep fractions of a second: Linux stamps them from
+/// a clock that moves on every 1 to 10 ms.
+const RACY_WINDOW_FINE: Duration = Duration::from_millis(20);
 /// Where a file goes in a pull's queue: small before big, then by folder,
 /// then newest first.
 type PullOrder = (bool, u8, std::cmp::Reverse<Option<Timestamp>>);
@@ -2539,7 +2538,7 @@ impl Engine {
             for (path, _) in self.noisy.iter().filter(|(_, n)| n.waiting) {
                 _ = self.pending.insert(path.clone());
             }
-            let mut local = self.local_changes(&repo)?;
+            let mut local = self.local_changes(&repo, &rejoining)?;
 
             if head.as_ref().map(|h| h.seq) != self.state.base.as_ref().map(|b| b.seq) || !rejoining.is_empty() {
                 let head = head.ok_or_else(|| anyhow!("base without a head"))?;
@@ -2549,7 +2548,7 @@ impl Engine {
                 // now, not only when the sync ends well: the version this
                 // computer stands on must be kept even if the rest fails
                 self.tell_synced();
-                local = self.local_changes(&repo)?;
+                local = self.local_changes(&repo, &BTreeSet::new())?;
             } else {
                 self.note_away(&repo)?;
             }
@@ -3019,10 +3018,17 @@ impl Engine {
         Ok(())
     }
 
-    fn local_changes(&mut self, repo: &Repo) -> Result<BTreeMap<PathBuf, Local>> {
+    /// What changed here since the base. Files in `rejoining` (folders and
+    /// groups back from being left out) that look unchanged are compared by
+    /// content, as racy ones are: their base came from another computer, and
+    /// a size and mtime that happen to match it say nothing.
+    fn local_changes(&mut self, repo: &Repo, rejoining: &BTreeSet<String>) -> Result<BTreeMap<PathBuf, Local>> {
         let base_tree = self.base_tree()?;
         let trees = Trees::new(repo);
         let mut out = BTreeMap::new();
+        // files that look unchanged but may not be, compared by content
+        // after the walk
+        let mut unsure = Vec::new();
         let mut queue: Vec<PathBuf> = self.pending.iter().cloned().collect();
         let mut seen = BTreeSet::new();
         while let Some(path) = queue.pop() {
@@ -3123,32 +3129,43 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut same = base
-                    .as_ref()
-                    .is_some_and(|b| b.is_file() && b.meta.size == meta.len() && b.meta.mtime == Some(mtime));
-                if same && self.state.racy.contains(&path) {
-                    let b = base.as_ref().expect("same implies a base node");
-                    same = b.meta.size <= MAX_COMPARE && file_matches(repo, &full, b)?;
-                    let settled = SystemTime::now()
-                        .duration_since(meta.modified()?)
-                        .is_ok_and(|age| age > RACY_WINDOW);
-                    if same && settled {
-                        // any later write gets a later mtime: stat is enough again
-                        _ = self.state.racy.remove(&path);
+                let same = base.filter(|b| b.is_file() && b.meta.size == meta.len() && b.meta.mtime == Some(mtime));
+                let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
+                match same {
+                    Some(b) if self.state.racy.contains(&path) || rejoining.iter().any(|n| path.starts_with(n)) => {
+                        unsure.push((path, full, node, b, meta.modified()?));
                     }
-                }
-                if !same {
-                    let node = Node::new_node(name, NodeType::File, node_meta(&meta, mtime));
-                    _ = out.insert(
-                        path,
-                        Local::Put {
-                            node: Box::new(node),
-                            source: Some(full),
-                        },
-                    );
+                    Some(_) => {}
+                    None => {
+                        _ = out.insert(
+                            path,
+                            Local::Put {
+                                node,
+                                source: Some(full),
+                            },
+                        );
+                    }
                 }
             }
             // sockets, fifos and devices are not synced
+        }
+        // the time first: a write after the reads begin gets a later mtime,
+        // once the mtime is a tick behind it
+        let looked = SystemTime::now();
+        let same = each_at_once(&unsure, |(_, full, _, b, _)| file_matches(repo, full, b))?;
+        for ((path, full, node, _, mtime), same) in unsure.into_iter().zip(same) {
+            if !same {
+                _ = out.insert(
+                    path,
+                    Local::Put {
+                        node,
+                        source: Some(full),
+                    },
+                );
+            } else if looked.duration_since(mtime).is_ok_and(|age| age > racy_window(mtime)) {
+                // any later write gets a later mtime: stat is enough again
+                _ = self.state.racy.remove(&path);
+            }
         }
         Ok(out)
     }
@@ -3212,6 +3229,24 @@ impl Engine {
             snap.hostname
         );
 
+        // the same bytes on both sides (a pull cut off before its state was
+        // saved, files copied here before this computer joined) are no
+        // conflict: each local file is hashed, side by side, and nothing
+        // downloaded
+        let both: Vec<(&PathBuf, PathBuf, &Node, &Node)> = remote
+            .iter()
+            .filter_map(|(path, r)| match (local.get(path), r) {
+                (Some(Local::Put { node: l, .. }), Some(r)) => Some((path, self.local(path)?, &**l, r)),
+                _ => None,
+            })
+            .collect();
+        let found = each_at_once(&both, |(_, full, l, r)| same_content(repo, full, l, r))?;
+        let same: BTreeSet<PathBuf> = both
+            .iter()
+            .zip(found)
+            .filter(|(_, same)| *same)
+            .map(|((path, ..), _)| (*path).clone())
+            .collect();
         let base_tree = self.base_tree()?;
         let (mut deletes, mut writes) = (Vec::new(), Vec::new());
         for (path, rnode) in remote {
@@ -3228,7 +3263,7 @@ impl Engine {
             if is_setting(&path) || path.starts_with(MERGED) {
                 // back after being left out: what differs has no shared past
                 let base = if is_rejoining(&path) { None } else { base_tree };
-                self.pull_setting(repo, base, path, rnode, local, &mut writes, &mut deletes, stats)?;
+                self.pull_setting(repo, base, path, rnode, local, &same, &mut writes, &mut deletes, stats)?;
                 continue;
             }
             let mine = local.get(&path);
@@ -3260,9 +3295,7 @@ impl Engine {
                     writes.push((path, r));
                 }
                 (Some(Local::Put { node: l, .. }), Some(r)) => {
-                    // the same bytes on both sides (for example a pull that
-                    // was cut off before its state was saved) are no conflict
-                    if self.same_content(repo, &path, l, &r)? {
+                    if same.contains(&path) {
                         _ = local.remove(&path);
                         self.adopt_metadata(&path, &r)?;
                         continue;
@@ -3345,6 +3378,7 @@ impl Engine {
         path: PathBuf,
         rnode: Option<Node>,
         local: &mut BTreeMap<PathBuf, Local>,
+        same: &BTreeSet<PathBuf>,
         writes: &mut Vec<(PathBuf, Node)>,
         deletes: &mut Vec<PathBuf>,
         stats: &mut Stats,
@@ -3373,8 +3407,8 @@ impl Engine {
                 _ = local.remove(&path);
                 writes.push((path, r));
             }
-            (Some(Local::Put { node: l, .. }), Some(r)) => {
-                if self.same_content(repo, &path, l, &r)? {
+            (Some(Local::Put { .. }), Some(r)) => {
+                if same.contains(&path) {
                     _ = local.remove(&path);
                     self.adopt_metadata(&path, &r)?;
                     return Ok(());
@@ -3517,6 +3551,8 @@ impl Engine {
             })
             .chain(kept)
             .collect();
+        // files are read from here on
+        let reading = SystemTime::now();
         let tree = repo.splice_tree(self.base_tree()?, edits)?;
 
         let mut snap = SnapshotOptions::default()
@@ -3547,7 +3583,6 @@ impl Engine {
 
         // a file written during upload may have mixed contents: send it again
         let mut moved = BTreeSet::new();
-        let pushed_at = SystemTime::now();
         for (path, size, mtime) in sent {
             _ = self.state.racy.remove(&path);
             let now = self.local(&path).and_then(|p| fs::symlink_metadata(p).ok());
@@ -3557,9 +3592,10 @@ impl Engine {
             if !same {
                 _ = moved.insert(path);
             } else if mtime.is_some_and(|m| {
-                pushed_at
-                    .duration_since(SystemTime::from(m))
-                    .map_or(true, |age| age <= RACY_WINDOW)
+                let m = SystemTime::from(m);
+                // a write after the read in the same tick as the one before
+                // leaves size and mtime as they were
+                reading.duration_since(m).map_or(true, |age| age <= racy_window(m))
             }) {
                 _ = self.state.racy.insert(path);
             }
@@ -3810,22 +3846,6 @@ impl Engine {
         }
     }
 
-    fn same_content(&self, repo: &Repo, path: &Path, local: &Node, remote: &Node) -> Result<bool> {
-        let Some(full) = self.local(path) else {
-            return Ok(false);
-        };
-        if let (NodeType::Symlink { .. }, NodeType::Symlink { .. }) = (&local.node_type, &remote.node_type) {
-            return Ok(local.node_type.to_link() == remote.node_type.to_link());
-        }
-        if !(local.is_file() && remote.is_file())
-            || local.meta.size != remote.meta.size
-            || remote.meta.size > MAX_COMPARE
-        {
-            return Ok(false);
-        }
-        file_matches(repo, &full, remote)
-    }
-
     /// Give an identical local file the synced version's mtime and mode, so
     /// it matches the base and isn't pushed back.
     fn adopt_metadata(&self, path: &Path, node: &Node) -> Result<()> {
@@ -3860,6 +3880,60 @@ impl Engine {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether what's at `full`, `local` as found there, is `remote`.
+fn same_content(repo: &Repo, full: &Path, local: &Node, remote: &Node) -> Result<bool> {
+    if let (NodeType::Symlink { .. }, NodeType::Symlink { .. }) = (&local.node_type, &remote.node_type) {
+        return Ok(local.node_type.to_link() == remote.node_type.to_link());
+    }
+    if !(local.is_file() && remote.is_file()) || local.meta.size != remote.meta.size {
+        return Ok(false);
+    }
+    file_matches(repo, full, remote)
+}
+
+/// `check` for each of `items`, on up to [`PULL_THREADS`] threads: reading
+/// and hashing many files waits on the disk.
+fn each_at_once<T: Sync>(items: &[T], check: impl Fn(&T) -> Result<bool> + Sync) -> Result<Vec<bool>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let next = AtomicUsize::new(0);
+    let mut out = vec![false; items.len()];
+    std::thread::scope(|scope| -> Result<()> {
+        let workers: Vec<_> = (0..PULL_THREADS.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<usize>> {
+                    let mut yes = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(item) = items.get(i) else {
+                            return Ok(yes);
+                        };
+                        if check(item)? {
+                            yes.push(i);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            for i in w.join().expect("a check")? {
+                out[i] = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// How long after its mtime a file may still change unseen (see
+/// [`State::racy`]): at least a tick of the clock that stamps it, up to two
+/// seconds (FAT) where mtimes are whole seconds.
+fn racy_window(mtime: SystemTime) -> Duration {
+    let fine = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|t| t.subsec_nanos() != 0);
+    if fine { RACY_WINDOW_FINE } else { RACY_WINDOW }
 }
 
 /// Write `node` at `path` through a temp file renamed into place, with the
@@ -3996,19 +4070,41 @@ fn sync_filesystem(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the file at `path` holds exactly the content of `node`, compared
-/// a blob at a time: a large file is never held in memory whole.
+/// Whether the file at `path` holds exactly the content of `node`.
 fn file_matches(repo: &Repo, path: &Path, node: &Node) -> Result<bool> {
     content_matches(repo, &File::open(path)?, node)
 }
 
+/// Whether `file` holds exactly the content of `node`, read here and never
+/// downloaded: cut where the node's blobs end (their lengths are in the
+/// index), each part's SHA-256 must be the blob's id, as restic names a blob
+/// by the hash of what it holds. A blob the index doesn't know is a
+/// difference: a doubt never makes two files the same.
 fn content_matches(repo: &Repo, file: &File, node: &Node) -> Result<bool> {
-    let mut same = SameAs::new(io::BufReader::new(file));
-    match repo.dump(node, &mut same) {
-        Ok(()) => Ok(same.at_end()?),
-        Err(_) if same.differs => Ok(false),
-        Err(e) => Err(e.into()),
+    let blobs: Option<Vec<(Id, u64)>> = node
+        .content
+        .iter()
+        .flatten()
+        .map(|id| {
+            let entry = repo.get_index_entry(id).ok()?;
+            Some((**id, u64::from(entry.data_length())))
+        })
+        .collect();
+    let Some(blobs) = blobs else {
+        return Ok(false);
+    };
+    Ok(holds_blobs(io::BufReader::new(file), &blobs)?)
+}
+
+/// Whether `r` is these blobs, by id and length, one after another and
+/// nothing more.
+fn holds_blobs(mut r: impl Read, blobs: &[(Id, u64)]) -> io::Result<bool> {
+    for (id, len) in blobs {
+        if !id.blob_matches_reader(*len, &mut r) {
+            return Ok(false);
+        }
     }
+    Ok(r.read(&mut [0u8; 1])? == 0)
 }
 
 /// Whether the file at `path` already holds `node`'s content; if so it takes
@@ -4045,53 +4141,6 @@ fn same_file_here(repo: &Repo, path: &Path, node: &Node) -> Result<bool> {
         _ = file.set_modified(SystemTime::from(mtime));
     }
     Ok(true)
-}
-
-/// A writer that checks what's written against a reader, and fails at the
-/// first difference.
-struct SameAs<R> {
-    r: R,
-    buf: Vec<u8>,
-    differs: bool,
-}
-
-impl<R: Read> SameAs<R> {
-    fn new(r: R) -> Self {
-        Self {
-            r,
-            buf: Vec::new(),
-            differs: false,
-        }
-    }
-
-    /// Whether everything written matched and the reader has nothing more.
-    fn at_end(mut self) -> io::Result<bool> {
-        Ok(!self.differs && self.r.read(&mut [0u8; 1])? == 0)
-    }
-}
-
-impl<R: Read> io::Write for SameAs<R> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        // A repository blob can be several MiB; don't allocate or read all of it
-        // before noticing a difference near the beginning.
-        for chunk in data.chunks(COMPARE_BUFFER) {
-            self.buf.resize(chunk.len(), 0);
-            let same = match self.r.read_exact(&mut self.buf) {
-                Ok(()) => self.buf == chunk,
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
-                Err(e) => return Err(e),
-            };
-            if !same {
-                self.differs = true;
-                return Err(io::Error::other("content differs"));
-            }
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn describe(node: Option<&Node>) -> String {
@@ -4460,8 +4509,6 @@ fn thinned(snaps: &[(String, i64, Option<usize>)], now: i64, cutoff: i64) -> BTr
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
 
     #[test]
@@ -4566,37 +4613,33 @@ mod tests {
     }
 
     #[test]
-    fn content_comparison_bounds_memory_and_stops_reading_at_a_difference() {
-        let same = |file: &[u8], blobs: &[&[u8]]| {
-            let mut w = SameAs::new(file);
-            blobs.iter().all(|b| w.write_all(b).is_ok()) && w.at_end().unwrap()
-        };
-        assert!(same(b"hello world", &[b"hello", b" world"]));
-        assert!(same(b"", &[]));
-        assert!(!same(b"hello world", &[b"hello", b" there"]));
-        assert!(!same(b"hello world", &[b"hello"])); // file is longer
-        assert!(!same(b"hello", &[b"hello", b" world"])); // file is shorter
+    fn content_is_compared_blob_by_blob_by_hash() {
+        use sha2::{Digest, Sha256};
+        let parts: [&[u8]; 3] = [b"hello", b" wide", b" world"];
+        let blobs: Vec<(Id, u64)> = parts
+            .iter()
+            .map(|p| (Id::new(Sha256::digest(p).into()), p.len() as u64))
+            .collect();
+        let holds = |file: &[u8], blobs: &[(Id, u64)]| holds_blobs(file, blobs).unwrap();
+        assert!(holds(b"hello wide world", &blobs));
+        assert!(holds(b"", &[]));
+        assert!(!holds(b"x", &[]));
+        // a byte changed in any blob, a file shorter or longer, the same
+        // bytes cut elsewhere
+        assert!(!holds(b"hello wide World", &blobs));
+        assert!(!holds(b"hellO wide world", &blobs));
+        assert!(!holds(b"hello wide worl", &blobs));
+        assert!(!holds(b"hello wide world!", &blobs));
+        let recut = [(blobs[0].0, 6), (blobs[1].0, 4), blobs[2]];
+        assert!(!holds(b"hello wide world", &recut));
+    }
 
-        let data = vec![7u8; 2 * COMPARE_BUFFER];
-        let mut w = SameAs::new(io::Cursor::new(&data));
-        w.write_all(&data).unwrap();
-        assert!(w.buf.capacity() <= COMPARE_BUFFER);
-        assert!(w.at_end().unwrap());
-
-        let mut changed = data.clone();
-        changed[0] = 8;
-        let mut different = SameAs::new(io::Cursor::new(&changed));
-        assert!(different.write_all(&data).is_err());
-        assert_eq!(different.r.position(), COMPARE_BUFFER as u64);
-        assert!(different.differs);
-
-        // A mismatch or truncation after the first block is also detected.
-        changed[0] = 7;
-        changed[COMPARE_BUFFER + 1] = 8;
-        let mut later = SameAs::new(&changed[..]);
-        assert!(later.write_all(&data).is_err());
-        let mut short = SameAs::new(&data[..COMPARE_BUFFER + 1]);
-        assert!(short.write_all(&data).is_err());
+    #[test]
+    fn a_racy_window_is_a_tick_of_the_filesystems_clock() {
+        let at = |secs, nanos| SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
+        assert_eq!(racy_window(at(1_700_000_000, 123)), RACY_WINDOW_FINE);
+        // whole seconds, as FAT keeps them
+        assert_eq!(racy_window(at(1_700_000_000, 0)), RACY_WINDOW);
     }
 
     #[test]

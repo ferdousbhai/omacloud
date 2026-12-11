@@ -1209,6 +1209,45 @@ fn settings_back_on_lose_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A group back on compares its files by content: one edited here while it
+/// was left out can match the account's by size and mtime alone.
+#[test]
+fn a_group_back_on_tells_its_edits_apart_by_content() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (ha, hb) = (w.home("a"), w.home("b"));
+    let bindings = ".config/hypr/bindings.lua";
+    let m = "shared .config/hypr/bindings.lua\n";
+    write(&ha, bindings, "one\n");
+    // long written: nothing about it is racy
+    set_mtime(&ha, bindings, 60);
+    let (mut a, mut b) = (w.engine_with_manifest("a", m)?, w.engine_with_manifest("b", m)?);
+    a.sync()?;
+    b.sync()?;
+    drop(a);
+    let apps = std::iter::once("apps".to_string()).collect();
+    let mut a = w.engine_with_parsed("a", omacloud_core::settings::Manifest::parse(m)?.skipping(&apps))?;
+    a.sync()?;
+    // the same size and, as two writes within a tick of the clock get, the
+    // same mtime
+    let when = SystemTime::now() - Duration::from_secs(30);
+    for (home, body) in [(&ha, "a's\n"), (&hb, "b's\n")] {
+        write(home, bindings, body);
+        fs::File::options()
+            .write(true)
+            .open(home.join(bindings))?
+            .set_modified(when)?;
+    }
+    b.notice([hb.join(bindings)]);
+    b.sync()?;
+    a.sync()?;
+    drop(a);
+    let mut a = w.engine_with_manifest("a", m)?;
+    a.sync()?;
+    assert_eq!(fs::read_to_string(ha.join(bindings))?, "a's\n");
+    assert_eq!(a.settings_status().held, [PathBuf::from(bindings)]);
+    Ok(())
+}
+
 /// A computer's own settings are backed up under its name and written on no
 /// other computer; a shared file can become one computer's own, and the
 /// computer that takes its place gets them all.
