@@ -9,7 +9,7 @@ const FILES_DOCUMENT_CSP = filesCsp(typeof __STYLE_HASH__ === "string" ? __STYLE
 
 // Omacloud in a browser: a page of static files that reads a person's storage from
 // their browser. Nothing of theirs comes here unless they ask (paid.ts: a
-// passkey's sealed note, or a subscription): the Worker only hands out the page, under a policy that lets it load this site's own code and nothing else.
+// subscription): the Worker only hands out the page, under a policy that lets it load this site's own code and nothing else.
 async function files(req: Request, env: Env, url: URL): Promise<Response> {
 	const response = await env.ASSETS.fetch(req);
 	if (!response.headers.get("content-type")?.includes("text/html")) {
@@ -23,18 +23,16 @@ async function files(req: Request, env: Env, url: URL): Promise<Response> {
 // Omacloud's mark (contrib/omacloud.svg), for where another site shows it.
 const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><path fill="#0071e3" d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>';
 
-// What paid.ts runs on (passkeys left with the site, and subscriptions), once
-// it's all there: a deploy without Stripe's keys or the database serves the
+// What paid.ts runs on (subscriptions), once it's all there: a deploy without Stripe's keys or the database serves the
 // pages and nothing else.
 function accounts(env: Env): Paid | null {
-	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT || !env.PASSKEY_SECRET) return null;
+	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT) return null;
 	return {
 		store: d1Store(env.DB),
 		site: env.PUBLIC_URL.replace(/\/$/, ""),
 		stripeKey: env.STRIPE_SECRET_KEY,
 		stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET,
 		stripeProduct: env.STRIPE_PRODUCT,
-		secret: env.PASSKEY_SECRET,
 		// storage is sold once there's a token that may make buckets, and the account they go in
 		buckets: env.CLOUDFLARE_STORAGE_TOKEN && env.CLOUDFLARE_ACCOUNT ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
 		fetch: (input, init) => fetch(input, init),

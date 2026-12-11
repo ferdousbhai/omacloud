@@ -151,21 +151,8 @@ good as the keys, so it's shown as a code for a camera and only to a terminal.
 The page runs whatever the site serves, so using it trusts the site's code that
 day, as any web app does; the computers' sync never depends on it.
 
-A browser can stay signed in (`web/remember.js`), which changes two things
-above, and only for someone who asks for it. The keys then rest on that
-device: in the browser's own storage, encrypted under a key that comes from
-a passkey where the browser can make one give it (WebAuthn's `prf`), so
-each opening takes the device's fingerprint or face; elsewhere under a key
-the browser holds and won't export, which the device's lock is all that
-guards, and the page says which. And the page's code is trusted not for the
-day a link was used but on every later visit, as it runs with the keys in
-reach each time. The browser says it stays signed in with a note in the
-bucket under `omacloud-browsers/`, sealed with the repository's key, which
-the computers list; a browser that kept the keys and wrote no note couldn't
-be told from one that pasted a code and remembered it, so the list is what
-was said, not a wall. What ends a lost phone's reach is what ends a lost
-computer's: a new repository key and a new key to the storage (`omacloud
-browsers remove`), after which no browser's kept keys open anything.
+No browser stays signed in: the keys are in the tab until it closes or
+Lock is pressed, and the next visit takes a new link or code.
 
 A browser holds no device key, so it can't push a version. To upload, it
 leaves each file in the bucket, in `omacloud-inbox/`, sealed with the
@@ -256,15 +243,10 @@ and every computer of the account can, Wi-Fi keys included.
   see your computers' names and fingerprints, and when each one pushed or asked
   to join. They can't read file contents, names, settings or keys, or forge
   history unnoticed. They can delete everything: see below.
-- **Omacloud**, unless you ask it for one of the two things below, sees
-  nothing: it runs no service your data or your computers talk to.
-- **Omacloud, if you leave a passkey with it** (Use on My Other Devices in
-  the browser page; `server/src/paid.ts`), keeps the hash of a key your
-  computer made, the passkey's public key and what the browser sealed with
-  the passkey (the same web code a device that stays signed in keeps). It
-  can't open that: the key comes from the passkey, in your browser. It could
-  withhold it, or hand it to someone who then still needs the passkey.
-  **With a subscription** it also keeps Stripe's ids for it.
+- **Omacloud**, unless you subscribe, sees nothing: it runs no service your
+  data or your computers talk to. **With a subscription**
+  (`server/src/paid.ts`) it keeps the hash of a key your computer made and
+  Stripe's ids for it.
 - **A removed computer** keeps what it had synced before removal. With a new
   epoch it can't read what comes after; once the bucket's key changes and the
   old one is deleted it can't reach the bucket at all.

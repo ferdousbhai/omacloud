@@ -2,7 +2,6 @@
 // storage clients, and WebAssembly reader load only when opening an account.
 
 import { linked, pasted } from "./paste.js";
-import { anywhereAble, kept } from "./kept.js";
 
 const $ = (id) => document.getElementById(id);
 const status = (words) => ($("signin-status").textContent = words);
@@ -58,16 +57,11 @@ $("connect").addEventListener("submit", (event) => {
 	run(async () => (await loadBrowser()).connectForm(event.target, fromPaste));
 });
 
-// Warm the browser module on first sign-in interaction so click/passkey is instant.
+// Warm the browser module on first sign-in interaction so a click is instant.
 const warm = () => void loadBrowser();
 $("connect").addEventListener("pointerdown", warm, { once: true, passive: true });
 $("connect").addEventListener("focusin", warm, { once: true, passive: true });
 
-$("kept-open").addEventListener("click", () => run(async () => (await loadBrowser()).openKept()));
-$("kept-forget").addEventListener("click", () => run(async () => (await loadBrowser()).forget()));
-$("passkey").hidden = !anywhereAble();
-$("passkey").addEventListener("click", () => run(async () => (await loadBrowser()).openAnywhere()));
-$("kept-other").addEventListener("click", () => (($("fresh").hidden = false), ($("kept-other").hidden = true)));
 
 let copyReset;
 $("install-copy").addEventListener("click", async () => {
@@ -86,19 +80,8 @@ $("install-copy").addEventListener("click", async () => {
 const link = linked(location.hash);
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 if (link) run(async () => (await loadBrowser()).follow(link));
-else {
-	// a device that stays signed in: a passkey's opens at a press, as it has
-	// to ask; one this browser holds the key to opens by itself
-	const here = await kept();
-	if (here) {
-		// one thing to press; the codes are a press away
-		$("kept").hidden = false;
-		$("fresh").hidden = true;
-		$("kept-words").textContent =
-			here.lock === "passkey" ? "This device stays signed in. Use your fingerprint or face to open your files." : "This device stays signed in.";
-		loadBrowser();
-		if (here.lock === "device") run(async () => (await loadBrowser()).openKept());
-	}
-}
+// what Stay Signed In kept in this browser, before it was taken out: nothing
+// reads it now, so it goes
+globalThis.indexedDB?.deleteDatabase("omacloud");
 // another link followed in this same tab: start afresh with it
 addEventListener("hashchange", () => linked(location.hash) && location.reload());

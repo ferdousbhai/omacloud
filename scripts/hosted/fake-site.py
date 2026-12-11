@@ -56,7 +56,6 @@ class Handler(BaseHTTPRequestHandler):
                 "until": 0,
                 "plan": "100gb" if paid else "none",
                 "storage": QUOTA if paid else 0,
-                "passkeys": 0,
             })
         if method == "POST" and path == "/api/plan":
             (log / "plan").write_text(json.loads(body)["plan"])

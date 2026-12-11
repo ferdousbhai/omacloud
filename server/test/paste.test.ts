@@ -89,9 +89,8 @@ test("anything else isn't taken for it", () => {
 	assert.equal(pasted("restic -r s3:https://host.example restore latest"), null);
 });
 
-test("the account's key at the site comes through only as one", () => {
-	const plan = "ab".repeat(32);
-	assert.equal(account({ ...want, plan }).plan, plan);
-	assert.equal("plan" in account({ ...want, plan: "not a key" }), false);
-	assert.equal("plan" in account(want), false);
+test("what an earlier code said for staying signed in is left out", () => {
+	const got = account({ ...want, plan: "ab".repeat(32), browsers: "omacloud-browsers" });
+	assert.equal("plan" in got, false);
+	assert.equal("browsers" in got, false);
 });

@@ -2,15 +2,11 @@
 // this site keeps anything. An account here is a key one of its computers
 // made (this knows only its hash, `id`).
 //
-// - For anyone, free: a passkey opens their files in a browser on any device
-//   (`/api/passkeys`). This keeps what the browser sealed with the passkey,
-//   when its owner chose to leave it here, and hands it back to whoever
-//   proves the passkey. It can't open it.
-// - For a subscriber (a key Stripe says is paid for), once the site is given
-//   the means (`buckets`): a bucket of their own in Omacloud's Cloudflare
-//   account and its key, handed to their computer once (`/api/storage`,
-//   storage.ts). It holds what only their computers can decrypt, and is
-//   deleted when the subscription ends.
+// For a subscriber (a key Stripe says is paid for), once the site is given
+// the means (`buckets`): a bucket of their own in Omacloud's Cloudflare
+// account and its key, handed to their computer once (`/api/storage`,
+// storage.ts). It holds what only their computers can decrypt, and is
+// deleted when the subscription ends.
 //
 // No email, name or cookie: Stripe holds who paid, this holds that an id did.
 
@@ -42,23 +38,12 @@ export interface Storage {
 	account?: string | null;
 	sealed?: string | null;
 }
-export interface Passkey {
-	credential: string;
-	subscriber: string;
-	public_key: string;
-	alg: number;
-	sealed: string;
-}
 
 // What's kept, however it's kept (D1 when deployed; a map in tests).
 export interface Store {
 	subscriber(id: string): Promise<Subscriber | null>;
 	bySubscription(subscription: string): Promise<Subscriber | null>;
 	putSubscriber(s: Subscriber): Promise<void>;
-	passkey(credential: string): Promise<Passkey | null>;
-	passkeyCount(id: string): Promise<number>;
-	putPasskey(p: Passkey): Promise<void>;
-	dropPasskeys(id: string, credential?: string): Promise<void>;
 	storage(id: string): Promise<Storage | null>;
 	storageOf(account: string): Promise<Storage | null>;
 	endedStorage(): Promise<Storage[]>;
@@ -73,8 +58,6 @@ export interface Paid {
 	stripeKey: string;
 	stripeWebhookSecret: string;
 	stripeProduct: string;
-	// signs passkey challenges
-	secret: string;
 	// the means to make buckets; without it nothing is sold
 	buckets?: Buckets;
 	fetch: typeof fetch;
@@ -93,19 +76,9 @@ const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].byt
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE =
 	"Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. When the subscription ends, that storage is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
-// few: nothing is paid for these, and a person has only so many devices
-const MOST_PASSKEYS = 5;
-const MOST_SEALED = 8192;
-const CHALLENGE_VALID = 300;
 
 const utf8 = new TextEncoder();
 const hex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as ArrayBuffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
-const encode = (bytes: ArrayBuffer | Uint8Array) =>
-	btoa(String.fromCharCode(...new Uint8Array(bytes as ArrayBuffer)))
-		.replace(/\+/g, "-")
-		.replace(/\//g, "_")
-		.replace(/=+$/, "");
-const decode = (words: string) => Uint8Array.from(atob(words.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 const sha256 = (bytes: Uint8Array) => crypto.subtle.digest("SHA-256", bytes as BufferSource);
 
 const json = (body: unknown, status = 200) =>
@@ -146,9 +119,7 @@ async function stripe(p: Paid, path: string, params?: Record<string, string>): P
 	return said;
 }
 
-// A subscriber who stopped paying keeps nothing running here. (Their
-// passkeys stay: those were never what the subscription was for.)
-// Their bucket: the key is taken back now and R2 told to empty it; the
+// A subscriber who stopped paying keeps nothing running here. Their bucket: the key is taken back now and R2 told to empty it; the
 // bucket itself goes once it's empty (`sweep`).
 async function end(p: Paid, id: string): Promise<void> {
 	const kept = await p.store.storage(id);
@@ -214,56 +185,6 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	return json({ received: true });
 }
 
-const challengeFor = async (p: Paid, exp: number, nonce: string) => `${exp}.${nonce}.${await hmac(p.secret, `passkey challenge ${exp}.${nonce}`)}`;
-
-// A passkey's proof (WebAuthn's assertion) checked against the key kept at
-// its registration: that it answers this site's own fresh challenge, here.
-async function proves(p: Paid, key: Passkey, proof: { authenticator_data: string; client_data: string; signature: string }): Promise<boolean> {
-	try {
-		const clientBytes = decode(proof.client_data);
-		const client = JSON.parse(new TextDecoder().decode(clientBytes)) as { type: string; challenge: string; origin: string };
-		const [exp, nonce, mark] = new TextDecoder().decode(decode(client.challenge)).split(".");
-		const siteUrl = new URL(p.site);
-		if (client.type !== "webauthn.get" || client.origin !== siteUrl.origin) return false;
-		if (Number(exp) < p.now()) return false;
-		const auth = decode(proof.authenticator_data);
-		if (auth.length < 37 || (auth[32] & 0x05) !== 0x05) return false;
-		const [expectedChallenge, siteHash, clientHash] = await Promise.all([
-			challengeFor(p, Number(exp), nonce),
-			sha256(utf8.encode(siteUrl.hostname)),
-			sha256(clientBytes),
-		]);
-		// the site it's for, and that someone was there and checked (UP, UV)
-		if (!same(expectedChallenge, `${exp}.${nonce}.${mark}`) || !same(hex(auth.subarray(0, 32)), hex(siteHash))) return false;
-		const signedOver = new Uint8Array([...auth, ...new Uint8Array(clientHash)]);
-		let signature = decode(proof.signature);
-		const spki = decode(key.public_key);
-		if (key.alg === -7) {
-			// ECDSA comes as DER (two integers); WebCrypto takes them side by side
-			const part = (at: number) => {
-				const length = signature[at + 1];
-				const digits = signature.subarray(at + 2, at + 2 + length);
-				const trimmed = digits.length > 32 ? digits.subarray(digits.length - 32) : digits;
-				const padded = new Uint8Array(32);
-				padded.set(trimmed, 32 - trimmed.length);
-				return { padded, next: at + 2 + length };
-			};
-			const r = part(signature[1] & 0x80 ? 2 + (signature[1] & 0x7f) : 2);
-			const s = part(r.next);
-			signature = new Uint8Array([...r.padded, ...s.padded]);
-			const k = await crypto.subtle.importKey("spki", spki as BufferSource, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-			return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, k, signature as BufferSource, signedOver as BufferSource);
-		}
-		if (key.alg === -257) {
-			const k = await crypto.subtle.importKey("spki", spki as BufferSource, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-			return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", k, signature as BufferSource, signedOver as BufferSource);
-		}
-		return false;
-	} catch {
-		return false;
-	}
-}
-
 const b64url = (v: unknown, most: number): v is string => typeof v === "string" && v.length > 0 && v.length <= most && /^[A-Za-z0-9_-]+$/.test(v);
 
 // What the site does for an account, by address; `null` if the request isn't for one of them.
@@ -301,19 +222,6 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	if (!path.startsWith("/api/")) return null;
 	if (path === "/api/stripe" && req.method === "POST") return webhook(p, req);
 
-	if (path === "/api/passkeys/challenge" && req.method === "POST") {
-		const challenge = await challengeFor(p, p.now() + CHALLENGE_VALID, hex(crypto.getRandomValues(new Uint8Array(16))));
-		return json({ challenge: encode(utf8.encode(challenge)) });
-	}
-	if (path === "/api/passkeys/open" && req.method === "POST") {
-		const asked = (await req.json().catch(() => ({}))) as Record<string, string>;
-		const key = b64url(asked.credential, 1400) ? await p.store.passkey(asked.credential) : null;
-		// one answer for every way of not getting in
-		const no = () => refuse(403, "not_signed_in", "this passkey doesn't open an account here");
-		if (!key || !(await proves(p, key, asked as never))) return no();
-		return json({ sealed: key.sealed });
-	}
-
 	// what a recovery code gets back in with: this account's key here, as
 	// its computer sealed it. Asked for by the account in the bucket, which
 	// the code gives; only the code opens it.
@@ -326,14 +234,13 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	const id = await who(req);
 	if (!id) return refuse(401, "no_key", "this needs the account's key");
 	if (path === "/api/subscription" && req.method === "GET") {
-		const [subscriber, passkeys] = await Promise.all([p.store.subscriber(id), p.store.passkeyCount(id)]);
+		const subscriber = await p.store.subscriber(id);
 		return json({
 			active: active(subscriber),
 			status: subscriber?.status ?? "none",
 			until: subscriber?.until ?? 0,
 			plan: active(subscriber) ? (subscriber.plan ?? "none") : "none",
 			storage: active(subscriber) ? quotaOf(subscriber) : 0,
-			passkeys,
 		});
 	}
 	// another plan, on the subscription there is: Stripe charges or credits
@@ -419,22 +326,6 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		await p.store.putStorage({ ...kept, account: asked.account, sealed: asked.sealed });
 		return json({ kept: true });
 	}
-	const passkey = path.match(/^\/api\/passkeys(?:\/([A-Za-z0-9_-]{1,1400}))?$/);
-	if (passkey && req.method === "DELETE") {
-		await p.store.dropPasskeys(id, passkey[1]);
-		return json({ removed: true });
-	}
-	if (passkey && !passkey[1] && req.method === "POST") {
-		const asked = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-		if (!b64url(asked.credential, 1400) || !b64url(asked.public_key, 1000) || !b64url(asked.sealed, MOST_SEALED) || (asked.alg !== -7 && asked.alg !== -257)) {
-			return refuse(400, "bad_passkey", "a passkey's id, its public key and what it sealed");
-		}
-		const [held, count] = await Promise.all([p.store.passkey(asked.credential), p.store.passkeyCount(id)]);
-		if (held && held.subscriber !== id) return refuse(409, "taken", "this passkey is another account's");
-		if (!held && count >= MOST_PASSKEYS) return refuse(409, "too_many", `an account keeps at most ${MOST_PASSKEYS} passkeys here`);
-		await p.store.putPasskey({ credential: asked.credential, subscriber: id, public_key: asked.public_key, alg: asked.alg, sealed: asked.sealed });
-		return json({ kept: true });
-	}
 	return refuse(404, "not_found", "nothing is here");
 }
 
@@ -451,8 +342,6 @@ export function d1Store(db: D1Database): Store {
 			.batch([
 				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
-				db.prepare("CREATE TABLE IF NOT EXISTS passkeys (credential TEXT PRIMARY KEY, subscriber TEXT NOT NULL, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sealed TEXT NOT NULL)"),
-				db.prepare("CREATE INDEX IF NOT EXISTS passkeys_subscriber ON passkeys (subscriber)"),
 				db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
@@ -479,11 +368,6 @@ export function d1Store(db: D1Database): Store {
 		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
 		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
 		putSubscriber: (s) => run("INSERT OR REPLACE INTO subscribers (id, customer, subscription, status, until, plan) VALUES (?, ?, ?, ?, ?, ?)", s.id, s.customer, s.subscription, s.status, s.until, s.plan ?? null),
-		passkey: (c) => one<Passkey>("SELECT credential, subscriber, public_key, alg, sealed FROM passkeys WHERE credential = ?", c),
-		passkeyCount: async (id) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM passkeys WHERE subscriber = ?", id))?.n ?? 0,
-		putPasskey: (k) => run("INSERT OR REPLACE INTO passkeys (credential, subscriber, public_key, alg, sealed) VALUES (?, ?, ?, ?, ?)", k.credential, k.subscriber, k.public_key, k.alg, k.sealed),
-		dropPasskeys: (id, credential) =>
-			credential ? run("DELETE FROM passkeys WHERE subscriber = ? AND credential = ?", id, credential) : run("DELETE FROM passkeys WHERE subscriber = ?", id),
 		storage: (id) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE subscriber = ?", id),
 		endedStorage: () => all<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE ended > 0"),
 		storageOf: (account) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE account = ?", account),

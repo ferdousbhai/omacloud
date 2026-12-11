@@ -4,7 +4,6 @@
 
 import { account } from "./paste.js";
 import * as reader from "./reader.js";
-import * as remember from "./remember.js";
 
 const WASM_URL = "omacloud_web.wasm";
 const BROWSER_CSS_URL = "browser.css";
@@ -36,7 +35,6 @@ const sheet = (kind) =>
 const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true" class="line"><path d="${path}"/></svg>`;
 const CLOCK = icon("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 4v5l3.5 2");
 const PHOTO = icon("M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1 1 0 1 0 0-.01");
-const TRASH = icon("M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13M10 11v6M14 11v6");
 
 // how a file can be looked at here, by its name's ending
 const KINDS = {
@@ -81,11 +79,9 @@ let pending = [];
 // the snapshot and index files read so far, by name
 let latestName = "";
 const indexesRead = new Set();
-// every snapshot the bucket lists, newest written first: [{ name, modified }]
-let written = [];
 // the folders opened so far, from the top: [{ name, tree }]
 let trail = [];
-// what's open instead of a folder, if anything: "recents", "photos" or "deleted"
+// what's open instead of a folder, if anything: "recents" or "photos"
 let place = null;
 let nodes = [];
 let shownNodes = [];
@@ -150,13 +146,6 @@ async function readFile(node, progress) {
 	return new Blob(parts, { type: kindOf(node.name).type });
 }
 
-// What opened the account, as a web code has it: what staying signed in
-// keeps. And where the account's bucket lists the browsers that do.
-let current;
-let browsers = "";
-// the account's key at this site, if a link or what's kept brought one
-let plan = "";
-
 async function makeBucket(form) {
 	if (dropbox) {
 		const { Dropbox } = await import("./dropbox.js");
@@ -174,23 +163,8 @@ async function makeBucket(form) {
 	});
 }
 
-// The storage and the repository's key, from what the form holds: enough to
-// seal something for the account's computers, without reading its files.
+// The storage, and the repository's key that the form's password opens.
 async function unlock(form) {
-	const field = (name) => form.elements[name].value.trim();
-	current = dropbox
-		? { dropbox, password: form.elements.password.value }
-		: {
-				endpoint: field("endpoint"),
-				bucket: field("bucket"),
-				root: field("root"),
-				region: field("region"),
-				key: field("key"),
-				secret: form.elements.secret.value,
-				password: form.elements.password.value,
-			};
-	if (browsers) current.browsers = browsers;
-	if (plan) current.plan = plan;
 	// Overlap WASM compilation with loading the storage backend and listing keys.
 	const [, keys] = await Promise.all([
 		reader.load(WASM_URL),
@@ -223,111 +197,20 @@ async function connect(form) {
 	$("pasted").value = "";
 	status("");
 	$("signin").hidden = true;
-	await Promise.all([sidebar(), stayOffer(), cssReady]);
+	await Promise.all([sidebar(), cssReady]);
 	home();
-}
-
-// Staying signed in on this device (remember.js). The home page offers it,
-// or to stop, whichever applies.
-let keptHere = null;
-async function stayOffer() {
-	keptHere = await remember.kept();
-	$("home-stay").hidden = !remember.able() || !!keptHere;
-	$("home-forget").hidden = !keptHere;
-	// offered, never done unasked: it's the one thing here that leaves a note at this site
-	$("home-anywhere").hidden = !(keptHere?.shareable && current?.plan);
-	// said once it's open, where a phone's owner will see it
-	if (!$("home-stay").hidden) $("home-status").textContent = "Stay Signed In keeps this device signed in. You do not need a new code each time.";
-}
-// A browser that stays signed in says so in the account's bucket, sealed with
-// the repository's key, so the person's computers can list it; forgetting
-// writes over that with a note that it's gone, which they clear away.
-async function record(keptRecord, gone) {
-	if (!current?.browsers) return;
-	// `anywhere`: its passkey's note is with this site too, which a computer
-	// changing the account's keys then has dropped
-	const said = {
-		v: 1,
-		name: keptRecord.name,
-		lock: keptRecord.lock,
-		at: Math.floor(Date.now() / 1000),
-		...(keptRecord.anywhere ? { anywhere: true } : {}),
-		...(gone ? { gone: true } : {}),
-	};
-	const sealed = reader.seal(crypto.getRandomValues(new Uint8Array(16)), new TextEncoder().encode(JSON.stringify(said)));
-	await bucket.put(`${current.browsers}/${keptRecord.id}`, sealed);
-}
-async function stay() {
-	if (!current) return;
-	const saved = await remember.keep(current, remember.deviceName());
-	await record(saved, false);
-	await stayOffer();
-	$("home-status").textContent =
-		saved.lock === "passkey"
-			? "This device stays signed in. It asks for your fingerprint or face before it opens your files."
-			: "This device stays signed in. Any person who can unlock this device can open your files here.";
-}
-// This device's passkey for the person's other devices too: what it sealed
-// goes to this site, which can't open it (remember.js, `share`).
-async function share() {
-	await remember.share(current?.plan);
-	await stayOffer();
-	await record(keptHere, false);
-	$("home-status").textContent =
-		"Done. On your other devices, go to omacloud.computer and press Sign In With a Passkey. This site keeps the data that the passkey encrypted, and cannot decrypt it.";
-}
-// Stop: the note that it's gone needs the account open, so on the sign-in
-// page it's opened first, as far as that takes; either way nothing stays here.
-export async function forget() {
-	const saved = await remember.kept();
-	if (!saved) return;
-	try {
-		if (!current) await unlockKept();
-		await record(saved, true);
-	} catch {}
-	// what this site keeps for its passkey goes too, which takes the account
-	// open: without it nothing here could ever ask for that again
-	if (saved.anywhere && !current?.plan) {
-		throw new Error("First open your files here. Then press Forget This Device. This also deletes the passkey data that omacloud.computer keeps.");
-	}
-	await remember.forget(current?.plan);
-	if ($("signin").hidden) {
-		await stayOffer();
-		$("home-status").textContent = "This device is no longer signed in.";
-	} else location.reload();
 }
 
 const fill = (form, found) => {
 	for (const [name, value] of Object.entries(found)) if (form.elements[name]) form.elements[name].value = value || "";
 };
 
-// What opens an account (a code's, a link's, or what's kept) into the form
-// and this page's memory, in place of whatever an earlier try left there.
+// What opens an account (a code's or a link's) into the form and this
+// page's memory, in place of whatever an earlier try left there.
 function take(found, upload = null) {
 	fill($("connect"), found);
 	dropbox = found.dropbox ?? null;
-	browsers = found.browsers || "";
-	plan = found.plan || "";
 	uploader = upload;
-}
-// What's kept here into the form, and the storage and key from it.
-async function unlockKept() {
-	take(await remember.open());
-	await unlock($("connect"));
-}
-// A passkey of the person's, on a device that was never given a code: what
-// this site keeps for it, opened here (remember.js).
-export async function openAnywhere() {
-	take(await remember.anywhere());
-	await connect($("connect"));
-}
-export async function openKept() {
-	take(await remember.open());
-	try {
-		await connect($("connect"));
-	} catch (e) {
-		throw new Error(`${e.message} If the keys of the account changed, connect this device again. On one of your computers, use Open on a Phone in Omacloud.`);
-	}
 }
 export async function connectAccount(found, form) {
 	take(found);
@@ -335,8 +218,6 @@ export async function connectAccount(found, form) {
 }
 export async function connectForm(form, fromPaste) {
 	dropbox = fromPaste?.dropbox ?? null;
-	browsers = fromPaste?.browsers || "";
-	plan = fromPaste?.plan || "";
 	uploader = null;
 	await connect(form);
 }
@@ -348,7 +229,7 @@ async function readIndexes() {
 }
 
 async function newest() {
-	written = (await bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified));
+	const written = (await bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified));
 	const cut = written[Math.min(NEWEST, written.length) - 1]?.modified;
 	const names = written.filter((file, i) => i < NEWEST || file.modified === cut).map((file) => file.name);
 	const snapshots = await each(names, async (name) => ({ name, ...reader.file(await bucket.read(`snapshots/${name}`)) }));
@@ -365,7 +246,6 @@ async function refresh() {
 	if (!latest || latest.name === before) return false;
 	await readIndexes();
 	everything = undefined;
-	deletedFiles = undefined;
 	const names = trail.slice(1).map((step) => step.name);
 	trail = [{ name: "Files", tree: latest.tree }];
 	for (const name of names) {
@@ -434,17 +314,6 @@ function watchForVersion() {
 	setTimeout(look, 15_000);
 }
 
-// A deleted file goes back where it was the same way: its last version is
-// read here and sent as an upload.
-async function putBack(node) {
-	if ((node.size || 0) > UPLOAD_LIMIT) throw new Error(`${node.name} is larger than ${human(UPLOAD_LIMIT)}. Restore it from one of your computers.`);
-	say(`Reading ${node.name}…`);
-	const blob = await readFile(node);
-	const file = new File([blob], node.name, { lastModified: node.mtime ? Date.parse(node.mtime) : Date.now() });
-	await send([file], node.where);
-	say(`Sent ${node.name} back to ${node.where}. It is there after one of your computers receives it.`);
-}
-
 // Where signing in lands, as iCloud's site does: what there is to open.
 function home() {
 	$("browser").hidden = true;
@@ -477,56 +346,6 @@ async function filesUnder(tree, where, top = false) {
 	return files.concat(...inside);
 }
 
-// What `was` holds that `is` doesn't, by name all the way down: the files
-// deleted between two versions. A folder that's the same in both (the same
-// tree) is never opened.
-async function gone(was, is, where, top, out) {
-	if (was === is) return;
-	const before = await readTree(was);
-	const after = new Map((is ? await readTree(is) : []).map((n) => [n.name, n]));
-	for (const node of top ? visible(before) : before) {
-		const now = after.get(node.name);
-		const path = where ? `${where}/${node.name}` : node.name;
-		if (node.type === "dir") {
-			if (now?.type === "dir") await gone(node.subtree, now.subtree, path, false, out);
-			else for (const file of await filesUnder(node.subtree, path)) out.push(file);
-		} else if (node.type === "file" && (!now || now.type !== "file")) out.push({ ...node, where });
-	}
-}
-
-// Whether the newest version still has a file at this path.
-async function stillThere(where, name) {
-	let tree = trail[0].tree;
-	for (const part of where ? where.split("/") : []) {
-		tree = (await readTree(tree)).find((n) => n.name === part && n.type === "dir")?.subtree;
-		if (!tree) return false;
-	}
-	return (await readTree(tree)).some((n) => n.name === name && n.type === "file");
-}
-
-// Files deleted in the time the account keeps versions for (a month): each
-// from the last version that had it, with when the next one came without it.
-let deletedFiles;
-function allDeleted() {
-	deletedFiles ??= (async () => {
-		const snapshots = await each(written, async (file) => reader.file(await bucket.read(`snapshots/${file.name}`)));
-		snapshots.sort((a, b) => ts(a.time) - ts(b.time));
-		const found = new Map();
-		for (let i = 0; i + 1 < snapshots.length; i++) {
-			const out = [];
-			await gone(snapshots[i].tree, snapshots[i + 1].tree, "", true, out);
-			for (const file of out) found.set(`${file.where}/${file.name}`, { ...file, deleted: snapshots[i + 1].time });
-		}
-		const candidates = [...found.values()];
-		const present = await each(candidates, (file) => stillThere(file.where, file.name), 8);
-		return candidates.filter((_, i) => !present[i]);
-	})().catch((e) => {
-		deletedFiles = undefined;
-		throw e;
-	});
-	return deletedFiles;
-}
-
 const PLACES = {
 	recents: { title: "Recents", empty: "No files yet.", files: async () => (await allFiles()).toSorted(orders.date).slice(0, 200) },
 	photos: {
@@ -534,7 +353,6 @@ const PLACES = {
 		empty: "No pictures in your synced folders.",
 		files: async () => (await allFiles()).filter((n) => kindOf(n.name).kind === "image"),
 	},
-	deleted: { title: "Recently Deleted", empty: "No files were deleted in the last 30 days.", files: allDeleted },
 };
 
 let navGen = 0;
@@ -580,8 +398,6 @@ async function sidebar() {
 		special("photos", PHOTO),
 		el("h2", { textContent: "Folders" }),
 		...top.map((n) => placeBtn(n.name, () => ((trail = [trail[0], { name: n.name, tree: n.subtree }]), open()))),
-		el("h2", { textContent: "" }),
-		special("deleted", TRASH),
 	);
 }
 
@@ -662,9 +478,6 @@ function show() {
 	const shown = [...nodes, ...sent].filter((n) => !find || n.name.toLowerCase().includes(find));
 	// uploads go into a folder of the account, never beside them
 	$("upload").hidden = !uploader || !!place || trail.length < 2;
-	// a deleted file goes back to a folder, so one from the top level can't
-	$("putback").hidden = !uploader || place !== "deleted";
-	$("putback").disabled = !selected?.where;
 	if (place) shown.sort(orders[placeSort]);
 	else shown.sort((a, b) => (b.type === "dir") - (a.type === "dir") || orders[sort](a, b));
 	shownNodes = shown;
@@ -696,13 +509,12 @@ function show() {
 				art,
 				el("div", { className: "name", textContent: node.name, title: from ? `${from}/${node.name}` : node.name }),
 			);
-			const date = place === "deleted" ? `Deleted ${when({ mtime: node.deleted })}` : when(node);
+			const date = when(node);
 			if (view === "list" && place !== "photos") {
 				row.append(el("div", { className: "detail when", textContent: date }));
 				row.append(el("div", { className: "detail", textContent: from || detail, title: from }));
 			} else {
-				const under = place === "deleted" ? `${date} · ${from}` : from || detail || date;
-				row.append(el("div", { className: "detail", textContent: under }));
+				row.append(el("div", { className: "detail", textContent: from || detail || date }));
 			}
 			row.setAttribute("aria-selected", node === selected);
 			if (node.pending) row.classList.add("pending");
@@ -722,7 +534,6 @@ function choose(node, row) {
 	selected = node;
 	for (const other of $("items").children) other.setAttribute?.("aria-selected", other === row);
 	$("download").disabled = node.type !== "file";
-	$("putback").disabled = !node.where;
 }
 
 async function activate(node) {
@@ -825,7 +636,6 @@ $("items").addEventListener("click", (event) => {
 	choose(hit.node, hit.row);
 });
 
-$("putback").addEventListener("click", () => selected && act(() => putBack(selected)));
 $("upload").addEventListener("click", () => $("files").click());
 $("files").addEventListener("change", (event) => {
 	const files = [...event.target.files];
@@ -849,7 +659,6 @@ $("items").addEventListener("drop", (event) => {
 $("home-files").addEventListener("click", () => (leaveHome(), act(() => ((trail = trail.slice(0, 1)), open()))));
 $("home-photos").addEventListener("click", () => (leaveHome(), act(() => openPlace("photos"))));
 $("home-recents").addEventListener("click", () => (leaveHome(), act(() => openPlace("recents"))));
-$("home-deleted").addEventListener("click", () => (leaveHome(), act(() => openPlace("deleted"))));
 $("go-home").addEventListener("click", home);
 $("look").addEventListener("close", () => {
 	if (looking?.url) URL.revokeObjectURL(looking.url);
@@ -858,13 +667,9 @@ $("look").addEventListener("close", () => {
 });
 $("look-close").addEventListener("click", () => $("look").close());
 $("look-download").addEventListener("click", () => looking && act(() => download(looking.node)));
-// closing your files is a fresh page: only what staying signed in keeps
-// (remember.js) outlasts it
+// closing your files is a fresh page: nothing of the account outlasts it
 $("lock").addEventListener("click", () => location.reload());
 $("home-lock").addEventListener("click", () => location.reload());
-$("home-stay").addEventListener("click", () => act(stay));
-$("home-forget").addEventListener("click", () => act(forget));
-$("home-anywhere").addEventListener("click", () => act(share));
 $("filter").addEventListener("input", show);
 $("sort").addEventListener("change", (event) => {
 	if (place) placeSort = event.target.value;

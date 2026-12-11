@@ -18,15 +18,14 @@ export default defineConfig({
 		env: {
 			PUBLIC_URL: bindings.text("https://omacloud.computer"),
 			ASSETS: bindings.assets(),
-			// what the site keeps for accounts that ask (src/paid.ts): passkeys'
-			// sealed notes and who subscribed; and Stripe's keys. Without them
-			// the pages are all there is.
+			// what the site keeps for accounts that ask (src/paid.ts): who
+			// subscribed; and Stripe's keys. Without them the pages are all
+			// there is.
 			DB: bindings.d1({ name: "omacloud" }),
 			STRIPE_SECRET_KEY: bindings.secret(),
 			STRIPE_WEBHOOK_SECRET: bindings.secret(),
 			// Omacloud, in SummonGhost's Stripe account; paid.ts says the price
 			STRIPE_PRODUCT: bindings.text("prod_Vi20BYhmowpUXP"),
-			PASSKEY_SECRET: bindings.secret(),
 			// optional: the account subscribers' buckets go in, and a token that
 			// may make R2 buckets there and the tokens that are their keys. With
 			// both, storage is sold (storage.ts)

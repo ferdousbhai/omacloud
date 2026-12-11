@@ -146,8 +146,6 @@ button {
 }
 /* the form and the groups of its rows, laid out alike */
 #connect,
-#kept,
-#fresh,
 #install {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
@@ -232,17 +230,6 @@ button {
 	color: #0b0b0f;
 	background: var(--accent);
 	padding: 0.65rem 1rem;
-}
-#connect .quiet {
-	min-height: 2.75rem;
-	color: var(--soft);
-	font-weight: 400;
-	text-decoration: underline;
-}
-#passkey,
-#kept-forget {
-	padding: 0 1rem;
-	border: 1.5px solid var(--line);
 }
 #install {
 	gap: 0.5rem;

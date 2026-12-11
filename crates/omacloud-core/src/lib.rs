@@ -26,7 +26,7 @@ pub mod theme;
 pub mod throttle;
 pub mod wifi;
 
-pub use bucket::{Browsers, BucketCoordinator, Inbox, Links, coordinator_beside};
+pub use bucket::{BucketCoordinator, Inbox, Links, coordinator_beside};
 pub use devices::{Anchor, DeviceChain, DeviceError, JoinRequest, fingerprint};
 pub use gdrive::{GdriveBackend, GdriveCoordinator};
 pub use head::{Coordinator, DirCoordinator, Head, HeadError, HeadTracker};

@@ -37,8 +37,6 @@ export function filesCsp(styleHash = ""): string {
 	].join("; ");
 }
 
-export const FILES_CSP = filesCsp();
-
 // What the page loads (scripts, styles, WebAssembly): served as what it is.
 // Content-hashed assets under /files/assets/ and versioned WASM are cached immutably.
 export function secureAsset(response: Response, immutable = false): Response {

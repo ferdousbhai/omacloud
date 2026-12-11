@@ -71,8 +71,8 @@ fn mode() -> Mode {
 const AFTER_HELP: &str = "\
 Output: text on a terminal, a JSON envelope {\"ok\":true,\"data\",\"summary\"} when
 piped. --json forces the envelope, --styled text, --quiet prints only the data,
---ids-only one id per line (devices, browsers, versions, deleted, folders,
-packages, secrets),
+--ids-only one id per line (devices, versions, deleted, folders, packages,
+secrets),
 --count the number of results; ids-only > count > quiet > json > styled. Only
 a result goes to stdout; a failure goes to stderr (below).
 
@@ -205,12 +205,6 @@ enum Cmd {
     Subscription {
         #[command(subcommand)]
         action: Option<SubscriptionCmd>,
-    },
-    /// The browsers that stay signed in to your files (a phone, at
-    /// omacloud.computer/files), as each said so; `remove` cuts one off
-    Browsers {
-        #[command(subcommand)]
-        action: Option<BrowsersCmd>,
     },
     /// List the versions of a file, oldest first
     Versions {
@@ -435,22 +429,6 @@ fn open_window(config: Option<PathBuf>, page: Option<Page>) -> Out {
 enum SubscriptionCmd {
     /// Show Stripe's page for changing the card or ending the subscription
     Manage,
-}
-
-#[derive(Subcommand)]
-enum BrowsersCmd {
-    /// List them
-    List,
-    /// It's lost, or no longer yours: move to a new encryption key and a new
-    /// key to your storage, as for a lost computer. Every browser that stays
-    /// signed in has to be paired again; your computers switch by themselves
-    Remove {
-        /// Its id (or the start of it), from `omacloud browsers`
-        id: String,
-        /// Don't ask; needed where nobody can be asked
-        #[arg(long)]
-        yes: bool,
-    },
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1160,14 +1138,15 @@ impl Paths {
             PathBuf::from,
         )
     }
-    /// This computer's key at omacloud.computer (`plan.rs`): what a passkey
-    /// kept there and a subscription go by. Made when first needed.
+    /// This computer's key at omacloud.computer (`plan.rs`): what a
+    /// subscription goes by. Made when first needed.
     fn subscription(&self) -> PathBuf {
         self.data.join("subscription.key")
     }
-    /// There once `omacloud subscribe` was run here: the key above is in
-    /// every web link, so it alone doesn't say anyone asked the site for
-    /// anything, and nobody who didn't has the site asked about them.
+    /// There once `omacloud subscribe` was run here: the key above alone
+    /// doesn't say anyone asked the site for anything (web links made it,
+    /// before passkeys went), and nobody who didn't has the site asked about
+    /// them.
     fn subscribing(&self) -> PathBuf {
         self.data.join("subscribing")
     }
@@ -1181,11 +1160,6 @@ impl Paths {
     /// storage (`leave_for_recovery`).
     fn recovery_left(&self) -> PathBuf {
         self.data.join("recovery-left")
-    }
-    /// The browsers that stay signed in, as last listed: what `status` shows
-    /// without asking the storage each time.
-    fn browsers(&self) -> PathBuf {
-        self.data.join("browsers.json")
     }
     /// The files the daemon found noisy, as it last wrote them, for
     /// `status` (and so for the window and agents) to show.
@@ -1383,8 +1357,6 @@ struct WebCode {
     key: String,
     secret: String,
     password: String,
-    /// Where a browser that stays signed in says so (`omacloud_core::Browsers`).
-    browsers: String,
     /// For an account in Dropbox, in place of the bucket's fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     dropbox: Option<DropboxKey>,
@@ -1392,11 +1364,6 @@ struct WebCode {
     /// files to read.
     #[serde(skip_serializing_if = "Option::is_none")]
     upload: Option<UploadKey>,
-    /// This computer's key at omacloud.computer (`plan.rs`), in a web link
-    /// only: with it the page can leave a passkey's sealed note there, for
-    /// the person's other devices, if they choose to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plan: Option<String>,
 }
 
 /// How a page reaches an account's folder in Dropbox: the app it's allowed
@@ -1437,10 +1404,6 @@ impl WebCode {
             seed: URL_SAFE_NO_PAD.encode(seed),
             endorsement: engine.endorse_upload_key(&public, until),
         });
-        // made here if it never was: a passkey needs no subscription
-        code.plan = plan::Plan::make(&paths.subscription())
-            .ok()
-            .map(|p| p.key().to_string());
         Ok((config, code))
     }
 
@@ -1472,10 +1435,8 @@ impl WebCode {
             key: opt("access_key_id"),
             secret: opt("secret_access_key"),
             password: secret.password,
-            browsers: omacloud_core::Browsers::beside(&config.repo)?.prefix().to_string(),
             dropbox,
             upload: None,
-            plan: None,
         };
         Ok((config, e, code))
     }
@@ -2376,11 +2337,6 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             }
             record_packages(config, &mut engine);
             _ = record_choices(paths, config, &mut engine, None);
-            if config.repo.supports_browser()
-                && let Err(e) = browsers_now(paths, &mut engine, config)
-            {
-                warn!("listing the browsers that stay signed in: {e:#}");
-            }
             packages_at = Some(Instant::now());
         }
         // how full storage at Omacloud is: asked hourly, and every ten
@@ -3262,7 +3218,6 @@ fn run(cli: Cli) -> Out {
             .ids(vec![fp]))
         }
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
-        Cmd::Browsers { action } => browsers(&paths, action.unwrap_or(BrowsersCmd::List)),
         Cmd::Subscribe { plan: plan_name, yes } => {
             // only a plan named moves a subscription there is
             let named = plan_name.is_some();
@@ -3312,8 +3267,8 @@ fn run(cli: Cli) -> Out {
             let Some(plan) = plan else {
                 return Ok(
                     Response::new(json!({ "active": false, "status": "none" }), "not subscribed").human(
-                        "No subscription. Your own storage needs none, and a passkey on your other devices is free. \
-                     `omacloud subscribe` starts storage at Omacloud.",
+                        "No subscription. Your own storage needs none. `omacloud subscribe` starts storage at \
+                         Omacloud.",
                     ),
                 );
             };
@@ -3353,7 +3308,7 @@ fn run(cli: Cli) -> Out {
                         }
                     }
                     let said = plan.status()?;
-                    let mut human = if said["active"] == json!(true) {
+                    let human = if said["active"] == json!(true) {
                         "Subscribed.".to_string()
                     } else if said["status"] == json!("none") {
                         format!("Not paid for yet. Open {} to subscribe.", plan.subscribe_url())
@@ -3363,14 +3318,6 @@ fn run(cli: Cli) -> Out {
                             text_of(&said["status"])
                         )
                     };
-                    let passkeys = usize::try_from(said["passkeys"].as_u64().unwrap_or(0)).unwrap_or(0);
-                    if passkeys > 0 {
-                        human.push_str(&format!(
-                            "\n{} open{} your files in a browser",
-                            counted(passkeys, "passkey"),
-                            if passkeys == 1 { "s" } else { "" }
-                        ));
-                    }
                     let summary = if said["active"] == json!(true) {
                         "subscribed"
                     } else {
@@ -3677,9 +3624,7 @@ fn run(cli: Cli) -> Out {
                 "move to a new repository key? This uploads everything again and deletes the old repository",
             )?;
             let mut e = engine(&paths, &config)?;
-            let with_site = left_with_site(&paths, &mut e, &config);
             let r = e.rotate()?;
-            forget_browsers(&paths, &config, with_site);
             let summary = format!(
                 "moved to repository epoch {} ({} snapshots copied)",
                 r.epoch, r.snapshots
@@ -4022,9 +3967,7 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
             say!(out, "removed {name} ({}). It can't push anymore.", fingerprint(&key));
             let mut rotated = Value::Null;
             if rotate || lost {
-                let with_site = left_with_site(paths, &mut e, &config);
                 let r = e.rotate()?;
-                forget_browsers(paths, &config, with_site);
                 say!(
                     out,
                     "moved to repository epoch {} ({} snapshots copied); {name} can't read it",
@@ -4105,205 +4048,6 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
 
 fn text_of(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
-}
-
-/// After the account moved to a new repository key: no browser that stayed
-/// signed in opens anything, so their notes go. Best effort, as the key has
-/// changed either way; an account in a folder has none.
-/// Whether a browser that stays signed in left its passkey's note with
-/// omacloud.computer (Use on My Other Devices): its note here says so. Asked
-/// before the keys change, while the notes still open.
-fn left_with_site(paths: &Paths, e: &mut Engine, config: &Config) -> bool {
-    browsers_now(paths, e, config).is_ok_and(|(_, found)| found.iter().any(|(_, note)| note.anywhere))
-}
-
-/// After the keys changed: every browser's are old. `with_site` (asked
-/// before, `left_with_site`) says the site holds a passkey's note to drop
-/// too; nobody else's computer speaks to the site here.
-fn forget_browsers(paths: &Paths, config: &Config, with_site: bool) {
-    if let Ok(notes) = omacloud_core::Browsers::beside(&config.repo) {
-        match notes.clear() {
-            Ok(()) => _ = fs::write(paths.browsers(), "[]"),
-            Err(e) => warn!("clearing the list of browsers that stayed signed in: {e:#}"),
-        }
-    }
-    // what a passkey sealed at omacloud.computer opens nothing now either
-    if with_site
-        && let Some(plan) = plan::Plan::read(&paths.subscription())
-        && let Err(e) = plan.forget_passkeys()
-    {
-        warn!("forgetting the passkeys kept at omacloud.computer: {e:#}");
-    }
-}
-
-/// What a browser that stays signed in said of itself (`web/app.js`, `record`).
-#[derive(Deserialize)]
-struct BrowserNote {
-    v: u8,
-    name: String,
-    #[serde(default)]
-    lock: String,
-    #[serde(default)]
-    at: u64,
-    #[serde(default)]
-    gone: bool,
-    /// Its passkey's note was left with omacloud.computer too.
-    #[serde(default)]
-    anywhere: bool,
-}
-
-/// The browsers that stay signed in, as (id, note). A note that says its
-/// browser stopped is removed on the way; one this repository's key doesn't
-/// open (older than a key change that didn't clear it) is left out.
-fn browsers_now(
-    paths: &Paths,
-    e: &mut Engine,
-    config: &Config,
-) -> Result<(omacloud_core::Browsers, Vec<(String, BrowserNote)>)> {
-    let notes = omacloud_core::Browsers::beside(&config.repo).map_err(|_| {
-        fail::unsupported("a browser stays signed in to an account in a bucket or a Dropbox")
-            .hint("this account's files are in neither")
-    })?;
-    let sealed = notes.notes()?;
-    let mut found = Vec::new();
-    if sealed.is_empty() {
-        _ = fs::write(paths.browsers(), "[]");
-        return Ok((notes, found));
-    }
-    let (_, secret, _) = e.repository()?;
-    let master = serde_json::to_vec(&secret.key)?;
-    let reader = omacloud_web::Reader::with_key(&master)
-        .map_err(anyhow::Error::msg)
-        .context("the repository's key didn't open")?;
-    for (id, sealed) in sealed {
-        let Some(note) = reader
-            .unseal(&sealed)
-            .ok()
-            .and_then(|plain| serde_json::from_slice::<BrowserNote>(&plain).ok())
-            .filter(|note| note.v == 1)
-        else {
-            continue;
-        };
-        if note.gone {
-            notes.remove(&id)?;
-        } else {
-            found.push((id, note));
-        }
-    }
-    found.sort_by(|a, b| (a.1.at, &a.0).cmp(&(b.1.at, &b.0)));
-    _ = fs::write(paths.browsers(), browser_list(&found).to_string());
-    Ok((notes, found))
-}
-
-fn browser_list(found: &[(String, BrowserNote)]) -> Value {
-    found
-        .iter()
-        .map(|(id, n)| json!({ "id": id, "name": n.name, "lock": n.lock, "since": n.at }))
-        .collect()
-}
-
-fn browsers(paths: &Paths, action: BrowsersCmd) -> Out {
-    let config = load(paths)?;
-    let mut e = engine(paths, &config)?;
-    e.sync()?; // pick up any key rotation first
-    let (_, found) = browsers_now(paths, &mut e, &config)?;
-    match action {
-        BrowsersCmd::List => {
-            let mut out = String::new();
-            for (id, note) in &found {
-                let lock = if note.lock == "passkey" {
-                    "behind a passkey"
-                } else {
-                    "behind the device's lock"
-                };
-                say!(
-                    out,
-                    "{}  {}  ({lock})",
-                    prefix_chars(id, 8),
-                    output::terminal_safe(&note.name)
-                );
-            }
-            if found.is_empty() {
-                say!(out, "no browser stays signed in");
-            }
-            let ids = found.iter().map(|(id, _)| id.clone()).collect();
-            Ok(Response::new(
-                json!({ "browsers": browser_list(&found) }),
-                format!(
-                    "{} browser{} signed in",
-                    found.len(),
-                    if found.len() == 1 { " stays" } else { "s stay" }
-                ),
-            )
-            .human(out.trim_end())
-            .ids(ids))
-        }
-        BrowsersCmd::Remove { id, yes } => {
-            let mut matching = found.iter().filter(|(full, _)| full.starts_with(&id));
-            let (full, note) = match (matching.next(), matching.next()) {
-                (Some(one), None) => one,
-                (None, _) => {
-                    return Err(fail::not_found(format!("no browser's id starts with {id}"))
-                        .hint("`omacloud browsers` lists them")
-                        .into());
-                }
-                (Some(_), Some(_)) => {
-                    return Err(
-                        CliError::new("ambiguous", Kind::Usage, format!("{id} matches several browsers"))
-                            .hint("give more of the id from `omacloud browsers`")
-                            .into(),
-                    );
-                }
-            };
-            let name = output::terminal_safe(&note.name);
-            confirm(
-                yes,
-                "removing a browser",
-                &format!(
-                    "remove {name}? This moves to a new encryption key, which uploads everything again, and \
-                     every browser that stays signed in has to be paired again"
-                ),
-            )?;
-            let full = full.clone();
-            let r = e.rotate()?;
-            // every browser's keys are old now, this one's among them
-            forget_browsers(paths, &config, found.iter().any(|(_, n)| n.anywhere));
-            let mut out = String::new();
-            say!(
-                out,
-                "moved to repository epoch {} ({} snapshots copied); {name} can't read it",
-                r.epoch,
-                r.snapshots
-            );
-            say!(out, "{}", leftover_text(&r));
-            if config.repo.is_dropbox() {
-                drop(e);
-                bucket(
-                    paths,
-                    BucketCmd::SetKey {
-                        access_key_id: None,
-                        here_only: false,
-                    },
-                )
-                .map_err(|err| {
-                    with_recovery_note(err, format!("{name} is removed; finish with `omacloud bucket set-key`"))
-                })?;
-                say!(
-                    out,
-                    "The old Dropbox token is revoked once your computers have switched."
-                );
-            } else {
-                say!(
-                    out,
-                    "It still holds the bucket's key: make a new one at your provider, and run `omacloud bucket set-key`."
-                );
-            }
-            let data = json!({ "removed": { "id": full, "name": note.name }, "rotated": { "epoch": r.epoch, "snapshots": r.snapshots, "left": r.left } });
-            Ok(Response::new(data, format!("removed {name}"))
-                .human(out.trim_end())
-                .ids(vec![full]))
-        }
-    }
 }
 
 /// This machine's explicitly installed packages, repository and foreign
@@ -5661,11 +5405,6 @@ fn status(paths: &Paths) -> Out {
         "devices": device_list(&members.valid, &me),
         "removed": device_list(&members.revoked, &me),
         "requests": requests,
-        // as last listed (`omacloud browsers`, and the daemon hourly)
-        "browsers": fs::read_to_string(paths.browsers())
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .unwrap_or_else(|| json!([])),
         "settings": {
             "on": settings.on,
             "dormant": settings.dormant,

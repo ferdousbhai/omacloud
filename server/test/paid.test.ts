@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Paid, type Passkey, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
+import { type Paid, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
 
 // What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare's R2.
 
@@ -13,7 +13,6 @@ const id = (await sha(key)).toString("hex");
 
 function memory(): Store {
 	const subscribers = new Map<string, Subscriber>();
-	const passkeys = new Map<string, Passkey>();
 	const storage = new Map<string, Storage>();
 	return {
 		storage: async (i) => storage.get(i) ?? null,
@@ -26,12 +25,6 @@ function memory(): Store {
 		subscriber: async (i) => subscribers.get(i) ?? null,
 		bySubscription: async (s) => [...subscribers.values()].find((x) => x.subscription === s) ?? null,
 		putSubscriber: async (s) => void subscribers.set(s.id, s),
-		passkey: async (c) => passkeys.get(c) ?? null,
-		passkeyCount: async (i) => [...passkeys.values()].filter((k) => k.subscriber === i).length,
-		putPasskey: async (k) => void passkeys.set(k.credential, k),
-		dropPasskeys: async (i, credential) => {
-			for (const k of [...passkeys.values()]) if (k.subscriber === i && (!credential || k.credential === credential)) passkeys.delete(k.credential);
-		},
 	};
 }
 
@@ -78,7 +71,6 @@ function tier() {
 		stripeKey: "sk_test",
 		stripeWebhookSecret: "whsec",
 		stripeProduct: "prod_one",
-		secret: "challenge secret",
 		fetch: net,
 		now: () => 1_800_000_000,
 	};
@@ -123,7 +115,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	// an address that isn't one is that, subscribed or not
 	assert.equal((await call(p, "/api/nothing", { key })).status, 404);
 
-	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, plan: "none", storage: 0, passkeys: 0 });
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, plan: "none", storage: 0 });
 	assert.equal((await call(p, "/api/subscription")).status, 401);
 	// a notice anyone could send does nothing
 	assert.equal((await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "c", subscription: "s" }, "guess")).status, 400);
@@ -147,65 +139,17 @@ test("connectors for agents are run here no more", async () => {
 	assert.equal("connectors" in (await said(await call(p, "/api/subscription", { key }))), false);
 });
 
-// A passkey as a browser makes one, and its proof of a challenge.
-async function passkey() {
-	const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
-	const b64 = (bytes: ArrayBuffer | Uint8Array) => Buffer.from(bytes as ArrayBuffer).toString("base64url");
-	const public_key = b64((await crypto.subtle.exportKey("spki", pair.publicKey)) as ArrayBuffer);
-	const der = (raw: Uint8Array) => {
-		const int = (n: Uint8Array) => {
-			let i = 0;
-			while (i < n.length - 1 && n[i] === 0) i++;
-			const digits = n[i] & 0x80 ? [0, ...n.subarray(i)] : [...n.subarray(i)];
-			return [0x02, digits.length, ...digits];
-		};
-		const body = [...int(raw.subarray(0, 32)), ...int(raw.subarray(32))];
-		return new Uint8Array([0x30, body.length, ...body]);
-	};
-	const prove = async (challenge: string, origin = site, host = "omacloud.computer") => {
-		const client = new TextEncoder().encode(JSON.stringify({ type: "webauthn.get", challenge, origin }));
-		const auth = new Uint8Array([...(await sha(host)), 0x05, 0, 0, 0, 1]);
-		const over = new Uint8Array([...auth, ...new Uint8Array(await crypto.subtle.digest("SHA-256", client))]);
-		const signature = der(new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, over)));
-		return { credential: "cred-one", authenticator_data: b64(auth), client_data: b64(client), signature: b64(signature) };
-	};
-	return { public_key, prove };
-}
-
-test("a passkey gets back what it sealed, and nothing else does; it needs no subscription", async () => {
+test("passkeys are kept here no more", async () => {
 	const { p } = tier();
-	const mine = await passkey();
-	const keep = (k = key) =>
-		call(p, "/api/passkeys", { method: "POST", key: k, body: JSON.stringify({ credential: "cred-one", public_key: mine.public_key, alg: -7, sealed: "c2VhbGVkLW5vdGU" }) });
-	assert.equal((await keep()).status, 200);
-	// nobody else takes over a passkey that's kept, and it needs a key to keep one
-	assert.equal((await keep("b".repeat(64))).status, 409);
-	assert.equal((await call(p, "/api/passkeys", { method: "POST", body: "{}" })).status, 401);
-
-	const challenge = async () => (await said(await call(p, "/api/passkeys/challenge", { method: "POST" }))).challenge as string;
-	const open = (proof: object) => call(p, "/api/passkeys/open", { method: "POST", body: JSON.stringify(proof) });
-	const opened = await open(await mine.prove(await challenge()));
-	assert.deepEqual(await opened.json(), { sealed: "c2VhbGVkLW5vdGU" });
-
-	// a challenge this didn't make, another site's proof, another passkey's, and an old one
-	assert.equal((await open(await mine.prove(Buffer.from("1900000000.aa.bb").toString("base64url")))).status, 403);
-	assert.equal((await open(await mine.prove(await challenge(), "https://elsewhere.example"))).status, 403);
-	assert.equal((await open(await mine.prove(await challenge(), site, "elsewhere.example"))).status, 403);
-	assert.equal((await open(await (await passkey()).prove(await challenge()))).status, 403);
-	assert.equal((await open({ ...(await mine.prove(await challenge())), credential: "nobody" })).status, 403);
-	const old = await challenge();
-	const later: Paid = { ...p, now: () => p.now() + 600 };
-	assert.equal((await paid(later, new Request(`${site}/api/passkeys/open`, { method: "POST", body: JSON.stringify(await mine.prove(old)) })))?.status, 403);
-
-	// a subscription coming and going leaves it be; its owner forgets it
-	await subscribe(p);
-	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
-	assert.equal((await open(await mine.prove(await challenge()))).status, 200);
-	assert.equal((await call(p, "/api/passkeys/cred-one", { method: "DELETE", key })).status, 200);
-	assert.equal((await open(await mine.prove(await challenge()))).status, 403);
-	// only so many are kept for one account
-	for (const n of [1, 2, 3, 4, 5]) await p.store.putPasskey({ credential: `c${n}`, subscriber: id, public_key: mine.public_key, alg: -7, sealed: "eA" });
-	assert.equal((await keep()).status, 409);
+	for (const [method, path] of [
+		["POST", "/api/passkeys"],
+		["DELETE", "/api/passkeys"],
+		["POST", "/api/passkeys/challenge"],
+		["POST", "/api/passkeys/open"],
+	]) {
+		assert.equal((await call(p, path, { method, body: method === "POST" ? "{}" : undefined, key })).status, 404, `${method} ${path}`);
+	}
+	assert.equal("passkeys" in (await said(await call(p, "/api/subscription", { key }))), false);
 });
 
 test("a plan with storage gets a bucket of its own and its key, once, until the subscription ends", async () => {
@@ -313,19 +257,22 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal(await p.store.storage(id), null);
 });
 
-test("d1Store initializes schema once across requests and counts passkeys in SQL", async () => {
+test("d1Store initializes schema once across requests, and no longer makes the passkeys table", async () => {
 	let batches = 0;
 	const queries: string[] = [];
+	const made: string[] = [];
 	const db = {
-		batch: async (stmts: unknown[]) => {
+		batch: async (stmts: { sql: string }[]) => {
 			batches++;
+			made.push(...stmts.map((s) => s.sql));
 			return stmts.map(() => ({ success: true }));
 		},
 		prepare: (sql: string) => ({
+			sql,
 			bind: (..._args: unknown[]) => ({
 				first: async () => {
 					queries.push(sql);
-					return sql.includes("COUNT(*)") ? { n: 3 } : null;
+					return null;
 				},
 				all: async () => {
 					queries.push(sql);
@@ -340,10 +287,12 @@ test("d1Store initializes schema once across requests and counts passkeys in SQL
 		}),
 	} as unknown as D1Database;
 
-	assert.equal(await d1Store(db).passkeyCount("sub-1"), 3);
+	assert.equal(await d1Store(db).subscriber("sub-1"), null);
 	assert.equal(await d1Store(db).subscriber("sub-1"), null);
 	assert.equal(batches, 1);
-	assert.ok(queries.some((q) => q.includes("SELECT COUNT(*) AS n FROM passkeys")));
+	assert.ok(queries.some((q) => q.includes("FROM subscribers")));
+	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS subscribers")));
+	assert.ok(!made.some((q) => q.includes("passkeys")));
 });
 
 test("stale webhook for an old subscription does not cancel a newer active subscription", async () => {

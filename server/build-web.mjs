@@ -81,7 +81,7 @@ await build({
 					groups: [
 						{
 							name: "app",
-							test: /(?:web\/(?:app|paste|kept)\.js|preload-helper)/,
+							test: /(?:web\/(?:app|paste)\.js|preload-helper)/,
 						},
 					],
 				},

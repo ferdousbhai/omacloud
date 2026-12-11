@@ -1,9 +1,9 @@
 //! What omacloud.computer does for an account (`server/src/paid.ts`), from a
 //! computer's side. The account there is a key this computer made and
-//! keeps; the site knows only its hash, what passkeys were left with it, and
-//! whether Stripe says a subscription is paid for. No sign-in, no
-//! email: the key in a request is the whole of it. `OMACLOUD_SITE` names
-//! another copy of the site, for trying one.
+//! keeps; the site knows only its hash, and whether Stripe says a
+//! subscription is paid for. No sign-in, no email: the key in a request is
+//! the whole of it. `OMACLOUD_SITE` names another copy of the site, for
+//! trying one.
 
 use std::{fs, path::Path, time::Duration};
 
@@ -82,7 +82,8 @@ impl Plan {
         Self::with(key.to_string()).context("making a client for omacloud.computer")
     }
 
-    /// The key itself: what a browser needs to keep a passkey with the site.
+    /// The key itself: what the recovery code gets back (`leave_for_recovery`),
+    /// and the account's other computers are given when its storage is here.
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -210,7 +211,7 @@ impl Plan {
     }
 
     /// Where the account stands at the site: whether it subscribes
-    /// (`active`, `status`, `until`), and how many passkeys were left there.
+    /// (`active`, `status`, `until`), its `plan` and the `storage` it holds.
     ///
     /// # Errors
     ///
@@ -230,15 +231,5 @@ impl Plan {
             .as_str()
             .map(str::to_string)
             .context("the site gave no address")
-    }
-
-    /// Have the site drop every passkey's sealed note: after the account
-    /// moved to new keys, they open nothing.
-    ///
-    /// # Errors
-    ///
-    /// If the site can't be reached.
-    pub fn forget_passkeys(&self) -> Result<()> {
-        self.call(reqwest::Method::DELETE, "/api/passkeys", None).map(|_| ())
     }
 }

@@ -15,6 +15,13 @@
   still bring back any version, beside the file or over it.
 - The daemon looks for Ctrl-C or a stop once an hour instead of each second; either still wakes
   it at once.
+- Omacloud in a browser no longer stays signed in or signs in with a passkey (Stay Signed In,
+  Sign In With a Passkey, Use on My Other Devices, Forget This Device), and has no Recently
+  Deleted or Put Back: they served neither the headline nor daily sync. Opening it with a web
+  link or code, browsing, Photos, Recents, downloads and uploads stay. The page deletes what Stay
+  Signed In kept in a browser the next time it opens there. `omacloud browsers` is gone, `status`
+  lists no browsers, and omacloud.computer keeps no passkeys. `omacloud deleted` and `restore`,
+  and Recently Deleted in the app, still bring back a deleted file.
 
 ## 0.0.42 (2026-12-10)
 

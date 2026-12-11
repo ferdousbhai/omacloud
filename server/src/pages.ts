@@ -70,13 +70,6 @@ customer directly.</p>
 from one of your computers, or the key of your storage and your password. That data stays in the browser tab. The page uses it only in
 requests from your browser to your storage. When you close the tab, the data is gone. Your files go directly
 between your browser and your storage.</p>
-<p>If you press Stay Signed In, the browser keeps that data, encrypted, on that device. Press Forget This Device to
-delete it.</p>
-<h2>A passkey on your other devices</h2>
-<p>This applies only if you press Use on My Other Devices. This site then keeps three items: the hash of a key
-that your computer made, the public key of the passkey, and the data that your browser encrypted with the passkey.
-The site gives that data back to a browser that proves that it has the passkey. The site cannot decrypt the data.
-This is free. Press Forget This Device to delete the data.</p>
 <h2>Your Google Drive</h2>
 <p>If you choose Google Drive as your storage, Omacloud asks Google only for the <code>drive.file</code> permission:
 the <code>Omacloud</code> folder that Omacloud creates, and no other files in your Drive. Your computer encrypts every
@@ -100,7 +93,10 @@ only your recovery code can decrypt it.</p>
 <p>When the subscription ends, the key is cancelled and the bucket, with everything in it, is deleted.</p>
 <h2>What this site no longer does</h2>
 <p>This site no longer runs connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
-for <code>omacloud agents connect</code>, which is gone too. It keeps no data for either.</p>
+for <code>omacloud agents connect</code>, which is gone too. It no longer keeps a passkey's data for your other
+devices, and the page no longer keeps you signed in: when you open the page, it deletes what Stay Signed In kept in
+your browser. A passkey made for this site stays in your device's password manager, where it opens nothing, until
+you delete it there. This site keeps no data for any of these.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${PRIVACY}">${PRIVACY}</a></p>`,
 	);
@@ -192,8 +188,8 @@ subscription ends, its storage is deleted: \`omacloud export --to\` copies every
 
 ## Site
 
-- [Omacloud in a browser](${site}/files/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too. A phone can stay signed in. A passkey that a person leaves with the site signs in on all their devices
-- [Privacy](${site}/privacy): a visit collects no data. The page lists the data that a passkey and a subscription keep
+- [Omacloud in a browser](${site}/files/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too
+- [Privacy](${site}/privacy): a visit collects no data. The page lists the data that a subscription keeps
 - [Terms](${site}/terms): the terms of the software and of the subscription
 
 ## Optional

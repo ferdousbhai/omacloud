@@ -394,34 +394,22 @@ one back where it was.
 
 ## In a browser
 
-[omacloud.computer/files](https://omacloud.computer/files/) opens your files in any browser: it reads them
-from your storage and decrypts them there, so the site sees neither a file nor a key. It has your
-folders (Files), every picture in them (Photos), what changed last (Recents), and what was deleted
-in the last 30 days (Recently Deleted), each file to look at or download. To open it on
-a phone, press Open on a Phone in the app (or run `omacloud web-link`) and point the phone's
-camera at the code: nothing is typed. The link works for five minutes, for whoever has it. A computer
-leaves the key to your storage and the password to your files in your storage for those minutes,
-sealed, and the link carries what opens them, in the part of an address that's never sent to a
-server. Signed in that way you can upload too: Upload, or drop files on a folder (up to 100 MB a
-file), and Put Back in Recently Deleted returns a deleted file. The browser encrypts each one and
-leaves it in your storage, and one of your computers takes it in within about a minute and syncs
-it, so one of them has to be on. `omacloud web-code` prints a one-line code to paste instead, which only
-reads; keep that one private, since it doesn't run out. A bucket needs one rule first
+[omacloud.computer/files](https://omacloud.computer/files/) opens your files in any browser: it
+reads them from your storage and decrypts them there, so the site sees neither a file nor a key. It
+has your folders (Files), every picture in them (Photos) and what changed last (Recents), each file
+to look at or download. To open it on a phone, press Open on a Phone in the app (or run `omacloud
+web-link`) and point the phone's camera at the code: nothing is typed. The link works for five
+minutes, for whoever has it. A computer leaves the key to your storage and the password to your
+files in your storage for those minutes, sealed, and the link carries what opens them, in the part
+of an address that's never sent to a server. Signed in that way you can upload too: Upload, or drop
+files on a folder (up to 100 MB a file). The browser encrypts each one and leaves it in your
+storage, and one of your computers takes it in within about a minute and syncs it, so one of them
+has to be on. `omacloud web-code` prints a one-line code to paste instead, which only reads; keep
+that one private, since it doesn't run out. A bucket needs one rule first
 ([docs/providers.md](docs/providers.md#reading-in-a-browser)); an account in Dropbox needs nothing.
-
-A phone is for when you're away from your computers, so it can stay signed in: once it's open,
-press Stay Signed In. From then on omacloud.computer/files opens your files there with the
-phone's fingerprint or face (a passkey), with no new code; a browser that can't do that keeps
-the keys behind the phone's own lock, and says so. Opened that way it reads; to upload, open it
-with a new code from a computer. Your computers list the browsers that stay signed in
-(Devices in the app, or `omacloud browsers`). Forget This Device on the phone ends it; for a
-lost phone, Remove there (`omacloud browsers remove`) changes your keys, as for a lost computer.
-
-The passkey a device makes when it stays signed in can open your files on your other devices too,
-free: press Use on My Other Devices there, then Sign In With a Passkey at omacloud.computer on the
-others, with nothing from a computer. Only if you press it: omacloud.computer then keeps what the
-passkey sealed, which it can't open, and gives it to a browser that proves the passkey. It's the one
-thing Omacloud's own server keeps for someone who doesn't subscribe, and Forget This Device removes it.
+Nothing stays signed in: closing the tab or pressing Lock closes your files, and the next time takes
+a new link or code. Deleted files come back from a computer (`omacloud deleted`, or Recently Deleted
+in the app).
 
 Leaving needs nothing from Omacloud: `omacloud export` prints the command that
 has plain restic or rustic restore everything from your storage, with the

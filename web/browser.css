@@ -105,27 +105,16 @@
 	stroke: var(--paper-line);
 	stroke-width: 2;
 }
-.tile-hands,
-.tile-lid {
+.tile-hands {
 	fill: none;
 	stroke: var(--soft);
 	stroke-width: 3.5;
 	stroke-linecap: round;
 	stroke-linejoin: round;
 }
-.tile-bin {
-	fill: var(--paper);
-	stroke: var(--soft);
-	stroke-width: 3;
-	stroke-linejoin: round;
-}
 #lock,
 #home-lock,
-#home-stay,
-#home-anywhere,
-#home-forget,
 #upload,
-#putback,
 #download,
 #look header button {
 	color: var(--accent);
@@ -134,16 +123,11 @@
 }
 #lock:hover,
 #home-lock:hover,
-#home-stay:hover,
-#home-anywhere:hover,
-#home-forget:hover,
 #upload:hover,
-#putback:hover:enabled,
 #download:hover:enabled,
 #look header button:hover {
 	background: var(--chosen);
 }
-#putback:disabled,
 #download:disabled {
 	color: var(--soft);
 	cursor: default;

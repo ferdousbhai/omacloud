@@ -8,16 +8,13 @@ installer); `/google/token`, a stateless pass-through for Omacloud's built-in Go
 that ask. It keeps no logs (observability is off) and sets no cookies. For
 someone who asked for nothing it holds nothing, and no account depends on it.
 
-`src/paid.ts` is the one place it keeps anything, in D1. Free, for anyone
-who chooses it in the page: a passkey's public key with what it sealed, under
-the hash of a key their computer made. For subscribers: Stripe's ids and
-standing. It makes each subscriber a bucket in R2 (the plans are `PLANS` in `src/paid.ts`, sold only with `CLOUDFLARE_ACCOUNT` and `CLOUDFLARE_STORAGE_TOKEN` set) and a key to it alone, handed over once (`src/storage.ts`): it keeps the bucket's name, the key's id, and the account's key here sealed for its recovery code, and deletes the bucket when the subscription ends. It needs, as secrets of the Worker:
+`src/paid.ts` is the one place it keeps anything, in D1, for subscribers:
+Stripe's ids and standing, under the hash of a key their computer made. It makes each subscriber a bucket in R2 (the plans are `PLANS` in `src/paid.ts`, sold only with `CLOUDFLARE_ACCOUNT` and `CLOUDFLARE_STORAGE_TOKEN` set) and a key to it alone, handed over once (`src/storage.ts`): it keeps the bucket's name, the key's id, and the account's key here sealed for its recovery code, and deletes the bucket when the subscription ends. It needs, as secrets of the Worker:
 
 | secret | what |
 |---|---|
 | `STRIPE_SECRET_KEY` | Stripe's API key, for checkout and the billing portal |
 | `STRIPE_WEBHOOK_SECRET` | the signing secret of the webhook at `/api/stripe` (events `checkout.session.completed`, `customer.subscription.updated`, `customer.subscription.deleted`) |
-| `PASSKEY_SECRET` | any long random string: signs passkey challenges |
 | `CLOUDFLARE_ACCOUNT` | optional: the id of the account subscribers' buckets go in |
 | `CLOUDFLARE_STORAGE_TOKEN` | optional: a token with Workers R2 Storage: Edit, API Tokens: Edit and Account Analytics: Read on that account. With it and the account, plans with storage are sold: each subscriber gets a bucket there and a key to it alone (`src/storage.ts`) |
 | `GOOGLE_DRIVE_CLIENT_SECRET` | optional: the Desktop OAuth client secret for `GOOGLE_DRIVE_CLIENT_ID` (`omacloud-510708`), used by `/google/token` so the secret never lives in the public source repository |

@@ -28,16 +28,11 @@ export function account(said) {
 		const text = (name) => (typeof said[name] === "string" ? said[name] : "");
 		const parsedUpload = uploadKey(said.upload);
 		const upload = parsedUpload ? { upload: parsedUpload } : {};
-		// where a browser that stays signed in says so, beside the repository
-		const browsers = text("browsers") ? { browsers: text("browsers").replace(/^\/+|\/+$/g, "") } : {};
-		// the account's key at this site: with it a passkey made here can be
-		// left with the site for the person's other devices (remember.js)
-		const plan = /^[0-9a-f]{64}$/.test(text("plan")) ? { plan: text("plan") } : {};
 		// an account in Dropbox: the token in place of a bucket and its key
 		const box = said.dropbox;
 		if (typeof box?.refresh_token === "string" && box.refresh_token && typeof box.app_key === "string") {
 			const dropbox = { appKey: box.app_key, refreshToken: box.refresh_token, root: typeof box.root === "string" ? box.root : "" };
-			return { dropbox, password: text("password"), ...browsers, ...plan, ...upload };
+			return { dropbox, password: text("password"), ...upload };
 		}
 		const endpoint = allowedOrigin(text("endpoint"));
 		if (!text("bucket") || !endpoint) return null;
@@ -49,8 +44,6 @@ export function account(said) {
 			key: text("key"),
 			secret: text("secret"),
 			password: text("password"),
-			...browsers,
-			...plan,
 			...upload,
 		};
 	} catch {
