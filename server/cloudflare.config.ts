@@ -14,7 +14,7 @@ export default defineConfig({
 		domains: ["omacloud.computer"],
 		// the daily check of free storage (`daily` in src/paid.ts)
 		triggers: [triggers.scheduled({ schedule: "17 4 * * *" })],
-		// the browser page (public/files, put there by build-files.sh). The
+		// the browser page (public, put there by build-files.sh). The
 		// Worker answers first, so the page gets its headers like any other.
 		assets: { runWorkerFirst: true },
 		env: {

@@ -38,7 +38,7 @@ export function filesCsp(styleHash = ""): string {
 }
 
 // What the page loads (scripts, styles, WebAssembly): served as what it is.
-// Content-hashed assets under /files/assets/ and versioned WASM are cached immutably.
+// Content-hashed assets under /assets/ and versioned WASM are cached immutably.
 export function secureAsset(response: Response, immutable = false): Response {
 	const headers = new Headers(response.headers);
 	headers.set("X-Content-Type-Options", "nosniff");

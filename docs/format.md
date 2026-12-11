@@ -360,7 +360,7 @@ a new one is made, when the command ends, or when older than ten minutes
 (`Links::clear`, `clear_older`; `main.rs`, `WEB_LINK_VALID`).
 
 The link itself is never stored:
-`https://omacloud.computer/files/#link=<base64url(seed)>.<base64url(address)>`,
+`https://omacloud.computer/#link=<base64url(seed)>.<base64url(address)>`,
 `address` being a presigned GET of the object, good for five minutes, or
 Dropbox's temporary link (`main.rs`, `web_link`).
 

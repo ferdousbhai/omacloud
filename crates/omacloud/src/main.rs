@@ -268,8 +268,8 @@ enum Cmd {
         yes: bool,
     },
     /// Print a code that opens your files in a browser, at
-    /// omacloud.computer/files (it holds the key to your storage and the
-    /// key to your files)
+    /// omacloud.computer (it holds the key to your storage and the key to
+    /// your files)
     WebCode,
     /// Show how sync stands in Omarchy's bar (a cloud; a click opens
     /// Omacloud), or take it out
@@ -278,7 +278,7 @@ enum Cmd {
         action: BarCmd,
     },
     /// Show a link, and its code for a phone's camera, that opens your files
-    /// in a browser at omacloud.computer/files. It works for five minutes;
+    /// in a browser at omacloud.computer. It works for five minutes;
     /// nothing is typed or pasted
     WebLink {
         /// Leave it open for its five minutes instead of waiting for Enter
@@ -1403,7 +1403,7 @@ fn not_in_a_browser(spec: &RepoSpec) -> CliError {
 /// Where Omacloud in a browser is served; `OMACLOUD_WEB_URL` names another
 /// copy of the page, for trying one.
 fn web_page() -> String {
-    std::env::var("OMACLOUD_WEB_URL").unwrap_or_else(|_| "https://omacloud.computer/files/".into())
+    std::env::var("OMACLOUD_WEB_URL").unwrap_or_else(|_| "https://omacloud.computer/".into())
 }
 
 /// The address a web link is: the browser page, and after the `#`,

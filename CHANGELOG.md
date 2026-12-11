@@ -76,6 +76,8 @@
 - Omacloud in a browser opens half a second sooner: a web code or link carries the repository's
   key instead of its password, so the page works out no password. Older codes still open, and
   what `omacloud export` prints opens again (the page couldn't read its unquoted values).
+- Omacloud in a browser is at omacloud.computer itself, a redirect sooner. Links to
+  omacloud.computer/files, web links among them, still open: it sends there.
 - Omacloud in a browser shows an account with a long history much sooner: it no longer reads all
   of it before showing your files (on a slow line, 2.3 seconds became 0.5 with 200 versions).
 - `omacloud rotate` and `omacloud device-key` are gone. Removing a computer with

@@ -50,7 +50,7 @@ impl RepoSpec {
         self.repository == "gdrive"
     }
 
-    /// Whether Omacloud in a browser (`omacloud.computer/files/`) opens this storage.
+    /// Whether Omacloud in a browser (`omacloud.computer`) opens this storage.
     #[must_use]
     pub fn supports_browser(&self) -> bool {
         self.repository.starts_with("opendal:")

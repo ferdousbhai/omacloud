@@ -38,7 +38,7 @@ An account in Dropbox works the same through `dropbox.js`, which has `s3.js`'s
 few calls on Dropbox's API (Omacloud's Dropbox app has no secret, so the token a
 computer holds works from a page). A web link's address is then one Dropbox
 gives for the sealed file, good until the file is taken back.
-The site's Worker serves it at omacloud.computer/files/ (`server/build-files.sh`
+The site's Worker serves it at omacloud.computer (`server/build-files.sh`
 puts it in place at deploy).
 
 The bucket must allow the page's origin to read it (a CORS rule allowing `GET`

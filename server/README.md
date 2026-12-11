@@ -1,6 +1,6 @@
 # omacloud.computer
 
-A Cloudflare Worker: Omacloud in a browser at `/files/` (where `/` sends), a
+A Cloudflare Worker: Omacloud in a browser at `/` (where `/files/` sends), a
 page of static files that reads a person's storage from their browser; the
 public pages (privacy, terms, `/subscribed`, `/llms.txt`, `/robots.txt`, `/sitemap.xml`, `/health`,
 `/logo.svg`, and `/install.sh`, a redirect to the latest release's
@@ -28,7 +28,7 @@ the required ones and the database are there, `/api/` and `/subscribe/` answer
   what it keeps for accounts, and `storage.ts` their buckets).
 - `cloudflare.config.ts`: the Worker's configuration, for `cf`.
 - `build-files.sh`: puts the browser page (`../web`, and the reader from
-  `../crates/omacloud-web` built to WebAssembly) in `public/files`, which
+  `../crates/omacloud-web` built to WebAssembly) in `public`, which
   isn't committed. The Worker serves it with its own headers (`files` in `index.ts`).
 - `deploy.sh` (`npm run deploy`): builds the page, type checks, then deploys
   with `cf`.

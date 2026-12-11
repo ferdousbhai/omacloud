@@ -13,8 +13,8 @@ try {
 
 // `cf` builds the Worker through Cloudflare's Vite plugin. Vite copies
 // public/ (built by build-files.sh) whole into the Worker's assets: the
-// browser page (files/), which the Worker hands out, and nothing else it
-// serves, as index.ts passes only /files on. See cloudflare.config.ts.
+// browser page, which the Worker hands out at / with what it loads, and
+// nothing else, as index.ts passes only those on. See cloudflare.config.ts.
 export default defineConfig({
 	plugins: [cloudflare()],
 	define: {

@@ -150,7 +150,7 @@ to sync settings first: `init` syncs them unless given `--no-settings`.
   development and tests only. Point test accounts at `OMACLOUD_CONFIG`, never
   the owner's real `~/.config/omacloud`.
 
-In a browser: omacloud.computer/files shows the account's files. The
+In a browser: omacloud.computer shows the account's files. The
 owner signs in with `omacloud web-link` (a code for a phone's camera, good for five
 minutes) or Open on a Phone in the app; both print a secret, so the owner runs them.
 `omacloud web-link --close` closes an open link and prints nothing secret. A file

@@ -1,5 +1,5 @@
 // The public pages of omacloud.computer: privacy, terms, llms.txt, robots.txt and the sitemap. The
-// site opens on Omacloud in a browser (/files), which index.ts serves along
+// site opens on Omacloud in a browser (/), which index.ts serves along
 // with /install.sh and what the site does for accounts (paid.ts).
 
 const PRIVACY = "privacy@omacloud.computer";
@@ -67,7 +67,7 @@ storage that you chose. The keys stay on your computers and in your recovery cod
 read your data. If you use your own storage, the provider has its own terms and privacy policy, and you are its
 customer directly.</p>
 <h2>Omacloud in a browser</h2>
-<p><a href="/files/">Omacloud in a browser</a> is a page that runs in your browser. You give it a link or a code
+<p><a href="/">Omacloud in a browser</a> is a page that runs in your browser. You give it a link or a code
 from one of your computers, or the key of your storage and your password. That data stays in the browser tab. The page uses it only in
 requests from your browser to your storage. When you close the tab, the data is gone. Your files go directly
 between your browser and your storage.</p>
@@ -157,7 +157,7 @@ export const robots = (env: Env) =>
 /** /sitemap.xml: the pages a search engine should know. */
 export const sitemap = (env: Env) => {
 	const site = env.PUBLIC_URL.replace(/\/$/, "");
-	const urls = ["/files/", "/privacy", "/terms"].map((path) => `<url><loc>${site}${path}</loc></url>`).join("");
+	const urls = ["/", "/privacy", "/terms"].map((path) => `<url><loc>${site}${path}</loc></url>`).join("");
 	return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`, {
 		headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" },
 	});
@@ -203,7 +203,7 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 
 ## Site
 
-- [Omacloud in a browser](${site}/files/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too
+- [Omacloud in a browser](${site}/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too
 - [Privacy](${site}/privacy): a visit collects no data. The page lists the data that storage at Omacloud keeps
 - [Terms](${site}/terms): the terms of the software, of free storage and of the subscription
 

@@ -2298,7 +2298,7 @@ fn switch_row(title: &str, on: bool, flip: impl Fn(bool) + 'static) -> Row {
 fn phone_button(ui: &Rc<Ui>) -> gtk::Button {
     let phone = button(&tr("Open on a Phone…"), Some("flat"));
     phone.set_tooltip_text(Some(&tr(
-        "Your files in a browser on another device, at omacloud.computer/files",
+        "Your files in a browser on another device, at omacloud.computer",
     )));
     let ui2 = ui.clone();
     phone.connect_clicked(move |_| show_web_link(&ui2));

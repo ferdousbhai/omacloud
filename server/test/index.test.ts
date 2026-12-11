@@ -4,18 +4,15 @@ import { test } from "node:test";
 import worker, { googleToken } from "../src/index.ts";
 import { filesCsp } from "../src/security-headers.ts";
 
-// The assets as Cloudflare serves them: the browser page and one of its scripts.
+// The assets as Cloudflare serves them: the browser page, one of its scripts,
+// its WebAssembly, and what the build leaves beside them.
 const assets = {
 	fetch: async (req: Request) => {
 		const path = new URL(req.url).pathname;
-		if (path === "/files") return Response.redirect("https://omacloud.computer/files/", 307);
-		if (path === "/files/") return new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } });
-		if (path === "/files/app.js" || path === "/files/assets/app-abc123.js") {
-			return new Response("//", { headers: { "content-type": "text/javascript" } });
-		}
-		if (path === "/files/omacloud_web.wasm") {
-			return new Response("\0asm", { headers: { "content-type": "application/wasm" } });
-		}
+		if (path === "/") return new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } });
+		if (path === "/assets/app-abc123.js") return new Response("//", { headers: { "content-type": "text/javascript" } });
+		if (path === "/omacloud_web.wasm") return new Response("\0asm", { headers: { "content-type": "application/wasm" } });
+		if (path === "/style-hash.txt") return new Response("sha256-x", { headers: { "content-type": "text/plain" } });
 		return new Response("Not found", { status: 404 });
 	},
 };
@@ -28,11 +25,16 @@ test("the pages are served, and nothing else", async () => {
 	// search engines are told they may read it all, and where the pages are
 	assert.match(await (await get("/robots.txt")).text(), /^User-agent: \*\nAllow: \/\n\nSitemap: https:\/\/omacloud\.computer\/sitemap\.xml\n$/);
 	const sitemap = await (await get("/sitemap.xml")).text();
-	for (const path of ["/files/", "/privacy", "/terms"]) assert.ok(sitemap.includes(`<loc>https://omacloud.computer${path}</loc>`), path);
-	// the site opens on a person's files
-	const home = await get("/");
-	assert.equal(home.status, 302);
-	assert.equal(home.headers.get("location"), "https://omacloud.computer/files/");
+	for (const path of ["/", "/privacy", "/terms"]) assert.ok(sitemap.includes(`<loc>https://omacloud.computer${path}</loc>`), path);
+	assert.ok(!sitemap.includes("/files"));
+	// the page's old address sends to the site, as links and bookmarks to it
+	// were given (a web link's # stays with the browser across it)
+	for (const old of ["/files", "/files/"]) {
+		const sent = await get(old);
+		assert.equal(sent.status, 301, old);
+		assert.equal(sent.headers.get("location"), "https://omacloud.computer/", old);
+	}
+	assert.equal((await get("/files/?from=x")).headers.get("location"), "https://omacloud.computer/?from=x");
 	// nothing is kept for anyone until Stripe's keys and the database are there
 	assert.equal((await get("/api/subscription")).status, 404);
 	assert.equal((await get(`/subscribe/${"a".repeat(64)}`)).status, 404);
@@ -57,7 +59,7 @@ test("/install.sh sends to the latest release's installer", async () => {
 });
 
 test("Omacloud in a browser is served under a policy that loads only this site's code", async () => {
-	const page = await get("/files/");
+	const page = await get("/");
 	assert.equal(page.status, 200);
 	const csp = page.headers.get("content-security-policy") ?? "";
 	for (const part of ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "connect-src 'self' https:", "frame-ancestors 'none'"]) {
@@ -66,25 +68,23 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'|\*/);
 	assert.equal(page.headers.get("x-frame-options"), "DENY");
 	assert.equal(page.headers.get("cache-control"), "no-cache");
-	const script = await get("/files/app.js");
-	assert.equal(script.status, 200);
-	assert.equal(script.headers.get("x-content-type-options"), "nosniff");
-	assert.equal(script.headers.get("cache-control"), null);
-	// hashed chunks and versioned WASM are cached immutably; bare WASM for the CLI is not
-	const hashed = await get("/files/assets/app-abc123.js");
+	// hashed chunks and versioned WASM are cached immutably; unversioned WASM is not
+	const hashed = await get("/assets/app-abc123.js");
+	assert.equal(hashed.status, 200);
+	assert.equal(hashed.headers.get("x-content-type-options"), "nosniff");
 	assert.equal(hashed.headers.get("cache-control"), "public, max-age=31536000, immutable");
-	const versionedWasm = await get("/files/omacloud_web.wasm?v=deadbeef");
+	const versionedWasm = await get("/omacloud_web.wasm?v=deadbeef");
 	assert.equal(versionedWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
-	const bareWasm = await get("/files/omacloud_web.wasm");
+	const bareWasm = await get("/omacloud_web.wasm");
 	assert.equal(bareWasm.headers.get("cache-control"), null);
 	// style hash pins only valid sha256 values, never 'unsafe-inline'
 	const hashedCsp = filesCsp("sha256-AbCdEf012345+/=");
 	assert.ok(hashedCsp.includes("style-src 'self' 'sha256-AbCdEf012345+/='"));
 	assert.doesNotMatch(hashedCsp, /'unsafe-inline'/);
 	assert.equal(filesCsp("'unsafe-inline'"), filesCsp());
-	assert.equal((await get("/files/nothing")).status, 404);
-	// only the browser page's own folder comes from the assets
-	assert.equal((await get("/filesystem")).status, 404);
+	assert.equal((await get("/assets/nothing.js")).status, 404);
+	// only the page and what it loads come from the assets
+	for (const other of ["/style-hash.txt", "/files/app.js", "/filesystem"]) assert.equal((await get(other)).status, 404, other);
 });
 
 test("the logo and the health check carry their own headers", async () => {

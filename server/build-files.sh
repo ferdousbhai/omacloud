@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put the browser page where the Worker serves it from (public/files):
+# Put the browser page where the Worker serves it from (public):
 # the bundled page from ../web, and the reader built to WebAssembly from
 # ../crates/omacloud-web. Needs Rust's wasm32-unknown-unknown target.
 set -euo pipefail

@@ -400,7 +400,7 @@ one back where it was.
 
 ## In a browser
 
-[omacloud.computer/files](https://omacloud.computer/files/) opens your files in any browser: it
+[omacloud.computer](https://omacloud.computer/) opens your files in any browser: it
 reads them from your storage and decrypts them there, so the site sees neither a file nor a key. It
 has your folders (Files), every picture in them (Photos) and what changed last (Recents), each file
 to look at or download. To open it on a phone, press Open on a Phone in the app (or run `omacloud

@@ -183,7 +183,7 @@ anything is read from.
 
 ## In a browser
 
-Omacloud in a browser (omacloud.computer/files/) is a static page: it reads the
+Omacloud in a browser (omacloud.computer) is a static page: it reads the
 repository from the person's bucket and decrypts it in the tab (`web/`,
 `crates/omacloud-web`), so it needs what a computer has, the bucket's key and
 the repository's key. A computer hands them over with a web link

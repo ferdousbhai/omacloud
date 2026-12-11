@@ -27,7 +27,7 @@ bucket set-key --here-only` on your other computers to allow Google Drive on
 them again. There is no object lock here: Google Drive's trash is what's left
 against a computer deleting files before it's cut off.
 
-Omacloud in a browser (`omacloud.computer/files/`) doesn't open Google Drive
+Omacloud in a browser (`omacloud.computer`) doesn't open Google Drive
 accounts yet.
 
 Leaving: `omacloud export --to <folder>` copies everything here for plain restic
@@ -168,7 +168,7 @@ and are tried again.
 
 ## Reading in a browser
 
-Omacloud in a browser, at omacloud.computer/files/ ([web/README.md](../web/README.md)).
+Omacloud in a browser, at omacloud.computer ([web/README.md](../web/README.md)).
 The page reads your files straight from your storage and decrypts them in the
 browser, so no server of Omacloud's carries them. Dropbox needs nothing for that.
 A bucket needs one rule, set once: let pages from `https://omacloud.computer`

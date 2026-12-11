@@ -13,7 +13,7 @@ const FILES_DOCUMENT_CSP = filesCsp(typeof __STYLE_HASH__ === "string" ? __STYLE
 async function files(req: Request, env: Env, url: URL): Promise<Response> {
 	const response = await env.ASSETS.fetch(req);
 	if (!response.headers.get("content-type")?.includes("text/html")) {
-		const immutable = url.pathname.startsWith("/files/assets/") || (url.pathname === "/files/omacloud_web.wasm" && url.searchParams.has("v"));
+		const immutable = url.pathname.startsWith("/assets/") || (url.pathname === "/omacloud_web.wasm" && url.searchParams.has("v"));
 		return secureAsset(response, immutable);
 	}
 	// the page and what it loads change together: don't keep an old page
@@ -154,8 +154,12 @@ export default {
 			return new Response("Not found\n", { status: 404 });
 		}
 		if (req.method === "GET" || req.method === "HEAD") {
-			// the site opens on what it's for: a person's files
-			if (url.pathname === "/") return Response.redirect(`${url.origin}/files/`, 302);
+			// the site is what it's for: a person's files, and what that page loads
+			if (url.pathname === "/" || url.pathname.startsWith("/assets/") || url.pathname === "/omacloud_web.wasm") {
+				return files(req, env, url);
+			}
+			// where the page was: a browser keeps a web link's # across the redirect
+			if (url.pathname === "/files" || url.pathname === "/files/") return Response.redirect(`${url.origin}/${url.search}`, 301);
 			if (url.pathname === "/privacy") return secureDocument(pages.privacy());
 			if (url.pathname === "/terms") return secureDocument(pages.terms());
 			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed());
@@ -173,7 +177,6 @@ export default {
 					},
 				});
 			}
-			if (url.pathname === "/files" || url.pathname.startsWith("/files/")) return files(req, env, url);
 			// the latest release's installer: what it installs it checks
 			// against the signing key it pins, wherever it came from
 			if (url.pathname === "/install.sh") {

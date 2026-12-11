@@ -1,4 +1,4 @@
-// Build web/ into server/public/files/ using Vite (already a devDependency):
+// Build web/ into server/public/ using Vite (already a devDependency):
 // - bundles sign-in JS into one tiny content-hashed entry chunk (zero waterfall)
 // - splits the post-sign-in browser, S3, and Dropbox clients into lazy chunks
 // - inlines minified sign-in CSS with a SHA-256 CSP hash (zero render-blocking CSS)
@@ -12,7 +12,7 @@ import { build } from "vite";
 
 const serverDir = path.dirname(new URL(import.meta.url).pathname);
 const webDir = path.resolve(serverDir, "../web");
-const outDir = path.resolve(serverDir, "public/files");
+const outDir = path.resolve(serverDir, "public");
 const wasmSrc = path.resolve(process.argv[2] ?? path.resolve(serverDir, "../target/wasm32-unknown-unknown/release/omacloud_web.wasm"));
 
 const wasmHash = createHash("sha256").update(readFileSync(wasmSrc)).digest("hex").slice(0, 8);
@@ -119,5 +119,5 @@ html = html
 html = html.replace(/\0KEEP(\d+)\0/g, (_, i) => kept[Number(i)]);
 
 writeFileSync(htmlPath, `${html}\n`);
-// for vite.config.ts; the Worker serves nothing outside public/files
+// for vite.config.ts; the Worker serves only the page and what it loads, not this
 writeFileSync(path.resolve(serverDir, "public/style-hash.txt"), styleHash);

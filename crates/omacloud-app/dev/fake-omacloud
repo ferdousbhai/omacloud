@@ -217,7 +217,7 @@ match args:
         sys.exit(0)
     case ['web-link', '--keep']:
         secret('a web link')
-        print('https://omacloud.computer/files/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
+        print('https://omacloud.computer/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
     case ['subscribe', '--plan', plan]:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan}
