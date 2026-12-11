@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The connector for agents that aren't on your computers is gone: `omacloud agents` (`connect`,
+  `disconnect`), the connector omacloud.computer ran for subscribers, and the legacy `connector`
+  plan. It served neither keeping your files, settings, agents and keys the same on every
+  computer nor daily sync. Your agents' instructions, skills and settings still sync, and a
+  browser still uploads through the inbox. Google Drive accounts no longer look at an upload
+  inbox each minute, since only the connector wrote to one. A connector you put in your own
+  Cloudflare account keeps reading what it was given until you delete its Worker
+  (`omacloud-agents` by default); what it uploads is turned away.
+
 ## 0.0.42 (2026-12-10)
 
 - Google Drive (including Google One) as storage: `omacloud init --provider gdrive` (or Set Up

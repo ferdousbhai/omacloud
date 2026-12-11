@@ -101,8 +101,8 @@ impl Plan {
         format!("{}?plan={plan}", self.subscribe_url())
     }
 
-    /// How much storage the plan paid for holds at the site, in bytes: 0 on
-    /// the connector's plan, with none, or when the site can't say.
+    /// How much storage the plan paid for holds at the site, in bytes: 0 with
+    /// none, or when the site can't say.
     pub fn storage_paid(&self) -> u64 {
         self.status()
             .ok()
@@ -210,8 +210,7 @@ impl Plan {
     }
 
     /// Where the account stands at the site: whether it subscribes
-    /// (`active`, `status`, `until`), its connectors, and how many passkeys
-    /// were left there.
+    /// (`active`, `status`, `until`), and how many passkeys were left there.
     ///
     /// # Errors
     ///
@@ -231,33 +230,6 @@ impl Plan {
             .as_str()
             .map(str::to_string)
             .context("the site gave no address")
-    }
-
-    /// Have the site run the connector `name` with `settings`: its address.
-    ///
-    /// # Errors
-    ///
-    /// If the subscription isn't paid for, or the site refuses or can't be reached.
-    pub fn connect(&self, name: &str, settings: &str) -> Result<String> {
-        let said = self.call(
-            reqwest::Method::PUT,
-            &format!("/api/connectors/{name}"),
-            Some(settings.to_string()),
-        )?;
-        said["url"]
-            .as_str()
-            .map(str::to_string)
-            .context("the site gave no address")
-    }
-
-    /// Have the site take the connector `name` down.
-    ///
-    /// # Errors
-    ///
-    /// If the site can't be reached.
-    pub fn disconnect(&self, name: &str) -> Result<()> {
-        self.call(reqwest::Method::DELETE, &format!("/api/connectors/{name}"), None)
-            .map(|_| ())
     }
 
     /// Have the site drop every passkey's sealed note: after the account

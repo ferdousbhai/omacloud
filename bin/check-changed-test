@@ -10,7 +10,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 unset $(git rev-parse --local-env-vars 2>/dev/null) 2>/dev/null || true
 
 failed=0
-all="rust app sync connector bar server packaging"
+all="rust app sync bar server packaging"
 # The groups a decision runs, in order; `everything` for all of them.
 ran() {
   if grep -q '^everything: ' <<<"$1"; then
@@ -34,11 +34,11 @@ for path in Cargo.toml Cargo.lock rustfmt.toml bin/check bin/check-changed bin/c
   scripts/fake-s3.py; do
   expect everything "$path"
 done
-expect "rust sync connector" crates/omacloud-core/src/sync.rs
-expect "rust sync connector" "crates/omacloud-core/tests/fixtures/chromium/Local State"
-expect "rust sync connector" crates/omacloud-web/src/link.rs
-expect "rust sync connector" crates/omacloud/src/main.rs
-expect "rust sync connector" crates/omacloud/tests/cli.rs
+expect "rust sync" crates/omacloud-core/src/sync.rs
+expect "rust sync" "crates/omacloud-core/tests/fixtures/chromium/Local State"
+expect "rust sync" crates/omacloud-web/src/link.rs
+expect "rust sync" crates/omacloud/src/main.rs
+expect "rust sync" crates/omacloud/tests/cli.rs
 expect "rust app" crates/omacloud-app/src/main.rs
 expect "rust app" crates/omacloud-app/dev/qa/account.jsonl crates/omacloud-app/dev/fake-omacloud
 expect "rust app" crates/omacloud-app/src/i18n/en.json
@@ -52,9 +52,7 @@ expect "packaging" scripts/omarchy-pkgs.sh
 expect "packaging" scripts/verify-release.sh
 expect "sync" scripts/restic-compat.sh
 expect "sync" scripts/s3-sync.sh scripts/gdrive-sync.sh scripts/s3-choices.sh
-expect "sync connector" scripts/fake-gdrive.py
-expect "connector" scripts/connector.sh
-expect "connector" scripts/connector/run.mjs scripts/build-connector.sh
+expect "sync" scripts/fake-gdrive.py
 expect "bar" scripts/bar-widget.sh scripts/bar-widget/qs/Ui/Bar.qml
 expect "" docs/design.md docs/overview.png AGENTS.md CONTRIBUTING.md CHANGELOG.md LICENSE \
   THIRD_PARTY_NOTICES.md SHARED_SUPPORT.md shared-support.json .claude-plugin/marketplace.json .git-blame-ignore-revs
@@ -65,15 +63,12 @@ expect "rust app server" docs/design.md crates/omacloud-app/src/main.rs server/s
 expect everything docs/design.md crates/omacloud-app/src/main.rs Cargo.lock
 
 # The links the folders don't show.
-expect "rust sync connector server" connector/mcp.js              # in the CLI, and in the Worker's tests
-expect "rust sync connector server" web/reader.js                 # in the CLI with the connector
-expect "rust sync connector server" web/s3.js
-expect "rust sync connector server" web/dropbox.js
+expect "server" web/reader.js web/s3.js web/dropbox.js
 expect "server" web/paste.js                                      # server/test/paste.test.ts
-expect "rust sync connector" plugin/skills/omacloud/SKILL.md      # in the CLI
-expect "rust sync connector bar" contrib/omarchy-plugin/i18n/en.json   # the widget's words, and a test in bar.rs
-expect "rust sync connector bar" contrib/omarchy-plugin/Widget.qml
-expect "rust sync connector bar" crates/omacloud/src/bar.rs       # the line the widget follows
+expect "rust sync" plugin/skills/omacloud/SKILL.md                # in the CLI
+expect "rust sync bar" contrib/omarchy-plugin/i18n/en.json        # the widget's words, and a test in bar.rs
+expect "rust sync bar" contrib/omarchy-plugin/Widget.qml
+expect "rust sync bar" crates/omacloud/src/bar.rs                 # the line the widget follows
 expect "rust" contrib/omacloud.desktop                            # the app's test one_name_everywhere
 expect "rust" contrib/omacloud.service
 expect "rust" README.md                                           # the app's test of the shortcuts table
@@ -91,7 +86,7 @@ expect everything somewhere/README.md
 expect everything "a path/with spaces.md"
 # Nothing changed: nothing beyond what always runs, and every group is named as skipped.
 nothing=$(bin/check-changed --paths </dev/null)
-[[ $(ran "$nothing") == "" && $(grep -c '^skip ' <<<"$nothing") == 7 ]] \
+[[ $(ran "$nothing") == "" && $(grep -c '^skip ' <<<"$nothing") == 6 ]] \
   || { echo "changed: no path at all: $nothing" >&2; failed=1; }
 
 # The rules against the code. A crate built from another runs at least what the other's own files run...
@@ -136,7 +131,7 @@ while IFS=: read -r file included; do
   within "$(of "$path")" "$(of "$file")" \
     || { echo "changed: $file takes in $path, whose rule runs less: '$(of "$path")'" >&2; failed=1; }
 done < <(grep -rnoE --include='*.rs' 'include_(str|bytes)!\(\s*"[^"]+"' crates | sed 's/:[0-9]*:/:/')
-((found >= 10)) || { echo "changed: only $found files found taken in from outside a crate; has the search stopped working?" >&2; failed=1; }
+((found >= 3)) || { echo "changed: only $found files found taken in from outside a crate; has the search stopped working?" >&2; failed=1; }
 
 # A release publishes only what a run started by hand built (scripts/release-ci.sh), and such a run is a full one:
 # the workflow hands --changed to bin/check for a push alone.
@@ -210,8 +205,8 @@ since everything "a file moved to where no rule covers" "$(g rev-parse HEAD)"
 g reset -q --hard
 # A selector that fails, or whose answer can't be gone by, is everything.
 for answer in 'exit 1' 'echo nonsense' 'echo "changed: 1 file"; echo "run rust: x"' \
-  'echo "changed: 1 file"; for g in rust app sync connector bar server packaging packaging; do echo "skip $g: x"; done' \
-  'echo "changed: 1 file"; for g in rust app sync connector bar server packaging; do echo "skip $g: x"; done; exit 3' \
+  'echo "changed: 1 file"; for g in rust app sync bar server packaging packaging; do echo "skip $g: x"; done' \
+  'echo "changed: 1 file"; for g in rust app sync bar server packaging; do echo "skip $g: x"; done; exit 3' \
   'true'; do
   printf '#!/bin/bash\n%s\n' "$answer" >"$work/bin/check-changed"
   since everything "bin/check-changed answering with: $answer" "$first"

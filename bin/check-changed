@@ -14,15 +14,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # The groups, as bin/check runs them:
-#   rust       clippy, cargo test for the workspace, and what the two programs link (scripts/check-links.sh)
+#   rust       clippy, cargo test for the workspace, the reader's WebAssembly build, and what the two programs link
+#              (scripts/check-links.sh)
 #   app        the app's scripted QA (crates/omacloud-app/dev/qa)
-#   sync       the CLI on storage: scripts/restic-compat.sh, s3-sync.sh, s3-choices.sh, hosted-storage.sh
-#   connector  scripts/connector.sh
+#   sync       the CLI on storage: scripts/restic-compat.sh, s3-sync.sh, gdrive-sync.sh, s3-choices.sh, hosted-storage.sh
 #   bar        scripts/bar-widget.sh
 #   server     server/'s npm run check
 #   packaging  scripts/tests/*.py
 # rustfmt, bin/check-shared-support, the scripts' syntax and this file's test run whatever changed.
-groups=(rust app sync connector bar server packaging)
+groups=(rust app sync bar server packaging)
 
 # The rules: a pattern, then the groups a change to a path it matches runs. `*` stays inside a folder and `**`
 # crosses them. A path runs the groups of every rule it matches; `all` is everything, and `none` nothing beyond
@@ -42,24 +42,20 @@ bin/**                             all        # the check, and these rules
 vendor/**                          all        # patched rustic and OpenDAL, built into omacloud-core
 server/package-lock.json           all        # a lockfile
 scripts/fake-s3.py                 all        # the stand-in bucket the checks on storage share
-scripts/fake-gdrive.py             sync,connector  # the stand-in Google Drive for gdrive-sync.sh and connector.sh
+scripts/fake-gdrive.py             sync       # the stand-in Google Drive for gdrive-sync.sh
 
 # The crates. The CLI is built from omacloud-core and omacloud-web; the app from neither, and it runs the
 # CLI only as dev/fake-omacloud in its QA, so a change to one doesn't reach the other's checks.
-crates/omacloud-core/**            rust,sync,connector
-crates/omacloud-web/**             rust,sync,connector   # in the CLI, and scripts/connector.sh builds it to WebAssembly
-crates/omacloud/**                 rust,sync,connector
+crates/omacloud-core/**            rust,sync
+crates/omacloud-web/**             rust,sync  # in the CLI, and bin/check builds it to WebAssembly
+crates/omacloud/**                 rust,sync
 crates/omacloud/src/bar.rs         bar        # writes the line the bar widget follows
 crates/omacloud-app/**             rust,app
 
 # Files a crate takes in from outside itself.
-connector/**                       rust,sync,connector,server   # include_str! in the CLI's main.rs; server/test/connector.test.ts imports it
-web/reader.js                      rust,sync,connector   # include_str! in the CLI's main.rs, with the connector
-web/s3.js                          rust,sync,connector   # the same
-web/dropbox.js                     rust,sync,connector   # the same
-web/**                             server     # server/test imports web/paste.js and, through connector/, the three above
-plugin/**                          rust,sync,connector   # SKILL.md is include_str! in the CLI's main.rs (agent_skill.rs installs it)
-contrib/omarchy-plugin/**          rust,sync,connector,bar   # the widget; i18n/en.json is include_str! in a test in the CLI's bar.rs
+web/**                             server     # server/test imports web/paste.js
+plugin/**                          rust,sync  # SKILL.md is include_str! in the CLI's main.rs (agent_skill.rs installs it)
+contrib/omarchy-plugin/**          rust,sync,bar   # the widget; i18n/en.json is include_str! in a test in the CLI's bar.rs
 contrib/**                         rust       # the app's test one_name_everywhere reads the desktop entry, the icon and Widget.qml
 README.md                          rust       # include_str! in the app's test of the shortcuts table: a test's alone, so not in the QA's build
 
@@ -75,9 +71,6 @@ scripts/gdrive-sync.sh             sync
 scripts/s3-choices.sh              sync
 scripts/hosted-storage.sh          sync
 scripts/hosted/**                  sync
-scripts/connector.sh               connector
-scripts/connector/**               connector
-scripts/build-connector.sh         connector  # scripts/connector.sh builds the connector with it
 scripts/bar-widget.sh              bar
 scripts/bar-widget/**              bar
 scripts/check-links.sh             rust,packaging   # run on the debug builds, and by scripts/tests/check-links.py

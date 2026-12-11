@@ -17,7 +17,6 @@ use std::{
 mod agent_skill;
 mod alerts;
 mod bar;
-mod cloudflare;
 mod doorbell;
 mod dropbox;
 mod fail;
@@ -78,8 +77,7 @@ packages, secrets),
 a result goes to stdout; a failure goes to stderr (below).
 
 Commands that print a secret (init when it creates an account, join-code,
-invite, export, web-code, web-link, agents connect, recovery split and
-combine) print only to a
+invite, export, web-code, web-link, recovery split and combine) print only to a
 terminal, in text mode, with stdin a terminal too (combine excepted: its shares
 may come on stdin).
 
@@ -191,18 +189,10 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
     },
-    /// Let an agent that isn't on your computers (claude.ai, one on a phone)
-    /// read and write folders you name, through a connector put up only by
-    /// `agents connect`: at Omacloud with a subscription, else in your own
-    /// Cloudflare account
-    Agents {
-        #[command(subcommand)]
-        action: Option<AgentsCmd>,
-    },
     /// Start a subscription to storage at Omacloud ($3.99 a month for 100
-    /// GB, $9.99 for 500 GB), which runs your connector for agents too. Shows
-    /// the address where you pay; no account, no email kept here. With a
-    /// subscription already, `--plan` moves it to another plan
+    /// GB, $9.99 for 500 GB). Shows the address where you pay; no account, no
+    /// email kept here. With a subscription already, `--plan` moves it to
+    /// another plan
     Subscribe {
         /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
         #[arg(long)]
@@ -451,50 +441,6 @@ fn open_window(config: Option<PathBuf>, page: Option<Page>) -> Out {
 enum SubscriptionCmd {
     /// Show Stripe's page for changing the card or ending the subscription
     Manage,
-}
-
-#[derive(Subcommand)]
-enum AgentsCmd {
-    /// List the connectors this computer set up
-    List,
-    /// Put a connector up and show its address and passphrase, once. With a
-    /// subscription (`omacloud subscribe`) Omacloud runs it; without, it goes
-    /// in your own Cloudflare account (which needs the Workers Paid plan):
-    /// you allow that in your browser, or where there's none give an API
-    /// token (permission Workers Scripts: Edit) in OMACLOUD_CLOUDFLARE_TOKEN
-    /// or when asked. Either way it holds the keys
-    /// to your storage and files sealed under the passphrase, opened once
-    /// an agent signs in with it. Connecting again
-    /// replaces it, and ends every sign-in to the one before
-    Connect {
-        /// The folders agents may reach, like `Documents/Notes`; nothing
-        /// outside these is shown or written [default: every folder that
-        /// syncs here]
-        #[arg(value_name = "FOLDER")]
-        folders: Vec<String>,
-        /// Agents read, and write nothing
-        #[arg(long)]
-        read_only: bool,
-        /// What to call it; also in its address
-        #[arg(long, default_value = "agents")]
-        name: String,
-        /// Your Cloudflare account id, if the token reaches more than one
-        /// (an account in R2 says it already)
-        #[arg(long)]
-        account: Option<String>,
-        /// How long agents may write before you connect again
-        #[arg(long, default_value_t = 90)]
-        days: u64,
-        /// Use your own Cloudflare account even with a subscription
-        #[arg(long)]
-        own_cloudflare: bool,
-    },
-    /// Take a connector down: no agent reaches anything through it
-    /// afterwards
-    Disconnect {
-        #[arg(default_value = "agents")]
-        name: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -1220,11 +1166,6 @@ impl Paths {
             PathBuf::from,
         )
     }
-    /// The connectors for agents this computer set up: what they reach, not
-    /// their secrets.
-    fn agents(&self) -> PathBuf {
-        self.data.join("agents.json")
-    }
     /// This computer's key at omacloud.computer (`plan.rs`): what a passkey
     /// kept there and a subscription go by. Made when first needed.
     fn subscription(&self) -> PathBuf {
@@ -1562,55 +1503,11 @@ const WEB_LINK_VALID: Duration = Duration::from_secs(300);
 fn not_in_a_browser(spec: &RepoSpec) -> CliError {
     if spec.is_gdrive() {
         fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox; Google Drive isn't supported there yet")
-            .hint("`omacloud mount` shows every file on a computer, and `omacloud agents connect` reaches them from an agent")
+            .hint("`omacloud mount` shows every file on a computer")
     } else {
         fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox")
             .hint("this account's files are in neither; `omacloud mount` shows them on a computer")
     }
-}
-
-/// How the connector for agents (`connector/files.js`) reaches `spec`'s storage.
-fn connector_storage(spec: &RepoSpec) -> Result<Value> {
-    if !spec.is_remote() {
-        return Err(
-            fail::unsupported("the connector for agents reads a bucket, Dropbox or Google Drive")
-                .hint("this account's files are in a local folder")
-                .into(),
-        );
-    }
-    let opt = |k: &str| spec.options.get(k).cloned().unwrap_or_default();
-    if spec.is_dropbox() {
-        return Ok(json!({
-            "dropbox": {
-                "app_key": opt("client_id"),
-                "refresh_token": opt("refresh_token"),
-                "root": opt("root"),
-            }
-        }));
-    }
-    if spec.is_gdrive() {
-        let mut gdrive = json!({
-            "client_id": opt("client_id"),
-            "client_secret": opt("client_secret"),
-            "refresh_token": opt("refresh_token"),
-            "root": opt("root"),
-        });
-        if let Some(api) = spec.options.get("api_url") {
-            gdrive["api_url"] = json!(api);
-        }
-        if let Some(token) = spec.options.get("token_url") {
-            gdrive["token_url"] = json!(token);
-        }
-        return Ok(json!({ "gdrive": gdrive }));
-    }
-    Ok(json!({
-        "endpoint": opt("endpoint"),
-        "bucket": opt("bucket"),
-        "root": opt("root").trim_matches('/'),
-        "region": opt("region"),
-        "key": opt("access_key_id"),
-        "secret": opt("secret_access_key"),
-    }))
 }
 
 /// Where Omacloud in a browser is served; `OMACLOUD_WEB_URL` names another
@@ -3371,7 +3268,6 @@ fn run(cli: Cli) -> Out {
         }
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Browsers { action } => browsers(&paths, action.unwrap_or(BrowsersCmd::List)),
-        Cmd::Agents { action } => agents(&paths, action.unwrap_or(AgentsCmd::List)),
         Cmd::Subscribe { plan: plan_name, yes } => {
             // only a plan named moves a subscription there is
             let named = plan_name.is_some();
@@ -3408,10 +3304,9 @@ fn run(cli: Cli) -> Out {
             let url = plan.subscribe_url_for(name);
             Ok(
                 Response::new(json!({ "url": url, "plan": name }), "open the address to subscribe").human(format!(
-                    "Storage at Omacloud: {size} for {price} a month, paid through Stripe, and Omacloud runs your \
-                     connector for agents too. It renews each month until you end it (`omacloud subscription \
-                     manage`). When it ends, what is stored there is deleted: `omacloud export --to` copies it to \
-                     storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets a \
+                    "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month \
+                     until you end it (`omacloud subscription manage`). When it ends, what is stored there is \
+                     deleted: `omacloud export --to` copies it to storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets a \
                      computer up on it. `--plan 500gb` is 500 GB for $9.99."
                 )),
             )
@@ -3423,7 +3318,7 @@ fn run(cli: Cli) -> Out {
                 return Ok(
                     Response::new(json!({ "active": false, "status": "none" }), "not subscribed").human(
                         "No subscription. Your own storage needs none, and a passkey on your other devices is free. \
-                     `omacloud subscribe` starts storage at Omacloud, which runs your connector for agents too.",
+                     `omacloud subscribe` starts storage at Omacloud.",
                     ),
                 );
             };
@@ -3463,12 +3358,6 @@ fn run(cli: Cli) -> Out {
                         }
                     }
                     let said = plan.status()?;
-                    let connectors: Vec<String> = said["connectors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|c| format!("{}  {}/mcp", text_of(&c["name"]), text_of(&c["url"])))
-                        .collect();
                     let mut human = if said["active"] == json!(true) {
                         "Subscribed.".to_string()
                     } else if said["status"] == json!("none") {
@@ -3479,9 +3368,6 @@ fn run(cli: Cli) -> Out {
                             text_of(&said["status"])
                         )
                     };
-                    for c in &connectors {
-                        human.push_str(&format!("\n{c}"));
-                    }
                     let passkeys = usize::try_from(said["passkeys"].as_u64().unwrap_or(0)).unwrap_or(0);
                     if passkeys > 0 {
                         human.push_str(&format!(
@@ -4285,363 +4171,8 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
     }
 }
 
-/// The connector's modules, compiled in: its own (`connector/`) and the ones
-/// it shares with the browser page (`web/`). The one that runs comes first.
-const CONNECTOR: [(&str, &str); 8] = [
-    ("worker.js", include_str!("../../../connector/worker.js")),
-    ("files.js", include_str!("../../../connector/files.js")),
-    ("mcp.js", include_str!("../../../connector/mcp.js")),
-    ("oauth.js", include_str!("../../../connector/oauth.js")),
-    ("gdrive.js", include_str!("../../../connector/gdrive.js")),
-    ("reader.js", include_str!("../../../web/reader.js")),
-    ("s3.js", include_str!("../../../web/s3.js")),
-    ("dropbox.js", include_str!("../../../web/dropbox.js")),
-];
-
-/// The reader the connector decrypts with, built to WebAssembly.
-const CONNECTOR_READER: &str = "omacloud_web.wasm";
-
-/// The connector as Cloudflare takes it: each module's name and bytes, the
-/// one that runs first. The modules are this program's own. The reader isn't
-/// built with it (a package's builder has no WebAssembly target everywhere),
-/// so it's the one the browser page runs, fetched from where that page is
-/// served, and looked at before it's used. `OMACLOUD_CONNECTOR` names a
-/// folder holding a build of all of it instead (`scripts/build-connector.sh`).
-fn connector_modules() -> Result<Vec<(String, Vec<u8>)>> {
-    if let Some(dir) = std::env::var_os("OMACLOUD_CONNECTOR").map(PathBuf::from) {
-        let missing = || fail::unsupported(format!("the connector's files aren't at {}", dir.display()));
-        let mut modules = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|_| missing())?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".js") || name.ends_with(".wasm") {
-                modules.push((name, fs::read(entry.path())?));
-            }
-        }
-        modules.sort_by_key(|(name, _)| (name != "worker.js", name.clone()));
-        if modules.first().is_none_or(|(name, _)| name != "worker.js") {
-            return Err(missing().into());
-        }
-        return Ok(modules);
-    }
-    let mut modules: Vec<(String, Vec<u8>)> = CONNECTOR
-        .iter()
-        // side by side there, where connector/ names them in web/
-        .map(|(name, text)| {
-            (
-                (*name).to_string(),
-                text.replace("from \"../web/", "from \"./").into_bytes(),
-            )
-        })
-        .collect();
-    let address = format!("{}/{CONNECTOR_READER}", web_page().trim_end_matches('/'));
-    let reader = reqwest::blocking::Client::builder()
-        .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(60))
-        .build()?
-        .get(&address)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .and_then(|r| r.bytes())
-        .map_err(|e| fail::unavailable(format!("the connector's reader didn't come from {address}: {e}")))?;
-    // a WebAssembly module, and one that opens with the repository's key,
-    // which the connector needs and an older one doesn't do
-    let has = |name: &[u8]| reader.windows(name.len()).any(|w| w == name);
-    if !reader.starts_with(b"\0asm") || !has(b"open_key") {
-        return Err(fail::unavailable(format!(
-            "what {address} serves isn't the reader this version's connector needs"
-        ))
-        .hint("the site may not have this version yet: try again later")
-        .into());
-    }
-    modules.push((CONNECTOR_READER.to_string(), reader.to_vec()));
-    Ok(modules)
-}
-
-/// A folder as an agent's connector names it: its path in the synced folder,
-/// with nothing hidden in it.
-fn granted_folder(config: &Config, given: &str) -> Result<String> {
-    let expanded = given.strip_prefix("~/").map_or_else(
-        || PathBuf::from(given),
-        |rest| home_dir().map_or_else(|_| PathBuf::from(given), |h| h.join(rest)),
-    );
-    let rel = if expanded.is_absolute() {
-        expanded
-            .strip_prefix(&config.folder)
-            .map(Path::to_path_buf)
-            .map_err(|_| fail::usage(format!("{given} isn't in the folder that syncs")))?
-    } else {
-        expanded
-    };
-    let plain = rel.components().count() > 0
-        && rel
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(name) if !name.to_string_lossy().starts_with('.')));
-    if !plain {
-        return Err(fail::usage(format!("{given} isn't a folder an agent can be given"))
-            .hint("name one inside what syncs, like `Documents/Notes`")
-            .into());
-    }
-    if !config.folder.join(&rel).is_dir() {
-        return Err(fail::not_found(format!("{} isn't a folder here", config.folder.join(&rel).display())).into());
-    }
-    Ok(rel.to_string_lossy().into_owned())
-}
-
 fn text_of(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
-}
-
-/// What `agents` remembers of the connectors it set up.
-fn agents_known(paths: &Paths) -> Vec<Value> {
-    fs::read_to_string(paths.agents())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn agents(paths: &Paths, action: AgentsCmd) -> Out {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest, Sha256};
-    match action {
-        AgentsCmd::List => {
-            let known = agents_known(paths);
-            let mut out = String::new();
-            for c in &known {
-                let folders: Vec<&str> = c["folders"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
-                say!(
-                    out,
-                    "{}  {}/mcp  {} {}",
-                    text_of(&c["name"]),
-                    text_of(&c["url"]),
-                    if c["write"] == json!(true) {
-                        "reads and writes"
-                    } else {
-                        "reads"
-                    },
-                    folders.join(", ")
-                );
-            }
-            if known.is_empty() {
-                say!(out, "no connector for agents is set up from this computer");
-            }
-            let n = known.len();
-            Ok(Response::new(
-                json!({ "agents": known }),
-                format!("{n} connector{}", if n == 1 { "" } else { "s" }),
-            )
-            .human(out.trim_end()))
-        }
-        AgentsCmd::Connect {
-            folders,
-            read_only,
-            name,
-            account,
-            days,
-            own_cloudflare,
-        } => {
-            // its passphrase is shown once, to a person
-            if !output::to_terminal(mode()) {
-                return Err(fail::terminal_required("the connector's passphrase").into());
-            }
-            if name.is_empty()
-                || name.len() > 40
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            {
-                return Err(fail::usage("a connector's name is lowercase letters, digits and dashes").into());
-            }
-            let config = load(paths)?;
-            let mut e = engine(paths, &config)?;
-            e.sync()?; // pick up any key rotation first
-            let (spec, secret, _) = e.repository()?;
-            let storage = connector_storage(&spec)?;
-            // none named: every folder that syncs here (Desktop, Documents,
-            // ...), or what's in the one folder that syncs whole; nothing
-            // else of home, and no settings
-            let named = if folders.is_empty() {
-                let all: Vec<String> = if config.folders.is_some() {
-                    e.folder_list().into_iter().map(|(name, _)| name).collect()
-                } else {
-                    let mut inside: Vec<String> = fs::read_dir(&config.folder)?
-                        .filter_map(Result::ok)
-                        .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|d| d.file_name().to_string_lossy().into_owned())
-                        .filter(|n| !n.starts_with('.'))
-                        .collect();
-                    inside.sort();
-                    inside
-                };
-                let here: Vec<String> = all.into_iter().filter(|n| config.folder.join(n).is_dir()).collect();
-                if here.is_empty() {
-                    return Err(fail::usage("no folder syncs here to give an agent")
-                        .hint("name one: `omacloud agents connect Documents`")
-                        .into());
-                }
-                here
-            } else {
-                folders
-            };
-            let folders = named
-                .iter()
-                .map(|f| granted_folder(&config, f))
-                .collect::<Result<Vec<_>>>()?;
-            let until = (std::time::SystemTime::now() + Duration::from_secs(days.clamp(1, 366) * 86400))
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let upload = if read_only {
-                Value::Null
-            } else {
-                let (seed, public) = omacloud_core::inbox::session_key();
-                let agent = omacloud_core::inbox::Agent {
-                    name: name.clone(),
-                    folders: folders.clone(),
-                };
-                json!({
-                    "inbox": omacloud_core::Inbox::beside(&config.repo)?.prefix(),
-                    "seed": URL_SAFE_NO_PAD.encode(seed),
-                    "endorsement": e.endorse_agent_key(&public, until, agent),
-                })
-            };
-            // typed once on the connector's own page; it keeps only its hash
-            let passphrase: String = omacloud_core::devices::random_secret().chars().take(20).collect();
-            let shown = passphrase
-                .as_bytes()
-                .chunks(4)
-                .map(|c| String::from_utf8_lossy(c).into_owned())
-                .collect::<Vec<_>>()
-                .join("-");
-            // the keys rest sealed under the passphrase: the settings alone,
-            // wherever they're kept, open nothing (connector/oauth.js)
-            let opener = Sha256::digest(format!("omacloud connector key 1{passphrase}").as_bytes());
-            let sealed = omacloud_web::link::seal(
-                &opener,
-                rand::random(),
-                &serde_json::to_vec(&json!({ "storage": storage, "key": secret.key, "upload": upload }))?,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let settings = json!({
-                "v": 2,
-                "version": env!("CARGO_PKG_VERSION"),
-                "name": name,
-                "sealed": URL_SAFE_NO_PAD.encode(sealed),
-                "folders": folders,
-                "write": !read_only,
-                "secret": hex::encode(rand::random::<[u8; 32]>()),
-                "passphrase_hash": hex::encode(Sha256::digest(passphrase.as_bytes())),
-            })
-            .to_string();
-            let script = format!("omacloud-{name}");
-            // with a subscription Omacloud runs it, and the settings it's sent
-            // hold no key it can open. Only someone who ran `subscribe` here
-            // has the site asked; if it can't say, that's said and passed over.
-            let subscribed = match plan::Plan::read(&paths.subscription()) {
-                Some(plan)
-                    if !own_cloudflare
-                        && paths.subscribing().exists()
-                        && std::env::var_os("OMACLOUD_CONNECTOR_OUT").is_none() =>
-                {
-                    match plan.status() {
-                        Ok(said) => (said["active"] == json!(true)).then_some(plan),
-                        Err(e) => {
-                            eprintln!(
-                                "omacloud.computer couldn't say whether you subscribe ({e}), so this uses your own \
-                                 Cloudflare account. With a subscription, stop here and try again later."
-                            );
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            };
-            let hosted = subscribed.is_some();
-            let (url, account) = if let Some(out) = std::env::var_os("OMACLOUD_CONNECTOR_OUT") {
-                // for trying the connector without Cloudflare: its settings, to a private file
-                write_private(Path::new(&out), settings.as_bytes())?;
-                ("http://127.0.0.1".to_string(), String::new())
-            } else if let Some(plan) = &subscribed {
-                (plan.connect(&name, &settings)?, String::new())
-            } else {
-                // the reader is fetched last: nothing is asked of anyone until
-                // all that could be refused here has been
-                let modules = connector_modules()?;
-                let api = cloudflare::Api::with_leave()?;
-                // an account in R2 is in the Cloudflare account its address names
-                let in_r2 = spec
-                    .options
-                    .get("endpoint")
-                    .and_then(|e| e.strip_prefix("https://"))
-                    .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
-                    .map(|account| account.trim_end_matches(".eu").to_string());
-                let account = api.account(account.or(in_r2).as_deref())?;
-                (api.deploy(&account, &script, &modules, &settings)?, account)
-            };
-            let mut known = agents_known(paths);
-            known.retain(|c| c["name"] != json!(name));
-            known.push(json!({ "name": name, "url": url, "account": account, "hosted": hosted, "folders": folders, "write": !read_only, "until": until }));
-            fs::write(paths.agents(), Value::Array(known).to_string())?;
-            let human = format!(
-                "The connector is {}. It {} {}.\n\n1. In your agent, add a connector with this \
-                 address (in claude.ai: Settings, Connectors, Add custom connector):\n\n     {url}/mcp\n\n2. When it \
-                 asks, allow it with this passphrase, shown only now:\n\n     {shown}\n\n{} `omacloud agents disconnect{}` takes it out.",
-                if hosted {
-                    "running at Omacloud"
-                } else {
-                    "in your Cloudflare account"
-                },
-                if read_only { "reads" } else { "reads and writes" },
-                folders.join(", "),
-                if hosted {
-                    "Its keys are sealed under that passphrase, which Omacloud never sees."
-                } else {
-                    "It needs Cloudflare's Workers Paid plan to open your files."
-                },
-                if name == "agents" {
-                    String::new()
-                } else {
-                    format!(" {name}")
-                },
-            );
-            Ok(Response::new(Value::Null, "connector set up").human(human))
-        }
-        AgentsCmd::Disconnect { name } => {
-            let mut known = agents_known(paths);
-            let Some(found) = known.iter().find(|c| c["name"] == json!(name)).cloned() else {
-                return Err(
-                    fail::not_found(format!("no connector called {name} was set up from this computer"))
-                        .hint("`omacloud agents` lists them")
-                        .into(),
-                );
-            };
-            let account = text_of(&found["account"]);
-            if found["hosted"] == json!(true) {
-                let Some(plan) = plan::Plan::read(&paths.subscription()) else {
-                    return Err(fail::setup(
-                        "not_subscribed",
-                        "Omacloud runs this connector, and the subscription's key isn't on this computer",
-                    )
-                    .hint("run this on the computer that subscribed; ending the subscription takes it down too")
-                    .into());
-                };
-                plan.disconnect(&name)?;
-            } else if !account.is_empty() {
-                let api = cloudflare::Api::with_leave()?;
-                api.remove(&account, &format!("omacloud-{name}"))?;
-            }
-            known.retain(|c| c["name"] != json!(name));
-            fs::write(paths.agents(), Value::Array(known).to_string())?;
-            Ok(Response::new(json!({ "removed": name }), format!("removed the connector {name}")).human(format!(
-                "The connector {name} is gone: no agent reaches anything through it. It held the keys to your storage \
-                 and files sealed under its passphrase; if that passphrase may have leaked, change them: `omacloud \
-                 rotate` and `omacloud bucket set-key`."
-            )))
-        }
-    }
 }
 
 /// After the account moved to a new repository key: no browser that stayed

@@ -36,7 +36,7 @@ test("the pages are served, and nothing else", async () => {
 	// nothing is kept for anyone, passkeys included, until Stripe's keys and the database are there
 	assert.equal((await get("/api/subscription")).status, 404);
 	assert.equal((await get(`/subscribe/${"a".repeat(64)}`)).status, 404);
-	for (const gone of ["/signin", "/s", "/connector/worker.js"]) assert.equal((await get(gone)).status, 404, gone);
+	for (const gone of ["/signin", "/s", "/connector/worker.js", "/cloudflare/callback?code=abc&state=43121.xyz"]) assert.equal((await get(gone)).status, 404, gone);
 	assert.equal((await get("/", "POST")).status, 404);
 });
 
@@ -87,11 +87,7 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	assert.equal((await get("/filesystem")).status, 404);
 });
 
-test("Cloudflare's sign-in comes back through here to the command that started it, and to nowhere else", async () => {
-	const back = await get("/cloudflare/callback?code=abc&state=43121.xyz");
-	assert.equal(back.status, 302);
-	assert.equal(back.headers.get("location"), "http://127.0.0.1:43121/callback?code=abc&state=43121.xyz");
-	for (const state of ["", "80.x", "evil.example", "99999.x", "43121x"]) assert.equal((await get(`/cloudflare/callback?code=abc&state=${state}`)).status, 400, state);
+test("the logo and the health check carry their own headers", async () => {
 	assert.match((await get("/logo.svg")).headers.get("content-type") ?? "", /svg/);
 	assert.equal((await get("/logo.svg")).headers.get("x-content-type-options"), "nosniff");
 	assert.equal((await get("/health")).headers.get("cache-control"), "no-store");

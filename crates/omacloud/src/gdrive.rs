@@ -137,7 +137,7 @@ pub fn authorize(client_id: &str, client_secret: &str, token_url: Option<&str>) 
         ("Google Drive isn't connected", "Omacloud wasn't allowed."),
     )? {
         Came::Code(code) => code,
-        Came::Refused(_) => {
+        Came::Refused => {
             return Err(not_allowed("Omacloud wasn't allowed in Google Drive", "try again, and click Allow").into());
         }
         Came::TimedOut => {

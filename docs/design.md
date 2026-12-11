@@ -258,22 +258,13 @@ and every computer of the account can, Wi-Fi keys included.
   history unnoticed. They can delete everything: see below.
 - **Omacloud**, unless you ask it for one of the two things below, sees
   nothing: it runs no service your data or your computers talk to.
-- **Where a connector for agents runs, only if you set one up**
-  (`omacloud agents connect`, [cloud-agents.md](cloud-agents.md)): your own
-  Cloudflare account, or with a subscription Omacloud's. It holds the key to
-  your storage and the repository's key sealed under the connector's
-  passphrase, and opens them when an agent that signed in with the
-  passphrase first asks, holding them in memory from then on. So whoever runs it could read your files then, by
-  changing what it runs, and the agent's provider sees what the agent reads.
-  Nobody has a connector who didn't set one up.
 - **Omacloud, if you leave a passkey with it** (Use on My Other Devices in
   the browser page; `server/src/paid.ts`), keeps the hash of a key your
   computer made, the passkey's public key and what the browser sealed with
   the passkey (the same web code a device that stays signed in keeps). It
   can't open that: the key comes from the passkey, in your browser. It could
   withhold it, or hand it to someone who then still needs the passkey.
-  **With a subscription** it also keeps Stripe's ids for it, and runs your
-  connector as above.
+  **With a subscription** it also keeps Stripe's ids for it.
 - **A removed computer** keeps what it had synced before removal. With a new
   epoch it can't read what comes after; once the bucket's key changes and the
   old one is deleted it can't reach the bucket at all.
@@ -302,13 +293,12 @@ Omacloud doesn't keep a second copy elsewhere yet.
 
 Nobody but your computers and your recovery code can read file contents,
 names, settings or keys, except what you let in yourself: a browser you
-open your files in, and a connector for agents if you set one up (both
-above).
+open your files in (above).
 
 - **Programs you run, AI agents included,** can run `omacloud` as you. The
   commands that print a secret (the recovery code, a join code,
-  shares, an invite, a web code or link, the repository password, a
-  connector's passphrase) print it only in text
+  shares, an invite, a web code or link, the repository password) print it
+  only in text
   mode with stdin and stdout on a terminal, and refuse as JSON or into a
   pipe, so it doesn't land in a script's output, a JSON consumer or an
   agent's captured output by accident. That is a guard against accidents,

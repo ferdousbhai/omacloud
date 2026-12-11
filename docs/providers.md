@@ -29,8 +29,7 @@ them again. There is no object lock here: Google Drive's trash is what's left
 against a computer deleting files before it's cut off.
 
 Omacloud in a browser (`omacloud.computer/files/`) doesn't open Google Drive
-accounts yet; `omacloud mount` shows every file on a computer, and `omacloud
-agents connect` reaches them from cloud agents.
+accounts yet; `omacloud mount` shows every file on a computer.
 
 Leaving: `omacloud export --to <folder>` copies everything here for plain restic
 to read; `omacloud export` prints the command for restic through rclone

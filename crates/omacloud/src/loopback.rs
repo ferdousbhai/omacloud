@@ -1,8 +1,8 @@
 //! What asking someone's leave in their browser takes on this side, for
-//! Dropbox (`dropbox.rs`), Google Drive (`gdrive.rs`), and Cloudflare
-//! (`cloudflare.rs`) alike: a verifier and its challenge (PKCE), the browser
-//! sent off, a port on this computer where the answer comes back, and shared
-//! HTTP client / OAuth form-POST retry helpers.
+//! Dropbox (`dropbox.rs`) and Google Drive (`gdrive.rs`) alike: a verifier
+//! and its challenge (PKCE), the browser sent off, a port on this computer
+//! where the answer comes back, and shared HTTP client / OAuth form-POST
+//! retry helpers.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -87,7 +87,6 @@ pub fn open_browser(url: &str) {
         "OMACLOUD_DROPBOX_REFRESH_TOKEN",
         "OMACLOUD_GDRIVE_CLIENT_SECRET",
         "OMACLOUD_GDRIVE_REFRESH_TOKEN",
-        "OMACLOUD_CLOUDFLARE_TOKEN",
     ] {
         open.env_remove(var);
     }
@@ -116,8 +115,8 @@ fn reply(mut stream: &TcpStream, status: &str, (title, text): (&str, &str)) {
 /// How a browser came back, or didn't.
 pub enum Came {
     Code(String),
-    /// Turned down, in the other side's words if it gave any.
-    Refused(Option<String>),
+    /// Turned down.
+    Refused,
     TimedOut,
 }
 
@@ -186,7 +185,7 @@ pub fn wait_for_code(
             return Ok(Came::Code(code));
         }
         reply(&stream, "200 OK", refused);
-        return Ok(Came::Refused(said("error_description").or_else(|| said("error"))));
+        return Ok(Came::Refused);
     }
 }
 

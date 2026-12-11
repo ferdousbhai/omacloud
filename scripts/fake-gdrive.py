@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The part of Google Drive API v3 and Google OAuth2 Omacloud uses, in memory,
-for scripts/gdrive-sync.sh and connector tests.
+for scripts/gdrive-sync.sh.
 
 Supports:
 - OAuth2 loopback authorization (/oauth2/auth -> 302 with code & state),

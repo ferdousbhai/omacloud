@@ -27,7 +27,7 @@ const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><pat
 // it's all there: a deploy without Stripe's keys or the database serves the
 // pages and nothing else.
 function accounts(env: Env): Paid | null {
-	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT || !env.PASSKEY_SECRET || !env.CLOUDFLARE_API_TOKEN || !env.CLOUDFLARE_ACCOUNT) return null;
+	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT || !env.PASSKEY_SECRET) return null;
 	return {
 		store: d1Store(env.DB),
 		site: env.PUBLIC_URL.replace(/\/$/, ""),
@@ -35,17 +35,8 @@ function accounts(env: Env): Paid | null {
 		stripeWebhookSecret: env.STRIPE_WEBHOOK_SECRET,
 		stripeProduct: env.STRIPE_PRODUCT,
 		secret: env.PASSKEY_SECRET,
-		cloud: {
-			token: env.CLOUDFLARE_API_TOKEN,
-			account: env.CLOUDFLARE_ACCOUNT,
-			module: async (name) => {
-				const res = await env.ASSETS.fetch(new Request(`https://assets.invalid/connector/${name}`));
-				if (!res.ok) throw new Error(`missing connector module ${name} (${res.status})`);
-				return res.arrayBuffer();
-			},
-		},
-		// plans with storage, once there's a token that may make buckets
-		buckets: env.CLOUDFLARE_STORAGE_TOKEN ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
+		// storage is sold once there's a token that may make buckets, and the account they go in
+		buckets: env.CLOUDFLARE_STORAGE_TOKEN && env.CLOUDFLARE_ACCOUNT ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
 		fetch: (input, init) => fetch(input, init),
 		now: () => Math.floor(Date.now() / 1000),
 	};
@@ -167,7 +158,7 @@ export default {
 			if (url.pathname === "/") return Response.redirect(`${url.origin}/files/`, 302);
 			if (url.pathname === "/privacy") return secureDocument(pages.privacy());
 			if (url.pathname === "/terms") return secureDocument(pages.terms());
-			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(["100gb", "500gb"].includes(url.searchParams.get("plan") ?? "")));
+			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed());
 			if (url.pathname === "/llms.txt") return pages.llms(env);
 			if (url.pathname === "/health") return new Response("ok", { headers: { "cache-control": "no-store" } });
 			// for search engines: everything may be read, and where the pages are
@@ -179,25 +170,6 @@ export default {
 						"content-type": "image/svg+xml",
 						"cache-control": "public, max-age=86400, stale-while-revalidate=604800",
 						"x-content-type-options": "nosniff",
-					},
-				});
-			}
-			// Cloudflare sends a person back here after they allow Omacloud to
-			// put a connector in their account (`omacloud agents connect`):
-			// this passes them on to the command waiting on their computer,
-			// whose port the `state` it made begins with. What comes along is
-			// a code only that command can use (PKCE), so nothing is kept or
-			// usable here.
-			if (url.pathname === "/cloudflare/callback") {
-				const rawPort = (url.searchParams.get("state") ?? "").split(".")[0];
-				const port = /^\d+$/.test(rawPort) ? Number(rawPort) : NaN;
-				if (!Number.isInteger(port) || port < 1024 || port > 65535) return new Response("This isn't a sign-in Omacloud started.\n", { status: 400 });
-				return new Response(null, {
-					status: 302,
-					headers: {
-						location: `http://127.0.0.1:${port}/callback${url.search}`,
-						"cache-control": "no-store",
-						"referrer-policy": "no-referrer",
 					},
 				});
 			}

@@ -1,9 +1,8 @@
 // A repository kept in the person's Google Drive, read as s3.js and dropbox.js
 // read theirs: listing a folder, reading a file or a range of one, and writing
-// one object for an upload (used by the connector for agents).
+// one object for an upload. Nothing loads it yet.
 
-import { hex } from "./oauth.js";
-
+const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const MULTIPART_LIMIT = 5 * 1024 * 1024;
 const escapeQ = (s) => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
@@ -173,7 +172,7 @@ export class Gdrive {
 	}
 
 	// write an object by its whole path from My Drive root (not under the
-	// repository's): what a connector writes goes beside the repository in omacloud-inbox
+	// repository's), as an upload goes beside the repository in omacloud-inbox
 	async put(key, bytes) {
 		const parts = String(key).replace(/^\/+/, "").split("/").filter(Boolean);
 		const name = parts.pop();

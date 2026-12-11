@@ -6,20 +6,14 @@
 //   (`/api/passkeys`). This keeps what the browser sealed with the passkey,
 //   when its owner chose to leave it here, and hands it back to whoever
 //   proves the passkey. It can't open it.
-// - For a subscriber (a key Stripe says is paid for): their connector for
-//   agents runs in Omacloud's Cloudflare account, not their own
-//   (`/api/connectors`). Its settings hold their keys sealed under the
-//   connector's passphrase, which never comes here: see connector/oauth.js.
-//
-// - For a subscriber on a plan with storage, once the site is given the
-//   means (`buckets`): a bucket of their own in Omacloud's Cloudflare
+// - For a subscriber (a key Stripe says is paid for), once the site is given
+//   the means (`buckets`): a bucket of their own in Omacloud's Cloudflare
 //   account and its key, handed to their computer once (`/api/storage`,
 //   storage.ts). It holds what only their computers can decrypt, and is
 //   deleted when the subscription ends.
 //
 // No email, name or cookie: Stripe holds who paid, this holds that an id did.
 
-import { type Cloud, deployConnector, removeConnector } from "./hosting.ts";
 import { type Buckets, dropBucket, dropKey, emptyBucket, endpoint, makeBucket, makeKey, usage } from "./storage.ts";
 
 export interface Subscriber {
@@ -28,7 +22,7 @@ export interface Subscriber {
 	subscription: string;
 	status: string;
 	until: number;
-	// which of PLANS; absent on one from before there were several
+	// which of PLANS; absent on one from before storage was sold, which has none
 	plan?: string;
 }
 // A subscriber's bucket here: its name and its key's id (never the secret).
@@ -48,12 +42,6 @@ export interface Storage {
 	account?: string | null;
 	sealed?: string | null;
 }
-export interface Connector {
-	subscriber: string;
-	name: string;
-	script: string;
-	url: string;
-}
 export interface Passkey {
 	credential: string;
 	subscriber: string;
@@ -67,9 +55,6 @@ export interface Store {
 	subscriber(id: string): Promise<Subscriber | null>;
 	bySubscription(subscription: string): Promise<Subscriber | null>;
 	putSubscriber(s: Subscriber): Promise<void>;
-	connectors(id: string): Promise<Connector[]>;
-	putConnector(c: Connector): Promise<void>;
-	dropConnector(id: string, name: string): Promise<void>;
 	passkey(credential: string): Promise<Passkey | null>;
 	passkeyCount(id: string): Promise<number>;
 	putPasskey(p: Passkey): Promise<void>;
@@ -90,32 +75,26 @@ export interface Paid {
 	stripeProduct: string;
 	// signs passkey challenges
 	secret: string;
-	cloud: Cloud;
-	// the means to make buckets; without it no plan with storage is sold
+	// the means to make buckets; without it nothing is sold
 	buckets?: Buckets;
 	fetch: typeof fetch;
 	now: () => number;
 }
 
 // What's sold, a month: storage, `bytes` of it, priced to cover R2's with
-// room over, and Omacloud running the connector for agents with it.
-// `connector` (the connector alone, $4) is sold no more and kept for a
-// subscription that has it.
-const PLANS: Record<string, { cents: number; bytes: number; sold: boolean }> = {
-	"100gb": { cents: 399, bytes: 100e9, sold: true },
-	"500gb": { cents: 999, bytes: 500e9, sold: true },
-	connector: { cents: 400, bytes: 0, sold: false },
+// room over.
+const PLANS: Record<string, { cents: number; bytes: number }> = {
+	"100gb": { cents: 399, bytes: 100e9 },
+	"500gb": { cents: 999, bytes: 500e9 },
 };
-const sold = (plan: unknown): plan is string => typeof plan === "string" && plan in PLANS && PLANS[plan].sold;
-const planOf = (s: Subscriber | null) => PLANS[s?.plan ?? "connector"] ?? PLANS.connector;
+const sold = (plan: unknown): plan is string => typeof plan === "string" && Object.hasOwn(PLANS, plan);
+// how much storage a subscriber's plan holds: none on one from before storage was sold
+const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].bytes : 0);
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE =
 	"Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. When the subscription ends, that storage is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
-const MOST_CONNECTORS = 5;
 // few: nothing is paid for these, and a person has only so many devices
 const MOST_PASSKEYS = 5;
-// a Worker's secret is at most 5 KB
-const MOST_SETTINGS = 5000;
 const MOST_SEALED = 8192;
 const CHALLENGE_VALID = 300;
 
@@ -169,27 +148,18 @@ async function stripe(p: Paid, path: string, params?: Record<string, string>): P
 
 // A subscriber who stopped paying keeps nothing running here. (Their
 // passkeys stay: those were never what the subscription was for.)
+// Their bucket: the key is taken back now and R2 told to empty it; the
+// bucket itself goes once it's empty (`sweep`).
 async function end(p: Paid, id: string): Promise<void> {
-	const [connectors, kept] = await Promise.all([p.store.connectors(id), p.store.storage(id)]);
+	const kept = await p.store.storage(id);
+	if (!kept || kept.ended || !p.buckets) return;
+	const buckets = p.buckets;
 	await Promise.all([
-		...connectors.map(async (c) => {
-			await removeConnector(p.cloud, p.fetch, c.script);
-			await p.store.dropConnector(id, c.name);
-		}),
-		// their bucket: the key is taken back now and R2 told to empty it; the
-		// bucket itself goes once it's empty (`sweep`)
-		kept && !kept.ended && p.buckets
-			? (async () => {
-					const buckets = p.buckets!;
-					await Promise.all([
-						dropKey(buckets, p.fetch, kept.key),
-						kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined,
-						emptyBucket(buckets, p.fetch, kept.bucket),
-					]);
-					await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
-				})()
-			: undefined,
+		dropKey(buckets, p.fetch, kept.key),
+		kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined,
+		emptyBucket(buckets, p.fetch, kept.bucket),
 	]);
+	await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
 }
 
 // Delete the buckets of ended subscriptions that R2 has emptied by now. Run
@@ -222,7 +192,7 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	const o = event.data.object;
 	if (event.type === "checkout.session.completed" && /^[0-9a-f]{64}$/.test(o.client_reference_id ?? "") && o.subscription) {
 		const was = await p.store.subscriber(o.client_reference_id);
-		const plan = typeof o.metadata?.plan === "string" && o.metadata.plan in PLANS ? o.metadata.plan : "connector";
+		const plan = sold(o.metadata?.plan) ? o.metadata.plan : undefined;
 		const until = was && was.subscription === String(o.subscription) ? was.until : 0;
 		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status: "active", until, plan });
 	}
@@ -234,7 +204,7 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 		if (s && (bySub || !s.subscription || s.subscription === subId || !active(s))) {
 			const status = event.type.endsWith("deleted") ? "canceled" : String(o.status);
 			const until = Number(o.current_period_end ?? o.items?.data?.[0]?.current_period_end ?? s.until);
-			const plan = typeof o.metadata?.plan === "string" && o.metadata.plan in PLANS ? o.metadata.plan : s.plan;
+			const plan = sold(o.metadata?.plan) ? o.metadata.plan : s.plan;
 			const now = { ...s, subscription: subId, status, until, plan };
 			await p.store.putSubscriber(now);
 			if (!active(now)) await end(p, s.id);
@@ -356,14 +326,13 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	const id = await who(req);
 	if (!id) return refuse(401, "no_key", "this needs the account's key");
 	if (path === "/api/subscription" && req.method === "GET") {
-		const [subscriber, connectors, passkeys] = await Promise.all([p.store.subscriber(id), p.store.connectors(id), p.store.passkeyCount(id)]);
+		const [subscriber, passkeys] = await Promise.all([p.store.subscriber(id), p.store.passkeyCount(id)]);
 		return json({
 			active: active(subscriber),
 			status: subscriber?.status ?? "none",
 			until: subscriber?.until ?? 0,
-			plan: active(subscriber) ? (subscriber.plan ?? "connector") : "none",
-			storage: active(subscriber) ? planOf(subscriber).bytes : 0,
-			connectors: connectors.map((c) => ({ name: c.name, url: c.url })),
+			plan: active(subscriber) ? (subscriber.plan ?? "none") : "none",
+			storage: active(subscriber) ? quotaOf(subscriber) : 0,
 			passkeys,
 		});
 	}
@@ -380,7 +349,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
 		const plan = sold(asked.plan) ? asked.plan : null;
 		if (!plan || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
-		if (plan === (subscriber.plan ?? "connector")) return json({ plan, changed: false });
+		if (plan === subscriber.plan) return json({ plan, changed: false });
 		if (kept && !kept.ended) {
 			const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
 			if (held.bytes > PLANS[plan].bytes) {
@@ -414,7 +383,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	// again from the recovery code, with no other left to give it the key.
 	if (path === "/api/storage" && p.buckets) {
 		const [subscriber, kept] = await Promise.all([p.store.subscriber(id), p.store.storage(id)]);
-		const quota = planOf(subscriber).bytes;
+		const quota = quotaOf(subscriber);
 		if (!active(subscriber) || !quota) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
 		if (req.method === "GET") {
 			// how full it is, for the computers to stop at the plan's size
@@ -450,16 +419,6 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		await p.store.putStorage({ ...kept, account: asked.account, sealed: asked.sealed });
 		return json({ kept: true });
 	}
-	// taking things away needs no subscription: what ended may still be there
-	const connector = path.match(/^\/api\/connectors\/([a-z0-9-]{1,40})$/);
-	if (connector && req.method === "DELETE") {
-		const found = (await p.store.connectors(id)).find((c) => c.name === connector[1]);
-		if (found) {
-			await removeConnector(p.cloud, p.fetch, found.script);
-			await p.store.dropConnector(id, found.name);
-		}
-		return json({ removed: connector[1] });
-	}
 	const passkey = path.match(/^\/api\/passkeys(?:\/([A-Za-z0-9_-]{1,1400}))?$/);
 	if (passkey && req.method === "DELETE") {
 		await p.store.dropPasskeys(id, passkey[1]);
@@ -475,26 +434,6 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		if (!held && count >= MOST_PASSKEYS) return refuse(409, "too_many", `an account keeps at most ${MOST_PASSKEYS} passkeys here`);
 		await p.store.putPasskey({ credential: asked.credential, subscriber: id, public_key: asked.public_key, alg: asked.alg, sealed: asked.sealed });
 		return json({ kept: true });
-	}
-
-	if (connector && req.method === "PUT") {
-		const [subscriber, known, settings] = await Promise.all([p.store.subscriber(id), p.store.connectors(id), req.text()]);
-		if (!active(subscriber)) return refuse(402, "not_subscribed", "this needs a subscription: `omacloud subscribe`");
-		let said: Record<string, unknown>;
-		try {
-			said = JSON.parse(settings);
-		} catch {
-			return refuse(400, "bad_settings", "a connector's settings are JSON");
-		}
-		// only settings whose keys are sealed: this never holds one it could open
-		if (settings.length > MOST_SETTINGS || typeof said.sealed !== "string" || "storage" in said || "key" in said || "upload" in said) {
-			return refuse(400, "bad_settings", "a connector's settings hold its keys sealed, and nothing else of them");
-		}
-		if (known.length >= MOST_CONNECTORS && !known.some((c) => c.name === connector[1])) return refuse(409, "too_many", `a subscription runs at most ${MOST_CONNECTORS} connectors`);
-		const script = `oc-${id.slice(0, 16)}-${connector[1]}`;
-		const address = await deployConnector(p.cloud, p.fetch, script, settings);
-		await p.store.putConnector({ subscriber: id, name: connector[1], script, url: address });
-		return json({ url: address });
 	}
 	return refuse(404, "not_found", "nothing is here");
 }
@@ -512,7 +451,6 @@ export function d1Store(db: D1Database): Store {
 			.batch([
 				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
-				db.prepare("CREATE TABLE IF NOT EXISTS connectors (subscriber TEXT NOT NULL, name TEXT NOT NULL, script TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY (subscriber, name))"),
 				db.prepare("CREATE TABLE IF NOT EXISTS passkeys (credential TEXT PRIMARY KEY, subscriber TEXT NOT NULL, public_key TEXT NOT NULL, alg INTEGER NOT NULL, sealed TEXT NOT NULL)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS passkeys_subscriber ON passkeys (subscriber)"),
 				db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
@@ -541,9 +479,6 @@ export function d1Store(db: D1Database): Store {
 		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
 		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
 		putSubscriber: (s) => run("INSERT OR REPLACE INTO subscribers (id, customer, subscription, status, until, plan) VALUES (?, ?, ?, ?, ?, ?)", s.id, s.customer, s.subscription, s.status, s.until, s.plan ?? null),
-		connectors: (id) => all<Connector>("SELECT subscriber, name, script, url FROM connectors WHERE subscriber = ? ORDER BY name", id),
-		putConnector: (c) => run("INSERT OR REPLACE INTO connectors (subscriber, name, script, url) VALUES (?, ?, ?, ?)", c.subscriber, c.name, c.script, c.url),
-		dropConnector: (id, name) => run("DELETE FROM connectors WHERE subscriber = ? AND name = ?", id, name),
 		passkey: (c) => one<Passkey>("SELECT credential, subscriber, public_key, alg, sealed FROM passkeys WHERE credential = ?", c),
 		passkeyCount: async (id) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM passkeys WHERE subscriber = ?", id))?.n ?? 0,
 		putPasskey: (k) => run("INSERT OR REPLACE INTO passkeys (credential, subscriber, public_key, alg, sealed) VALUES (?, ?, ?, ?, ?)", k.credential, k.subscriber, k.public_key, k.alg, k.sealed),

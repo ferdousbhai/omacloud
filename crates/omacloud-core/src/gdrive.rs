@@ -15,7 +15,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    str::FromStr,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -114,8 +113,6 @@ pub(crate) struct DriveFile {
     pub name: String,
     #[serde(default)]
     pub size: Option<String>,
-    #[serde(default)]
-    pub modified_time: Option<String>,
     #[serde(default)]
     pub trashed: bool,
     #[serde(default)]
@@ -672,9 +669,9 @@ impl GdriveClient {
             return Ok(Vec::new());
         }
         let fields = if include_props {
-            "nextPageToken,files(id,name,size,modifiedTime,parents,appProperties)"
+            "nextPageToken,files(id,name,size,parents,appProperties)"
         } else {
-            "nextPageToken,files(id,name,size,modifiedTime,parents)"
+            "nextPageToken,files(id,name,size,parents)"
         };
         let mut out = Vec::new();
         for chunk in parent_ids.chunks(LIST_PARENT_BATCH) {
@@ -718,9 +715,9 @@ impl GdriveClient {
             escape_q(name)
         );
         let fields = if include_props {
-            "nextPageToken,files(id,name,size,modifiedTime,parents,appProperties)"
+            "nextPageToken,files(id,name,size,parents,appProperties)"
         } else {
-            "nextPageToken,files(id,name,size,modifiedTime,parents)"
+            "nextPageToken,files(id,name,size,parents)"
         };
         let found = self.list_query(&q, fields, Some("createdTime,id"))?;
         if let Some(first) = found.first() {
@@ -735,7 +732,7 @@ impl GdriveClient {
     pub(crate) fn get_metadata(&self, file_id: &str) -> Result<DriveFile, GdriveError> {
         let url = url_with_params(
             &format!("{}/drive/v3/files/{file_id}", self.api_url),
-            &[("fields", "id,name,size,modifiedTime,trashed,appProperties")],
+            &[("fields", "id,name,size,trashed,appProperties")],
         )?;
         let (status, bytes) = self.send_bytes(true, |tok| {
             self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
@@ -808,10 +805,7 @@ impl GdriveClient {
             let (content_type, body) = build_multipart(&meta, bytes);
             let url = url_with_params(
                 &upload_base,
-                &[
-                    ("uploadType", "multipart"),
-                    ("fields", "id,name,size,modifiedTime,appProperties"),
-                ],
+                &[("uploadType", "multipart"), ("fields", "id,name,size,appProperties")],
             )?;
             let (status, resp_bytes) = self.send_bytes(retry_transient, |tok| {
                 self.http
@@ -828,10 +822,7 @@ impl GdriveClient {
             let payload = Bytes::copy_from_slice(bytes);
             let url = url_with_params(
                 &upload_base,
-                &[
-                    ("uploadType", "resumable"),
-                    ("fields", "id,name,size,modifiedTime,appProperties"),
-                ],
+                &[("uploadType", "resumable"), ("fields", "id,name,size,appProperties")],
             )?;
             let mut session_attempt = 0usize;
             loop {
@@ -1825,120 +1816,6 @@ impl Coordinator for GdriveCoordinator {
             Err(GdriveError::NotFound(_)) => Ok(Some(String::new())),
             Err(e) => Err(e).context("checking for changes on Google Drive"),
         }
-    }
-}
-
-/// Google Drive backing for [`crate::bucket::Inbox`]: agent connector writes
-/// leave sealed files in `<root>/omacloud-inbox/` beside the repository.
-pub(crate) struct GdriveInbox {
-    client: GdriveClient,
-}
-
-impl GdriveInbox {
-    pub fn new(repo: &RepoSpec, root: &str) -> Result<Self> {
-        Ok(Self {
-            client: GdriveClient::from_options(&repo.options, Some(root))?,
-        })
-    }
-
-    pub fn marker(&self) -> Result<Option<String>> {
-        let Some(dir_ids) = self
-            .client
-            .resolve_folder(&[])
-            .context("finding inbox on Google Drive")?
-        else {
-            return Ok(None);
-        };
-        let found = self
-            .client
-            .find_files(&dir_ids, CHANGED, false)
-            .context("finding inbox marker on Google Drive")?;
-        let Some(file) = found.into_iter().next() else {
-            return Ok(None);
-        };
-        match self.client.download(&file.id, None) {
-            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            Err(GdriveError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e).context("reading inbox marker on Google Drive"),
-        }
-    }
-
-    pub fn waiting(&self) -> Result<Vec<(String, u64)>> {
-        let Some(dir_ids) = self
-            .client
-            .resolve_folder(&[])
-            .context("finding inbox on Google Drive")?
-        else {
-            return Ok(Vec::new());
-        };
-        let files = self
-            .client
-            .list_files_in(&dir_ids, false)
-            .context("listing inbox on Google Drive")?;
-        let mut found = Vec::new();
-        for f in files {
-            if f.name == CHANGED {
-                continue;
-            }
-            let written = f
-                .modified_time
-                .as_deref()
-                .and_then(|s| rustic_core::jiff::Timestamp::from_str(s).ok())
-                .and_then(|t| u64::try_from(t.as_second()).ok())
-                .unwrap_or(u64::MAX);
-            found.push((f.name, written));
-        }
-        Ok(found)
-    }
-
-    pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        let Some(dir_ids) = self
-            .client
-            .resolve_folder(&[])
-            .context("finding inbox on Google Drive")?
-        else {
-            bail!("inbox folder is missing on Google Drive");
-        };
-        if let Some(cached) = self.client.cached_file_id(&dir_ids, name) {
-            match self.client.download(&cached, None) {
-                Ok(bytes) => return Ok(bytes.to_vec()),
-                Err(GdriveError::NotFound(_)) => self.client.evict_file_id(&dir_ids, name),
-                Err(e) => return Err(e).context("reading upload from Google Drive"),
-            }
-        }
-        let id = self
-            .client
-            .find_files(&dir_ids, name, false)
-            .context("finding upload on Google Drive")?
-            .into_iter()
-            .next()
-            .context("upload is gone from Google Drive")?
-            .id;
-        self.client
-            .download(&id, None)
-            .map(|b| b.to_vec())
-            .context("reading upload from Google Drive")
-    }
-
-    pub fn remove(&self, name: &str) -> Result<()> {
-        let Some(dir_ids) = self
-            .client
-            .resolve_folder(&[])
-            .context("finding inbox on Google Drive")?
-        else {
-            return Ok(());
-        };
-        let found = self
-            .client
-            .find_files(&dir_ids, name, false)
-            .context("finding upload to remove on Google Drive")?;
-        self.client.evict_file_id(&dir_ids, name);
-        for f in found {
-            self.client
-                .delete_file(&f.id)
-                .context("removing upload from Google Drive")?;
-        }
-        Ok(())
     }
 }
 

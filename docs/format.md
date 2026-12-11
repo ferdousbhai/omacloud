@@ -398,13 +398,8 @@ the session's public key, `until` in Unix seconds, and the member that
 signed. `omacloud-inbox/changed` holds 16 random raw bytes, rewritten after
 each batch (`web/app.js`).
 
-An endorsement of a connector for agents ([cloud-agents.md](cloud-agents.md))
-also holds `"agent":{"name":"agents","folders":["Documents/Notes"]}`, and is
-signed in the JSON form under a domain of its own (compact, keys sorted):
-`{"device":…,"domain":"omacloud-agent-key-v1","folders":[…],"key":…,"name":…,"until":…}`.
-An upload under one must have its `path` in one of `folders`, and goes over
-a file that's there; a browser's never does (`inbox.rs`, `Agent`, `open`;
-`omacloud/src/uploads.rs`, `save`).
+An upload never goes over a file that's there: it is saved beside it
+(`omacloud/src/uploads.rs`, `save`). Google Drive accounts have no inbox.
 
 The inbox is always under the epoch 0 `root`, not under `omacloud-e<n>`
 (`bucket.rs`, `Inbox::beside` with `config.repo`; `main.rs`,

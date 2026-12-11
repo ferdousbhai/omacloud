@@ -25,7 +25,7 @@ for arg; do
   esac
 done
 ((changed)) || [[ ${#base[@]} == 0 ]] || { echo "usage: bin/check [--changed [--list] [BASE]]" >&2; exit 2; }
-groups="rust app sync connector bar server packaging"
+groups="rust app sync bar server packaging"
 run=$groups decision=
 if ((changed)) && [[ ${CHECK_ALL:-} == 1 ]]; then
   decision="everything: CHECK_ALL=1"
@@ -79,6 +79,8 @@ if want rust; then
   cargo clippy --locked --workspace --all-targets -- -D warnings
   step "cargo test"
   cargo test --locked --workspace
+  step "the browser page's reader builds to WebAssembly (needs Rust's wasm32 target)"
+  cargo check --locked -q -p omacloud-web --target wasm32-unknown-unknown
 fi
 
 # The app is built for its QA, and that build is the one whose links are checked.
@@ -120,7 +122,7 @@ if want app; then
   [[ $qa_failed == 0 ]] || exit 1
 fi
 
-if want rust || want sync || want connector; then
+if want rust || want sync; then
   cargo build --locked -q --workspace --bin omacloud
 fi
 if want rust; then
@@ -167,10 +169,6 @@ if want sync; then
   beside "an account in Google Drive" scripts/gdrive-sync.sh "$target/debug/omacloud"
   beside "daemons keeping up with changing files and choices" scripts/s3-choices.sh "$target/debug/omacloud"
   beside "an account in storage Omacloud runs, and back into it with the recovery code" scripts/hosted-storage.sh "$target/debug/omacloud"
-fi
-if want connector; then
-  beside "the connector for agents, on stand-ins for the storage and for Cloudflare (needs node and Rust's wasm32 target)" \
-    scripts/connector.sh "$target/debug/omacloud"
 fi
 if want server; then beside "server" server; fi
 # The scripts' syntax is checked whatever changed.

@@ -56,7 +56,6 @@ class Handler(BaseHTTPRequestHandler):
                 "until": 0,
                 "plan": "100gb" if paid else "none",
                 "storage": QUOTA if paid else 0,
-                "connectors": [],
                 "passkeys": 0,
             })
         if method == "POST" and path == "/api/plan":

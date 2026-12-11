@@ -210,40 +210,24 @@ impl Links {
 /// repository (see [`crate::inbox`]).
 const INBOX: &str = "omacloud-inbox";
 
-enum InboxStore {
-    Opendal(opendal::Operator),
-    Gdrive(crate::gdrive::GdriveInbox),
-}
-
-/// The inbox in an account's storage: sealed files a browser or agent connector
-/// put there, and a `changed` object it rewrites after each, so a computer
-/// learns of one with a single read.
+/// The inbox in an account's storage: sealed files a browser put there, and
+/// a `changed` object it rewrites after each, so a computer learns of one
+/// with a single read. Google Drive has none: a browser doesn't open it.
 pub struct Inbox {
-    store: InboxStore,
+    op: opendal::Operator,
     prefix: String,
 }
 
 impl Inbox {
     /// # Errors
     ///
-    /// If `repo` isn't at a remote provider, or its options don't make a client.
+    /// If `repo` isn't in a bucket or Dropbox, or its options don't make a client.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
-        let prefix = repo.under_root(INBOX);
-        if repo.is_gdrive() {
-            let gdrive = crate::gdrive::GdriveInbox::new(repo, &prefix)?;
-            return Ok(Self {
-                store: InboxStore::Gdrive(gdrive),
-                prefix,
-            });
-        }
-        let (op, prefix) = opendal_beside(repo, INBOX, "uploads need the repository at a remote provider", true)?;
-        Ok(Self {
-            store: InboxStore::Opendal(op),
-            prefix,
-        })
+        let (op, prefix) = opendal_beside(repo, INBOX, "uploads need the repository in a bucket or Dropbox", true)?;
+        Ok(Self { op, prefix })
     }
 
-    /// The inbox's folder in the storage, as a browser or connector writes to it.
+    /// The inbox's folder in the storage, as a browser writes to it.
     #[must_use]
     pub fn prefix(&self) -> &str {
         self.prefix.trim_matches('/')
@@ -255,13 +239,10 @@ impl Inbox {
     ///
     /// If the storage can't be reached.
     pub fn marker(&self) -> Result<Option<String>> {
-        match &self.store {
-            InboxStore::Gdrive(g) => g.marker(),
-            InboxStore::Opendal(op) => match runtime().block_on(op.read(CHANGED)) {
-                Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e).context("reading the inbox's marker"),
-            },
+        match runtime().block_on(self.op.read(CHANGED)) {
+            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("reading the inbox's marker"),
         }
     }
 
@@ -273,51 +254,46 @@ impl Inbox {
     ///
     /// If the storage can't be reached.
     pub fn waiting(&self) -> Result<Vec<(String, u64)>> {
-        match &self.store {
-            InboxStore::Gdrive(g) => g.waiting(),
-            InboxStore::Opendal(op) => runtime().block_on(async {
-                let mut found = Vec::new();
-                for entry in op.list("/").await.context("listing the inbox")? {
-                    let name = entry.path().to_string();
-                    if name.ends_with('/') || name == CHANGED {
-                        continue;
-                    }
-                    let last_mod = match entry.metadata().last_modified() {
-                        Some(t) => Some(t),
-                        None => match op.stat(&name).await {
-                            Ok(meta) => meta.last_modified(),
-                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                            Err(e) => return Err(e).context("looking at an upload"),
-                        },
-                    };
-                    let written = last_mod.map_or(u64::MAX, |t| {
-                        u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
-                    });
-                    found.push((name, written));
+        let op = &self.op;
+        runtime().block_on(async {
+            let mut found = Vec::new();
+            for entry in op.list("/").await.context("listing the inbox")? {
+                let name = entry.path().to_string();
+                if name.ends_with('/') || name == CHANGED {
+                    continue;
                 }
-                Ok(found)
-            }),
-        }
+                let last_mod = match entry.metadata().last_modified() {
+                    Some(t) => Some(t),
+                    None => match op.stat(&name).await {
+                        Ok(meta) => meta.last_modified(),
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e).context("looking at an upload"),
+                    },
+                };
+                let written = last_mod.map_or(u64::MAX, |t| {
+                    u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
+                });
+                found.push((name, written));
+            }
+            Ok(found)
+        })
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached or the file is gone.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        match &self.store {
-            InboxStore::Gdrive(g) => g.read(name),
-            InboxStore::Opendal(op) => Ok(runtime().block_on(op.read(name)).context("reading an upload")?.to_vec()),
-        }
+        Ok(runtime()
+            .block_on(self.op.read(name))
+            .context("reading an upload")?
+            .to_vec())
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached.
     pub fn remove(&self, name: &str) -> Result<()> {
-        match &self.store {
-            InboxStore::Gdrive(g) => g.remove(name),
-            InboxStore::Opendal(op) => runtime().block_on(op.delete(name)).context("removing an upload"),
-        }
+        runtime().block_on(self.op.delete(name)).context("removing an upload")
     }
 }
 

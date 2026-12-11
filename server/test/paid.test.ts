@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Connector, type Paid, type Passkey, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
+import { type Paid, type Passkey, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
 
-// What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare.
+// What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare's R2.
 
 const site = "https://omacloud.computer";
 const sha = async (words: string) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(words)));
@@ -13,7 +13,6 @@ const id = (await sha(key)).toString("hex");
 
 function memory(): Store {
 	const subscribers = new Map<string, Subscriber>();
-	const connectors = new Map<string, Connector>();
 	const passkeys = new Map<string, Passkey>();
 	const storage = new Map<string, Storage>();
 	return {
@@ -27,9 +26,6 @@ function memory(): Store {
 		subscriber: async (i) => subscribers.get(i) ?? null,
 		bySubscription: async (s) => [...subscribers.values()].find((x) => x.subscription === s) ?? null,
 		putSubscriber: async (s) => void subscribers.set(s.id, s),
-		connectors: async (i) => [...connectors.values()].filter((c) => c.subscriber === i),
-		putConnector: async (c) => void connectors.set(`${c.subscriber}/${c.name}`, c),
-		dropConnector: async (i, name) => void connectors.delete(`${i}/${name}`),
 		passkey: async (c) => passkeys.get(c) ?? null,
 		passkeyCount: async (i) => [...passkeys.values()].filter((k) => k.subscriber === i).length,
 		putPasskey: async (k) => void passkeys.set(k.credential, k),
@@ -53,8 +49,6 @@ function tier() {
 		if (url.endsWith("/checkout/sessions")) return Response.json({ url: "https://checkout.stripe.com/c/pay/one" });
 		if (url.endsWith("/billing_portal/sessions")) return Response.json({ url: "https://billing.stripe.com/p/one" });
 		if (url.includes("/v1/subscriptions/")) return Response.json({ id: "sub_1", items: { data: [{ id: "si_1" }] } });
-		if (url.endsWith("/workers/subdomain")) return Response.json({ success: true, result: { subdomain: "omacloud" } });
-		if (url.includes("/workers/scripts/")) return Response.json({ success: true, result: {} });
 		// R2 and its keys, as storage.ts asks for them
 		if (url.endsWith("/graphql")) {
 			return Response.json({
@@ -85,7 +79,6 @@ function tier() {
 		stripeWebhookSecret: "whsec",
 		stripeProduct: "prod_one",
 		secret: "challenge secret",
-		cloud: { token: "cf", account: "acct", module: async (name) => new TextEncoder().encode(`// ${name}`).buffer as ArrayBuffer },
 		fetch: net,
 		now: () => 1_800_000_000,
 	};
@@ -103,7 +96,6 @@ function fromStripe(p: Paid, type: string, object: object, secret = p.stripeWebh
 	return call(p, "/api/stripe", { method: "POST", body, headers: { "stripe-signature": `t=${t},v1=${v1}` } });
 }
 const subscribe = (p: Paid) => fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1" });
-const settings = JSON.stringify({ v: 2, sealed: "c2VhbGVk", folders: ["Notes"], write: true, secret: "s", passphrase_hash: "h" });
 
 test("subscribing goes to Stripe's checkout, and only Stripe says who has paid", async () => {
 	const { p, asked } = tier();
@@ -123,7 +115,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.equal(checkout.get("subscription_data[metadata][subscriber]"), id);
 	// the payment page itself says what ends with the subscription
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /storage is deleted/);
-	// the connector alone is sold no more
+	// the connector alone, once sold, is no plan now
 	assert.equal((await call(p, `/subscribe/${id}?plan=connector`)).status, 404);
 	// a promotion code is taken, and with nothing to pay no card is asked for
 	assert.equal(checkout.get("allow_promotion_codes"), "true");
@@ -131,7 +123,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	// an address that isn't one is that, subscribed or not
 	assert.equal((await call(p, "/api/nothing", { key })).status, 404);
 
-	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, plan: "none", storage: 0, connectors: [], passkeys: 0 });
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), { active: false, status: "none", until: 0, plan: "none", storage: 0, passkeys: 0 });
 	assert.equal((await call(p, "/api/subscription")).status, 401);
 	// a notice anyone could send does nothing
 	assert.equal((await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "c", subscription: "s" }, "guess")).status, 400);
@@ -147,36 +139,12 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.equal((await said(await call(p, "/api/portal", { method: "POST", key }))).url, "https://billing.stripe.com/p/one");
 });
 
-test("a subscriber's connector runs here, with its keys sealed, until they stop paying", async () => {
+test("connectors for agents are run here no more", async () => {
 	const { p, asked } = tier();
-	const put = (body: string, k = key) => call(p, "/api/connectors/agents", { method: "PUT", body, key: k });
-	assert.equal((await put(settings)).status, 402);
 	await subscribe(p);
-	// keys this could read are never taken
-	assert.equal((await put(JSON.stringify({ ...JSON.parse(settings), key: { encrypt: "x" } }))).status, 400);
-	assert.equal((await put(JSON.stringify({ folders: [] }))).status, 400);
-	assert.equal((await put("x".repeat(6000))).status, 400);
-	assert.equal(asked.filter((a) => a.url.includes("cloudflare")).length, 0);
-
-	const made = await put(settings);
-	const script = `oc-${id.slice(0, 16)}-agents`;
-	assert.deepEqual(await made.json(), { url: `https://${script}.omacloud.workers.dev` });
-	const upload = asked.find((a) => a.method === "PUT" && a.url.endsWith(`/accounts/acct/workers/scripts/${script}`));
-	const form = upload?.body as FormData;
-	const metadata = JSON.parse(await (form.get("metadata") as File).text());
-	assert.equal(metadata.main_module, "worker.js");
-	assert.deepEqual(metadata.bindings, [{ type: "secret_text", name: "OMACLOUD", text: settings }]);
-	assert.equal((form.get("omacloud_web.wasm") as File).type, "application/wasm");
-	assert.equal((form.get("files.js") as File).type, "application/javascript+module");
-	assert.deepEqual((await said(await call(p, "/api/subscription", { key }))).connectors, [{ name: "agents", url: `https://${script}.omacloud.workers.dev` }]);
-	// another subscription's key reaches none of it
-	assert.deepEqual((await said(await call(p, "/api/subscription", { key: "b".repeat(64) }))).connectors, []);
-
-	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
-	assert.ok(asked.some((a) => a.method === "DELETE" && a.url.endsWith(`/workers/scripts/${script}`)));
-	const after = await said(await call(p, "/api/subscription", { key }));
-	assert.equal(after.active, false);
-	assert.deepEqual(after.connectors, []);
+	for (const method of ["PUT", "DELETE"]) assert.equal((await call(p, "/api/connectors/agents", { method, body: method === "PUT" ? "{}" : undefined, key })).status, 404, method);
+	assert.ok(!asked.some((a) => a.url.includes("/workers/")));
+	assert.equal("connectors" in (await said(await call(p, "/api/subscription", { key }))), false);
 });
 
 // A passkey as a browser makes one, and its proof of a challenge.
@@ -256,9 +224,10 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await call(p, `/subscribe/${id}?plan=500gb`)).status, 303);
 	assert.equal((asked[1].body as URLSearchParams).get("line_items[0][price_data][unit_amount]"), "999");
 
-	// the connector's plan, which a subscription from before may have, has no storage
+	// a subscription from before storage was sold names no plan, and has no storage
 	await subscribe(p);
-	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "connector");
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "none");
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).storage, 0);
 	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);
 
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
@@ -317,7 +286,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await said(full)).error.code, "too_full");
 	storedBytes.payload = 41e9;
 	assert.equal((await change("100gb")).status, 200);
-	// nor back to the connector alone, which isn't sold
+	// nor to the connector alone, which is no plan now
 	assert.equal((await change("connector")).status, 404);
 	assert.equal((await call(p, "/api/plan", { method: "POST", key: "b".repeat(64), body: JSON.stringify({ plan: "100gb" }) })).status, 402);
 

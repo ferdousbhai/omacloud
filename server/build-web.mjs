@@ -7,14 +7,13 @@
 //   versioning browser fetches with ?v=<hash> for immutable caching.
 
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { build } from "vite";
 
 const serverDir = path.dirname(new URL(import.meta.url).pathname);
 const webDir = path.resolve(serverDir, "../web");
 const outDir = path.resolve(serverDir, "public/files");
-const connectorDir = path.resolve(serverDir, "public/connector");
 const wasmSrc = path.resolve(process.argv[2] ?? path.resolve(serverDir, "../target/wasm32-unknown-unknown/release/omacloud_web.wasm"));
 
 const wasmHash = createHash("sha256").update(readFileSync(wasmSrc)).digest("hex").slice(0, 8);
@@ -122,5 +121,5 @@ html = html
 html = html.replace(/\0KEEP(\d+)\0/g, (_, i) => kept[Number(i)]);
 
 writeFileSync(htmlPath, `${html}\n`);
-mkdirSync(connectorDir, { recursive: true });
-writeFileSync(path.join(connectorDir, "style-hash.txt"), styleHash);
+// for vite.config.ts; the Worker serves nothing outside public/files
+writeFileSync(path.resolve(serverDir, "public/style-hash.txt"), styleHash);

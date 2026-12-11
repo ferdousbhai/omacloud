@@ -88,7 +88,7 @@ pub fn authorize() -> Result<String> {
         ("Dropbox isn't connected", "Omacloud wasn't allowed."),
     )? {
         Came::Code(code) => code,
-        Came::Refused(_) => {
+        Came::Refused => {
             return Err(not_allowed("Omacloud wasn't allowed in Dropbox", "try again, and click Allow").into());
         }
         Came::TimedOut => {

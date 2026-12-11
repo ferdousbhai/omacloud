@@ -4,7 +4,7 @@
 
 const PRIVACY = "privacy@omacloud.computer";
 const LEGAL = "legal@omacloud.computer";
-const UPDATED = "10 December 2026";
+const UPDATED = "11 December 2026";
 
 function layout(title: string, body: string): Response {
 	return new Response(
@@ -44,21 +44,13 @@ ${body}
 	);
 }
 
-// After paying. With storage, the computer that asked goes on setting up by
-// itself; the connector for agents is there for the asking either way.
-export const subscribed = (storage: boolean) =>
+// After paying: the computer that asked goes on setting up by itself.
+export const subscribed = () =>
 	layout(
 		"Subscribed · Omacloud",
-		storage
-			? `<h1>You are subscribed</h1>
+		`<h1>You are subscribed</h1>
 <p class="lead">Go back to your computer. Setting up continues by itself.</p>
-<p>To give an AI agent that isn't on your computers (claude.ai, an agent on your phone) your files, run
-<code>omacloud agents connect</code>. To see the status of your subscription, run <code>omacloud subscription</code>.</p>`
-			: `<h1>You are subscribed</h1>
-<p class="lead">Go back to your computer and run this command:</p>
-<pre>omacloud agents connect</pre>
-<p>It gives your agent the folders that you sync. To give it fewer, name them: <code>omacloud agents connect Documents</code>.
-To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
+<p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	);
 
 export const privacy = () =>
@@ -85,10 +77,6 @@ delete it.</p>
 that your computer made, the public key of the passkey, and the data that your browser encrypted with the passkey.
 The site gives that data back to a browser that proves that it has the passkey. The site cannot decrypt the data.
 This is free. Press Forget This Device to delete the data.</p>
-<h2>Your Cloudflare account</h2>
-<p>When you run <code>omacloud agents connect</code>, you can let Omacloud use your Cloudflare account. Cloudflare
-then sends your browser back through this site. This site sends your browser on to the command that waits on your
-computer. The site keeps none of that data, and only that command can use it.</p>
 <h2>Your Google Drive</h2>
 <p>If you choose Google Drive as your storage, Omacloud asks Google only for the <code>drive.file</code> permission:
 the <code>Omacloud</code> folder that Omacloud creates, and no other files in your Drive. Your computer encrypts every
@@ -98,7 +86,7 @@ public source code; this site logs and keeps nothing from those requests and hol
 If you use your own Google Cloud client, your computer talks only to Google.</p>
 <h2>With a subscription</h2>
 <p>Your computer makes a key for the subscription. This site keeps the hash of that key, the Stripe IDs of the
-customer and the subscription, the plan, the payment status, and the names of your connectors. It keeps no name,
+customer and the subscription, the plan and the payment status. It keeps no name,
 email address or card number. Stripe takes the payment and keeps those details under
 <a href="https://stripe.com/privacy">its own policy</a>.</p>
 <h2>Storage at Omacloud</h2>
@@ -110,12 +98,9 @@ and keeps only its ID.</p>
 <p>So that your recovery code alone gets you back in, this site keeps your subscription's key encrypted so that
 only your recovery code can decrypt it.</p>
 <p>When the subscription ends, the key is cancelled and the bucket, with everything in it, is deleted.</p>
-<p>Your connector for agents then runs in the Cloudflare account of Omacloud. Its settings contain the keys to your
-storage and your files. Those keys are encrypted with the passphrase of the connector. Your computer shows you the
-passphrase and never sends it to this site. When an agent that has the passphrase signs in, the connector decrypts
-the keys and holds them in memory while it runs. The data that the agent reads goes through the connector to the
-agent. The connector does not log or keep that data.</p>
-<p>If you end the subscription, or run <code>omacloud agents disconnect</code>, the connector is deleted.</p>
+<h2>What this site no longer does</h2>
+<p>This site no longer runs connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
+for <code>omacloud agents connect</code>, which is gone too. It keeps no data for either.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${PRIVACY}">${PRIVACY}</a></p>`,
 	);
@@ -130,13 +115,13 @@ export const terms = () =>
 data that you cannot afford to lose. To the extent that the law permits, Omacloud is not liable for lost data.</p>
 <h2>Your recovery code</h2>
 <p>Only your computers and your recovery code can decrypt your data. You can also give access yourself: to a
-browser in which you open your files, and to a connector for agents if you set one up. If you lose the recovery
+browser in which you open your files. If you lose the recovery
 code and all your computers, no person can get your files back. That includes Omacloud. Keep the code offline, in
 a safe place.</p>
 <h2>The subscription</h2>
 <p>Omacloud is a product of SummonGhost, Inc., which sells the subscription. It is storage at Omacloud:
-100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. With it, Omacloud also runs your connector for
-agents. Stripe charges you each month until you end the subscription. You can change the plan with
+100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. Omacloud no longer runs a connector for agents
+with it. Stripe charges you each month until you end the subscription. You can change the plan with
 <code>omacloud subscribe --plan</code>; Stripe then adjusts the price for the rest of the month.
 You can end the subscription at any time with <code>omacloud subscription manage</code>. It then continues to the
 end of the month that you paid for. Payments are not refunded.</p>
@@ -145,7 +130,7 @@ end of the month that you paid for. Payments are not refunded.</p>
 <p><strong>When the subscription ends, the storage is deleted, with all its files and versions, and cannot be
 brought back.</strong> This also applies when Stripe cannot collect a payment and the subscription ends for that
 reason. The files on your computers stay. To keep everything, copy it to your own storage before the
-subscription ends: <code>omacloud export --to</code>. The connector for agents is deleted too.</p>
+subscription ends: <code>omacloud export --to</code>.</p>
 <p>The service comes as it is, and it can be unavailable at times. Keep a second copy of anything that you cannot
 afford to lose.</p>
 <h2>Contact</h2>
@@ -203,9 +188,7 @@ subscription ends, its storage is deleted: \`omacloud export --to\` copies every
 
 ## Command line
 
-- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`invite\`, \`web-code\`, \`web-link\`, \`export\`, \`recovery split\`, \`recovery combine\`, \`agents connect\` (the passphrase of the connector) and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN, OMACLOUD_CLOUDFLARE_TOKEN
-
-- [Agents that are not on a person's computers](${repo}/blob/master/docs/cloud-agents.md): \`omacloud agents connect\` starts an MCP connector for every folder that syncs (or the folders named), for agents such as claude.ai or an agent on a phone. With storage at Omacloud, Omacloud runs it; otherwise it runs in the person's own Cloudflare account (free with the Workers Paid plan). The document explains the trade-off
+- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`invite\`, \`web-code\`, \`web-link\`, \`export\`, \`recovery split\`, \`recovery combine\` and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
 
 ## Site
 

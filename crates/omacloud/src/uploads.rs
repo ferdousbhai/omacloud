@@ -130,11 +130,7 @@ impl Uploads {
             }
             let dest = engine.on_disk(&upload.path);
             let to = save(root, &dest, &upload)?;
-            info!(
-                "took in {} from {}",
-                to.display(),
-                if upload.replace { "an agent" } else { "a browser" }
-            );
+            info!("took in {} from a browser", to.display());
             self.inbox.remove(&name)?;
         }
         Ok(done)
@@ -171,10 +167,8 @@ fn reject_symlinks(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Save an upload at `dest` under `root`: where it was saved. A browser's never goes
-/// over a file that's there (unless it's the same file, taken in before); an
-/// agent's does, as editing a file is what it was let in to do, and what was
-/// there is the version before.
+/// Save an upload at `dest` under `root`: where it was saved. It never goes
+/// over a file that's there (unless it's the same file, taken in before).
 fn save(root: &Path, dest: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
     reject_symlinks(root, dest)?;
     let mut to = dest.to_path_buf();
@@ -183,17 +177,12 @@ fn save(root: &Path, dest: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
             bail!("refusing to overwrite symlink {}", to.display());
         }
         if meta.is_dir() {
-            if upload.replace {
-                bail!("refusing to overwrite directory {}", to.display());
-            }
             to = free_name(&to);
         } else if let Ok(there) = fs::read(&to) {
             if there == upload.content {
                 return Ok(to);
             }
-            if !upload.replace {
-                to = free_name(&to);
-            }
+            to = free_name(&to);
         }
     }
     if let Some(parent) = to.parent() {
@@ -232,7 +221,6 @@ mod tests {
             path: PathBuf::from("Work/plan.md"),
             mtime: Some(1_700_000_000_000),
             content: content.to_vec(),
-            replace: false,
         };
         assert_eq!(
             save(dir.path(), &dir.path().join("Work/plan.md"), &upload(b"one")).unwrap(),
@@ -257,17 +245,6 @@ mod tests {
             .modified()
             .unwrap();
         assert_eq!(changed, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-        assert_eq!(fs::read_dir(dir.path().join("Work")).unwrap().count(), 3);
-        // an agent's goes over the file that's there
-        let edit = inbox::Upload {
-            replace: true,
-            ..upload(b"edited")
-        };
-        assert_eq!(
-            save(dir.path(), &dir.path().join("Work/plan.md"), &edit).unwrap(),
-            dir.path().join("Work/plan.md")
-        );
-        assert_eq!(fs::read(dir.path().join("Work/plan.md")).unwrap(), b"edited");
         assert_eq!(fs::read_dir(dir.path().join("Work")).unwrap().count(), 3);
 
         // refuses to write through a symlink

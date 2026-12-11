@@ -65,9 +65,6 @@ coordinator against an in-process S3 stand-in.
   `NO_RESTIC=1 bin/check` leaves the restore out on a machine that has none.
 - `scripts/s3-choices.sh` runs daemons on the same stand-in bucket, following
   files and choices as they change.
-- `scripts/connector.sh` runs the connector for agents on stand-ins for the
-  storage, for Cloudflare and for omacloud.computer. It needs node and Rust's
-  `wasm32-unknown-unknown` target.
 - `scripts/bar-widget.sh` lints the bar widget (`contrib/omarchy-plugin`) and
   runs it in a Quickshell of its own with no display, on stand-ins for the
   Omarchy shell's types (`scripts/bar-widget/`), handing it lines as the daemon

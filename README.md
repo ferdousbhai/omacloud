@@ -121,15 +121,6 @@ last week" or "set up my new laptop like this one", and it does it through the
 `omacloud` command ([below](#agent-skill)). What you taught your agents follows
 you too: their instructions, skills and settings, and Claude Code's memory.
 
-An agent that isn't on your computers (claude.ai, one on your phone) can
-reach your folders too, through a connector: `omacloud agents connect`
-(every folder you sync, or only those you name). It's there only if you set it
-up, and it's the one thing here that reads your files without you at it:
-once an agent you gave its passphrase to signs in, the connector opens
-them. With storage at Omacloud, Omacloud runs it; otherwise it runs in your own
-Cloudflare account: [docs/cloud-agents.md](docs/cloud-agents.md) says what it
-trades.
-
 Omacloud has no AI of its own, and no analytics. On your own storage there's
 no account with us, and unless you ask for it nothing of yours reaches a
 server of ours: Omacloud talks only to your storage, and omacloud.computer
@@ -176,8 +167,7 @@ A subscription: 100 GB for $3.99 a month, or 500 GB for $9.99, paid through
 Stripe. Omacloud keeps a bucket for your account at Cloudflare R2, with a key
 that reaches that bucket alone, and your computers read and write it
 directly. Your files are encrypted on your computers first, so Omacloud
-can't read them. The subscription also has Omacloud run your connector for
-agents ([above](#made-for-your-ai-agents)).
+can't read them.
 
 - `omacloud subscription` shows where it stands; `omacloud subscribe --plan
   500gb` moves to the larger plan, and Stripe charges the difference for the
@@ -541,7 +531,7 @@ from `--yes`.
 What prints a secret prints it only to your terminal, in text mode with
 stdin and stdout on it, and refuses (`terminal_required`) as JSON or into a pipe: `init`
 when it creates an account (the recovery code), `join-code`, `invite`, `web-code`, `web-link`, `export`,
-`agents connect` (the connector's passphrase), and `recovery split` and `combine`
+and `recovery split` and `combine`
 (`combine` reads its shares from stdin, so only its stdout must be a
 terminal). Joining with a join code or the recovery code prints no secret
 and works anywhere. This guards against accidents, such as a secret landing

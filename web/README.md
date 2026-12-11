@@ -15,7 +15,8 @@ keeps what a passkey sealed (`server/src/paid.ts`).
   compares each kept version with the next, opening only the folders that
   differ.
 - `s3.js`, `dropbox.js`: listing and reading storage directly from the browser
-  (lazy-loaded only for the provider in use).
+  (lazy-loaded only for the provider in use). `gdrive.js` does the same for
+  Google Drive; nothing loads it yet.
 - `reader.js`: calls `omacloud_web.wasm`, built from `crates/omacloud-web`,
   which decrypts what the page fetched.
 

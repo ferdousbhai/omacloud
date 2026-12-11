@@ -156,18 +156,8 @@ stay signed in (Stay Signed In on that page); `omacloud browsers` lists the brow
 that do, and `omacloud browsers remove ID` cuts a lost one off by changing the
 account's keys, as `devices revoke --lost` does: it needs `--yes`, the owner's to give.
 
-Agents off the owner's computers (claude.ai, a phone): `omacloud agents connect`
-(every folder that syncs; name folders to give fewer, `--read-only` to leave writing out) puts up a connector and prints its
-address and a passphrase, so the owner runs it, in their terminal. With storage at Omacloud
-(`omacloud subscription` says; `omacloud subscribe` starts one, from $3.99 a month) Omacloud runs
-it. Without, it goes in the owner's own Cloudflare account, which needs the Workers Paid
-plan; the owner allows it in the browser the command opens (or, with no browser, gives an
-API token: OMACLOUD_CLOUDFLARE_TOKEN or asked for). Say first what it trades:
-whoever runs the connector holds the keys to the storage and the files sealed under that
-passphrase, and opens them once an agent signs in with it. `omacloud agents` lists
-connectors, `omacloud agents disconnect` removes one. Never set one up, or start a
-subscription, unasked, and never suggest a subscription to an owner who has Cloudflare's
-Workers Paid plan: their own account does the same for a connector, free.
+Omacloud gives no agent that isn't on the owner's computers (claude.ai, a phone) a way
+into the files: there is no connector for agents.
 
 In Omarchy's bar a cloud shows how sync stands; `omacloud bar on` and `omacloud bar off`
 put it there or take it out.
@@ -182,7 +172,7 @@ every computer switched. Each step needs the owner.
 
 The owner must retain the recovery code privately. Commands that print a
 secret (`init` creating an account, `join-code`, `invite`, `web-code`, `web-link`, `export`,
-`agents connect`, `recovery split|combine`) refuse with `terminal_required`
+`recovery split|combine`) refuse with `terminal_required`
 off a terminal: have the owner run them in their own terminal. Never work
 around that refusal (no pseudo-terminals, no `script`), and never run them
 yourself, even where your shell has a terminal and nothing refuses. Joining with a join code or recovery code prints none.
@@ -235,7 +225,7 @@ storage; optional BYO OAuth via `OMACLOUD_GDRIVE_CLIENT_ID` and
 `init --provider dropbox` (or `OMACLOUD_DROPBOX_REFRESH_TOKEN`) each need someone at
 a browser to allow once. Each person uses their own account, so `invite` doesn't
 apply; `bucket set-key` needs no key id there. Omacloud in a browser doesn't open
-Google Drive accounts yet (`mount` and `agents connect` do).
+Google Drive accounts yet (`mount` does).
 
 Settings: `settings resolve PATH --keep local|remote|each`. What syncs per computer:
 `choose` shows every computer's; `choose WHAT sync|backup|off` changes this
