@@ -47,6 +47,12 @@
     of versions it let go.
 - A new computer's Omarchy settings that were never changed take the account's edits instead of
   waiting to be resolved.
+- A folder taken out of the cloud or brought back while the background sync runs stays that way: the
+  command's change of this computer's state no longer races the daemon's sync, and `status` never saves
+  over a sync in progress.
+- A folder switched in the app or with `omacloud folders` is followed by the running background sync at once
+  (it watches the config), so the command returns without syncing beside it. A sync made for a folder
+  choice doesn't count against the pace for folders that keep changing.
 - The connector for agents that aren't on your computers is gone: `omacloud agents` (`connect`,
   `disconnect`), the connector omacloud.computer ran for subscribers, and the legacy `connector`
   plan. It served neither keeping your files, settings, agents and keys the same on every

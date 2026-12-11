@@ -2042,6 +2042,16 @@ fn acquire_watch_lock(paths: &Paths) -> Result<fs::File> {
     Ok(file)
 }
 
+/// Whether a `watch` daemon runs for this config now: it holds [`acquire_watch_lock`]'s lock while it does.
+fn daemon_running(paths: &Paths) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let Ok(file) = fs::File::open(paths.data.join("watch.lock")) else {
+        return false;
+    };
+    // SAFETY: flock on a valid open file descriptor; closing the file lets go of a lock taken here
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+}
+
 /// Exit status to be restarted (an upgrade, a changed config): a failure to
 /// the unit, so `Restart=` starts it again (2 is the status it doesn't
 /// restart).
@@ -2277,6 +2287,10 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             };
             (d, mode)
         }));
+        // and the config, so a choice made in the app or the CLI is followed now rather than at the next look
+        if let Some(dir) = paths.config.parent().filter(|d| !d.as_os_str().is_empty()) {
+            wanted.push((dir.to_path_buf(), RecursiveMode::NonRecursive));
+        }
         if watches.follow(&wanted) {
             // what changed before the watch began went unseen
             engine.request_rescan();
@@ -2413,7 +2427,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             engine.has_pending() && !folders_changed && marker.is_some() && marker == seen_marker && full_at.is_some()
         });
         if !paused && !refused && !idle && held.is_none() {
-            folders_changed = false;
+            // a sync for a folder chosen spends no turn: a person choosing isn't a folder that keeps changing
+            let chosen = std::mem::take(&mut folders_changed);
             // now and then, look at everything: a watcher can miss changes
             if rescan_at.is_none_or(|t| t.elapsed() >= FULL_SYNC) {
                 engine.request_rescan();
@@ -2435,7 +2450,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 active_at = Instant::now();
             }
             if moved.pushed > 0 {
-                pace.spend(Instant::now());
+                if !chosen {
+                    pace.spend(Instant::now());
+                }
                 adding = true;
             }
             if let Some(bell) = &doorbell {
@@ -5451,14 +5468,16 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
         save(paths, &config)?;
     }
     // the account's folders are the ones in its history: a change syncs to see them, a look reads them as
-    // last synced, which pushes nothing and takes no round of storage requests
+    // last synced, which pushes nothing and takes no round of storage requests. A running daemon follows the
+    // saved choice at once (it watches the config): the change is left to it, so the switch doesn't wait.
     let mut e = engine(paths, &config)?;
     if let Some(name) = &back {
         e.take_back(name)?;
     }
+    let daemon = !weigh && removing.is_none() && daemon_running(paths);
     if let Some(name) = &removing {
         e.remove_from_cloud(name)?;
-    } else if weigh {
+    } else if weigh || daemon {
         e.load_folders()?;
     } else {
         e.sync()?;
@@ -5492,6 +5511,9 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     if !e.dropped_folders().is_empty() {
         let list: Vec<&str> = e.dropped_folders().iter().map(String::as_str).collect();
         say!(out, "out of the cloud, kept here: {}", list.join(", "));
+    }
+    if daemon && changed {
+        say!(out, "the background sync takes it from here");
     }
 
     // with sizes, for whoever is choosing
