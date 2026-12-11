@@ -78,6 +78,9 @@
   what `omacloud export` prints opens again (the page couldn't read its unquoted values).
 - Omacloud in a browser is at omacloud.computer itself, a redirect sooner. Links to
   omacloud.computer/files, web links among them, still open: it sends there.
+- Omacloud in a browser opens an account in Google Drive, with the code `omacloud web-code`
+  prints: browse, Photos, Recents and downloads. It doesn't upload there, and Google Drive
+  has no web link.
 - Omacloud in a browser shows an account with a long history much sooner: it no longer reads all
   of it before showing your files (on a slow line, 2.3 seconds became 0.5 with 200 versions).
 - `omacloud rotate` and `omacloud device-key` are gone. Removing a computer with

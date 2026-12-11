@@ -196,6 +196,9 @@ site sees nothing, and the link opens nothing once the object is removed (when
 the command ends, or by the next link). For those five minutes the link is as
 good as the keys, so it's shown as a code for a camera and only to a terminal.
 A web code (`omacloud web-code`) holds the same, to paste, and doesn't run out.
+An account in Google Drive opens only with a web code, and only to read:
+Google Drive gives no address a browser reads without signing in, and its
+computers look in no inbox there.
 
 Both carry the current epoch's master key, not the repository password: the
 page opens the repository with it and works out nothing, where the password

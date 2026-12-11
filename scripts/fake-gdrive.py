@@ -13,6 +13,8 @@ Supports:
   files.update (uploadType=media), and files.delete.
 - A flags file: a line `flaky` answers one read/list in 15 with Google Drive's
   403 userRateLimitExceeded or 503, to prove retries don't look like key_refused.
+- With FAKE_GDRIVE_CORS set to a page's origin, answers (and preflights) allow
+  it to read them, as Google's APIs do for a browser (scripts/web-files.sh).
 
     fake-gdrive.py <port file> <flags file> <client id> <client secret> [initial refresh token]
 """
@@ -21,6 +23,7 @@ import base64
 import datetime
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
@@ -42,6 +45,7 @@ USED_IDS: set[str] = set()
 UPLOADS: dict[str, dict] = {}
 READS = [0]
 SEQ = [0]
+CORS = os.environ.get("FAKE_GDRIVE_CORS", "")
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 RE_PARENTS = re.compile(r"'((?:\\.|[^'\\])*)'\s+in\s+parents")
@@ -151,10 +155,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
+        if CORS:
+            self.send_header("Access-Control-Allow-Origin", CORS)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        headers = {"Access-Control-Allow-Headers": "authorization, range", "Access-Control-Allow-Methods": "GET, POST"}
+        self.answer(204 if CORS else 403, headers=headers if CORS else None)
 
     def answer_json(self, status, obj, headers=None):
         hdrs = {"Content-Type": "application/json"}

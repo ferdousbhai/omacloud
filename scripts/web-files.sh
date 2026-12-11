@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# The web page (web/) on a throwaway account: builds the WebAssembly reader,
+# The web page (web/) on throwaway accounts: builds the WebAssembly reader,
 # starts scripts/fake-s3.py with a CORS rule for the page, syncs a few files
 # into it, runs the daemon so what the page uploads is taken in, and serves the
-# page. Prints a web code and a live
-# web link; Ctrl-C ends it. It serves, and checks nothing.
+# page. Prints a web code (it carries the repository's key), what export prints
+# (it opens with the password) and a live web link; and a web code for the
+# same files in Google Drive, on scripts/fake-gdrive.py, which opens to read.
+# Ctrl-C ends it. It serves, and checks nothing.
 #
 #   scripts/web-files.sh [path/to/omacloud]
 set -euo pipefail
@@ -64,6 +66,27 @@ at_home on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folders 
   --endpoint "$endpoint" --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
 at_home "$OMACLOUD" --config "$work/a.toml" --styled sync >/dev/null 2>&1
 printed=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" web-code | grep '^omacloud-web-')
+exported=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" export | grep -v '^#')
+
+# the same files in Google Drive, set up with a token allowed already
+export OMACLOUD_GDRIVE_CLIENT_ID=web-client OMACLOUD_GDRIVE_CLIENT_SECRET=web-secret OMACLOUD_GDRIVE_REFRESH_TOKEN=web-allowed
+: >"$work/gflags"
+FAKE_GDRIVE_CORS=http://127.0.0.1:$port python3 scripts/fake-gdrive.py "$work/gport" "$work/gflags" \
+  "$OMACLOUD_GDRIVE_CLIENT_ID" "$OMACLOUD_GDRIVE_CLIENT_SECRET" "$OMACLOUD_GDRIVE_REFRESH_TOKEN" &
+pids+=($!)
+for _ in $(seq 50); do
+  [ -s "$work/gport" ] && break
+  sleep 0.1
+done
+drive=http://127.0.0.1:$(cat "$work/gport")
+export OMACLOUD_GDRIVE_API=$drive OMACLOUD_GDRIVE_OAUTH=$drive/oauth2
+mkdir -p "$work/D"
+cp -r "$work/A/Notes" "$work/A/Photos" "$work/A/Work" "$work/D/"
+in_drive() { HOME=$work/D XDG_CONFIG_HOME=$work/D/.config XDG_DATA_HOME=$work/D/.local/share "$@"; }
+in_drive on_tty "$OMACLOUD" --config "$work/d.toml" init --no-settings --folders Notes,Photos,Work --provider gdrive \
+  --device d >/dev/null
+in_drive "$OMACLOUD" --config "$work/d.toml" --styled sync >/dev/null 2>&1
+drive_code=$(in_drive on_tty "$OMACLOUD" --config "$work/d.toml" web-code | grep '^omacloud-web-')
 
 # a computer of the account, running: what the page uploads, it takes in
 # A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
@@ -79,6 +102,14 @@ cat <<END
 Open http://127.0.0.1:$port and paste this, what \`omacloud web-code\` prints:
 
 $printed
+
+Or this, what \`omacloud export\` prints, which opens with the password:
+
+$exported
+
+The same files in Google Drive open, to read, with what \`omacloud web-code\` prints there:
+
+$drive_code
 
 Or follow a web link, what \`omacloud web-link\` shows (good for five minutes):
 

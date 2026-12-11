@@ -50,9 +50,12 @@ impl RepoSpec {
         self.repository == "gdrive"
     }
 
-    /// Whether Omacloud in a browser (`omacloud.computer`) opens this storage.
+    /// Whether a web link opens this storage in a browser, and the browser
+    /// can upload there: it needs an address a browser reads without the key,
+    /// and an inbox a computer takes in. A bucket or Dropbox; a web code also
+    /// opens Google Drive, to read.
     #[must_use]
-    pub fn supports_browser(&self) -> bool {
+    pub fn supports_web_link(&self) -> bool {
         self.repository.starts_with("opendal:")
     }
 

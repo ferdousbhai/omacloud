@@ -22,8 +22,10 @@ function allowedOrigin(raw) {
 }
 
 // What a web code says, as the page uses it: { endpoint, bucket, root,
-// region, key, secret, master }, or for an account in Dropbox { dropbox:
-// { appKey, refreshToken, root }, master }; null if it names neither.
+// region, key, secret, master }, for an account in Dropbox { dropbox:
+// { appKey, refreshToken, root }, master }, or in Google Drive { gdrive:
+// { clientId, clientSecret, refreshToken, root, tokenUrl, apiUrl }, master };
+// null if it names none of them.
 // `master` is the repository's key, as JSON; a code made before codes
 // carried it has the repository's `password` instead.
 export function account(said) {
@@ -40,6 +42,25 @@ export function account(said) {
 		if (typeof box?.refresh_token === "string" && box.refresh_token && typeof box.app_key === "string") {
 			const dropbox = { appKey: box.app_key, refreshToken: box.refresh_token, root: typeof box.root === "string" ? box.root : "" };
 			return { dropbox, password: text("password"), ...extra };
+		}
+		// an account in Google Drive: an OAuth client and its token; where the
+		// token is renewed and the API is, if not Google's (a client of
+		// Omacloud's own renews at the site, which holds its secret)
+		const drive = said.gdrive;
+		if (typeof drive?.refresh_token === "string" && drive.refresh_token && typeof drive.client_id === "string" && drive.client_id) {
+			const field = (name) => (typeof drive[name] === "string" ? drive[name] : "");
+			const address = (name) => (field(name) ? allowedOrigin(field(name))?.href : undefined);
+			const gdrive = {
+				clientId: drive.client_id,
+				clientSecret: field("client_secret"),
+				refreshToken: drive.refresh_token,
+				root: field("root"),
+				tokenUrl: address("token_url"),
+				apiUrl: address("api_url"),
+			};
+			// an address the page wouldn't send to is no Google Drive
+			if ((field("token_url") && !gdrive.tokenUrl) || (field("api_url") && !gdrive.apiUrl)) return null;
+			return { gdrive, password: text("password"), ...extra };
 		}
 		const endpoint = allowedOrigin(text("endpoint"));
 		if (!text("bucket") || !endpoint) return null;

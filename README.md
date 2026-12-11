@@ -413,6 +413,8 @@ storage, and one of your computers takes it in within about a minute and syncs i
 has to be on. `omacloud web-code` prints a one-line code to paste instead, which only reads; keep
 that one private, since it doesn't run out. A bucket needs one rule first
 ([docs/providers.md](docs/providers.md#reading-in-a-browser)); an account in Dropbox needs nothing.
+An account in Google Drive opens with the code `omacloud web-code` prints, to read: it has no
+link for a phone's camera and no uploads.
 Nothing stays signed in: closing the tab or pressing Lock closes your files, and the next time takes
 a new link or code. Deleted files come back from a computer (`omacloud deleted`, or Recently Deleted
 in the app).

@@ -1295,6 +1295,9 @@ struct WebCode {
     /// For an account in Dropbox, in place of the bucket's fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     dropbox: Option<DropboxKey>,
+    /// For an account in Google Drive, in place of the bucket's fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gdrive: Option<GdriveKey>,
     /// What lets the page upload, in a web link only: a pasted code opens
     /// files to read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1308,6 +1311,24 @@ struct DropboxKey {
     app_key: String,
     refresh_token: String,
     root: String,
+}
+
+/// How a page reaches an account's folder in Google Drive: the OAuth client
+/// it's allowed as (its secret only for a client of the person's own; Omacloud's
+/// stays at the site's `/google/token`), the token that says so, where that
+/// token is renewed and the API is, as this computer has them, and the
+/// repository's folder there.
+#[derive(Serialize)]
+struct GdriveKey {
+    client_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    client_secret: String,
+    refresh_token: String,
+    root: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    token_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    api_url: String,
 }
 
 /// A browser session's key for uploading, vouched for by this computer (see
@@ -1352,7 +1373,7 @@ impl WebCode {
         let mut e = engine(paths, &config)?;
         e.sync()?; // pick up any key rotation first
         let (spec, secret, _) = e.repository()?;
-        if !spec.supports_browser() {
+        if !spec.supports_web_link() && !spec.is_gdrive() {
             return Err(not_in_a_browser(&spec).into());
         }
         let opt = |k: &str| spec.options.get(k).cloned().unwrap_or_default();
@@ -1360,6 +1381,14 @@ impl WebCode {
             app_key: opt("client_id"),
             refresh_token: opt("refresh_token"),
             root: opt("root"),
+        });
+        let gdrive = spec.is_gdrive().then(|| GdriveKey {
+            client_id: opt("client_id"),
+            client_secret: opt("client_secret"),
+            refresh_token: opt("refresh_token"),
+            root: opt("root"),
+            token_url: opt("token_url"),
+            api_url: opt("api_url"),
         });
         let code = Self {
             v: 2,
@@ -1371,6 +1400,7 @@ impl WebCode {
             secret: opt("secret_access_key"),
             master: serde_json::to_value(&secret.key)?,
             dropbox,
+            gdrive,
             upload: None,
         };
         Ok((config, e, code))
@@ -1389,14 +1419,17 @@ impl WebCode {
 /// How long a web link opens anything.
 const WEB_LINK_VALID: Duration = Duration::from_secs(300);
 
-/// What storage an account can't open in a browser is told.
+/// What storage an account can't open in a browser, or not with a web link,
+/// is told.
 fn not_in_a_browser(spec: &RepoSpec) -> CliError {
     if spec.is_gdrive() {
-        fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox; Google Drive isn't supported there yet")
-            .hint("on a computer, your files are in the folders that sync")
+        fail::unsupported(
+            "a web link needs a bucket or a Dropbox: Google Drive gives no address a browser reads without signing in",
+        )
+        .hint("run `omacloud web-code`, and paste the code it prints at omacloud.computer")
     } else {
-        fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox")
-            .hint("this account's files are in neither; on a computer, they are in the folders that sync")
+        fail::unsupported("Omacloud in a browser reads a bucket, a Dropbox or a Google Drive")
+            .hint("this account's files are in none of them; on a computer, they are in the folders that sync")
     }
 }
 
@@ -2300,7 +2333,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         // the package list, at start and hourly; and any web link left
         // open past its minutes (the app that showed it was killed)
         if packages_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
-            if config.repo.supports_browser()
+            if config.repo.supports_web_link()
                 && let Err(e) = Links::beside(&config.repo).and_then(|links| links.clear_older(2 * WEB_LINK_VALID))
             {
                 warn!("closing old web links: {e:#}");
@@ -3618,15 +3651,15 @@ fn run(cli: Cli) -> Out {
             eprintln!(
                 "Paste it at {} to open your files in a browser. Keep it\n\
                  private: it holds the key to your storage and the key to your files, so whoever has it\n\
-                 can read them. It stops working when the bucket's key is changed, or when a computer is\n\
-                 removed with a new key.",
+                 can read them. It stops working when the key to your storage is changed, or when a\n\
+                 computer is removed with a new key.",
                 web_page()
             );
             Ok(Response::new(Value::Null, "web code").human(code))
         }
         Cmd::WebLink { close: true, .. } => {
             let config = load(&paths)?;
-            if !config.repo.supports_browser() {
+            if !config.repo.supports_web_link() {
                 return Err(not_in_a_browser(&config.repo).into());
             }
             Links::beside(&config.repo)?.clear()?;
@@ -3635,6 +3668,10 @@ fn run(cli: Cli) -> Out {
         Cmd::WebLink { keep, .. } => {
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("a web link (it opens your files)").into());
+            }
+            let repo = load(&paths)?.repo;
+            if !repo.supports_web_link() {
+                return Err(not_in_a_browser(&repo).into());
             }
             if !keep {
                 // block SIGINT/SIGTERM before any background threads start so Ctrl-C closes the link cleanly

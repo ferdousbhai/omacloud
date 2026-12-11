@@ -95,6 +95,27 @@ test("a web code for an account in Dropbox names the token, not a bucket", () =>
 	assert.equal(account({ ...said, dropbox: { app_key: "app" } }), null);
 });
 
+test("a web code for an account in Google Drive names the client and its token", () => {
+	const master = { mac: { k: "a", r: "b" }, encrypt: "c" };
+	const drive = { client_id: "client", refresh_token: "tok", root: "/Omacloud", token_url: "https://omacloud.computer/google/token" };
+	const said = { v: 2, endpoint: "", bucket: "", root: "Omacloud", region: "", key: "", secret: "", master, gdrive: drive };
+	const code = `omacloud-web-${Buffer.from(JSON.stringify(said)).toString("base64url")}`;
+	// Omacloud's own client: no secret, its token renewed at the site
+	assert.deepEqual(pasted(code), {
+		gdrive: { clientId: "client", clientSecret: "", refreshToken: "tok", root: "/Omacloud", tokenUrl: "https://omacloud.computer/google/token", apiUrl: undefined },
+		password: "",
+		master: JSON.stringify(master),
+	});
+	// a client of the person's own, straight to Google, or a stand-in on this computer
+	const own = account({ ...said, gdrive: { client_id: "mine", client_secret: "shh", refresh_token: "tok", root: "/Omacloud" } });
+	assert.equal(own.gdrive.clientSecret, "shh");
+	assert.equal(own.gdrive.tokenUrl, undefined);
+	assert.equal(account({ ...said, gdrive: { ...drive, api_url: "http://127.0.0.1:9000" } }).gdrive.apiUrl, "http://127.0.0.1:9000/");
+	// the token goes nowhere but https, and needs a client
+	assert.equal(account({ ...said, gdrive: { ...drive, token_url: "http://example.com/token" } }), null);
+	assert.equal(account({ ...said, gdrive: { ...drive, client_id: "" } }), null);
+});
+
 test("anything else isn't taken for it", () => {
 	assert.equal(pasted(""), null);
 	assert.equal(pasted("hello"), null);

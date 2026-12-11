@@ -126,10 +126,24 @@ diff -r --no-dereference "$A" "$B"
 : >"$flags"
 echo "retries across 403 rate limit and 503: ok"
 
-# 5. Browser commands refuse Google Drive cleanly
+# 5. A web code opens Google Drive in a browser, to read: it names the
+# client, its token and where both are, and carries the repository's key.
+# A web link, which needs an address read without the key, refuses it cleanly
+code=$(oc_tty a web-code | grep '^omacloud-web-')
+python3 - "${code#omacloud-web-}" "$OMACLOUD_GDRIVE_CLIENT_ID" "$endpoint" <<'PY'
+import base64, json, sys
+code, client, endpoint = sys.argv[1:]
+said = json.loads(base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)))
+drive = said["gdrive"]
+assert drive["client_id"] == client and drive["refresh_token"] and drive["root"], drive.keys()
+assert drive["api_url"] == endpoint and drive["token_url"] == f"{endpoint}/oauth2/token", drive
+assert said["master"]["encrypt"] and "password" not in said and "upload" not in said, said.keys()
+PY
 says=$(at_home a "$OMACLOUD" --config "$work/a.toml" web-link --close --json 2>&1 >/dev/null | tail -n 1 || true)
-echo "$says" | grep -q '"unsupported"' || { echo "web-link wasn't refused as unsupported: $says"; exit 1; }
-echo "browser refusal: ok"
+echo "$says" | grep -q '"unsupported"' || { echo "web-link --close wasn't refused as unsupported: $says"; exit 1; }
+says=$(oc_tty a web-link --keep 2>&1 || true)
+echo "$says" | grep -q 'a web link needs a bucket or a Dropbox' || { echo "web-link wasn't refused: $says"; exit 1; }
+echo "web code, and web link refused: ok"
 
 # 6. Rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new folder in Google Drive

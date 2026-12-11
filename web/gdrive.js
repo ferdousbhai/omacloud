@@ -1,10 +1,8 @@
 // A repository kept in the person's Google Drive, read as s3.js and dropbox.js
-// read theirs: listing a folder, reading a file or a range of one, and writing
-// one object for an upload. Nothing loads it yet.
+// read theirs: listing a folder, and reading a file or a range of one. Nothing
+// is uploaded here: an account's computers look in no inbox in Google Drive.
 
-const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const FOLDER_MIME = "application/vnd.google-apps.folder";
-const MULTIPART_LIMIT = 5 * 1024 * 1024;
 const escapeQ = (s) => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 
 export class Gdrive {
@@ -81,9 +79,9 @@ export class Gdrive {
 		return out;
 	}
 
-	// Resolve a folder path from My Drive root; returns matching folder IDs (oldest first)
-	// or null if missing and `create` is false.
-	async folderIds(path, create = false) {
+	// Resolve a folder path from My Drive root; returns matching folder IDs (oldest first),
+	// or null if it's missing.
+	async folderIds(path) {
 		const segments = String(path || "")
 			.split("/")
 			.filter(Boolean);
@@ -100,17 +98,8 @@ export class Gdrive {
 			}
 			const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
 			const q = `(${clause}) and name = '${escapeQ(seg)}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
-			let found = (await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id")).map((f) => f.id);
-			if (!found.length) {
-				if (!create) return null;
-				const response = await this.authed(`${this.apiUrl}/drive/v3/files?fields=id`, {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ name: seg, mimeType: FOLDER_MIME, parents: [parents[0]] }),
-				});
-				if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
-				found = [(await response.json()).id];
-			}
+			const found = (await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id")).map((f) => f.id);
+			if (!found.length) return null;
 			this.folders.set(prefix, found);
 			parents = found;
 		}
@@ -169,63 +158,5 @@ export class Gdrive {
 		}
 		if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 		return new Uint8Array(await response.arrayBuffer());
-	}
-
-	// write an object by its whole path from My Drive root (not under the
-	// repository's), as an upload goes beside the repository in omacloud-inbox
-	async put(key, bytes) {
-		const parts = String(key).replace(/^\/+/, "").split("/").filter(Boolean);
-		const name = parts.pop();
-		const dir = parts.join("/");
-		const parents = await this.folderIds(dir, true);
-		const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
-		const q = `(${clause}) and name = '${escapeQ(name)}' and mimeType != '${FOLDER_MIME}' and trashed = false`;
-		const existing = await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id");
-		const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-		if (existing.length) {
-			const response = await this.authed(`${this.apiUrl}/upload/drive/v3/files/${existing[0].id}?uploadType=media`, {
-				method: "PATCH",
-				headers: { "Content-Type": "application/octet-stream" },
-				body: raw,
-			});
-			if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
-			return;
-		}
-		if (raw.length > MULTIPART_LIMIT) {
-			const init = await this.authed(`${this.apiUrl}/upload/drive/v3/files?uploadType=resumable&fields=id`, {
-				method: "POST",
-				headers: {
-					"Content-Type": "application/json; charset=UTF-8",
-					"X-Upload-Content-Type": "application/octet-stream",
-					"X-Upload-Content-Length": String(raw.length),
-				},
-				body: JSON.stringify({ name, parents: [parents[0]] }),
-			});
-			if (!init.ok) throw new Error(`Google Drive answered ${init.status}.`);
-			const location = init.headers.get("location");
-			if (!location) throw new Error("Google Drive gave no resumable upload location.");
-			const uploaded = await this.fetch(location, {
-				method: "PUT",
-				headers: { "Content-Type": "application/octet-stream" },
-				body: raw,
-			});
-			if (!uploaded.ok) throw new Error(`Google Drive answered ${uploaded.status}.`);
-			return;
-		}
-		const boundary = `omacloud-${hex(crypto.getRandomValues(new Uint8Array(12)))}`;
-		const meta = new TextEncoder().encode(
-			`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [parents[0]] })}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
-		);
-		const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
-		const body = new Uint8Array(meta.length + raw.length + tail.length);
-		body.set(meta, 0);
-		body.set(raw, meta.length);
-		body.set(tail, meta.length + raw.length);
-		const response = await this.authed(`${this.apiUrl}/upload/drive/v3/files?uploadType=multipart&fields=id`, {
-			method: "POST",
-			headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-			body,
-		});
-		if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 	}
 }

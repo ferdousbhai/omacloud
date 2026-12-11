@@ -212,7 +212,8 @@ const INBOX: &str = "omacloud-inbox";
 
 /// The inbox in an account's storage: sealed files a browser put there, and
 /// a `changed` object it rewrites after each, so a computer learns of one
-/// with a single read. Google Drive has none: a browser doesn't open it.
+/// with a single read. Google Drive has none: a browser reads it, but
+/// doesn't upload there.
 pub struct Inbox {
     op: opendal::Operator,
     prefix: String,

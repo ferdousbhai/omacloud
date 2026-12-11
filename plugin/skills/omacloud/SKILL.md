@@ -156,7 +156,9 @@ minutes) or Open on a Phone in the app; both print a secret, so the owner runs t
 `omacloud web-link --close` closes an open link and prints nothing secret. A file
 uploaded there reaches a computer within about a minute, if one is on. Nothing stays
 signed in there: each visit takes a new link or code. The page has no deleted files;
-`omacloud deleted` and `restore` bring one back.
+`omacloud deleted` and `restore` bring one back. An account in Google Drive opens there
+only with the code `omacloud web-code` prints (the owner runs it too), and only to read:
+no web link, no uploads.
 
 Omacloud gives no agent that isn't on the owner's computers (claude.ai, a phone) a way
 into the files: there is no connector for agents.

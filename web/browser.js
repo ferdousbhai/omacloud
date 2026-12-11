@@ -214,6 +214,10 @@ async function makeBucket(found) {
 		const { Dropbox } = await import("./dropbox.js");
 		return new Dropbox(found.dropbox);
 	}
+	if (found.gdrive) {
+		const { Gdrive } = await import("./gdrive.js");
+		return new Gdrive(found.gdrive);
+	}
 	return new Bucket({
 		endpoint: found.endpoint,
 		bucket: found.bucket,
@@ -235,7 +239,10 @@ async function unlock(found) {
 	// let "Opening…" show before the password is worked out, which takes a moment
 	await new Promise((shown) => setTimeout(shown, 20));
 	const [, keys] = await Promise.all([reader.load(), bucket.list("keys")]);
-	if (!keys.length) throw new Error(found.dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
+	if (!keys.length) {
+		const where = found.dropbox ? "this Dropbox" : found.gdrive ? "this Google Drive" : "";
+		throw new Error(where ? `There are no Omacloud files in ${where}.` : "There are no Omacloud files here. Check the bucket and its folder.");
+	}
 	let opened = false;
 	for (const key of keys) {
 		try {
@@ -522,7 +529,9 @@ function show() {
 	// what was sent from here into this folder shows at once, as waiting
 	const sent = place ? [] : pending.filter((file) => file.where === folderPath() && !nodes.some((n) => n.name === file.name));
 	const shown = [...nodes, ...sent].filter((n) => !find || n.name.toLowerCase().includes(find));
-	// uploads go into a folder of the account, never beside them
+	// uploads go into a folder of the account, never beside them. Only a web
+	// link brings an uploader, and an account in Google Drive has none: its
+	// computers look in no inbox there, so no upload would arrive
 	$("upload").hidden = !uploader || !!place || trail.length < 2;
 	if (place) shown.sort(orders[placeSort]);
 	else shown.sort((a, b) => (b.type === "dir") - (a.type === "dir") || orders[sort](a, b));

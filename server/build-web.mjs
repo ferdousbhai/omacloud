@@ -1,6 +1,7 @@
 // Build web/ into server/public/ using Vite (already a devDependency):
 // - bundles sign-in JS into one tiny content-hashed entry chunk (zero waterfall)
-// - splits the post-sign-in browser, S3, and Dropbox clients into lazy chunks
+// - splits the post-sign-in browser (S3 client included), and the Dropbox and
+//   Google Drive clients, into lazy chunks
 // - inlines minified sign-in CSS, its SHA-256 hash pinned in the Worker's
 //   policy (zero render-blocking CSS)
 // - emits minified, content-hashed browser CSS loaded lazily by browser.js

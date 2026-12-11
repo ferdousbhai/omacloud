@@ -27,8 +27,11 @@ bucket set-key --here-only` on your other computers to allow Google Drive on
 them again. There is no object lock here: Google Drive's trash is what's left
 against a computer deleting files before it's cut off.
 
-Omacloud in a browser (`omacloud.computer`) doesn't open Google Drive
-accounts yet.
+Omacloud in a browser (`omacloud.computer`) opens a Google Drive account
+with the code `omacloud web-code` prints, to read: browse, Photos, Recents and
+downloads. It has no web link (Google Drive gives no address a browser reads
+without signing in), and doesn't upload: your computers look in no inbox in
+Google Drive.
 
 Leaving: `omacloud export --to <folder>` copies everything here for plain restic
 to read; `omacloud export` prints the command for restic through rclone
@@ -141,10 +144,10 @@ encrypted there as anywhere else, so a lost drive gives nothing away.
   is.
 - **It's one copy, where you keep it.** A fire or a theft that takes the computers
   takes the drive too; a bucket or Dropbox is somewhere else.
-- **Not there:** Omacloud in a browser, which reads a bucket or a Dropbox, and a
-  key to change after a computer is lost: whoever reaches the folder reaches its
-  encrypted files, so `omacloud devices revoke <fingerprint> --rotate` moves to a
-  new encryption key.
+- **Not there:** Omacloud in a browser, which reads a bucket, a Dropbox or a
+  Google Drive, and a key to change after a computer is lost: whoever reaches the
+  folder reaches its encrypted files, so `omacloud devices revoke <fingerprint>
+  --rotate` moves to a new encryption key.
 
 ## Delete protection
 
@@ -170,7 +173,8 @@ and are tried again.
 
 Omacloud in a browser, at omacloud.computer ([web/README.md](../web/README.md)).
 The page reads your files straight from your storage and decrypts them in the
-browser, so no server of Omacloud's carries them. Dropbox needs nothing for that.
+browser, so no server of Omacloud's carries them. Dropbox and Google Drive need
+nothing for that.
 A bucket needs one rule, set once: let pages from `https://omacloud.computer`
 read it (CORS). It lets a browser on that site show what it fetched; it opens
 nothing to anyone without the bucket's key. A second bucket for the records

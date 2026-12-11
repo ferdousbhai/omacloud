@@ -20,9 +20,10 @@ export function secureDocument(response: Response, extra?: Record<string, string
 // The browser page's policy, its only one (the page sets none of its own):
 // this site's own scripts, styles and WebAssembly; pictures, sound and
 // documents only as the page itself decrypted them; and requests only to this
-// site (the WebAssembly) and to storage over HTTPS (a bucket, Dropbox). When
-// build-files.sh inlines the minified sign-in stylesheet, its SHA-256 hash is
-// pinned here instead of 'unsafe-inline'.
+// site (the WebAssembly, Google Drive's token at /google/token) and to storage
+// over HTTPS (a bucket, Dropbox, Google Drive). When build-files.sh inlines the
+// minified sign-in stylesheet, its SHA-256 hash is pinned here instead of
+// 'unsafe-inline'.
 export function filesCsp(styleHash = ""): string {
 	const styleSrc = /^sha256-[A-Za-z0-9+/]+=*$/.test(styleHash) ? `style-src 'self' '${styleHash}'` : "style-src 'self'";
 	return [

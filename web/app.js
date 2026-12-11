@@ -39,11 +39,11 @@ $("pasted").addEventListener("input", (event) => {
 	}
 	fill(form, found);
 	loadBrowser();
-	// a Dropbox has nothing more to enter: open it
-	if (found.dropbox) {
+	// a Dropbox or a Google Drive has nothing more to enter: open it
+	if (found.dropbox || found.gdrive) {
 		return found.master || found.password
 			? run(async () => (await loadBrowser()).connectAccount(found))
-			: status("Found your Dropbox, but the password is missing. Paste the full code.");
+			: status(`Found your ${found.dropbox ? "Dropbox" : "Google Drive"}, but the password is missing. Paste the full code.`);
 	}
 	const missing = !found.key || !found.secret || !(found.master || found.password);
 	status(

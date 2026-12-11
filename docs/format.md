@@ -354,10 +354,15 @@ so the page opens the repository with it and needs no password. An older
 code (`"v":1`) has `"password"` in its place, which the page still opens
 with.
 For Dropbox the bucket fields are empty and
-`"dropbox":{"app_key":…,"refresh_token":…,"root":…}` is added. `upload` is
-only in a web link. Only the newest link is kept; others are deleted when
-a new one is made, when the command ends, or when older than ten minutes
-(`Links::clear`, `clear_older`; `main.rs`, `WEB_LINK_VALID`).
+`"dropbox":{"app_key":…,"refresh_token":…,"root":…}` is added; for Google
+Drive, `"gdrive":{"client_id":…,"refresh_token":…,"root":…}`, with
+`client_secret` for a client of the person's own, and `token_url` and
+`api_url` where the computer has them (`token_url` is the site's
+`/google/token` for Omacloud's client). Google Drive has web codes only, no
+web link. `upload` is only in a web link. Only the newest link is kept;
+others are deleted when a new one is made, when the command ends, or when
+older than ten minutes (`Links::clear`, `clear_older`; `main.rs`,
+`WEB_LINK_VALID`).
 
 The link itself is never stored:
 `https://omacloud.computer/#link=<base64url(seed)>.<base64url(address)>`,
