@@ -2257,7 +2257,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             {
                 warn!("closing old web links: {e:#}");
             }
-            record_packages(config, &mut engine);
+            record_packages(paths, config, &mut engine, true);
             _ = record_choices(paths, config, &mut engine, None);
             packages_at = Some(Instant::now());
         }
@@ -2478,6 +2478,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             }
             give_back_memory();
         }
+        // kept open by the hourly look at what syncs here, for a sync that didn't come
+        engine.close_repo();
         // check join requests and held settings even while idle
         if !paused
             && !refused
@@ -3118,7 +3120,7 @@ fn run(cli: Cli) -> Out {
         Cmd::Sync => {
             let config = load(&paths)?;
             let mut e = engine(&paths, &config)?;
-            record_packages(&config, &mut e);
+            record_packages(&paths, &config, &mut e, false);
             _ = record_choices(&paths, &config, &mut e, None);
             let st = match e.sync() {
                 Err(err) if err.downcast_ref::<Membership>() == Some(&Membership::NotApproved) => {
@@ -3418,7 +3420,7 @@ fn run(cli: Cli) -> Out {
             let mut e = engine(&paths, &config)?;
             let settings_st = e.settings_status();
             let mut out = settings_text(&settings_st);
-            record_packages(&config, &mut e);
+            record_packages(&paths, &config, &mut e, true);
             _ = record_choices(&paths, &config, &mut e, Some(&settings_st.own));
             let st = e.sync()?;
             say!(out, "files and settings: pulled {}", st.pulled);
@@ -3946,15 +3948,40 @@ fn package_list(device: &str) -> Option<String> {
     Some(text)
 }
 
-/// Record this device's package list when settings sync is on.
-fn record_packages(config: &Config, e: &mut Engine) {
+/// pacman's record of what is installed: installing, upgrading or removing a
+/// package changes its time.
+const PACMAN_DB: &str = "/var/lib/pacman/local";
+
+/// Record this device's package list when settings sync is on. Unless
+/// `always`, only when pacman's record changed since the list was last
+/// recorded: asking pacman takes about a second, which a sync run by hand
+/// shouldn't wait for. Marking a package explicitly installed leaves the
+/// record's time alone, so the daemon asks hourly all the same.
+fn record_packages(paths: &Paths, config: &Config, e: &mut Engine, always: bool) {
     if !config.settings {
         return;
     }
-    if let Some(list) = package_list(&config.device)
-        && let Err(err) = e.update_package_list(&list)
-    {
-        warn!("recording the package list: {err:#}");
+    let stamp_file = paths.data.join("packages-recorded");
+    // taken before pacman runs: an install meanwhile is recorded next time
+    let stamp = fs::metadata(PACMAN_DB)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|t| format!("{} {}\n", config.device, t.as_nanos()));
+    let listed = paths.data.join("packages").join(format!("{}.txt", config.device));
+    if !always && stamp.is_some() && fs::read_to_string(&stamp_file).ok() == stamp && listed.is_file() {
+        return;
+    }
+    let Some(list) = package_list(&config.device) else {
+        return;
+    };
+    match e.update_package_list(&list) {
+        Ok(_) => {
+            if let Some(stamp) = stamp {
+                _ = fs::write(&stamp_file, stamp);
+            }
+        }
+        Err(err) => warn!("recording the package list: {err:#}"),
     }
 }
 
@@ -3964,7 +3991,7 @@ fn packages(paths: &Paths, action: PackagesCmd) -> Out {
         return Err(fail::settings_off("package lists").into());
     }
     let mut e = engine(paths, &config)?;
-    record_packages(&config, &mut e);
+    record_packages(paths, &config, &mut e, true);
     e.sync()?;
     let dir = paths.data.join("packages");
     let read = |device: &str| -> Result<(Vec<String>, Vec<String>)> {

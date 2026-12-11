@@ -483,6 +483,10 @@ pub struct Engine {
     /// Folders another program keeps in sync here, so they stay on this
     /// computer: see [`HELD_MARKER`].
     held: BTreeSet<String>,
+    /// The repository [`Engine::load_folders`] opened, with its epoch and the
+    /// head this computer knew then: its index covers that head, so a sync
+    /// that finds the same one needn't open it again.
+    opened: Option<(u64, Option<u64>, Repo)>,
 }
 
 /// A file that keeps its folder on this computer, left out as a subfolder
@@ -590,6 +594,7 @@ impl Engine {
                 .unwrap_or_default(),
             folders,
             choices,
+            opened: None,
         })
     }
 
@@ -745,9 +750,17 @@ impl Engine {
             let repo = self.open_repo()?;
             let base = self.base_tree()?;
             self.refresh_synced(&repo, base)?;
+            let known = self.state.heads.known.as_ref().map(|h| h.seq);
+            self.opened = Some((self.secret()?.0, known, repo));
         }
         self.held = self.find_held();
         Ok(())
+    }
+
+    /// Let go of the repository [`Engine::load_folders`] kept for a sync,
+    /// when none follows.
+    pub fn close_repo(&mut self) {
+        self.opened = None;
     }
 
     /// What `base` has that's left out here: folders and subfolders this
@@ -2508,7 +2521,12 @@ impl Engine {
                 // a rotation's head lands before its key record
                 bail!(EpochError::Pending { epoch: h.epoch });
             }
-            let repo = self.open_repo()?;
+            // a writer's index lands before its head, so one read since this
+            // head was known covers it
+            let repo = match self.opened.take() {
+                Some((e, seq, repo)) if e == epoch && seq == head.as_ref().map(|h| h.seq) => repo,
+                _ => self.open_repo()?,
+            };
             let base = self.base_tree()?;
             self.refresh_synced(&repo, base)?;
             self.held = self.find_held();
