@@ -110,18 +110,12 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
-    /// Open the Omacloud window, on one of its pages [default: overview].
-    /// The window is a program of its own (/usr/lib/omacloud/omacloud-app,
-    /// or OMACLOUD_APP), so this command line never needs a display
-    Open {
-        #[arg(value_enum)]
-        page: Option<Page>,
-    },
-    /// Set up this device: create the account in Google Drive, Dropbox, a bucket or a folder
-    /// (`--provider ...`), or join one with the code from `omacloud join-code` in
-    /// OMACLOUD_JOIN_CODE (joining is then approved on a computer already in), or
-    /// with the recovery code in OMACLOUD_RECOVERY_CODE and `--provider ...` as
-    /// when it was made
+    /// Set up this computer: make the account, or join one
+    ///
+    /// Make the account in storage at Omacloud (free up to 1 GB), Google Drive, Dropbox, a bucket or a
+    /// folder (`--provider ...`), or join one with the code from `omacloud join-code` in
+    /// OMACLOUD_JOIN_CODE (joining is then approved on a computer already in), or with the recovery code
+    /// in OMACLOUD_RECOVERY_CODE and `--provider ...` as when it was made
     Init {
         #[command(flatten)]
         bucket: BucketArgs,
@@ -154,46 +148,46 @@ enum Cmd {
         #[arg(long)]
         device: Option<String>,
     },
-    /// Print a code another computer joins this account with (`omacloud
-    /// init` with it in OMACLOUD_JOIN_CODE)
+    /// Print the code another computer joins this account with
+    ///
+    /// The other computer runs `omacloud init` with it in OMACLOUD_JOIN_CODE
     JoinCode,
-    /// The key to your storage: change it, to cut off a lost or removed computer
-    Bucket {
-        #[command(subcommand)]
-        action: Option<BucketCmd>,
+    /// Open the Omacloud window, on one of its pages [default: overview]
+    ///
+    /// The window is a program of its own (/usr/lib/omacloud/omacloud-app, or OMACLOUD_APP), so this
+    /// command line never needs a display
+    Open {
+        #[arg(value_enum)]
+        page: Option<Page>,
     },
+    /// Show how sync stands on this computer
+    ///
+    /// Everything the Omacloud app shows, as JSON with --json or when piped
+    Status,
     /// Sync once and exit
     Sync,
-    /// Keep the folders in sync until stopped
-    Watch {
-        /// Seconds between checks for other devices' changes
-        #[arg(long, default_value_t = 10)]
-        poll: u64,
+    /// Which folders of home sync: Desktop, Documents and Pictures to start
+    Folders {
+        #[command(subcommand)]
+        action: Option<FoldersCmd>,
     },
-    /// Show this device's sync state (everything the Omacloud app shows, as
-    /// JSON with --json or when piped)
-    Status,
+    /// Choose what syncs on this computer: a folder, a group of settings or a settings file
+    ///
+    /// With nothing given, show what syncs on every computer
+    Choose {
+        /// A folder (`Pictures`, `Documents/Notes`, a file in one), `settings`,
+        /// a group of settings (shell, agents, apps, theme, chromium, wifi),
+        /// or a settings file (`~/.claude/CLAUDE.md`)
+        what: Option<String>,
+        /// sync: the same on every computer; backup: backed up from this
+        /// computer only, not synced; off: neither synced nor backed up here
+        #[arg(value_enum)]
+        choice: Option<Choice>,
+    },
     /// List, approve or remove the account's devices
     Devices {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
-    },
-    /// Start a subscription to storage at Omacloud, for more than the free 1
-    /// GB ($3.99 a month for 100 GB, $9.99 for 500 GB). Shows the address
-    /// where you pay; no account, no email kept here. With a subscription
-    /// already, `--plan` moves it to another plan
-    Subscribe {
-        /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
-        #[arg(long)]
-        plan: Option<String>,
-        /// Move to the plan without asking
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Where your subscription stands; `manage` changes the card or ends it
-    Subscription {
-        #[command(subcommand)]
-        action: Option<SubscriptionCmd>,
     },
     /// List the versions of a file, oldest first
     Versions {
@@ -220,41 +214,10 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Package lists: what each device has installed, to restore elsewhere
-    Packages {
-        #[command(subcommand)]
-        action: Option<PackagesCmd>,
-    },
-    /// Which folders of home sync: Desktop, Documents and Pictures to start
-    Folders {
-        #[command(subcommand)]
-        action: Option<FoldersCmd>,
-    },
-    /// Secrets bundle: ssh and gpg keys and tokens, sealed so only the
-    /// recovery code opens them
-    Secrets {
-        #[command(subcommand)]
-        action: Option<SecretsCmd>,
-    },
-    /// Settings sync: the dots manifest's shared files, on this device
-    Settings {
-        #[command(subcommand)]
-        action: Option<SettingsCmd>,
-    },
-    /// Choose what syncs on this computer: a folder, a group of settings or a
-    /// settings file. With nothing given, show what syncs on every computer
-    Choose {
-        /// A folder (`Pictures`, `Documents/Notes`, a file in one), `settings`,
-        /// a group of settings (shell, agents, apps, theme, chromium, wifi),
-        /// or a settings file (`~/.claude/CLAUDE.md`)
-        what: Option<String>,
-        /// sync: the same on every computer; backup: backed up from this
-        /// computer only, not synced; off: neither synced nor backed up here
-        #[arg(value_enum)]
-        choice: Option<Choice>,
-    },
-    /// Set up a fresh machine from another: settings on, everything synced,
-    /// the other machine's packages, the daemon started. Run `init` first
+    /// Set up a fresh machine from another
+    ///
+    /// Settings on, everything synced, the other machine's packages, the daemon started. Run `init`
+    /// first
     RestoreMachine {
         /// The device to take packages from
         #[arg(long)]
@@ -267,19 +230,17 @@ enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Print a code that opens your files in a browser, at
-    /// omacloud.computer (it holds the key to your storage and the key to
-    /// your files)
-    WebCode,
-    /// Show how sync stands in Omarchy's bar (a cloud; a click opens
-    /// Omacloud), or take it out
-    Bar {
-        #[command(subcommand)]
-        action: BarCmd,
+    /// Print everything needed to restore without omacloud
+    ///
+    /// With `--to`, first copy the repository somewhere of your own
+    Export {
+        /// Copy the repository to this path, then describe the copy
+        #[arg(long)]
+        to: Option<String>,
     },
-    /// Show a link, and its code for a phone's camera, that opens your files
-    /// in a browser at omacloud.computer. It works for five minutes;
-    /// nothing is typed or pasted
+    /// Show a link that opens your files in a browser, and its code for a phone's camera
+    ///
+    /// At omacloud.computer. It works for five minutes; nothing is typed or pasted
     WebLink {
         /// Leave it open for its five minutes instead of waiting for Enter
         #[arg(long, conflicts_with = "close")]
@@ -288,18 +249,64 @@ enum Cmd {
         #[arg(long)]
         close: bool,
     },
-    /// Print everything needed to restore without omacloud; with `--to`,
-    /// first copy the repository somewhere of your own
-    Export {
-        /// Copy the repository to this path, then describe the copy
+    /// Print a code that opens your files in a browser, at omacloud.computer
+    ///
+    /// It holds the key to your storage and the key to your files
+    WebCode,
+    /// More storage at Omacloud: 100 GB for $3.99 a month, 500 GB for $9.99
+    ///
+    /// Storage at Omacloud is free up to 1 GB. This shows the address where you pay; no account, no
+    /// email kept here. With a subscription already, `--plan` moves it to another plan
+    Subscribe {
+        /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
         #[arg(long)]
-        to: Option<String>,
+        plan: Option<String>,
+        /// Move to the plan without asking
+        #[arg(long)]
+        yes: bool,
     },
-    /// Print the agent skill (SKILL.md) built into omacloud, or install it
-    /// for your coding agents
+    /// Where your subscription stands; `manage` changes the card or ends it
+    Subscription {
+        #[command(subcommand)]
+        action: Option<SubscriptionCmd>,
+    },
+    /// The key to your storage: change it, to cut off a lost or removed computer
+    Bucket {
+        #[command(subcommand)]
+        action: Option<BucketCmd>,
+    },
+    /// Package lists: what each device has installed, to restore elsewhere
+    Packages {
+        #[command(subcommand)]
+        action: Option<PackagesCmd>,
+    },
+    /// Secrets bundle: ssh and gpg keys and tokens, sealed so only the recovery code opens them
+    Secrets {
+        #[command(subcommand)]
+        action: Option<SecretsCmd>,
+    },
+    /// Settings sync: the dots manifest's shared files, on this device
+    Settings {
+        #[command(subcommand)]
+        action: Option<SettingsCmd>,
+    },
+    /// Show how sync stands in Omarchy's bar, or take it out
+    ///
+    /// A cloud; a click opens Omacloud
+    Bar {
+        #[command(subcommand)]
+        action: BarCmd,
+    },
+    /// Print the agent skill (SKILL.md) built into omacloud, or install it for your coding agents
     Skill {
         #[command(subcommand)]
         action: Option<SkillCmd>,
+    },
+    /// Keep the folders in sync until stopped (the background sync)
+    Watch {
+        /// Seconds between checks for other devices' changes
+        #[arg(long, default_value_t = 10)]
+        poll: u64,
     },
 }
 

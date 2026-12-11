@@ -6,6 +6,8 @@
   `omacloud sync`, takes the account's newest key from omacloud.computer, where a computer left
   it signed and sealed so only the account's computers open it, or asks for a new key once a
   subscription gives the storage room. Before, it had no way back in.
+- `omacloud --help` lists the commands in the order they're needed, from setting up to the rare
+  ones, each said in one line; `omacloud <command> --help` has the rest.
 
 ## 0.0.43 (2026-12-11)
 
