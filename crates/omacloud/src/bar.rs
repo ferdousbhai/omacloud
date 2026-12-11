@@ -234,7 +234,11 @@ mod tests {
     fn the_widget_has_words_for_every_line() {
         let catalog: serde_json::Value =
             serde_json::from_str(include_str!("../../../contrib/omarchy-plugin/i18n/en.json")).unwrap();
-        let sources = [include_str!("main.rs"), include_str!("bar.rs")];
+        let sources = [
+            include_str!("main.rs"),
+            include_str!("daemon.rs"),
+            include_str!("bar.rs"),
+        ];
         let mut said = Vec::new();
         for source in sources {
             // the app's own code, not its tests
