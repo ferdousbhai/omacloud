@@ -13,7 +13,7 @@
   quota by itself; a delete still goes when it's full.
 - A subscription that ends holding 1 GB or less now stays, as free storage, keys and all; one
   holding more is deleted as before. omacloud.computer checks free storage once a day and takes
-  back the key of one holding more than 10% over its quota until a subscription gives it room,
+  back the key of one holding more than three times its quota until a subscription gives it room,
   and lets one network set up 3 free accounts a day, keeping only a keyed hash of the address
   (an IPv6 address's /64), for a day.
 - `omacloud init` syncs Omarchy settings unless given `--no-settings` (which replaces

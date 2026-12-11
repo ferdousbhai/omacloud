@@ -98,7 +98,9 @@ const DAY = 24 * 3600;
 const standing = (s: { status: string | null; plan?: string | null } | null) =>
 	active(s) && sold(s.plan) ? { plan: s.plan, quota: PLANS[s.plan].bytes } : { plan: "free", quota: FREE_BYTES };
 // More than a computer keeping to the quota ever puts there.
-const wellOver = (bytes: number, quota: number) => bytes > quota * 1.1;
+// three times the quota: past what honest computers reach (each stops at the room it last heard of, so a
+// few adding at once can go over together), and still little for one that ignores the quota
+const wellOver = (bytes: number, quota: number) => bytes > quota * 3;
 const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
 const UPGRADE = "`omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month";
 // said where the paying is done: what ends with the subscription

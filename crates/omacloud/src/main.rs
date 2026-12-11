@@ -2424,7 +2424,13 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 bar.say(bar::Standing::Syncing, "syncing");
             }
             let mut moved = omacloud_core::Stats::default();
-            let synced = run_sync(&mut engine, &mut waiting, alerts.as_mut(), &mut moved);
+            let synced = run_sync(
+                &mut engine,
+                &mut waiting,
+                alerts.as_mut(),
+                &mut moved,
+                paths.hosted().exists(),
+            );
             if moved != omacloud_core::Stats::default() || marker != seen_marker {
                 active_at = Instant::now();
             }
@@ -2830,12 +2836,13 @@ enum Synced {
     Stop,
 }
 
-/// One sync.
+/// One sync. `hosted`: the storage is Omacloud's, whose keys only its site gives.
 fn run_sync(
     engine: &mut Engine,
     waiting: &mut bool,
     alerts: Option<&mut alerts::Alerts>,
     moved: &mut omacloud_core::Stats,
+    hosted: bool,
 ) -> Synced {
     match engine.sync() {
         Ok(st) => {
@@ -2874,7 +2881,9 @@ fn run_sync(
                 let kind = engine
                     .repository()
                     .map(|(spec, ..)| {
-                        if spec.is_dropbox() {
+                        if hosted {
+                            "omacloud"
+                        } else if spec.is_dropbox() {
                             "dropbox"
                         } else if spec.is_gdrive() {
                             "gdrive"

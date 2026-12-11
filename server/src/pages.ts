@@ -92,7 +92,7 @@ only your recovery code can decrypt it.</p>
 <p>One network can set up 3 free accounts a day. To count them, this site keeps a keyed hash of the network
 address that set up each one, never the address itself, and deletes it after a day. For an IPv6 address, the
 hash is of its first half, the part that names the network.</p>
-<p>Once a day, this site checks how much each free account stores. If one stores more than 10% over its
+<p>Once a day, this site checks how much each free account stores. If one stores more than three times its
 1&nbsp;GB, the site cancels its key, and gives it no new one while it stays over. A subscription with room for
 what it stores gets a new key.</p>
 <h2>With a subscription</h2>
@@ -127,7 +127,7 @@ a safe place.</p>
 <h2>Storage at Omacloud</h2>
 <p>Omacloud is a product of SummonGhost, Inc., which runs storage at Omacloud. It is free up to 1&nbsp;GB, with
 no subscription. One network can set up 3 free accounts a day. Once a day, Omacloud checks how much each free
-account stores: if one stores more than 10% over its 1&nbsp;GB, its key is cancelled, and it gets no new one
+account stores: if one stores more than three times its 1&nbsp;GB, its key is cancelled, and it gets no new one
 until a subscription gives it room.</p>
 <h2>The subscription</h2>
 <p>SummonGhost, Inc. sells the subscription. It is more storage at Omacloud: 100&nbsp;GB for $3.99 a month, or

@@ -196,25 +196,9 @@ impl Alerts {
 
     /// Say that the storage refuses this device's key: it retries, but only
     /// a person can give it a new one.
-    /// Said in the words for where the account is: Dropbox and Google Drive
-    /// are allowed again in a browser, a bucket is given its new key.
     pub fn key_refused(&mut self, kind: &str) {
         if !std::mem::replace(&mut self.key_refused, true) {
-            let body = match kind {
-                "dropbox" => {
-                    "Dropbox turned this device away. If Omacloud was allowed again from another device, run \
-                     omacloud bucket set-key --here-only to allow it here too."
-                }
-                "gdrive" => {
-                    "Google Drive turned this device away. If Omacloud was allowed again from another device, run \
-                     omacloud bucket set-key --here-only to allow it here too."
-                }
-                _ => {
-                    "Your bucket refused this device's key. If the key was changed while this device was away, \
-                     run omacloud bucket set-key --here-only --access-key-id <new key id>."
-                }
-            };
-            self.show("This device can't reach your storage", body, "overview");
+            self.show("This device can't reach your storage", refused_words(kind), "overview");
         }
     }
 
@@ -475,6 +459,30 @@ fn which(name: &str) -> Option<PathBuf> {
     })
 }
 
+/// What to do about a refused key, in the words for where the account is: Dropbox and Google Drive are
+/// allowed again in a browser, a bucket is given its new key, and storage at Omacloud had its key taken back.
+fn refused_words(kind: &str) -> &'static str {
+    match kind {
+        "dropbox" => {
+            "Dropbox turned this device away. If Omacloud was allowed again from another device, run omacloud \
+             bucket set-key --here-only to allow it here too."
+        }
+        "gdrive" => {
+            "Google Drive turned this device away. If Omacloud was allowed again from another device, run omacloud \
+             bucket set-key --here-only to allow it here too."
+        }
+        // the site's daily check takes back the key of free storage holding far more than its 1 GB
+        "omacloud" => {
+            "Omacloud's storage turned this device away, as it holds more than three times the free 1 GB. Subscribe \
+             with omacloud subscribe --plan 100gb, then set this device up again with your recovery code."
+        }
+        _ => {
+            "Your bucket refused this device's key. If the key was changed while this device was away, run omacloud \
+             bucket set-key --here-only --access-key-id <new key id>."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +592,18 @@ mod tests {
         assert!(!seen.contains("New Folder"));
         let now = names(&["Documents", "Works"]);
         assert_eq!(new_in_home(Some(&seen), &now, |_| true).1, names(&["Works"]));
+    }
+
+    /// Storage at Omacloud has no key of its own to set: its notice says how to get storage back instead.
+    #[test]
+    fn a_refused_key_is_told_in_the_words_for_its_storage() {
+        let hosted = super::refused_words("omacloud");
+        assert!(
+            hosted.contains("omacloud subscribe --plan 100gb") && hosted.contains("recovery code"),
+            "{hosted}"
+        );
+        assert!(!hosted.contains("set-key"), "{hosted}");
+        assert!(super::refused_words("bucket").contains("--access-key-id"));
+        assert!(super::refused_words("gdrive").starts_with("Google Drive"));
     }
 }

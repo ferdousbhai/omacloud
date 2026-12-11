@@ -453,7 +453,8 @@ test("an IPv6 address counts as its /64", () => {
 test("the daily check takes back the keys of free storage well over 1 GB, and leaves paid storage alone", async () => {
 	const { p, asked, held, clock } = freeTier();
 	const bucketOf = (i: string) => `omacloud-${i.slice(0, 32)}`;
-	// over by more than a tenth: a client that ignored the quota; asked twice, so it has a key before the last too
+	// over three times the quota: a client that ignored it; asked twice, so it has a key before the last too.
+	// Two honest computers that each filled the room they last heard of stay
 	const [greedy, near, payer] = [keyOf(1), keyOf(2), keyOf(3)];
 	const [greedyId, nearId, payerId] = await Promise.all([greedy, near, payer].map(idOf));
 	await ask(p, greedy);
@@ -461,8 +462,8 @@ test("the daily check takes back the keys of free storage well over 1 GB, and le
 	await ask(p, near);
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: payerId, customer: "cus_3", subscription: "sub_3", metadata: { plan: "100gb" } });
 	await ask(p, payer);
-	held.set(bucketOf(greedyId), 1.2e9);
-	held.set(bucketOf(nearId), 1.05e9);
+	held.set(bucketOf(greedyId), 3.2e9);
+	held.set(bucketOf(nearId), 2e9);
 	held.set(bucketOf(payerId), 150e9);
 	const lines: string[] = [];
 	const before = asked.length;
@@ -475,7 +476,7 @@ test("the daily check takes back the keys of free storage well over 1 GB, and le
 	// paid storage isn't even measured
 	const measured = since.filter((a) => a.url.endsWith("/graphql")).map((a) => JSON.parse(String(a.body)).variables.bucket);
 	assert.deepEqual(measured.sort(), [bucketOf(greedyId), bucketOf(nearId)].sort());
-	assert.ok(lines.some((l) => l.includes(bucketOf(greedyId)) && l.includes("1.2 GB")), lines.join("\n"));
+	assert.ok(lines.some((l) => l.includes(bucketOf(greedyId)) && l.includes("3.2 GB")), lines.join("\n"));
 	assert.ok(lines.some((l) => /2 free buckets measured, the keys of 1 taken back/.test(l)), lines.join("\n"));
 	// no new key while it stays over
 	const refused = await ask(p, greedy);

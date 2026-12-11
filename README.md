@@ -181,8 +181,8 @@ encrypted on your computers first, so Omacloud can't read them.
   from your other computers still come in; so does a change too big for the
   room left. The bar says so, and `omacloud status` and the Overview say how
   full it is.
-- Free storage is checked once a day: one holding more than 10% over its
-  1 GB loses its key, until a subscription gives it room. One network can
+- Free storage is checked once a day: one holding more than three times
+  its 1 GB loses its key, until a subscription gives it room. One network can
   set up 3 free accounts a day.
 - Your recovery code alone gets you back in, on a new computer with nothing
   else: `omacloud init --provider omacloud` with the code in
