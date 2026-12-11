@@ -95,12 +95,6 @@ pub fn to_terminal(mode: Mode) -> bool {
     interactive(mode)
 }
 
-/// [`to_terminal`] for a command that reads its input from stdin, which
-/// may then be a pipe: text mode, and stdout a terminal.
-pub fn stdout_to_terminal(mode: Mode) -> bool {
-    mode == Mode::Human && std::io::stdout().is_terminal()
-}
-
 /// The five global output flags. [`Flags::mode`] resolves them against the
 /// terminal.
 #[derive(Debug, Clone, Copy, Default)]

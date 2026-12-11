@@ -27,6 +27,9 @@
   computer's fingerprint.
 - `omacloud invite` is gone, and a join code with no account in it (what it printed) starts
   none: each person sets up their own account with `omacloud init` in a bucket made for them.
+- `omacloud recovery split` and `recovery combine` are gone: keep a copy of the recovery code with
+  someone you trust. Shares given out before still rebuild the code with an earlier version, so
+  they stay as secret as the code.
 
 ## 0.0.42 (2026-12-10)
 

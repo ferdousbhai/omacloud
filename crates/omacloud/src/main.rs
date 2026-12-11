@@ -77,9 +77,8 @@ secrets),
 a result goes to stdout; a failure goes to stderr (below).
 
 Commands that print a secret (init when it creates an account, join-code,
-export, web-code, web-link, recovery split and combine) print only to a
-terminal, in text mode, with stdin a terminal too (combine excepted: its shares
-may come on stdin).
+export, web-code, web-link) print only to a terminal, in text mode, with stdin
+a terminal too.
 
 Exit codes: 0 ok, 1 failed. A failure goes to stderr, as error:/hint: lines
 or, piped or with --json, as {\"ok\":false,\"error\":{\"code\",\"kind\",\"message\",\"hint\"}}
@@ -238,12 +237,6 @@ enum Cmd {
     Secrets {
         #[command(subcommand)]
         action: Option<SecretsCmd>,
-    },
-    /// Recovery with people you trust: the recovery code split among
-    /// several people
-    Recovery {
-        #[command(subcommand)]
-        action: RecoveryCmd,
     },
     /// Settings sync: the dots manifest's shared files, on this device
     Settings {
@@ -695,22 +688,6 @@ enum SecretsCmd {
         #[arg(long)]
         yes: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum RecoveryCmd {
-    /// Split the recovery code into shares; any `threshold` of them rebuild
-    /// it, fewer reveal nothing. Give each person one share
-    Split {
-        /// Shares needed to rebuild the code
-        #[arg(long)]
-        threshold: u8,
-        /// Shares to make
-        #[arg(long)]
-        shares: u8,
-    },
-    /// Rebuild the recovery code from shares, one per line on stdin
-    Combine,
 }
 
 #[derive(Subcommand)]
@@ -3449,7 +3426,6 @@ fn run(cli: Cli) -> Out {
         }
         Cmd::Folders { action } => folders(&paths, action.unwrap_or(FoldersCmd::List)),
         Cmd::Bucket { action } => bucket(&paths, action.unwrap_or(BucketCmd::Status)),
-        Cmd::Recovery { action } => recovery(&paths, action),
         Cmd::Packages { action } => packages(&paths, action.unwrap_or(PackagesCmd::List)),
         Cmd::Choose { what, choice } => choose(&paths, what, choice),
         Cmd::RestoreMachine { from, replacing, yes } => {
@@ -5052,76 +5028,6 @@ fn read_secret(var: &str, what: &str) -> Result<String> {
         return Err(fail::usage(format!("no {what} given")).into());
     }
     Ok(secret)
-}
-
-fn recovery(paths: &Paths, action: RecoveryCmd) -> Out {
-    use omacloud_core::shamir;
-    // both print the recovery code or a part of it; combine reads its
-    // shares from stdin, which may be a pipe
-    let to_terminal = if matches!(action, RecoveryCmd::Combine) {
-        output::stdout_to_terminal(mode())
-    } else {
-        output::to_terminal(mode())
-    };
-    if !to_terminal {
-        let what = match action {
-            RecoveryCmd::Split { .. } => "shares of your recovery code",
-            RecoveryCmd::Combine => "your recovery code",
-        };
-        return Err(fail::terminal_required(what).into());
-    }
-    match action {
-        RecoveryCmd::Split { threshold, shares } => {
-            let code = read_recovery_code()?;
-            let root =
-                omacloud_core::devices::root_key(&code).map_err(|e| fail::recovery_code_rejected(format!("{e:#}")))?;
-            // on a set up device, make sure it's this account's code
-            if let Ok(config) = load(paths)
-                && config.root != public_hex(&root)
-            {
-                return Err(fail::recovery_code_rejected("that recovery code belongs to another account").into());
-            }
-            let parts = shamir::split(&code, threshold, shares).map_err(|e| fail::usage(format!("{e:#}")))?;
-            eprintln!(
-                "any {threshold} of these {shares} shares rebuild the recovery code \
-                 (`omacloud recovery combine`). Give each to a different person; keep none \
-                 together with the others"
-            );
-            Ok(Response::new(Value::Null, "recovery code shares").human(parts.join("\n")))
-        }
-        RecoveryCmd::Combine => {
-            use std::io::IsTerminal;
-            let asking = std::io::stdin().is_terminal();
-            if asking {
-                eprintln!("paste shares, one per line:");
-            }
-            let mut got: Vec<String> = Vec::new();
-            for line in std::io::stdin().lines() {
-                let line = line?;
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let k = match shamir::needed(line) {
-                    Ok(k) => k,
-                    Err(e) => {
-                        // by position: the share itself stays off stderr
-                        eprintln!("share {}: {e:#}; try that one again", got.len() + 1);
-                        continue;
-                    }
-                };
-                got.push(line.to_string());
-                if got.len() >= usize::from(k) {
-                    break;
-                }
-                if asking {
-                    eprintln!("{} of {k}", got.len());
-                }
-            }
-            let code = shamir::combine(&got).map_err(|e| fail::setup("shares_rejected", format!("{e:#}")))?;
-            Ok(Response::new(Value::Null, "recovery code").human(code))
-        }
-    }
 }
 
 /// `status`: what the Omacloud app shows. Reads only; no sync. A computer

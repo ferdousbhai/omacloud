@@ -410,14 +410,7 @@ fn commands_that_print_a_secret_refuse_anywhere_but_a_terminal() {
     }
 
     let recovery = h.create_fresh();
-    for args in [
-        &["export"][..],
-        &["web-code"],
-        &["web-link"],
-        &["web-link", "--keep"],
-        &["recovery", "split", "--threshold", "2", "--shares", "3"],
-        &["recovery", "combine"],
-    ] {
+    for args in [&["export"][..], &["web-code"], &["web-link"], &["web-link", "--keep"]] {
         let out = h
             .cmd("a", args)
             .env("OMACLOUD_RECOVERY_CODE", &recovery)

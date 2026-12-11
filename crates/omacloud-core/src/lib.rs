@@ -20,7 +20,6 @@ pub mod merged;
 pub mod repo;
 pub mod secrets;
 pub mod settings;
-pub mod shamir;
 pub mod sync;
 pub mod theme;
 pub mod throttle;

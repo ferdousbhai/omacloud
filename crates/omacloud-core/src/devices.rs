@@ -47,7 +47,7 @@ pub fn public_hex(key: &SigningKey) -> String {
 const ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
 
 /// Lowercase alphanumeric characters of a recovery code.
-pub(crate) fn normalize_code(code: &str) -> String {
+fn normalize_code(code: &str) -> String {
     code.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
@@ -55,7 +55,7 @@ pub(crate) fn normalize_code(code: &str) -> String {
 }
 
 /// Format a normalized recovery code in groups of four separated by `-`.
-pub(crate) fn format_code(normalized: &str) -> String {
+fn format_code(normalized: &str) -> String {
     normalized
         .as_bytes()
         .chunks(4)

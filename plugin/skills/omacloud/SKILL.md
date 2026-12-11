@@ -170,8 +170,8 @@ the provider, run `bucket set-key`, then delete the old key once `bucket status`
 every computer switched. Each step needs the owner.
 
 The owner must retain the recovery code privately. Commands that print a
-secret (`init` creating an account, `join-code`, `web-code`, `web-link`, `export`,
-`recovery split|combine`) refuse with `terminal_required`
+secret (`init` creating an account, `join-code`, `web-code`, `web-link`, `export`)
+refuse with `terminal_required`
 off a terminal: have the owner run them in their own terminal. Never work
 around that refusal (no pseudo-terminals, no `script`), and never run them
 yourself, even where your shell has a terminal and nothing refuses. Joining with a join code or recovery code prints none.

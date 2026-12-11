@@ -221,7 +221,7 @@ computer that's lost or infected can't reach anyone else's backups.
 
 You pay for their storage, and neither of you can read the other's files. A
 recovery code you keep for them is the one thing that would change that, so
-let them keep it, or split it (below).
+let them keep it.
 
 On Hetzner, a key reaches every bucket of its project, so give each person a
 project of their own ([docs/providers.md](docs/providers.md)).
@@ -436,9 +436,7 @@ says how to make that harmless.
 ## Keeping the recovery code
 
 Losing the recovery code with every computer locks you out. Keep a copy
-with someone you trust, or split it among several: `omacloud recovery split
---threshold 3 --shares 5` makes five shares, any three of which rebuild it
-(`omacloud recovery combine`).
+with someone you trust.
 
 ## Agent skill
 
@@ -497,7 +495,7 @@ usually branches on:
 | kind | meaning |
 |---|---|
 | `usage` | invalid usage or request: a bucket that can't hold an account, a destructive command (`devices revoke`, `restore` over a file) without `--yes` where nobody can be asked, a secret asked for where no terminal shows it, an ambiguous fingerprint, already set up |
-| `setup` | not set up (or set up on storage Omacloud no longer uses), not approved, settings sync off, or a bucket key, recovery code, join code or shares refused |
+| `setup` | not set up (or set up on storage Omacloud no longer uses), not approved, settings sync off, or a bucket key, recovery code or join code refused |
 | `not_found` | not found: a device, a version, a package list, a secrets bundle |
 | `unavailable` | out of reach: the storage, the network, or (for `restore-machine`, after its result on stdout) systemd |
 | `error` | anything else |
@@ -509,10 +507,8 @@ from `--yes`.
 
 What prints a secret prints it only to your terminal, in text mode with
 stdin and stdout on it, and refuses (`terminal_required`) as JSON or into a pipe: `init`
-when it creates an account (the recovery code), `join-code`, `web-code`, `web-link`, `export`,
-and `recovery split` and `combine`
-(`combine` reads its shares from stdin, so only its stdout must be a
-terminal). Joining with a join code or the recovery code prints no secret
+when it creates an account (the recovery code), `join-code`, `web-code`, `web-link` and `export`.
+Joining with a join code or the recovery code prints no secret
 and works anywhere. This guards against accidents, such as a secret landing
 in a script's or an agent's captured output; it is no wall against a program
 that gives a command a whole terminal (see docs/design.md).

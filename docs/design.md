@@ -51,8 +51,7 @@ the command that restores from the bucket directly (from Dropbox, through rclone
 - **Recovery code.** 28 characters, shown once when the account is created.
   It derives the account's root key (`devices.rs`), which never lives on a
   computer. With it you can add a computer when no other is at hand, and
-  recover the account. It can be split among people you trust, any `k` of
-  `n` shares rebuilding it (Shamir's secret sharing, `shamir.rs`).
+  recover the account.
 - **Device keys.** Each computer has its own signing key. The account's
   computers form a signed, hash-chained device chain: the root signs the
   first computer, and after that a computer counts only if the root or an
@@ -277,7 +276,7 @@ open your files in (above).
 
 - **Programs you run, AI agents included,** can run `omacloud` as you. The
   commands that print a secret (the recovery code, a join code,
-  shares, a web code or link, the repository password) print it
+  a web code or link, the repository password) print it
   only in text
   mode with stdin and stdout on a terminal, and refuse as JSON or into a
   pipe, so it doesn't land in a script's output, a JSON consumer or an
