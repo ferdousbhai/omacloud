@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Set one of the Worker's secrets (README.md lists them) without it passing
-# through a command line or the shell's history: asked for with no echo, or
-# read from stdin when that isn't a terminal.
+# Set one of the Worker's secrets (README.md lists them) without it going
+# into the shell's history or on screen: asked for with no echo, or read from
+# stdin when that isn't a terminal. cf takes the value only on its own command
+# line (no file or stdin for it), so it is there while cf runs.
 #
 #   server/set-secret.sh STRIPE_SECRET_KEY
 set -euo pipefail
@@ -14,9 +15,5 @@ else
   value=$(cat)
 fi
 [ -n "$value" ] || { echo "nothing given" >&2; exit 1; }
-body=$(mktemp)
-trap 'rm -f "$body"' EXIT
-NAME=$name VALUE=$value python3 -c 'import json, os, sys
-json.dump({"name": os.environ["NAME"], "type": "secret_text", "text": os.environ["VALUE"]}, open(sys.argv[1], "w"))' "$body"
-npx cf workers secrets update "$name" --worker omacloud --body "@$body" >/dev/null
+npx cf workers secrets update "$name" --worker omacloud --type secret_text --text "$value" >/dev/null
 echo "$name is set"
