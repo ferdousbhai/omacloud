@@ -4,6 +4,7 @@
 
 import { account } from "./paste.js";
 import * as reader from "./reader.js";
+import { Bucket } from "./s3.js";
 
 const BROWSER_CSS_URL = "browser.css";
 const cssReady = new Promise((resolve) => {
@@ -72,9 +73,10 @@ let bucket;
 let uploader = null;
 // files sent from here that no version has yet: [{ name, where, size, mtime }]
 let pending = [];
-// the snapshot and index files read so far, by name
+// the snapshot on show, by name
 let latestName = "";
-const indexesRead = new Set();
+// what's still coming of the account's index files (see readIndexes)
+let indexes;
 // the folders opened so far, from the top: [{ name, tree }]
 let trail = [];
 // what's open instead of a folder, if anything: "recents" or "photos"
@@ -116,8 +118,73 @@ async function each(items, work, atOnce = 8) {
 	return results;
 }
 
+// What's still coming of the account's index files: a blob's read waits
+// on it only until the one that lists it is in.
+class Indexes {
+	seen = new Set();
+	coming = 0;
+	failed = null;
+	#next = null;
+	#wake = null;
+	// one more is in, or failed
+	arrived(error) {
+		this.coming--;
+		if (error) this.failed = error;
+		this.#wake?.();
+		this.#next = this.#wake = null;
+	}
+	next() {
+		return (this.#next ??= new Promise((wake) => (this.#wake = wake)));
+	}
+}
+
+// Take in the index files not seen yet: fetched at once, while `opened` (the
+// key) is still on its way, and each taken in as it arrives. The newest
+// comes first, as the newest version's folders are in it, then the oldest,
+// which holds most of the rest (the first sync's, or what the daily tidy
+// merged), then the others newest first.
+async function readIndexes(opened) {
+	const these = indexes;
+	these.coming++;
+	let fresh;
+	try {
+		fresh = (await bucket.listed("index")).filter((file) => !these.seen.has(file.name));
+	} catch (e) {
+		return these.arrived(e);
+	}
+	fresh.sort((a, b) => ts(b.modified) - ts(a.modified));
+	if (fresh.length > 2) fresh.splice(1, 0, fresh.pop());
+	for (const { name } of fresh) these.seen.add(name);
+	these.coming += fresh.length;
+	these.arrived();
+	await each(fresh, async ({ name }) => {
+		try {
+			const stored = await bucket.read(`index/${name}`);
+			await opened;
+			reader.addIndex(stored);
+			these.arrived();
+		} catch (e) {
+			// read again by the next refresh
+			these.seen.delete(name);
+			these.arrived(e);
+		}
+	});
+}
+
+// Where a blob is, once an index file says.
+async function locate(id) {
+	for (;;) {
+		try {
+			return reader.locate(id);
+		} catch (e) {
+			if (!indexes.coming) throw indexes.failed ?? e;
+		}
+		await indexes.next();
+	}
+}
+
 async function readBlob(id) {
-	const at = reader.locate(id);
+	const at = await locate(id);
 	return reader.blob(id, await bucket.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length));
 }
 
@@ -147,7 +214,6 @@ async function makeBucket(found) {
 		const { Dropbox } = await import("./dropbox.js");
 		return new Dropbox(found.dropbox);
 	}
-	const { Bucket } = await import("./s3.js");
 	return new Bucket({
 		endpoint: found.endpoint,
 		bucket: found.bucket,
@@ -158,21 +224,17 @@ async function makeBucket(found) {
 	});
 }
 
-// The storage, and the repository's key: the one a code carries, or the
-// one the password opens.
+// The repository's key: the one a code carries, or the one the password
+// opens.
 async function unlock(found) {
 	if (found.master) {
-		[bucket] = await Promise.all([makeBucket(found), reader.load()]);
+		await reader.load();
 		reader.openKey(found.master);
 		return;
 	}
 	// let "Opening…" show before the password is worked out, which takes a moment
 	await new Promise((shown) => setTimeout(shown, 20));
-	// Overlap WASM compilation with loading the storage backend and listing keys.
-	const [, keys] = await Promise.all([
-		reader.load(),
-		makeBucket(found).then((b) => ((bucket = b), b.list("keys"))),
-	]);
+	const [, keys] = await Promise.all([reader.load(), bucket.list("keys")]);
 	if (!keys.length) throw new Error(found.dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
 	let opened = false;
 	for (const key of keys) {
@@ -191,10 +253,12 @@ export async function connectAccount(found, upload = null) {
 	const status = (words) => ($("signin-status").textContent = words);
 	status("Opening…");
 	uploader = upload;
-	await unlock(found);
-
-	status("Finding your files…");
-	const [, latest] = await Promise.all([readIndexes(), newest()]);
+	bucket = await makeBucket(found);
+	indexes = new Indexes();
+	// what's listed and fetched comes in while the key is opened
+	const opened = unlock(found);
+	readIndexes(opened);
+	const [, latest] = await Promise.all([opened.then(() => status("Finding your files…")), newest(opened)]);
 	// a code's key opens only the repository it was made for: after a key
 	// rotation, that one is gone
 	if (!latest) throw new Error(found.master ? "There are no files here. Make a new code on one of your computers." : "No files are synced yet.");
@@ -207,17 +271,14 @@ export async function connectAccount(found, upload = null) {
 	home();
 }
 
-// Take in the index files not read yet.
-async function readIndexes() {
-	const fresh = (await bucket.list("index")).filter((name) => !indexesRead.has(name));
-	await each(fresh, async (name) => (reader.addIndex(await bucket.read(`index/${name}`)), indexesRead.add(name)));
-}
-
-async function newest() {
+// The newest snapshot; the files are fetched before `opened` (the key) is.
+async function newest(opened) {
 	const written = (await bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified));
 	const cut = written[Math.min(NEWEST, written.length) - 1]?.modified;
 	const names = written.filter((file, i) => i < NEWEST || file.modified === cut).map((file) => file.name);
-	const snapshots = await each(names, async (name) => ({ name, ...reader.file(await bucket.read(`snapshots/${name}`)) }));
+	const stored = await each(names, (name) => bucket.read(`snapshots/${name}`));
+	await opened;
+	const snapshots = names.map((name, i) => ({ name, ...reader.file(stored[i]) }));
 	const latest = snapshots.reduce((a, b) => (a && ts(a.time) > ts(b.time) ? a : b), null);
 	latestName = latest?.name ?? "";
 	return latest;
@@ -229,7 +290,7 @@ async function refresh() {
 	const before = latestName;
 	const latest = await newest();
 	if (!latest || latest.name === before) return false;
-	await readIndexes();
+	readIndexes();
 	everything = undefined;
 	const names = trail.slice(1).map((step) => step.name);
 	trail = [{ name: "Files", tree: latest.tree }];

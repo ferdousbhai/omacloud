@@ -11,10 +11,11 @@ Lock, leaves nothing of the account in the browser.
   and the account's folders on the left, the open folder as icons or a list
   (search, sort), and a look at a file over it (pictures, PDFs, text, audio
   and video) with a download. Photos and Recents walk every folder of the
-  newest version once.
+  newest version once. It opens on the newest version's index file while the
+  others come in: a folder waits only for the one that lists it.
 - `s3.js`, `dropbox.js`: listing and reading storage directly from the browser
-  (lazy-loaded only for the provider in use). `gdrive.js` does the same for
-  Google Drive; nothing loads it yet.
+  (`s3.js` comes with `browser.js`; `dropbox.js` loads only for an account in
+  Dropbox). `gdrive.js` does the same for Google Drive; nothing loads it yet.
 - `reader.js`: calls `omacloud_web.wasm`, built from `crates/omacloud-web`,
   which decrypts what the page fetched. `wasm.js` starts fetching it as soon
   as someone starts to sign in, beside `browser.js`.
