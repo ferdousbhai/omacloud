@@ -439,9 +439,13 @@ pub struct Engine {
     coord: Arc<dyn Coordinator>,
     state: State,
     state_path: Option<PathBuf>,
-    /// Last observed `(mtime, len, ino)` of `state_path`, so `alone()` reloads state
-    /// written by another process even when the lock wasn't contended.
+    /// Last observed `(mtime, len, ino)` of `state_path`, so taking the lock
+    /// beside it reloads state written by another process even when the lock
+    /// wasn't contended.
     state_stamp: Option<(SystemTime, u64, u64)>,
+    /// The lock beside the state is held, by [`Self::alone`]: a sync inside
+    /// doesn't take it again.
+    holding: bool,
     pending: BTreeSet<PathBuf>,
     rescan: bool,
     /// How much more the storage takes, when it has a size (storage at
@@ -582,6 +586,7 @@ impl Engine {
             state,
             state_path,
             state_stamp,
+            holding: false,
             pending: BTreeSet::new(),
             rescan: true,
             room: None,
@@ -848,6 +853,10 @@ impl Engine {
     ///
     /// If the account has no such folder, or on storage errors.
     pub fn remove_from_cloud(&mut self, name: &str) -> Result<()> {
+        self.alone(|e| e.remove_from_cloud_alone(name))
+    }
+
+    fn remove_from_cloud_alone(&mut self, name: &str) -> Result<()> {
         let path = PathBuf::from(name);
         let found = self.delete_from_latest(|repo, base| present(repo, base, &path))?;
         if found.is_none() {
@@ -882,8 +891,15 @@ impl Engine {
     }
 
     /// Sync a folder removed from the cloud again.
-    pub fn take_back(&mut self, name: &str) {
-        _ = self.state.dropped.remove(name);
+    ///
+    /// # Errors
+    ///
+    /// If the state can't be saved.
+    pub fn take_back(&mut self, name: &str) -> Result<()> {
+        self.alone(|e| {
+            _ = e.state.dropped.remove(name);
+            e.save_state()
+        })
     }
 
     /// The folders removed from the cloud that stay on this computer.
@@ -1090,8 +1106,16 @@ impl Engine {
     ///
     /// A [`crate::devices::DeviceError`] if the coordinator misbehaves.
     pub fn refresh_devices(&mut self) -> Result<&DeviceChain> {
-        self.state.devices.advance(self.coord.as_ref())?;
-        self.save_state()?;
+        // saved only while no sync here runs, never waiting for one: it
+        // advances them itself, and this saving the state as read before it
+        // would undo that sync
+        let saved = self.locked(false, |e| {
+            e.state.devices.advance(e.coord.as_ref())?;
+            e.save_state()
+        })?;
+        if saved.is_none() {
+            self.state.devices.advance(self.coord.as_ref())?;
+        }
         Ok(&self.state.devices)
     }
 
@@ -1266,6 +1290,10 @@ impl Engine {
     ///
     /// If this device isn't a member, or the entry can't be appended.
     pub fn approve(&mut self, req: &JoinRequest) -> Result<()> {
+        self.alone(|e| e.approve_alone(req))
+    }
+
+    fn approve_alone(&mut self, req: &JoinRequest) -> Result<()> {
         self.refresh_devices()?;
         self.check_membership()?;
         anyhow::ensure!(req.signed(), "the join request is not signed by the device it names");
@@ -1355,6 +1383,10 @@ impl Engine {
     /// If this device isn't a member, `device` isn't one, or the entry can't
     /// be appended.
     pub fn revoke(&mut self, device: &str) -> Result<()> {
+        self.alone(|e| e.revoke_alone(device))
+    }
+
+    fn revoke_alone(&mut self, device: &str) -> Result<()> {
         self.refresh_devices()?;
         let action = Action::Revoke {
             device: device.to_string(),
@@ -1386,6 +1418,10 @@ impl Engine {
     ///
     /// On storage errors, or when other computers keep winning the push.
     pub fn tidy_own(&mut self) -> Result<usize> {
+        self.alone(Self::tidy_own_alone)
+    }
+
+    fn tidy_own_alone(&mut self) -> Result<usize> {
         let Some(manifest) = self.settings.as_ref().map(|s| s.manifest.clone()) else {
             return Ok(0);
         };
@@ -1413,6 +1449,10 @@ impl Engine {
     /// time, or any step fails. The old repository is only deleted once the
     /// new one is in place and checked.
     pub fn rotate(&mut self) -> Result<Rotated> {
+        self.alone(Self::rotate_alone)
+    }
+
+    fn rotate_alone(&mut self) -> Result<Rotated> {
         self.sync()?; // up to date, a member, holding the current key
         let (old_epoch, old_secret) = self.secret()?;
         let epoch = old_epoch + 1;
@@ -2227,6 +2267,10 @@ impl Engine {
     ///
     /// If the setting isn't held, or files can't be written.
     pub fn resolve_setting(&mut self, path: &Path, keep_remote: bool) -> Result<()> {
+        self.alone(|e| e.resolve_setting_alone(path, keep_remote))
+    }
+
+    fn resolve_setting_alone(&mut self, path: &Path, keep_remote: bool) -> Result<()> {
         let own = self.setting_path(path);
         let tree_path = if self.state.held.contains_key(&own) {
             own
@@ -2425,7 +2469,10 @@ impl Engine {
     /// On I/O and repository errors, and when the coordinator serves a
     /// history this device can't verify (see [`crate::head::HeadError`]).
     pub fn sync(&mut self) -> Result<Stats> {
-        let _alone = self.alone()?;
+        self.alone(Self::sync_alone)
+    }
+
+    fn sync_alone(&mut self) -> Result<Stats> {
         self.clean_leftovers();
         self.refresh_dormant();
         // asked once, before this sync's look makes the answer no
@@ -2446,15 +2493,35 @@ impl Engine {
         Ok(stats)
     }
 
-    /// One sync at a time on a computer, by a lock beside its state, held
-    /// until the sync returns. The daemon and a command run by hand, both
-    /// pulling into the same folder, each took the files the other had just
-    /// written for changes made here and kept them as conflict copies. One
-    /// that waited starts from the state the other left.
-    fn alone(&mut self) -> Result<Option<fs::File>> {
-        let Some(path) = self.state_path.clone() else {
+    /// Run `f` alone on this computer: holding a lock beside the state until
+    /// it returns, so no sync or other change to the state runs meanwhile
+    /// (a sync inside `f` doesn't take it again). The daemon and a command run
+    /// by hand, both pulling into the same folder, each took the files the
+    /// other had just written for changes made here and kept them as conflict
+    /// copies; and one saving the state it had read before the other's sync
+    /// undid that sync. One that waited starts from the state the other left.
+    fn alone<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.locked(true, f)?.context("waited for the lock")
+    }
+
+    /// [`Self::alone`], or `Ok(None)` at once, without running `f`, when
+    /// `wait` is false and another sync on this computer holds the lock.
+    fn locked<T>(&mut self, wait: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        let Some(path) = self.state_path.clone().filter(|_| !self.holding) else {
+            return f(self).map(Some);
+        };
+        let Some(_lock) = self.lock(&path, wait)? else {
             return Ok(None);
         };
+        self.holding = true;
+        let out = f(self);
+        self.holding = false;
+        out.map(Some)
+    }
+
+    /// Take the lock beside the state at `path` (`None` when it's taken and
+    /// `wait` is false), and reload the state if another process wrote it.
+    fn lock(&mut self, path: &Path, wait: bool) -> Result<Option<fs::File>> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
         {
@@ -2467,6 +2534,7 @@ impl Engine {
             .open(path.with_extension("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) if !wait => return Ok(None),
             Err(fs::TryLockError::WouldBlock) => {
                 info!("waiting for another sync on this computer to finish");
                 lock.lock()?;
@@ -2475,10 +2543,10 @@ impl Engine {
         }
         // Reload state whenever another process wrote state_path since our last read/save,
         // even if the lock wasn't contended when we arrived.
-        let disk_stamp = file_stamp(&path);
+        let disk_stamp = file_stamp(path);
         if disk_stamp.is_some()
             && disk_stamp != self.state_stamp
-            && let Ok(bytes) = fs::read(&path)
+            && let Ok(bytes) = fs::read(path)
         {
             let state: State = serde_json::from_slice(&bytes).context("reading sync state")?;
             anyhow::ensure!(
@@ -2688,6 +2756,10 @@ impl Engine {
     }
 
     fn tidy_as(&mut self, keep: Duration, at_once: bool) -> Result<Option<usize>> {
+        self.alone(|e| e.tidy_as_alone(keep, at_once))
+    }
+
+    fn tidy_as_alone(&mut self, keep: Duration, at_once: bool) -> Result<Option<usize>> {
         self.state.devices.advance(self.coord.as_ref())?;
         let me = self.device_key();
         let members = self.state.devices.members().valid;

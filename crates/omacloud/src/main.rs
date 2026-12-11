@@ -5454,7 +5454,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     // last synced, which pushes nothing and takes no round of storage requests
     let mut e = engine(paths, &config)?;
     if let Some(name) = &back {
-        e.take_back(name);
+        e.take_back(name)?;
     }
     if let Some(name) = &removing {
         e.remove_from_cloud(name)?;

@@ -2212,7 +2212,7 @@ fn a_folder_removed_from_the_cloud_stays_on_every_computer() -> Result<()> {
     assert_eq!(fs::read_to_string(hb.join("Pictures/dog"))?, "woof\n");
 
     // a computer brings it back, and the others follow, losing nothing
-    b.take_back("Documents");
+    b.take_back("Documents")?;
     b.sync()?;
     a.sync()?;
     b.sync()?;
@@ -3579,5 +3579,133 @@ fn a_noisy_file_is_held_to_its_turn_while_the_rest_goes_up() -> Result<()> {
     std::thread::sleep(Duration::from_millis(30));
     _ = a.noisy_due();
     assert!(a.noisy().is_empty());
+    Ok(())
+}
+
+/// A coordinator that notes, at each head appended, whether the lock beside
+/// a state was free: it is while no sync or change of the state runs.
+struct LockWatch {
+    inner: Arc<DirCoordinator>,
+    lock: PathBuf,
+    free_at_append: std::sync::Mutex<Vec<bool>>,
+}
+
+impl Coordinator for LockWatch {
+    fn head(&self) -> Result<Option<Head>> {
+        self.inner.head()
+    }
+    fn since(&self, after: u64) -> Result<Vec<Head>> {
+        self.inner.since(after)
+    }
+    fn append(&self, head: &Head) -> Result<bool> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock)?;
+        // let go again as `file` drops
+        self.free_at_append.lock().unwrap().push(file.try_lock().is_ok());
+        self.inner.append(head)
+    }
+    fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
+        self.inner.forget_heads(seqs)
+    }
+    fn device_head(&self) -> Result<Option<omacloud_core::devices::DeviceEntry>> {
+        self.inner.device_head()
+    }
+    fn devices_since(&self, after: u64) -> Result<Vec<omacloud_core::devices::DeviceEntry>> {
+        self.inner.devices_since(after)
+    }
+    fn append_device(&self, entry: &omacloud_core::devices::DeviceEntry) -> Result<bool> {
+        self.inner.append_device(entry)
+    }
+    fn anchor(&self) -> Result<Option<omacloud_core::Anchor>> {
+        self.inner.anchor()
+    }
+    fn set_anchor(&self, anchor: &omacloud_core::Anchor) -> Result<bool> {
+        self.inner.set_anchor(anchor)
+    }
+    fn epochs(&self) -> Result<Vec<omacloud_core::epoch::EpochRecord>> {
+        self.inner.epochs()
+    }
+    fn append_epoch(&self, record: &omacloud_core::epoch::EpochRecord) -> Result<bool> {
+        self.inner.append_epoch(record)
+    }
+    fn grants(&self, device: &str) -> Result<Vec<omacloud_core::epoch::Grant>> {
+        self.inner.grants(device)
+    }
+    fn put_grant(&self, grant: &omacloud_core::epoch::Grant) -> Result<()> {
+        self.inner.put_grant(grant)
+    }
+    fn requests(&self) -> Result<Vec<JoinRequest>> {
+        self.inner.requests()
+    }
+    fn request(&self, req: &JoinRequest) -> Result<()> {
+        self.inner.request(req)
+    }
+    fn remove_request(&self, device: &str) -> Result<()> {
+        self.inner.remove_request(device)
+    }
+    fn set_synced(&self, device: &str, seq: u64) -> Result<()> {
+        self.inner.set_synced(device, seq)
+    }
+    fn synced(&self) -> Result<BTreeMap<String, u64>> {
+        self.inner.synced()
+    }
+}
+
+/// Taking a folder out of the cloud syncs, pushes its deletes and saves the
+/// state with it dropped, all under the lock a sync takes: the daemon syncing
+/// in between had that sync undone by the state saved after it, and the
+/// folder, still in its state, came back.
+#[test]
+fn removing_a_folder_holds_the_lock_until_its_state_is_saved() -> Result<()> {
+    let w = World::new(&["a"])?;
+    let (home, state) = (w.home("a"), w.tmp.path().join("a.state.json"));
+    write(&home, "Documents/notes.md", "notes\n");
+    let watch = Arc::new(LockWatch {
+        inner: w.coord.clone(),
+        lock: state.with_extension("lock"),
+        free_at_append: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut setup = w.setup("a", home, Some(state));
+    setup.folders = Some(omacloud_core::Folders {
+        add: BTreeSet::from(["Documents".to_string()]),
+        skip: BTreeSet::new(),
+        local_names: BTreeMap::new(),
+        exclude: BTreeSet::new(),
+        include_held: BTreeSet::new(),
+    });
+    let mut a = Engine::new(setup, watch.clone())?;
+    a.sync()?;
+    a.remove_from_cloud("Documents")?;
+    let seen = watch.free_at_append.lock().unwrap().clone();
+    // the first sync's push, and the deletes'
+    assert_eq!(seen, [false, false]);
+    Ok(())
+}
+
+/// `status` looks at the devices while the daemon syncs: it waits for no sync,
+/// and saves nothing over the state that sync is about to save.
+#[test]
+fn looking_at_devices_during_a_sync_neither_waits_nor_saves() -> Result<()> {
+    let w = World::new(&["a", "outsider"])?;
+    let mut a = w.engine("a")?;
+    a.sync()?;
+    let state = w.tmp.path().join("a.state.json");
+    let before = fs::read(&state)?;
+    // a computer joins meanwhile
+    _ = account::join_with_recovery(w.coord.as_ref(), &w.recovery_code, &w.keys["outsider"], "outsider")?;
+    let syncing = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.with_extension("lock"))?;
+    syncing.lock()?;
+    assert!(a.refresh_devices()?.members().valid.contains_key(&w.public("outsider")));
+    assert_eq!(fs::read(&state)?, before, "saved while a sync ran");
+    syncing.unlock()?;
+    a.refresh_devices()?;
+    assert_ne!(fs::read(&state)?, before, "not saved once it ended");
     Ok(())
 }
