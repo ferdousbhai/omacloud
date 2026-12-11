@@ -1,5 +1,6 @@
 {
   "tooltip": "Omacloud: %1",
+  "missing": "Omacloud isn't installed: click for how to install it",
   "daemon.not running": "not running",
   "daemon.up to date": "up to date",
   "daemon.syncing": "syncing",

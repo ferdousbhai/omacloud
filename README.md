@@ -582,7 +582,8 @@ omarchy plugin remove ferdousbhai.omacloud                            # remove i
 ```
 
 It needs the `omacloud` package ([Install](#install)), whose daemon writes the line the widget
-shows, and `omacloud open` for the click; with no daemon it shows that sync is stopped. It reads
+shows, and `omacloud open` for the click; with no daemon it shows that sync is stopped. Without
+the package it says so, and a click opens this page's install section in the browser. It reads
 that one file and changes nothing: no settings, no configuration of yours. A copy added this way
 is yours to update (`omarchy plugin update`); `omacloud bar on` leaves it alone.
 

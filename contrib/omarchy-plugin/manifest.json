@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ferdousbhai.omacloud",
   "name": "Omacloud",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Ferdous Bhai",
   "license": "MIT",
-  "description": "Omacloud's sync at a glance in the bar: up to date, syncing, paused, or needing you. A click opens Omacloud. Needs the omacloud package.",
+  "description": "Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted. The bar shows how sync stands, and a click opens Omacloud, or its install page where it isn't installed.",
   "kinds": ["bar-widget"],
   "entryPoints": {"barWidget": "Widget.qml"},
   "barWidget": {

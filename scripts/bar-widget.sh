@@ -5,6 +5,8 @@
 # (scripts/bar-widget/qs/Commons), and handed lines as `omacloud watch` writes them
 # (crates/omacloud/src/bar.rs). Each has to show within seconds, the first one too, written to a folder that was
 # not there as the widget started; and a line left to go old has to read as a daemon gone, with nothing written.
+# Without the `omacloud` command it says so, and a click opens the install page, a fixed address, with xdg-open (a
+# stand-in).
 #
 #   scripts/bar-widget.sh
 #
@@ -51,12 +53,20 @@ cleanup() {
   rm -rf "${work:?}"
 }
 trap cleanup EXIT
-mkdir -p "$work/shell/Ui" "$work/shell/Commons" "$work/shell/i18n" "$work/run" "$work/home"
+mkdir -p "$work/shell/Ui" "$work/shell/Commons" "$work/shell/i18n" "$work/run" "$work/home" "$work/sys" "$work/bin"
 chmod 700 "$work/run"
 cp "$plugin/Widget.qml" "$here/bar-widget/shell.qml" "$work/shell/"
 cp "$plugin/i18n/"*.json "$work/shell/i18n/"
 cp "$here/bar-widget/qs/Ui/"*.qml "$work/shell/Ui/"
 cp "$here/bar-widget/qs/Commons/"*.qml "$work/shell/Commons/"
+# The widget asks for `omacloud` by its name on the path: the path it runs with holds what it needs for that, an
+# xdg-open that only writes down what it was asked to open (the real one is never on it) and, in bin, a stand-in
+# omacloud while the test wants one installed.
+for tool in sh mkdir; do ln -s "$(command -v "$tool")" "$work/sys/$tool"; done
+printf '#!/bin/sh\n{ for a in "$@"; do printf "[%%s]" "$a"; done; echo; } >>"%s"\n' "$work/browsed" >"$work/sys/xdg-open"
+printf '#!/bin/sh\n' >"$work/bin/omacloud"
+chmod +x "$work/sys/xdg-open" "$work/bin/omacloud"
+qs=$(command -v qs)
 
 # A Quickshell built with GTK (Omarchy's, from 0.3.2.r7) exits where GTK finds no display, offscreen or not: it
 # gets a broadway display of its own, which nothing shows. The display's socket is under this run's runtime
@@ -72,10 +82,17 @@ if command -v broadwayd >/dev/null; then
   done
   gdk=(GDK_BACKEND=broadway BROADWAY_DISPLAY=:47)
 fi
-env -u WAYLAND_DISPLAY -u DISPLAY HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_CACHE_HOME="$work/home/cache" \
-  XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" \
-  "${gdk[@]}" QT_QPA_PLATFORM=offscreen qs --no-color -p "$work/shell" >"$work/log" 2>&1 &
-shell=$!
+# Starts the shell in $work/shell with a home of its own and only the stand-in programs, with what is given added to
+# its environment.
+start_shell() { # [NAME=value]...
+  : >"$work/log"
+  env -u WAYLAND_DISPLAY -u DISPLAY HOME="$work/home" XDG_RUNTIME_DIR="$work/run" XDG_CACHE_HOME="$work/home/cache" \
+    XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" \
+    PATH="$work/bin:$work/sys" "$@" \
+    "${gdk[@]}" QT_QPA_PLATFORM=offscreen "$qs" --no-color -p "$work/shell" >>"$work/log" 2>&1 &
+  shell=$!
+}
+start_shell
 
 # The line as the daemon writes it: whole beside the file, then moved over it.
 say() { # state text age-in-seconds
@@ -153,5 +170,23 @@ jq '.["daemon.up to date"] = "in step" | .tooltip = "Omacloud says: %1"' "$plugi
 mv "$work/shell/i18n/en.json.part" "$work/shell/i18n/en.json"
 say synced 'up to date'
 shows 5 'synced | Omacloud says: in step'
+
+# Without `omacloud`, and no daemon: the widget says it isn't installed, and a click opens the install page and
+# nothing else. A line from a daemon then is proof enough that it is installed.
+kill "$shell"
+wait "$shell" 2>/dev/null || true
+cp "$plugin/i18n/en.json" "$work/shell/i18n/en.json"
+rm -f "$work/bin/omacloud" "$work/run/omacloud/bar.json"
+start_shell OMACLOUD_TEST_CLICK=1
+shows 10 "stopped | Omacloud isn't installed: click for how to install it"
+for _ in $(seq 100); do
+  [ -s "$work/browsed" ] && break
+  sleep 0.1
+done
+browsed=$(cat "$work/browsed" 2>/dev/null || true)
+[ "$browsed" = "[https://github.com/ferdousbhai/omacloud#install]" ] \
+  || { echo "bar-widget: xdg-open was asked to open '$browsed', expected the install page once" >&2; cat "$work/log" >&2; exit 1; }
+say synced 'up to date'
+shows 5 'synced | Omacloud: up to date'
 
 echo "bar-widget: passed"
