@@ -66,6 +66,8 @@ join() {
   fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices approve "$fp" >/dev/null
 }
+# a computer's fingerprint, as its status says
+fingerprint() { "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
 step() { echo "--- $(date +%T) $*"; }
 # the link to allow Omacloud, as soon as it's printed; it holds no secret
 show_links() {
@@ -138,8 +140,10 @@ pulled=$(date +%s)
 diff -r --no-dereference "$work/A" "$work/B"
 echo "300 small files: pushed in $((pushed - start))s, pulled in $((pulled - pushed))s: ok"
 
-# rotation moves the repository to a new folder
-oc a rotate --yes >/dev/null
+# rotation, as removing a computer with --rotate starts it, moves the
+# repository to a new folder
+join a r "$(oc_tty a join-code | grep '^omacloud-join-')" R
+oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$work/A/docs/rotated.txt"
 oc a sync >/dev/null
 oc b sync >/dev/null
@@ -164,7 +168,7 @@ oc b sync >/dev/null
 oc c sync >/dev/null
 cp "$work/b.toml" "$work/b-stolen.toml"
 cp "$work/a.toml" "$work/a-before-key-change.toml"
-fpb=$(oc b device-key | sed -n 's/^fingerprint //p')
+fpb=$(fingerprint b)
 step "allow Omacloud in the browser (second of two)"
 oc a devices revoke "$fpb" --lost --yes >/dev/null 2>"$work/key.log" &
 changing=$!

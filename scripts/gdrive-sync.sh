@@ -43,6 +43,8 @@ join() {
   oc "$1" devices 2>/dev/null | grep -q "$fp" || { echo "request not visible on $1"; exit 1; }
   oc "$1" devices approve "$fp" >/dev/null
 }
+# a computer's fingerprint, as its status says
+fingerprint() { "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
 
 # Run a command that opens Google Drive OAuth on a loopback port and drive the
 # stand-in redirect automatically.
@@ -121,8 +123,10 @@ says=$("$OMACLOUD" --config "$work/a.toml" web-link --close --json 2>&1 >/dev/nu
 echo "$says" | grep -q '"unsupported"' || { echo "web-link wasn't refused as unsupported: $says"; exit 1; }
 echo "browser refusal: ok"
 
-# 6. Rotation moves the repository to a new folder in Google Drive
-oc a rotate --yes >/dev/null
+# 6. Rotation, as removing a computer with --rotate starts it, moves the
+# repository to a new folder in Google Drive
+join a r "$(oc_tty a join-code | grep '^omacloud-join-')" R
+oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$work/A/docs/rotated.txt"
 oc a sync >/dev/null
 oc b sync >/dev/null
@@ -147,7 +151,7 @@ oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null
 cp "$work/b.toml" "$work/b-stolen.toml"
-fpb=$(oc b device-key | sed -n 's/^fingerprint //p')
+fpb=$(fingerprint b)
 with_oauth "$work/revoke.log" "$OMACLOUD" --config "$work/a.toml" --styled devices revoke "$fpb" --lost --yes
 # stolen computer is cut off immediately
 says=$("$OMACLOUD" --config "$work/b-stolen.toml" sync --json 2>&1 >/dev/null | tail -n 1 || true)

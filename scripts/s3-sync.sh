@@ -55,6 +55,8 @@ join() {
   oc "$1" devices 2>/dev/null | grep -q "$fp" || { echo "request not visible on $1"; exit 1; }
   oc "$1" devices approve "$fp" >/dev/null
 }
+# a computer's fingerprint, as its status says
+fingerprint() { "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
 export OMACLOUD_SECRET_ACCESS_KEY=$S3_SECRET
 
 # shellcheck disable=SC2046
@@ -132,8 +134,10 @@ rm -rf "$work/off.d" "$work/off.toml"
 OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings --folder "$work/X" $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \
   && { echo "a bad recovery code got in"; exit 1; }
 
-# rotation moves the repository to a new root in the same bucket
-oc a rotate --yes >/dev/null
+# rotation, as removing a computer with --rotate starts it, moves the
+# repository to a new root in the same bucket
+join a r "$(oc_tty a join-code | grep '^omacloud-join-')" R
+oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$work/A/docs/rotated.txt"
 oc a sync >/dev/null
 oc b sync >/dev/null
@@ -181,7 +185,7 @@ join a c "$(oc_tty a join-code | grep '^omacloud-join-')" C
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null
-fpb=$(oc b device-key | sed -n 's/^fingerprint //p')
+fpb=$(fingerprint b)
 oc a devices revoke "$fpb" --rotate --yes >/dev/null
 oc b sync >/dev/null 2>&1 && { echo "a removed computer still syncs"; exit 1; }
 refused=$(oc a bucket set-key --access-key-id "$S3_KEY" 2>&1 || true)

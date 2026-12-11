@@ -456,14 +456,12 @@ fn commands_that_print_a_secret_refuse_anywhere_but_a_terminal() {
 fn failures_exit_1_and_their_kind_says_what_went_wrong() {
     let h = Home::new();
     let recovery = h.create();
-    // usage: already set up; a destructive command nobody confirmed
+    // usage: already set up
     machine_error(
         &h.run("a", &h.init_args("a").iter().map(String::as_str).collect::<Vec<_>>()),
         "already_set_up",
         "usage",
     );
-    let e = machine_error(&h.run("a", &["rotate"]), "confirmation_required", "usage");
-    assert_eq!(e["hint"], "pass --yes");
     // setup: a wrong recovery code
     let args = h.init_args("b");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -481,6 +479,14 @@ fn failures_exit_1_and_their_kind_says_what_went_wrong() {
     assert_eq!(v["data"]["result"], "joined_with_recovery_code");
     assert_eq!(v["data"]["approved"], true);
     assert!(!stdout(&out).contains(&recovery));
+    // usage: a destructive command nobody confirmed
+    let fp = v["data"]["fingerprint"].as_str().unwrap();
+    let e = machine_error(
+        &h.run("a", &["devices", "revoke", fp, "--rotate"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert_eq!(e["hint"], "pass --yes");
     // not_found: no such device, no such file
     let e = machine_error(&h.run("a", &["devices", "approve", "ffff"]), "not_found", "not_found");
     assert!(e["hint"].as_str().unwrap().contains("devices list"));

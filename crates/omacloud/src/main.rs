@@ -182,8 +182,6 @@ enum Cmd {
     /// Show this device's sync state (everything the Omacloud app shows, as
     /// JSON with --json or when piped)
     Status,
-    /// Print this device's public key and fingerprint
-    DeviceKey,
     /// List, approve or remove the account's devices
     Devices {
         #[command(subcommand)]
@@ -228,13 +226,6 @@ enum Cmd {
         #[arg(long)]
         to: Option<PathBuf>,
         /// Replace the file there if there is one
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Move to a new repository key, locking out removed devices. Uploads
-    /// everything again and deletes the old repository
-    Rotate {
-        /// Don't ask; needed where nobody can be asked
         #[arg(long)]
         yes: bool,
     },
@@ -3207,16 +3198,6 @@ fn run(cli: Cli) -> Out {
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
         Cmd::Status => status(&paths),
-        Cmd::DeviceKey => {
-            let key = public_hex(&load_or_create_key(&paths.device_key())?);
-            let fp = fingerprint(&key);
-            Ok(Response::new(
-                json!({ "public_key": key, "fingerprint": fp }),
-                format!("fingerprint {fp}"),
-            )
-            .human(format!("{key}\nfingerprint {fp}"))
-            .ids(vec![fp]))
-        }
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Subscribe { plan: plan_name, yes } => {
             // only a plan named moves a subscription there is
@@ -3616,22 +3597,6 @@ fn run(cli: Cli) -> Out {
                 )
             })
         }
-        Cmd::Rotate { yes } => {
-            let config = load(&paths)?;
-            confirm(
-                yes,
-                "rotating the repository key",
-                "move to a new repository key? This uploads everything again and deletes the old repository",
-            )?;
-            let mut e = engine(&paths, &config)?;
-            let r = e.rotate()?;
-            let summary = format!(
-                "moved to repository epoch {} ({} snapshots copied)",
-                r.epoch, r.snapshots
-            );
-            let data = json!({ "epoch": r.epoch, "snapshots": r.snapshots, "left": r.left });
-            Ok(Response::new(data, summary.clone()).human(format!("{summary}\n{}", leftover_text(&r))))
-        }
         Cmd::Bar { action } => {
             create_private_dir(&paths.data)?;
             fs::write(paths.bar_decided(), "")?;
@@ -3980,7 +3945,8 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                 say!(
                     out,
                     "It still holds the repository key it had, and the key to your storage. If the device is \
-                     lost or not trusted, run `omacloud rotate` and `omacloud bucket set-key`."
+                     lost or not trusted, `omacloud bucket set-key` changes the key to your storage, which cuts \
+                     it off."
                 );
             }
             // what it backed up only leaves the latest version; best effort, after

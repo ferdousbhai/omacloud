@@ -501,7 +501,7 @@ usually branches on:
 
 | kind | meaning |
 |---|---|
-| `usage` | invalid usage or request: a bucket that can't hold an account, a destructive command (`devices revoke`, `rotate`, `restore` over a file) without `--yes` where nobody can be asked, a secret asked for where no terminal shows it, an ambiguous fingerprint, already set up |
+| `usage` | invalid usage or request: a bucket that can't hold an account, a destructive command (`devices revoke`, `restore` over a file) without `--yes` where nobody can be asked, a secret asked for where no terminal shows it, an ambiguous fingerprint, already set up |
 | `setup` | not set up (or set up on storage Omacloud no longer uses), not approved, settings sync off, or a bucket key, recovery code, join code or shares refused |
 | `not_found` | not found: a device, a version, a package list, a secrets bundle |
 | `unavailable` | out of reach: the storage, the network, or (for `restore-machine`, after its result on stdout) systemd |

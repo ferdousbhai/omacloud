@@ -49,9 +49,12 @@ restic_restore() { # repository password target
 }
 restic_restore "$work/repo" "$password" "$work/restored"
 
-# after a key rotation: the export names the new repository and password,
-# and the old repository is gone
-oc a rotate --yes >/dev/null 2>&1
+# after a key rotation (a computer removed with --rotate): the export names
+# the new repository and password, and the old repository is gone
+OMACLOUD_RECOVERY_CODE=$recovery \
+  oc r init --no-settings --folder "$work/R" --repo "$work/repo" --coordinator "$work/coord" --device r >/dev/null 2>&1
+fpr=$("$OMACLOUD" --config "$work/r.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])')
+oc a devices revoke "$fpr" --rotate --yes >/dev/null 2>&1
 echo "after rotation" >"$work/A/docs/rotated.txt"
 oc a sync >/dev/null 2>&1
 oc b sync >/dev/null 2>&1

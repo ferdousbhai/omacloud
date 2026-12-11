@@ -193,8 +193,8 @@ omacloud restore 'notes.md' --at 3 --to './notes-restored.md'
 
 Sync is bidirectional and can change local and remote files. Do not start
 `omacloud watch` or enable its service for an inspection request. Restore to a
-separate destination first; `restore` over an existing file, `devices revoke`
-and `rotate` need `--yes`, which needs the owner's authority.
+separate destination first; `restore` over an existing file and `devices
+revoke` need `--yes`, which needs the owner's authority.
 
 Folder controls: `choose Music sync` (a name or a path in home, like `~/Work`;
 `folders list` gives the ones not syncing yet as `more`), `choose Pictures off`,
