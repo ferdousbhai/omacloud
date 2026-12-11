@@ -2,11 +2,12 @@
 // this site keeps anything. An account here is a key one of its computers
 // made (this knows only its hash, `id`).
 //
-// For a subscriber (a key Stripe says is paid for), once the site is given
-// the means (`buckets`): a bucket of their own in Omacloud's Cloudflare
-// account and its key, handed to their computer once (`/api/storage`,
-// storage.ts). It holds what only their computers can decrypt, and is
-// deleted when the subscription ends.
+// For any account that asks, once the site is given the means (`buckets`):
+// a bucket of their own in Omacloud's Cloudflare account and its key, handed
+// to their computer once (`/api/storage`, storage.ts). It holds what only
+// their computers can decrypt: 1 GB free, more with a subscription (a key
+// Stripe says is paid for). When a subscription ends, storage that holds
+// more than the free 1 GB is deleted; the rest stays, free.
 //
 // No email, name or cookie: Stripe holds who paid, this holds that an id did.
 
@@ -37,7 +38,12 @@ export interface Storage {
 	// that code and no computer left gets back in with
 	account?: string | null;
 	sealed?: string | null;
+	// when the daily check took the keys of free storage that held well over
+	// its quota, 0 otherwise: no key is handed out while it stays over
+	overdrawn?: number;
 }
+// Storage in use, with the standing of the subscriber it's for, if any.
+export type InUse = Storage & { status: string | null; plan: string | null };
 
 // What's kept, however it's kept (D1 when deployed; a map in tests).
 export interface Store {
@@ -50,6 +56,13 @@ export interface Store {
 	putStorage(s: Storage): Promise<void>;
 	/** Forget a subscriber's storage, if it ended: never storage in use. */
 	dropStorage(id: string): Promise<void>;
+	/** Storage that hasn't ended and still has its keys. */
+	inUse(): Promise<InUse[]>;
+	/** How many free buckets the network `address` (its keyed hash) was given since `since`. */
+	freeGiven(address: string, since: number): Promise<number>;
+	noteFree(address: string, at: number): Promise<void>;
+	/** Forget the free buckets given before `before`. */
+	forgetFree(before: number): Promise<void>;
 }
 
 export interface Paid {
@@ -60,6 +73,9 @@ export interface Paid {
 	stripeProduct: string;
 	// the means to make buckets; without it nothing is sold
 	buckets?: Buckets;
+	// what network addresses are hashed with (HMAC) to count the free
+	// storage each asks for; without it no storage is free
+	addressKey?: string;
 	fetch: typeof fetch;
 	now: () => number;
 }
@@ -73,9 +89,21 @@ const PLANS: Record<string, { cents: number; bytes: number }> = {
 const sold = (plan: unknown): plan is string => typeof plan === "string" && Object.hasOwn(PLANS, plan);
 // how much storage a subscriber's plan holds: none on one from before storage was sold
 const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].bytes : 0);
+// Storage for anyone who asks, with no subscription.
+const FREE_BYTES = 1e9;
+// new free buckets a network may ask for in a day
+const FREE_A_DAY = 3;
+const DAY = 24 * 3600;
+// The plan an account's storage is on and what it holds: a subscription's while one with storage runs, else free.
+const standing = (s: { status: string | null; plan?: string | null } | null) =>
+	active(s) && sold(s.plan) ? { plan: s.plan, quota: PLANS[s.plan].bytes } : { plan: "free", quota: FREE_BYTES };
+// More than a computer keeping to the quota ever puts there.
+const wellOver = (bytes: number, quota: number) => bytes > quota * 1.1;
+const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
+const UPGRADE = "`omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month";
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE =
-	"Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. When the subscription ends, that storage is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
+	"Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. If the subscription ends while that storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
 
 const utf8 = new TextEncoder();
 const hex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as ArrayBuffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -99,7 +127,7 @@ async function hmac(secret: string, words: string): Promise<string> {
 
 // Whether a subscriber's standing still gets them the service: Stripe keeps
 // trying a failed payment for a while (`past_due`) before it gives up.
-const active = (s: Subscriber | null): s is Subscriber => !!s && ["active", "trialing", "past_due"].includes(s.status);
+const active = <T extends { status: string | null }>(s: T | null): s is T => !!s && ["active", "trialing", "past_due"].includes(s.status ?? "");
 
 // The id of the subscriber a request's key names, if it carries one.
 async function who(req: Request): Promise<string | null> {
@@ -119,12 +147,14 @@ async function stripe(p: Paid, path: string, params?: Record<string, string>): P
 	return said;
 }
 
-// A subscriber who stopped paying keeps nothing running here. Their bucket: the key is taken back now and R2 told to empty it; the
-// bucket itself goes once it's empty (`sweep`).
+// A subscriber who stopped paying keeps what fits in the free quota: their storage stays, keys and all, as free
+// storage. Storage holding more is deleted: the key is taken back now and R2 told to empty the bucket, which goes
+// once it's empty (`sweep`).
 async function end(p: Paid, id: string): Promise<void> {
 	const kept = await p.store.storage(id);
 	if (!kept || kept.ended || !p.buckets) return;
 	const buckets = p.buckets;
+	if (p.addressKey && (await usage(buckets, p.fetch, kept.bucket, p.now())).bytes <= FREE_BYTES) return;
 	await Promise.all([
 		dropKey(buckets, p.fetch, kept.key),
 		kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined,
@@ -148,6 +178,33 @@ async function sweep(p: Paid): Promise<void> {
 			if (await dropBucket(buckets, p.fetch, kept.bucket)) await p.store.dropStorage(kept.subscriber);
 		}),
 	);
+}
+
+// Once a day (index.ts's `scheduled`). Free storage that holds well over its quota, which a computer keeping to the
+// quota never puts there, has its keys taken back, and its row says so: no new key is handed out while it stays
+// over. Paid storage isn't looked at. What it does is logged (`say`). The free buckets each network was given are
+// forgotten after a day, and the emptied buckets of ended subscriptions are deleted.
+export async function daily(p: Paid, say: (line: string) => void = console.log): Promise<void> {
+	await p.store.forgetFree(p.now() - DAY);
+	if (!p.buckets) return;
+	const buckets = p.buckets;
+	const free = (await p.store.inUse()).filter((kept) => standing(kept).plan === "free");
+	let taken = 0;
+	// one at a time: Cloudflare's analytics take only so many questions at once
+	for (const { status: _, plan: __, ...kept } of free) {
+		try {
+			const held = await usage(buckets, p.fetch, kept.bucket, p.now());
+			if (!wellOver(held.bytes, FREE_BYTES)) continue;
+			await Promise.all([dropKey(buckets, p.fetch, kept.key), kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined]);
+			await p.store.putStorage({ ...kept, previous: null, overdrawn: p.now() });
+			taken++;
+			say(`took back the keys of ${kept.bucket}: it holds ${gb(held.bytes)}, over the free ${gb(FREE_BYTES)}`);
+		} catch (e) {
+			say(`couldn't check ${kept.bucket}: ${(e as Error).message}`);
+		}
+	}
+	say(`daily check: ${free.length} free buckets measured, the keys of ${taken} taken back`);
+	await sweep(p);
 }
 
 // What Stripe tells this about a subscription, checked to be Stripe's
@@ -183,6 +240,20 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	}
 	await sweep(p);
 	return json({ received: true });
+}
+
+// The network an address stands for: an IPv4 address itself, an IPv6 one's /64, which one home or phone is given
+// whole.
+export function network(ip: string): string {
+	if (!ip.includes(":")) return ip;
+	const [head, tail] = ip.split("::");
+	const left = head ? head.split(":") : [];
+	const right = tail ? tail.split(":") : [];
+	const groups = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+	return `${groups
+		.slice(0, 4)
+		.map((g) => parseInt(g, 16).toString(16))
+		.join(":")}::/64`;
 }
 
 const b64url = (v: unknown, most: number): v is string => typeof v === "string" && v.length > 0 && v.length <= most && /^[A-Za-z0-9_-]+$/.test(v);
@@ -284,40 +355,67 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		const session = await stripe(p, "billing_portal/sessions", { customer: subscriber.customer, return_url: `${p.site}/` });
 		return json({ url: session.url });
 	}
-	// the subscriber's bucket: made the first time it's asked for, with its
+	// the account's bucket: made the first time it's asked for, with its
 	// key, which is given this once and kept nowhere here. Asked again, the
 	// key is made anew and the old one taken back: for a computer set up
 	// again from the recovery code, with no other left to give it the key.
+	// Free without a subscription with storage, once the site can count
+	// what each network asks for.
 	if (path === "/api/storage" && p.buckets) {
 		const [subscriber, kept] = await Promise.all([p.store.subscriber(id), p.store.storage(id)]);
-		const quota = quotaOf(subscriber);
-		if (!active(subscriber) || !quota) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
+		const { plan, quota } = standing(subscriber);
+		if (plan === "free" && !p.addressKey) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
 		if (req.method === "GET") {
 			// how full it is, for the computers to stop at the plan's size
-			// (they are trusted to: the key itself has no limit), and how
-			// many requests it took this month, to see what an account costs
+			// (they are trusted to: the key itself has no limit, but the
+			// daily check takes back the keys of free storage well over it),
+			// and how many requests it took this month, to see what an
+			// account costs
 			const held = kept && !kept.ended ? await usage(p.buckets, p.fetch, kept.bucket, p.now()) : { bytes: 0, requests: 0 };
-			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), quota, used: held.bytes, requests: held.requests });
+			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), plan, quota, used: held.bytes, requests: held.requests });
 		}
 		if (req.method === "POST") {
+			if (plan === "free" && kept?.ended) {
+				return refuse(409, "being_deleted", "the storage of the subscription that ended is still being deleted: try again tomorrow");
+			}
+			if (kept?.overdrawn) {
+				const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
+				if (wellOver(held.bytes, quota)) {
+					const most = plan === "free" ? `the free ${gb(quota)}: ${UPGRADE}` : `the plan's ${gb(quota)}`;
+					return refuse(402, "over_quota", `the storage holds ${gb(held.bytes)}, more than ${most}`);
+				}
+			}
+			// a network's new free storage is counted, under its keyed hash
+			const address = plan === "free" && !kept ? await hmac(p.addressKey as string, network(req.headers.get("cf-connecting-ip") ?? "")) : null;
+			if (address && (await p.store.freeGiven(address, p.now() - DAY)) >= FREE_A_DAY) {
+				return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
+			}
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
 			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
 			const key = await makeKey(p.buckets, p.fetch, bucket);
 			const live = kept && !kept.ended ? kept : null;
-			await p.store.putStorage({ subscriber: id, bucket, key: key.id, previous: live?.key ?? null, ended: 0, account: live?.account ?? null, sealed: live?.sealed ?? null });
+			// keys the daily check took back are gone already
+			const keyed = live && !live.overdrawn ? live : null;
+			await p.store.putStorage({
+				subscriber: id,
+				bucket,
+				key: key.id,
+				previous: keyed?.key ?? null,
+				ended: 0,
+				account: live?.account ?? null,
+				sealed: live?.sealed ?? null,
+				overdrawn: 0,
+			});
+			if (address) await p.store.noteFree(address, p.now());
 			// the key before the last goes; the last still works (one that
 			// ended had its keys taken back then)
-			if (live?.previous) await dropKey(p.buckets, p.fetch, live.previous);
-			return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, quota });
+			if (keyed?.previous) await dropKey(p.buckets, p.fetch, keyed.previous);
+			return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, plan, quota });
 		}
 	}
 	if (path === "/api/recovery" && req.method === "PUT" && p.buckets) {
-		const [subscriber, kept, asked] = await Promise.all([
-			p.store.subscriber(id),
-			p.store.storage(id),
-			req.json().catch(() => ({})) as Promise<Record<string, unknown>>,
-		]);
-		if (!active(subscriber) || !kept || kept.ended) return refuse(402, "no_storage", "this needs storage here: `omacloud init --provider omacloud`");
+		const [kept, asked] = await Promise.all([p.store.storage(id), req.json().catch(() => ({})) as Promise<Record<string, unknown>>]);
+		if (!kept || kept.ended) return refuse(402, "no_storage", "this needs storage here: `omacloud init --provider omacloud`");
 		if (typeof asked.account !== "string" || !/^[0-9a-f]{64}$/.test(asked.account) || !b64url(asked.sealed, 2048)) {
 			return refuse(400, "bad_recovery", "the account's id and this key, sealed");
 		}
@@ -342,16 +440,25 @@ export function d1Store(db: D1Database): Store {
 			.batch([
 				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
-				db.prepare("CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT)"),
+				db.prepare(
+					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0)",
+				),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
+				// the free buckets each network was given lately, under its keyed hash
+				db.prepare("CREATE TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS free_given_address ON free_given (address, at)"),
 			])
 			.then(() =>
-				// added after the table was: one that has it already says so
-				db
-					.prepare("ALTER TABLE subscribers ADD COLUMN plan TEXT")
-					.run()
-					.catch(() => undefined),
+				// added after the tables were: one that has them already says so
+				Promise.all(
+					["ALTER TABLE subscribers ADD COLUMN plan TEXT", "ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0"].map((sql) =>
+						db
+							.prepare(sql)
+							.run()
+							.catch(() => undefined),
+					),
+				),
 			)
 			.then(() => {
 				schemaReady = true;
@@ -364,16 +471,17 @@ export function d1Store(db: D1Database): Store {
 	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());
 	const all = async <T>(sql: string, ...args: unknown[]) => (await made(), (await db.prepare(sql).bind(...args).all<T>()).results);
 	const run = async (sql: string, ...args: unknown[]) => void (await made(), await db.prepare(sql).bind(...args).run());
+	const STORAGE = "subscriber, bucket, key, previous, ended, account, sealed, overdrawn";
 	return {
 		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
 		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
 		putSubscriber: (s) => run("INSERT OR REPLACE INTO subscribers (id, customer, subscription, status, until, plan) VALUES (?, ?, ?, ?, ?, ?)", s.id, s.customer, s.subscription, s.status, s.until, s.plan ?? null),
-		storage: (id) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE subscriber = ?", id),
-		endedStorage: () => all<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE ended > 0"),
-		storageOf: (account) => one<Storage>("SELECT subscriber, bucket, key, previous, ended, account, sealed FROM storage WHERE account = ?", account),
+		storage: (id) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE subscriber = ?`, id),
+		endedStorage: () => all<Storage>(`SELECT ${STORAGE} FROM storage WHERE ended > 0`),
+		storageOf: (account) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE account = ?`, account),
 		putStorage: (s) =>
 			run(
-				"INSERT OR REPLACE INTO storage (subscriber, bucket, key, previous, ended, account, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 				s.subscriber,
 				s.bucket,
 				s.key,
@@ -381,7 +489,15 @@ export function d1Store(db: D1Database): Store {
 				s.ended,
 				s.account ?? null,
 				s.sealed ?? null,
+				s.overdrawn ?? 0,
 			),
 		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ? AND ended > 0", id),
+		inUse: () =>
+			all<InUse>(
+				"SELECT storage.*, subscribers.status, subscribers.plan FROM storage LEFT JOIN subscribers ON subscribers.id = storage.subscriber WHERE storage.ended = 0 AND storage.overdrawn = 0",
+			),
+		freeGiven: async (address, since) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE address = ? AND at > ?", address, since))?.n ?? 0,
+		noteFree: (address, at) => run("INSERT INTO free_given (address, at) VALUES (?, ?)", address, at),
+		forgetFree: (before) => run("DELETE FROM free_given WHERE at <= ?", before),
 	};
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Paid, type Storage, type Store, type Subscriber, d1Store, paid } from "../src/paid.ts";
+import { type Paid, type Storage, type Store, type Subscriber, d1Store, daily, network, paid } from "../src/paid.ts";
 
 // What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare's R2.
 
@@ -11,10 +11,20 @@ const sha = async (words: string) => Buffer.from(await crypto.subtle.digest("SHA
 const key = "a".repeat(64);
 const id = (await sha(key)).toString("hex");
 
-function memory(): Store {
+// `given`: the free buckets each network was given, as the store keeps them
+function memory(given: { address: string; at: number }[] = []): Store {
 	const subscribers = new Map<string, Subscriber>();
 	const storage = new Map<string, Storage>();
 	return {
+		inUse: async () =>
+			[...storage.values()]
+				.filter((s) => !s.ended && !s.overdrawn)
+				.map((s) => ({ ...s, status: subscribers.get(s.subscriber)?.status ?? null, plan: subscribers.get(s.subscriber)?.plan ?? null })),
+		freeGiven: async (address, since) => given.filter((g) => g.address === address && g.at > since).length,
+		noteFree: async (address, at) => void given.push({ address, at }),
+		forgetFree: async (before) => {
+			given.splice(0, given.length, ...given.filter((g) => g.at > before));
+		},
 		storage: async (i) => storage.get(i) ?? null,
 		storageOf: async (a) => [...storage.values()].find((s) => s.account === a) ?? null,
 		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
@@ -33,9 +43,13 @@ function tier() {
 	const asked: { url: string; method: string; body: unknown }[] = [];
 	let keys = 0;
 	let bucketMade = 0;
-	// whether R2 has finished emptying an ended bucket, and how much it reports stored
+	// whether R2 has finished emptying an ended bucket, and how much it reports stored: in every bucket, or in those
+	// `held` names
 	const emptied = { value: false };
 	const storedBytes = { payload: 41e9, metadata: 1e9 };
+	const held = new Map<string, number>();
+	const given: { address: string; at: number }[] = [];
+	const clock = { now: 1_800_000_000 };
 	const net = (async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input);
 		asked.push({ url, method: init?.method ?? "GET", body: init?.body });
@@ -44,6 +58,10 @@ function tier() {
 		if (url.includes("/v1/subscriptions/")) return Response.json({ id: "sub_1", items: { data: [{ id: "si_1" }] } });
 		// R2 and its keys, as storage.ts asks for them
 		if (url.endsWith("/graphql")) {
+			const bucket = JSON.parse(String(init?.body)).variables.bucket;
+			if (held.has(bucket)) {
+				return Response.json({ data: { viewer: { accounts: [{ stored: [{ max: { payloadSize: held.get(bucket), metadataSize: 0 } }], asked: [] }] } } });
+			}
 			return Response.json({
 				data: {
 					viewer: {
@@ -66,15 +84,23 @@ function tier() {
 		return new Response("{}", { status: 404 });
 	}) as typeof fetch;
 	const p: Paid = {
-		store: memory(),
+		store: memory(given),
 		site,
 		stripeKey: "sk_test",
 		stripeWebhookSecret: "whsec",
 		stripeProduct: "prod_one",
 		fetch: net,
-		now: () => 1_800_000_000,
+		now: () => clock.now,
 	};
-	return { p, asked, emptied, storedBytes };
+	return { p, asked, emptied, storedBytes, held, given, clock };
+}
+
+// The same, selling storage and giving 1 GB of it free.
+function freeTier() {
+	const t = tier();
+	t.p.buckets = { token: "r2", account: "acct" };
+	t.p.addressKey = "address key";
+	return t;
 }
 
 const said = async (r: Response) => (await r.json()) as any;
@@ -87,6 +113,10 @@ function fromStripe(p: Paid, type: string, object: object, secret = p.stripeWebh
 	const v1 = createHmac("sha256", secret).update(`${t}.${body}`).digest("hex");
 	return call(p, "/api/stripe", { method: "POST", body, headers: { "stripe-signature": `t=${t},v1=${v1}` } });
 }
+// what a computer at `from` asks for: storage for the account `k`
+const ask = (p: Paid, k: string, from = "203.0.113.7", method = "POST") => call(p, "/api/storage", { method, key: k, headers: { "cf-connecting-ip": from } });
+const keyOf = (n: number) => n.toString(16).padStart(64, "0");
+const idOf = async (k: string) => (await sha(k)).toString("hex");
 const subscribe = (p: Paid) => fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1" });
 
 test("subscribing goes to Stripe's checkout, and only Stripe says who has paid", async () => {
@@ -106,7 +136,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.equal(checkout.get("line_items[0][price_data][recurring][interval]"), "month");
 	assert.equal(checkout.get("subscription_data[metadata][subscriber]"), id);
 	// the payment page itself says what ends with the subscription
-	assert.match(checkout.get("custom_text[submit][message]") ?? "", /storage is deleted/);
+	assert.match(checkout.get("custom_text[submit][message]") ?? "", /holds more than the free 1 GB, it is deleted/);
 	// the connector alone, once sold, is no plan now
 	assert.equal((await call(p, `/subscribe/${id}?plan=connector`)).status, 404);
 	// a promotion code is taken, and with nothing to pay no card is asked for
@@ -178,7 +208,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const standing = await said(await call(p, "/api/subscription", { key }));
 	assert.equal(standing.plan, "100gb");
 	assert.equal(standing.storage, 100e9);
-	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", quota: 100e9, used: 0, requests: 0 });
+	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 0, requests: 0 });
 
 	const bucket = `omacloud-${id.slice(0, 32)}`;
 	const made = await said(await call(p, "/api/storage", { method: "POST", key }));
@@ -188,10 +218,11 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 		region: "auto",
 		access_key_id: "key-1",
 		secret_access_key: (await sha("token value")).toString("hex"),
+		plan: "100gb",
 		quota: 100e9,
 	});
 	// how full it is and what it was asked this month, as Cloudflare counts them for that bucket
-	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket, endpoint: "https://acct.r2.cloudflarestorage.com", quota: 100e9, used: 42e9, requests: 1000 });
+	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 42e9, requests: 1000 });
 	assert.equal(JSON.parse(asked.find((a) => a.url.endsWith("/graphql"))?.body as string).variables.bucket, bucket);
 	// its key reaches that bucket and no other, and the browser page may read it
 	const token = JSON.parse(asked.find((a) => a.url.endsWith("/tokens") && a.method === "POST")?.body as string);
@@ -199,7 +230,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
 	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
 	// the key's id is kept, to take it back by; its secret isn't
-	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null });
+	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0 });
 
 	// the computer leaves this account's key here sealed, under the account in the bucket: what the recovery code gets back in with
 	const account = "c".repeat(64);
@@ -261,6 +292,7 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 	let batches = 0;
 	const queries: string[] = [];
 	const made: string[] = [];
+	const altered: string[] = [];
 	const db = {
 		batch: async (stmts: { sql: string }[]) => {
 			batches++;
@@ -283,7 +315,10 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 					return { success: true };
 				},
 			}),
-			run: async () => ({ success: true }),
+			run: async () => {
+				altered.push(sql);
+				return { success: true };
+			},
 		}),
 	} as unknown as D1Database;
 
@@ -293,6 +328,13 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 	assert.ok(queries.some((q) => q.includes("FROM subscribers")));
 	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS subscribers")));
 	assert.ok(!made.some((q) => q.includes("passkeys")));
+	// the free buckets each network was given, and the mark of storage whose keys the daily check took back, also on
+	// a database made before them
+	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)")));
+	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS storage") && q.includes("overdrawn INTEGER NOT NULL DEFAULT 0")));
+	assert.ok(altered.includes("ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0"));
+	assert.equal(await d1Store(db).freeGiven("hash", 0), 0);
+	assert.ok(queries.some((q) => q.includes("FROM free_given")));
 });
 
 test("stale webhook for an old subscription does not cancel a newer active subscription", async () => {
@@ -337,4 +379,166 @@ test("a subscriber back before their old bucket is swept keeps it", async () => 
 	await fromStripe(p, "customer.subscription.updated", { id: "sub_2", status: "active" });
 	assert.ok(!deleted());
 	assert.equal((await p.store.storage(id))?.ended, 0);
+});
+
+test("storage is free up to 1 GB, with no subscription and nothing asked of Stripe", async () => {
+	// with no key to count networks by, nothing is free
+	const off = tier();
+	off.p.buckets = { token: "r2", account: "acct" };
+	assert.equal((await ask(off.p, key)).status, 402);
+
+	const { p, asked, held } = freeTier();
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	assert.deepEqual(await said(await ask(p, key, undefined, "GET")), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "free", quota: 1e9, used: 0, requests: 0 });
+	const made = await said(await ask(p, key));
+	assert.equal(made.bucket, bucket);
+	assert.equal(made.access_key_id, "key-1");
+	assert.equal(made.plan, "free");
+	assert.equal(made.quota, 1e9);
+	held.set(bucket, 0.4e9);
+	const standing = await said(await ask(p, key, undefined, "GET"));
+	assert.equal(standing.plan, "free");
+	assert.equal(standing.quota, 1e9);
+	assert.equal(standing.used, 0.4e9);
+	// what the recovery code needs is kept for free storage too
+	const account = "c".repeat(64);
+	assert.equal((await call(p, "/api/recovery", { method: "PUT", key, body: JSON.stringify({ account, sealed: "c2VhbGVk" }) })).status, 200);
+	assert.deepEqual(await said(await call(p, `/api/recovery/${account}`)), { sealed: "c2VhbGVk" });
+	assert.ok(!asked.some((a) => a.url.startsWith("https://api.stripe.com/")));
+	// and the subscription it isn't is said as before
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).active, false);
+});
+
+test("a network gets 3 new free accounts a day, and the site keeps only a keyed hash of its address", async () => {
+	const { p, given, clock } = freeTier();
+	for (let n = 1; n <= 3; n++) assert.equal((await ask(p, keyOf(n))).status, 200, `account ${n}`);
+	const fourth = await ask(p, keyOf(4));
+	assert.equal(fourth.status, 429);
+	const refused = (await said(fourth)).error;
+	assert.equal(refused.code, "too_many");
+	assert.match(refused.message, /try again tomorrow/);
+	assert.match(refused.message, /omacloud subscribe --plan 100gb/);
+	// an account that has storage already asks again (set up anew from the recovery code) uncounted
+	assert.equal((await ask(p, keyOf(1))).status, 200);
+	// another network is another count; an IPv6 network is its /64
+	assert.equal((await ask(p, keyOf(5), "198.51.100.1")).status, 200);
+	for (const [n, from] of [
+		[6, "2001:db8:1:2::1"],
+		[7, "2001:db8:1:2:aaaa::9"],
+		[8, "2001:0db8:0001:0002:ffff:ffff:ffff:ffff"],
+	] as const) {
+		assert.equal((await ask(p, keyOf(n), from)).status, 200, from);
+	}
+	assert.equal((await ask(p, keyOf(9), "2001:db8:1:2:1:2:3:4")).status, 429);
+	assert.equal((await ask(p, keyOf(9), "2001:db8:1:3::1")).status, 200);
+	// never the address itself: its HMAC under the Worker's secret
+	const hashed = createHmac("sha256", "address key").update("203.0.113.7").digest("hex");
+	assert.equal(given.filter((g) => g.address === hashed).length, 3);
+	assert.ok(given.every((g) => /^[0-9a-f]{64}$/.test(g.address)));
+	// a day on, the daily check forgets them, and the network may set up more
+	clock.now += 24 * 3600;
+	await daily(p, () => {});
+	assert.equal(given.length, 0);
+	assert.equal((await ask(p, keyOf(4))).status, 200);
+});
+
+test("an IPv6 address counts as its /64", () => {
+	assert.equal(network("203.0.113.7"), "203.0.113.7");
+	assert.equal(network("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+	assert.equal(network("2001:0db8:0001:0002:ffff:ffff:ffff:ffff"), "2001:db8:1:2::/64");
+	assert.equal(network("::1"), "0:0:0:0::/64");
+	assert.equal(network("fe80::"), "fe80:0:0:0::/64");
+});
+
+test("the daily check takes back the keys of free storage well over 1 GB, and leaves paid storage alone", async () => {
+	const { p, asked, held, clock } = freeTier();
+	const bucketOf = (i: string) => `omacloud-${i.slice(0, 32)}`;
+	// over by more than a tenth: a client that ignored the quota; asked twice, so it has a key before the last too
+	const [greedy, near, payer] = [keyOf(1), keyOf(2), keyOf(3)];
+	const [greedyId, nearId, payerId] = await Promise.all([greedy, near, payer].map(idOf));
+	await ask(p, greedy);
+	await ask(p, greedy);
+	await ask(p, near);
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: payerId, customer: "cus_3", subscription: "sub_3", metadata: { plan: "100gb" } });
+	await ask(p, payer);
+	held.set(bucketOf(greedyId), 1.2e9);
+	held.set(bucketOf(nearId), 1.05e9);
+	held.set(bucketOf(payerId), 150e9);
+	const lines: string[] = [];
+	const before = asked.length;
+	await daily(p, (line) => lines.push(line));
+	const since = asked.slice(before);
+	for (const k of ["key-1", "key-2"]) assert.ok(since.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
+	assert.equal(since.filter((a) => a.url.includes("/tokens/") && a.method === "DELETE").length, 2);
+	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now });
+	assert.equal((await p.store.storage(nearId))?.overdrawn, 0);
+	// paid storage isn't even measured
+	const measured = since.filter((a) => a.url.endsWith("/graphql")).map((a) => JSON.parse(String(a.body)).variables.bucket);
+	assert.deepEqual(measured.sort(), [bucketOf(greedyId), bucketOf(nearId)].sort());
+	assert.ok(lines.some((l) => l.includes(bucketOf(greedyId)) && l.includes("1.2 GB")), lines.join("\n"));
+	assert.ok(lines.some((l) => /2 free buckets measured, the keys of 1 taken back/.test(l)), lines.join("\n"));
+	// no new key while it stays over
+	const refused = await ask(p, greedy);
+	assert.equal(refused.status, 402);
+	const why = (await said(refused)).error;
+	assert.equal(why.code, "over_quota");
+	assert.match(why.message, /omacloud subscribe --plan 100gb/);
+	// once it doesn't come in again, the next day's check measures it no more
+	const later = asked.length;
+	await daily(p, () => {});
+	assert.ok(!asked.slice(later).some((a) => a.url.endsWith("/graphql") && String(a.body).includes(bucketOf(greedyId))));
+	// subscribed, it fits its plan: a key again, and the mark goes
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: greedyId, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	const back = await said(await ask(p, greedy));
+	assert.equal(back.plan, "100gb");
+	assert.equal(back.quota, 100e9);
+	assert.equal((await p.store.storage(greedyId))?.overdrawn, 0);
+	assert.equal((await p.store.storage(greedyId))?.previous, null);
+});
+
+test("a paid plan that ends holding 1 GB or less becomes free storage, which no sweep deletes", async () => {
+	const { p, asked, emptied, held } = freeTier();
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	await ask(p, key);
+	await ask(p, key);
+	held.set(bucket, 0.9e9);
+	const before = asked.length;
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
+	// its keys stay, and nothing is emptied
+	assert.ok(!asked.slice(before).some((a) => (a.url.includes("/tokens/") && a.method === "DELETE") || a.url.endsWith("/lifecycle")));
+	assert.equal((await p.store.storage(id))?.ended, 0);
+	const standing = await said(await ask(p, key, undefined, "GET"));
+	assert.equal(standing.plan, "free");
+	assert.equal(standing.quota, 1e9);
+	// what Stripe says later sweeps the ended buckets, never this one
+	emptied.value = true;
+	await fromStripe(p, "customer.subscription.updated", { id: "sub_none", status: "active" });
+	await daily(p, () => {});
+	assert.ok(!asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}`) && a.method === "DELETE"));
+	assert.equal((await p.store.storage(id))?.bucket, bucket);
+	// and it's asked again as free storage, with no count against the network
+	assert.equal((await said(await ask(p, key))).plan, "free");
+});
+
+test("a paid plan that ends holding more than 1 GB is deleted, and its account waits for that to set up free", async () => {
+	const { p, asked, emptied, held } = freeTier();
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	await ask(p, key);
+	held.set(bucket, 1.5e9);
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
+	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	assert.ok(asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`) && JSON.parse(String(a.body)).rules.length === 1));
+	assert.ok((await p.store.storage(id))?.ended);
+	// not free storage while it's being emptied: that would stop the emptying
+	const early = await ask(p, key);
+	assert.equal(early.status, 409);
+	assert.match((await said(early)).error.message, /try again tomorrow/);
+	// the daily check deletes it once it's empty, and then it can start free
+	emptied.value = true;
+	await daily(p, () => {});
+	assert.ok(asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}`) && a.method === "DELETE"));
+	assert.equal(await p.store.storage(id), null);
+	assert.equal((await said(await ask(p, key))).plan, "free");
 });

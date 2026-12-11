@@ -1,6 +1,6 @@
 // omacloud.computer: Omacloud in a browser, what the site keeps for accounts that ask (paid.ts), and the public pages.
 
-import { type Paid, d1Store, paid } from "./paid.ts";
+import { type Paid, d1Store, daily, paid } from "./paid.ts";
 import * as pages from "./pages.ts";
 import { filesCsp, secureAsset, secureDocument } from "./security-headers.ts";
 
@@ -35,6 +35,8 @@ function accounts(env: Env): Paid | null {
 		stripeProduct: env.STRIPE_PRODUCT,
 		// storage is sold once there's a token that may make buckets, and the account they go in
 		buckets: env.CLOUDFLARE_STORAGE_TOKEN && env.CLOUDFLARE_ACCOUNT ? { token: env.CLOUDFLARE_STORAGE_TOKEN, account: env.CLOUDFLARE_ACCOUNT } : undefined,
+		// and some is free once there's a key to hash network addresses with
+		addressKey: env.ADDRESS_KEY || undefined,
 		fetch: (input, init) => fetch(input, init),
 		now: () => Math.floor(Date.now() / 1000),
 	};
@@ -179,5 +181,10 @@ export default {
 			}
 		}
 		return new Response("Not found\n", { status: 404 });
+	},
+	// the daily check of free storage (cloudflare.config.ts says when)
+	async scheduled(_controller, env): Promise<void> {
+		const tier = accounts(env);
+		if (tier) await daily(tier);
 	},
 } satisfies ExportedHandler<Env>;

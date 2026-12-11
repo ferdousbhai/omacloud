@@ -183,3 +183,26 @@ test("Google Drive token proxy injects client_secret only for Omacloud's client 
 	assert.equal(seen[1].get("client_secret"), "secret-only-on-worker");
 	assert.equal(seen[1].get("refresh_token"), "rt-1");
 });
+
+test("the daily check of free storage runs once a day, on the site's database", async () => {
+	const { default: config } = await import("../cloudflare.config.ts");
+	const schedules = (config as unknown as { worker: { triggers: { schedule: string }[] } }).worker.triggers.map((t) => t.schedule);
+	assert.equal(schedules.length, 1);
+	assert.match(schedules[0], /^\d+ \d+ \* \* \*$/);
+	// it forgets the free accounts each network set up more than a day ago
+	const ran: string[] = [];
+	const db = {
+		batch: async () => [],
+		prepare: (sql: string) => ({
+			run: async () => ({}),
+			bind: () => ({
+				run: async () => void ran.push(sql),
+				all: async () => ({ results: [] }),
+				first: async () => null,
+			}),
+		}),
+	};
+	const site = { ...env, DB: db, STRIPE_SECRET_KEY: "sk", STRIPE_WEBHOOK_SECRET: "whsec", STRIPE_PRODUCT: "prod" } as unknown as Env;
+	await worker.scheduled({} as never, site);
+	assert.ok(ran.some((q) => q.startsWith("DELETE FROM free_given")), ran.join("\n"));
+});

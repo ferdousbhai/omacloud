@@ -50,6 +50,7 @@ export const subscribed = () =>
 		"Subscribed · Omacloud",
 		`<h1>You are subscribed</h1>
 <p class="lead">Go back to your computer. Setting up continues by itself.</p>
+<p>If your computers use storage at Omacloud already, they see the new plan within an hour.</p>
 <p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	);
 
@@ -77,20 +78,29 @@ file and file name before sending it. For Omacloud's built-in Google Drive sign-
 refreshes Google OAuth tokens through <code>/google/token</code> on this site so the OAuth client secret stays off
 public source code; this site logs and keeps nothing from those requests and holds no key that can decrypt your files.
 If you use your own Google Cloud client, your computer talks only to Google.</p>
-<h2>With a subscription</h2>
-<p>Your computer makes a key for the subscription. This site keeps the hash of that key, the Stripe IDs of the
-customer and the subscription, the plan and the payment status. It keeps no name,
-email address or card number. Stripe takes the payment and keeps those details under
-<a href="https://stripe.com/privacy">its own policy</a>.</p>
 <h2>Storage at Omacloud</h2>
+<p>Storage at Omacloud is free up to 1&nbsp;GB, and a subscription gives more. Your computer makes a key for your
+account here. This site keeps the hash of that key.</p>
 <p>Your files are kept in a bucket for your account at Cloudflare R2, in Omacloud's Cloudflare account. Your
 computers encrypt everything before they send it, so Omacloud and Cloudflare cannot read it. Cloudflare sees the
 size of the bucket and the requests to it, and so does Omacloud, to apply the plan's size and to know what the
 storage costs. The key to the bucket reaches that bucket only. This site makes it, gives it to your computer once,
 and keeps only its ID.</p>
-<p>So that your recovery code alone gets you back in, this site keeps your subscription's key encrypted so that
+<p>So that your recovery code alone gets you back in, this site keeps your account's key encrypted so that
 only your recovery code can decrypt it.</p>
-<p>When the subscription ends, the key is cancelled and the bucket, with everything in it, is deleted.</p>
+<h2>Free storage</h2>
+<p>One network can set up 3 free accounts a day. To count them, this site keeps a keyed hash of the network
+address that set up each one, never the address itself, and deletes it after a day. For an IPv6 address, the
+hash is of its first half, the part that names the network.</p>
+<p>Once a day, this site checks how much each free account stores. If one stores more than 10% over its
+1&nbsp;GB, the site cancels its key, and gives it no new one while it stays over. A subscription with room for
+what it stores gets a new key.</p>
+<h2>With a subscription</h2>
+<p>This site keeps the Stripe IDs of the customer and the subscription, the plan and the payment status. It keeps
+no name, email address or card number. Stripe takes the payment and keeps those details under
+<a href="https://stripe.com/privacy">its own policy</a>.</p>
+<p>When the subscription ends, storage that holds 1&nbsp;GB or less stays, as free storage. If it holds more, the
+key is cancelled and the bucket, with everything in it, is deleted.</p>
 <h2>What this site no longer does</h2>
 <p>This site no longer runs connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
 for <code>omacloud agents connect</code>, which is gone too. It no longer keeps a passkey's data for your other
@@ -114,19 +124,24 @@ data that you cannot afford to lose. To the extent that the law permits, Omaclou
 browser in which you open your files. If you lose the recovery
 code and all your computers, no person can get your files back. That includes Omacloud. Keep the code offline, in
 a safe place.</p>
+<h2>Storage at Omacloud</h2>
+<p>Omacloud is a product of SummonGhost, Inc., which runs storage at Omacloud. It is free up to 1&nbsp;GB, with
+no subscription. One network can set up 3 free accounts a day. Once a day, Omacloud checks how much each free
+account stores: if one stores more than 10% over its 1&nbsp;GB, its key is cancelled, and it gets no new one
+until a subscription gives it room.</p>
 <h2>The subscription</h2>
-<p>Omacloud is a product of SummonGhost, Inc., which sells the subscription. It is storage at Omacloud:
-100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. Omacloud no longer runs a connector for agents
-with it. Stripe charges you each month until you end the subscription. You can change the plan with
+<p>SummonGhost, Inc. sells the subscription. It is more storage at Omacloud: 100&nbsp;GB for $3.99 a month, or
+500&nbsp;GB for $9.99 a month. Omacloud no longer runs a connector for agents with it. Stripe charges you each
+month until you end the subscription. You can change the plan with
 <code>omacloud subscribe --plan</code>; Stripe then adjusts the price for the rest of the month.
 You can end the subscription at any time with <code>omacloud subscription manage</code>. It then continues to the
 end of the month that you paid for. Payments are not refunded.</p>
 <p>When the storage is full, your computers stop sending changes until there is space again.</p>
 <h2>When the subscription ends</h2>
-<p><strong>When the subscription ends, the storage is deleted, with all its files and versions, and cannot be
-brought back.</strong> This also applies when Stripe cannot collect a payment and the subscription ends for that
-reason. The files on your computers stay. To keep everything, copy it to your own storage before the
-subscription ends: <code>omacloud export --to</code>.</p>
+<p>If the storage holds 1&nbsp;GB or less, it stays, as free storage. <strong>If it holds more, the storage is
+deleted, with all its files and versions, and cannot be brought back.</strong> This also applies when Stripe
+cannot collect a payment and the subscription ends for that reason. The files on your computers stay. To keep
+everything, copy it to your own storage before the subscription ends: <code>omacloud export --to</code>.</p>
 <p>The service comes as it is, and it can be unavailable at times. Keep a second copy of anything that you cannot
 afford to lose.</p>
 <h2>Contact</h2>
@@ -159,8 +174,8 @@ export const llms = (env: Env) => {
 > The folders that a person chooses sync in place. Omarchy settings, AI agent instructions, skills and settings,
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys sync too.
 > Earlier versions and deleted files stay for 30 days (every version from the last day, then one an hour for a
-> week, then one a day). Storage is either Omacloud's (a subscription: 100 GB
-> for $3.99 a month, 500 GB for $9.99, nothing to set up) or the person's own: Google Drive (including Google One), Dropbox, an S3 bucket
+> week, then one a day). Storage is either Omacloud's (1 GB free, then a subscription: 100 GB
+> for $3.99 a month, 500 GB for $9.99; nothing to set up) or the person's own: Google Drive (including Google One), Dropbox, an S3 bucket
 > (Cloudflare R2, Hetzner or a different provider), or a drive or NAS, with no Omacloud account.
 > The storage format is plain restic, so restic or rustic can restore all data without Omacloud.
 
@@ -173,8 +188,8 @@ command line tool. Omacloud is open source (MIT), and free with the person's own
 \`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.41/install.sh && echo "effc7407cadcd99025e3df4019076ae27e071bdc80ea6c1cb24d04cb5cf20b5b  $f" | sha256sum -c && bash "$f"'\`
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is correct. Where the package repository of Omarchy has
 Omacloud, \`omarchy pkg add omacloud\` installs it too. Then \`omacloud init --provider omacloud\` sets up on
-storage at Omacloud (it opens the payment page), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a
-subscription ends, its storage is deleted: \`omacloud export --to\` copies everything to storage of one's own first.
+storage at Omacloud, free up to 1 GB (\`omacloud subscribe --plan 100gb\` opens the payment page for more), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a
+subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud export --to\` copies everything to storage of one's own first.
 
 ## Docs
 
@@ -189,8 +204,8 @@ subscription ends, its storage is deleted: \`omacloud export --to\` copies every
 ## Site
 
 - [Omacloud in a browser](${site}/files/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too
-- [Privacy](${site}/privacy): a visit collects no data. The page lists the data that a subscription keeps
-- [Terms](${site}/terms): the terms of the software and of the subscription
+- [Privacy](${site}/privacy): a visit collects no data. The page lists the data that storage at Omacloud keeps
+- [Terms](${site}/terms): the terms of the software, of free storage and of the subscription
 
 ## Optional
 

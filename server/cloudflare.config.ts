@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, triggers } from "cf/config";
 
 export default defineConfig({
 	worker: {
@@ -12,6 +12,8 @@ export default defineConfig({
 			enabled: false,
 		},
 		domains: ["omacloud.computer"],
+		// the daily check of free storage (`daily` in src/paid.ts)
+		triggers: [triggers.scheduled({ schedule: "17 4 * * *" })],
 		// the browser page (public/files, put there by build-files.sh). The
 		// Worker answers first, so the page gets its headers like any other.
 		assets: { runWorkerFirst: true },
@@ -31,6 +33,9 @@ export default defineConfig({
 			// both, storage is sold (storage.ts)
 			CLOUDFLARE_ACCOUNT: bindings.secret(),
 			CLOUDFLARE_STORAGE_TOKEN: bindings.secret(),
+			// optional: what network addresses are hashed with (HMAC) to count
+			// the free storage each asks for. With it, 1 GB is free
+			ADDRESS_KEY: bindings.secret(),
 			// Omacloud's Google Cloud Desktop OAuth client (`omacloud-510708`):
 			// Google requires client_secret even with PKCE, kept here so the
 			// public source repository stays secret-free and reproducible.
