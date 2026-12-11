@@ -139,6 +139,7 @@
   "Remove": "Remove",
   "Remove {}?": "Remove {}?",
   "Removed": "Removed",
+  "Removed from the account": "Removed from the account",
   "Removed. Google Drive cut it off; allow Omacloud again on your other computers": "Removed. Google Drive cut it off; allow Omacloud again on your other computers",
   "Removed. It's cut off once your other computers have switched": "Removed. It's cut off once your other computers have switched",
   "Removed. Now make a new key at your provider, and run omacloud bucket set-key": "Removed. Now make a new key at your provider, and run omacloud bucket set-key",

@@ -1921,7 +1921,11 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     };
     // a daemon syncs at least every ten minutes: much longer, and something's wrong
     let fresh = synced_at.is_some_and(|t| secs_since(t) < 3600);
-    let (state, icon) = if !daemon {
+    // the daemon stops for good on a removed computer, and the bar sends the person here to see why
+    let removed = s["this_device"]["role"] == "removed";
+    let (state, icon) = if removed {
+        (tr("Removed from the account"), Some(name::WARNING))
+    } else if !daemon {
         (tr("Not syncing"), Some(name::WARNING))
     } else if let Some(said) = daemon_says(&s["daemon_says"]) {
         said
@@ -1934,7 +1938,9 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     };
     let status = row(
         &state,
-        &if s["offline"] == Value::Bool(true) {
+        &if removed {
+            tr("This computer was removed from the account. Its files here stay as they are.")
+        } else if s["offline"] == Value::Bool(true) {
             tr("Your storage can't be reached: this is how things stood when it last could")
         } else if daemon {
             tr!("{} · in {}", synced, place.trim())
@@ -1945,7 +1951,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     if let Some(icon) = icon {
         status.add_prefix(&omui::icon(icon));
     }
-    if !daemon {
+    if !daemon && !removed {
         let start = button(&tr("Start"), Some("suggested-action"));
         let ui2 = ui.clone();
         start.connect_clicked(move |_| {

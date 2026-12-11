@@ -1,0 +1,10 @@
+# This computer removed from the account: the daemon stopped for good, and the bar sends the person here to see why.
+# The window says so, and offers no Start, which would only stop again.
+# dev/qa.sh target/debug/omacloud-app dev/qa/removed.jsonl [directory for the shots]
+# state: removed
+
+{"do":"wait","role":"label","name":"Removed from the account","visible":true}
+{"do":"wait","role":"label","name":"This computer was removed from the account. Its files here stay as they are.","visible":true}
+{"do":"shot","path":"removed.png"}
+{"do":"wait","role":"button","name":"Start","visible":false}
+{"do":"quit"}

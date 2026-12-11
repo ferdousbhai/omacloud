@@ -3,8 +3,8 @@
 
 It answers what the app asks (`status` above all) from the state named in $OMACLOUD_FAKE_STATE/state:
 `new` (not set up), `gone` (set up on storage Omacloud left), `whole` (set up to sync one folder whole), `error`
-(`status` failing), `offline` (the account as last heard, storage out of reach, the daemon paused on battery) or
-`account`.
+(`status` failing), `offline` (the account as last heard, storage out of reach, the daemon paused on battery),
+`removed` (this computer removed from the account) or `account`.
 `init` makes the account and prints its recovery code, to a terminal only, as the real one does. What the
 app then changes (a folder, settings sync, a device, a choice, a held file, saved secrets, a sync) shows in
 the next `status`, so that a page drawn again from it can be told from the one before. Nothing is read or
@@ -139,6 +139,10 @@ def status():
         # as the real one out of reach: what it last heard, said to be that, and the daemon's own line
         return {**account(), 'offline': True,
                 'daemon_says': {'state': 'paused', 'text': 'paused on battery', 'at': int(time.time())}}
+    if state == 'removed':
+        # removed from the account on another computer: the daemon stopped for good
+        made_up = account()
+        return {**made_up, 'daemon': False, 'this_device': {**made_up['this_device'], 'role': 'removed'}}
     return account()
 
 
