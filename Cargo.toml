@@ -52,3 +52,9 @@ opendal-service-dropbox = { path = "vendor/opendal-service-dropbox" }
 # code stays as a debugger wants it.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The packages' build: whole-program optimisation makes the CLI 15% smaller
+# (20.8 MB to 17.6 MB stripped), for a release build twice as long.
+[profile.release]
+lto = "fat"
+codegen-units = 1

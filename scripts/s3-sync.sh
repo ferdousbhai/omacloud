@@ -117,6 +117,16 @@ oc a status | grep -q "bucket $S3_BUCKET"
 if "$OMACLOUD" --config "$work/a.toml" status --json | grep -q "$S3_SECRET"; then
   echo "the bucket's secret in status"; exit 1
 fi
+# out of reach (a laptop offline): the status as last heard, and says so
+cp -r "$work/a.d" "$work/off.d"
+sed 's|^endpoint = .*|endpoint = "http://127.0.0.1:9"|' "$work/a.toml" >"$work/off.toml"
+grep -q '127.0.0.1:9' "$work/off.toml" || { echo "no endpoint to take away in a.toml"; exit 1; }
+started=$SECONDS
+off=$("$OMACLOUD" --config "$work/off.toml" status --json)
+echo "status offline took $((SECONDS - started)) s"
+[ "$(jq -r '.data.offline' <<<"$off")" = true ] || { echo "$off"; echo "offline isn't said"; exit 1; }
+[ "$(jq '.data.devices | length' <<<"$off")" -gt 0 ] || { echo "$off"; echo "no devices as last heard"; exit 1; }
+rm -rf "$work/off.d" "$work/off.toml"
 
 # a wrong code for this bucket is refused
 OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings --folder "$work/X" $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \

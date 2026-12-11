@@ -1,0 +1,18 @@
+# Storage at Omacloud on a new computer: the payment waits in the browser. One Moment can be stopped, and once the
+# CLI has said where the payment waits, Open Again goes back there; Cancel leaves setup where it was.
+# dev/qa.sh target/debug/omacloud-app dev/qa/pay.jsonl [directory for the shots]
+# state: new
+
+{"do":"wait","focus":{"role":"button","name":"Set Up With Google Drive"}}
+{"do":"click","role":"button","name":"Use Omacloud's Storage"}
+{"do":"click","role":"button","name":"Continue"}
+{"do":"wait","dialog":"One Moment"}
+{"do":"wait","role":"button","name":"Open Again","visible":true}
+{"do":"shot","path":"pay-waiting.png"}
+{"do":"click","role":"button","name":"Open Again"}
+{"do":"wait","dialog":"One Moment"}
+{"do":"click","role":"button","name":"Cancel"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":[]}
+{"do":"wait","role":"button","name":"Continue","visible":true}
+{"do":"quit"}

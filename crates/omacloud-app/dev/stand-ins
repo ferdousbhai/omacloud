@@ -2,9 +2,9 @@
 set -Eeuo pipefail
 
 # Writes stand-ins for the programs other than `omacloud` that the app runs into <directory>, for dev/preview.sh and
-# dev/qa.sh to put ahead of anything installed: setup starts the daemon (`systemctl`), and the menu's Move from iCloud
-# asks iCloud for Omarchy (`icloud`, where leaving for good, `--yes`, answers that Notes left). Each call is added to
-# <calls.log>. `icloud-session`, its name before 0.17.0, is the same stand-in, so an installed one is never reached.
+# dev/qa.sh to put ahead of anything installed: setup starts the daemon (`systemctl`) and opens a waiting page again
+# (`xdg-open`), and the menu's Move from iCloud asks iCloud for Omarchy (`icloud`, where leaving for good, `--yes`,
+# answers that Notes left). Each call is added to <calls.log>.
 #
 #   dev/stand-ins <directory> <calls.log>
 (( $# == 2 )) || { echo "usage: $0 <directory> <calls.log>" >&2; exit 2; }
@@ -12,11 +12,11 @@ dir=$1
 calls=$2
 mkdir -p "$dir"
 printf '%s\n' '#!/bin/sh' "echo \"systemctl \$*\" >> '$calls'" > "$dir/systemctl"
+# where a payment or a sign-in waits, opened again: never the browser of whoever runs the QA
+printf '%s\n' '#!/bin/sh' "echo \"xdg-open \$*\" >> '$calls'" > "$dir/xdg-open"
 # The folders are under the HOME the app runs with, which dev/qa.sh only knows once it starts.
-for name in icloud icloud-session; do
-  printf '%s\n' '#!/bin/sh' "echo \"$name \$*\" >> '$calls'" \
-    "case \" \$* \" in *' --yes '*) echo '{\"ok\":true,\"data\":{\"left\":[{\"app\":\"notes\"}],\"skipped\":[],\"failed\":null}}'; exit ;; esac" \
-    "echo '{\"ok\":true,\"data\":{\"apps\":[{\"app\":\"notes\",\"name\":\"Notes\",\"state\":\"ready\",\"folder\":\"'\"\$HOME\"'/Documents/Notes\"},{\"app\":\"reminders\",\"name\":\"Reminders\",\"state\":\"not_used\",\"folder\":\"\"},{\"app\":\"drive\",\"name\":\"iCloud Drive\",\"state\":\"blocked\",\"code\":\"omacloud_folder_off\",\"folder\":\"'\"\$HOME\"'/Drive/iCloud\",\"message\":\"~/Drive is not synced here\"}]}}'" \
-    > "$dir/$name"
-done
-chmod +x "$dir/systemctl" "$dir/icloud" "$dir/icloud-session"
+printf '%s\n' '#!/bin/sh' "echo \"icloud \$*\" >> '$calls'" \
+  "case \" \$* \" in *' --yes '*) echo '{\"ok\":true,\"data\":{\"left\":[{\"app\":\"notes\"}],\"skipped\":[],\"failed\":null}}'; exit ;; esac" \
+  "echo '{\"ok\":true,\"data\":{\"apps\":[{\"app\":\"notes\",\"name\":\"Notes\",\"state\":\"ready\",\"folder\":\"'\"\$HOME\"'/Documents/Notes\"},{\"app\":\"reminders\",\"name\":\"Reminders\",\"state\":\"not_used\",\"folder\":\"\"},{\"app\":\"drive\",\"name\":\"iCloud Drive\",\"state\":\"blocked\",\"code\":\"omacloud_folder_off\",\"folder\":\"'\"\$HOME\"'/Drive/iCloud\",\"message\":\"~/Drive is not synced here\"}]}}'" \
+  > "$dir/icloud"
+chmod +x "$dir/systemctl" "$dir/xdg-open" "$dir/icloud"

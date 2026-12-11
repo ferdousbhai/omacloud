@@ -2,7 +2,8 @@
 """A stand-in `omacloud` for dev/preview.sh and dev/qa.sh: a made-up account, so the app has every page to draw.
 
 It answers what the app asks (`status` above all) from the state named in $OMACLOUD_FAKE_STATE/state:
-`new` (not set up), `gone` (set up on storage Omacloud left), `error` (storage unreachable) or `account`.
+`new` (not set up), `gone` (set up on storage Omacloud left), `error` (`status` failing), `offline` (the account as
+last heard, storage out of reach, the daemon paused on battery) or `account`.
 `init` makes the account and prints its recovery code, to a terminal only, as the real one does. What the
 app then changes (a folder, settings sync, a device, a choice, a held file, saved secrets, a sync) shows in
 the next `status`, so that a page drawn again from it can be told from the one before. Nothing is read or
@@ -30,7 +31,6 @@ def folder(name):
 
 
 def account():
-    choice = lambda name, kind, mine, theirs: {'name': name, 'kind': kind, 'choices': {ME: mine, OTHER: theirs}}
     made_up = {
         'set_up': True,
         'daemon': True,
@@ -57,17 +57,6 @@ def account():
             {'name': OTHER, 'fingerprint': fingerprint(3), 'this': False},
         ],
         'removed': [{'name': 'old-netbook', 'fingerprint': fingerprint(5)}],
-        'choices': {
-            'this_device': ME,
-            'devices': [ME, OTHER],
-            'items': [
-                choice('Documents', 'folders', 'sync', 'sync'),
-                choice('Music', 'folders', 'off', 'sync'),
-                choice('settings', 'settings', 'sync', 'sync'),
-                choice('hypr', 'settings', 'sync', 'backup'),
-                choice('.claude/CLAUDE.md', 'files', 'backup', 'off'),
-            ],
-        },
         'settings': {
             'on': True,
             'dormant': None,
@@ -129,15 +118,6 @@ def change(a, call):
             held = next((h for h in folders.get('held', []) if h['name'] == name), None)
             if held is not None:
                 held['syncing'] = word == 'sync'
-            items = a['choices']['items']
-            if not any(item['name'] == name for item in items):
-                # a file chosen in the file chooser: new, and off on the other computer
-                name = name.removeprefix(HOME + '/') if HOME else name
-                kind = 'folders' if held is not None else 'files'
-                items.append({'name': name, 'kind': kind, 'choices': {ME: word, OTHER: 'off'}})
-            for item in items:
-                if item['name'] == name:
-                    item['choices'][ME] = word
         case ['secrets', 'save'] if ME not in a['secrets']:
             a['secrets'].insert(0, ME)
         case ['sync']:
@@ -152,6 +132,10 @@ def status():
         return {'set_up': False, 'storage_gone': 'Hetzner Storage Box'}
     if state == 'error':
         fail('unavailable', 'the bucket did not answer', 'check the network, then sync again')
+    if state == 'offline':
+        # as the real one out of reach: what it last heard, said to be that, and the daemon's own line
+        return {**account(), 'offline': True,
+                'daemon_says': {'state': 'paused', 'text': 'paused on battery', 'at': int(time.time())}}
     return account()
 
 
@@ -188,8 +172,13 @@ data = {}
 match args:
     case ['status']:
         data = status()
-    case ['init', *_]:
+    case ['init', *rest]:
         secret('a recovery code')
+        if 'omacloud' in rest:
+            # As the real one: where the payment waits, on stderr, and the wait goes on until it's paid
+            print('Open this to subscribe, and setting up goes on by itself:\n\n     '
+                  'https://omacloud.computer/subscribe/made-up\n', file=sys.stderr, flush=True)
+            time.sleep(float(os.environ.get('OMACLOUD_FAKE_PAY_DELAY', '600')))
         # Setup takes a while: long enough to see what the app shows meanwhile.
         time.sleep(float(os.environ.get('OMACLOUD_FAKE_INIT_DELAY', '2.5')))
         (STATE / 'state').write_text('account')

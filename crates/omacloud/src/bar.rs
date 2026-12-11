@@ -65,10 +65,8 @@ impl Bar {
     /// logout). Any other account's daemon keeps its own in `data`, so a
     /// test never speaks for the real one.
     pub fn new(data: &Path, default: bool) -> Self {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| default);
-        let dir = runtime.map_or_else(|| data.to_path_buf(), |r| PathBuf::from(r).join("omacloud"));
         Self {
-            file: dir.join("bar.json"),
+            file: file(data, default),
             said: None,
         }
     }
@@ -117,6 +115,17 @@ impl Bar {
             self.write(standing, &text, sticky);
         }
     }
+}
+
+fn file(data: &Path, default: bool) -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| default);
+    let dir = runtime.map_or_else(|| data.to_path_buf(), |r| PathBuf::from(r).join("omacloud"));
+    dir.join("bar.json")
+}
+
+/// What the daemon says in the bar now (`state`, `text`, `at`), for `status`; none when it said nothing.
+pub fn said(data: &Path, default: bool) -> Option<serde_json::Value> {
+    serde_json::from_slice(&fs::read(file(data, default)).ok()?).ok()
 }
 
 impl Drop for Bar {

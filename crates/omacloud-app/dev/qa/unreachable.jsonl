@@ -1,4 +1,4 @@
-# Storage that does not answer: every page says why, with the CLI's advice.
+# `status` failing: every page says why, with the CLI's advice.
 # dev/qa.sh target/debug/omacloud-app dev/qa/unreachable.jsonl [directory for the shots]
 # state: error
 

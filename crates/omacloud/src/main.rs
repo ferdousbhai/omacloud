@@ -5521,7 +5521,7 @@ fn record_choices(paths: &Paths, config: &Config, e: &mut Engine, own_settings: 
 fn choices(paths: &Paths) -> Out {
     let config = load(paths)?;
     let mut e = engine(paths, &config)?;
-    let (data, text) = choice_table(paths, &config, &mut e, None, true);
+    let (data, text) = choice_table(paths, &config, &mut e);
     let n = data["devices"].as_array().map_or(0, Vec::len);
     Ok(Response::new(
         data,
@@ -5531,20 +5531,9 @@ fn choices(paths: &Paths) -> Out {
 }
 
 /// Every computer's choices: as data (`devices`, `items`), and as a table.
-/// When `persist` is false (read-only `status`), this computer's choices are
-/// computed in memory without touching `choices/` on disk.
-fn choice_table(
-    paths: &Paths,
-    config: &Config,
-    e: &mut Engine,
-    own_settings: Option<&[PathBuf]>,
-    persist: bool,
-) -> (Value, String) {
-    let mine = if persist {
-        record_choices(paths, config, e, own_settings)
-    } else {
-        my_choices(paths, config, e, own_settings)
-    };
+/// This computer's are recorded first, as they stand now.
+fn choice_table(paths: &Paths, config: &Config, e: &mut Engine) -> (Value, String) {
+    let mine = record_choices(paths, config, e, None);
     let me = e.device_key();
     let members = e.state().devices.members();
     let recorded = e.choices();
@@ -6030,10 +6019,18 @@ fn status(paths: &Paths) -> Out {
         );
     }
     let mut e = engine(paths, &config)?;
-    let chain = e.refresh_devices()?.clone();
+    // storage out of reach (a laptop offline): what this computer last heard, said to be that, rather than nothing
+    let offline = match e.refresh_devices() {
+        Ok(_) => false,
+        Err(err) if fail::classify(&err).kind == Kind::Unavailable => true,
+        Err(err) => return Err(err),
+    };
+    let chain = e.state().devices.clone();
     let members = chain.members();
     let me = e.device_key();
-    _ = e.load_folders();
+    if !offline {
+        _ = e.load_folders();
+    }
     let st = e.state();
     let repo = e.repository().map_or_else(|_| config.repo.clone(), |r| r.0);
     let bucket_name = repo.options.get("bucket");
@@ -6053,7 +6050,11 @@ fn status(paths: &Paths) -> Out {
     } else {
         "waiting"
     };
-    let requests = request_list(&e.requests().unwrap_or_default());
+    let requests = request_list(&if offline {
+        Vec::new()
+    } else {
+        e.requests().unwrap_or_default()
+    });
     let settings = e.settings_status();
     let daemon = std::process::Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "omacloud"])
@@ -6210,9 +6211,11 @@ fn status(paths: &Paths) -> Out {
             "groups": settings.groups,
         },
         "secrets": e.secrets_devices(),
-        "choices": choice_table(paths, &config, &mut e, Some(&settings.own), false).0,
         "noisy": noisy,
         "daemon": daemon,
+        // the daemon's own line, as the bar shows it: paused, storage full, waiting to be approved...
+        "daemon_says": daemon.then(|| bar::said(&paths.data, paths.is_default())).flatten(),
+        "offline": offline,
     });
     Ok(Response::new(data, summary).human(out.trim_end()))
 }

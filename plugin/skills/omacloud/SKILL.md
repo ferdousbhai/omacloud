@@ -76,8 +76,10 @@ without a change.
 **Work out why a computer isn't syncing.** Run `omacloud status` and read, in
 order: `set_up` false (not set up here); `daemon` false (the background sync
 isn't running: `systemctl --user status omacloud`; with the owner's OK,
-`systemctl --user start omacloud`); `synced_at` long ago; `requests` (computers
-waiting to be approved); `settings.held` (settings waiting to be settled:
+`systemctl --user start omacloud`); `offline` true (storage out of reach: the
+rest is as last heard); `daemon_says.text` (the daemon's own line, as the bar
+shows it: paused on battery, storage full, waiting to be approved, a refused
+key); `synced_at` long ago; `requests` (computers waiting to be approved); `settings.held` (settings waiting to be settled:
 `omacloud settings status`). Then `omacloud sync` once shows the failure itself:
 `not_approved` is fixed on a computer already in (`devices approve`),
 `unavailable` is the network or the storage. `journalctl --user -u omacloud

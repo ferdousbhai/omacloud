@@ -1,0 +1,11 @@
+# Storage out of reach, a laptop offline: the pages show what this computer last heard, and say so; the sync line is
+# the daemon's own, paused on battery.
+# dev/qa.sh target/debug/omacloud-app dev/qa/offline.jsonl [directory for the shots]
+# state: offline
+
+{"do":"wait","role":"label","name":"Paused on battery","visible":true}
+{"do":"wait","role":"label","name":"Your storage can't be reached: this is how things stood when it last could","visible":true}
+{"do":"shot","path":"offline.png"}
+{"do":"click","role":"toggle-button","name":"Devices"}
+{"do":"wait","role":"button","name":"Show Join Code","visible":true}
+{"do":"quit"}

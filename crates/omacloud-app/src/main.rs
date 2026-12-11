@@ -25,6 +25,10 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{Command, Stdio},
     rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -44,14 +48,34 @@ fn main() -> glib::ExitCode {
     i18n::register_all(&[("en", include_str!("i18n/en.json"))]);
     let mut args = std::env::args();
     let argv0 = args.next().unwrap_or_default();
-    let page = args.next();
-    // one window: launching again brings it forward instead of opening another
-    let app = omui::application(APP_ID, NAME, "Omacloud", "", move |app| {
-        build(app, page.as_deref());
-    });
-    // the page is ours to read; GTK sees no arguments
-    app.run_with_args(&[argv0])
+    // One window: launching again brings it forward instead of opening another. The page asked for goes to GTK as
+    // `omacloud:<page>`, which it hands to the window already open (a notification's `omacloud open devices`),
+    // where an argument of our own would stay with the launch that read it.
+    let app = omui::application_opening(
+        APP_ID,
+        NAME,
+        "Omacloud",
+        "",
+        |app| build(app, None),
+        |app, asked| {
+            let page = asked
+                .first()
+                .and_then(|f| f.uri().strip_prefix(PAGE_URI).map(str::to_owned));
+            match app.active_window() {
+                Some(window) => {
+                    _ = WidgetExt::activate_action(&window, "win.open", Some(&page.unwrap_or_default().to_variant()));
+                    window.present();
+                }
+                None => build(app, page.as_deref()),
+            }
+        },
+    );
+    let page = args.next().map(|page| format!("{PAGE_URI}{page}"));
+    app.run_with_args(&[Some(argv0), page].into_iter().flatten().collect::<Vec<_>>())
 }
+
+/// What a page asked for at launch is handed over as: `omacloud:devices`.
+const PAGE_URI: &str = "omacloud:";
 
 /// A command that failed. What the CLI said is kept in its English, and put
 /// in the user's language only as it is shown ([`Failure::shown`]), so text
@@ -296,8 +320,9 @@ fn pty() -> std::io::Result<(File, OwnedFd)> {
 /// Run `omacloud ...` with its stdin and stdout on a pseudo-terminal of
 /// this app's own: the commands that print a secret print it only to a
 /// person's terminal (both of them one), and this window is the owner's.
-/// What it printed there, or its error.
-fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure> {
+/// What it printed there, or its error. `stoppable`, when given, learns the
+/// command's pid and the first web address it prints.
+fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stoppable>>) -> Result<String, Failure> {
     let no_terminal = |e: std::io::Error| Failure::local("app-terminal", e.to_string());
     let (mut master, slave) = pty().map_err(no_terminal)?;
     let mut cmd = command(argv, env, false);
@@ -309,6 +334,9 @@ fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure>
     let mut child = cmd
         .spawn()
         .map_err(|e| Failure::local("app-run", format!("{}: {e}", argv[0])))?;
+    if let Some(s) = &stoppable {
+        s.pid.store(child.id(), Ordering::SeqCst);
+    }
     // the terminal side closes with the child: reading then ends
     drop(cmd);
     // nobody answers on this terminal: an end of input (^D) waits there,
@@ -317,8 +345,12 @@ fn cli_tty(argv: &[String], env: &[(String, String)]) -> Result<String, Failure>
     let mut stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(e) = stderr.as_mut() {
-            _ = e.read_to_end(&mut buf);
+        let mut chunk = [0u8; 4096];
+        while let Some(Ok(n @ 1..)) = stderr.as_mut().map(|e| e.read(&mut chunk)) {
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(s) = &stoppable {
+                s.saw(&buf);
+            }
         }
         buf
     });
@@ -382,8 +414,53 @@ fn cli_then(argv: &[&str], env: Vec<(String, String)>, then: impl FnOnce(Result<
 
 /// [`cli_tty`] in the background.
 fn tty_then(argv: &[&str], env: Vec<(String, String)>, then: impl FnOnce(Result<String, Failure>) + 'static) {
+    stoppable_then(argv, env, None, then);
+}
+
+/// [`tty_then`] for a command the window may stop.
+fn stoppable_then(
+    argv: &[&str],
+    env: Vec<(String, String)>,
+    stoppable: Option<Arc<Stoppable>>,
+    then: impl FnOnce(Result<String, Failure>) + 'static,
+) {
     let argv = owned(argv);
-    in_background(move || cli_tty(&argv, &env), then);
+    in_background(move || cli_tty(&argv, &env, stoppable), then);
+}
+
+/// A command the window can stop: its pid once it started, and the first web
+/// address it printed, where a payment or a sign-in waits, to open again.
+#[derive(Default)]
+struct Stoppable {
+    pid: AtomicU32,
+    link: Mutex<Option<String>>,
+}
+
+impl Stoppable {
+    fn saw(&self, printed: &[u8]) {
+        let mut link = self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if link.is_none() {
+            let text = String::from_utf8_lossy(printed);
+            *link = text
+                .find("https://")
+                .map(|at| text[at..].split_whitespace().next().unwrap_or_default().to_owned());
+        }
+    }
+
+    fn link(&self) -> Option<String> {
+        self.link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn stop(&self) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid != 0 {
+            // SAFETY: a signal to the command this window started, by its pid
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
 }
 
 /// How long a folder size measured by `du` stays fresh before re-measuring.
@@ -417,6 +494,8 @@ struct Ui {
     status: RefCell<Option<Result<Value, Failure>>>,
     /// Generation counter for `refresh()`, so older out-of-order responses are ignored.
     refresh_gen: Cell<u64>,
+    /// When the status was last asked for.
+    refreshed_at: Cell<Option<Instant>>,
     /// In-flight guards for async actions that shouldn't double-open dialogs or pile up.
     busy: InFlight,
     /// Each folder's size as `du` last measured it (with timestamp), so that a page drawn
@@ -462,17 +541,38 @@ impl Ui {
 
     /// Asks for the status again, and draws the pages from it.
     fn refresh(self: &Rc<Self>) {
+        self.ask_status(false);
+    }
+
+    /// What changed while nobody was looking: asked for when the window comes to the front and each minute while
+    /// it's there, but not twice in a few seconds, and drawn only when it changed, so an open drop-down stays open.
+    fn refresh_quietly(self: &Rc<Self>) {
+        if self
+            .refreshed_at
+            .get()
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+        {
+            self.ask_status(true);
+        }
+    }
+
+    fn ask_status(self: &Rc<Self>, quietly: bool) {
         // A command that outlived the window (`in_background`) has no page
         // to draw again, and asking for the status would only keep the app
         // from ending. A closed window has left its application.
         if !self.is_open() {
             return;
         }
+        self.refreshed_at.set(Some(Instant::now()));
         let seq = self.refresh_gen.get().wrapping_add(1);
         self.refresh_gen.set(seq);
         let ui = self.clone();
         cli_then(&["omacloud", "status"], Vec::new(), move |status| {
             if ui.refresh_gen.get() != seq || !ui.is_open() {
+                return;
+            }
+            let same = matches!((&*ui.status.borrow(), &status), (Some(Ok(was)), Ok(now)) if was == now);
+            if quietly && same {
                 return;
             }
             if let Ok(s) = &status
@@ -743,6 +843,13 @@ fn shortcuts(app: &gtk::Application, ui: &Rc<Ui>) {
             }
         }
     });
+    // launched again on a page, as a notification does: that page, as it stands now
+    add(ui, "open", Some(glib::VariantTy::STRING), |ui, page| {
+        if !page.is_empty() {
+            _ = WidgetExt::activate_action(&ui.window, "win.page", Some(&page.to_variant()));
+        }
+        ui.refresh();
+    });
     add(ui, "press", Some(glib::VariantTy::STRING), |ui, label| {
         // the button's label is in the language of the moment
         let label = i18n::translate(label);
@@ -826,7 +933,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     header.pack_end(&sync);
     // leaving iCloud is optional and rare: in this menu only, and only with
     // the iCloud apps installed
-    let has_menu = icloud_command().is_some();
+    let has_menu = on_path("icloud", std::env::var_os("PATH").as_deref());
     if has_menu {
         let menu = gio::Menu::new();
         fill_menu(&menu);
@@ -859,6 +966,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         setup_nav: RefCell::new(None),
         status: RefCell::new(None),
         refresh_gen: Cell::new(0),
+        refreshed_at: Cell::new(None),
         busy: InFlight::default(),
         sizes: RefCell::default(),
         sizing: RefCell::default(),
@@ -889,6 +997,23 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     if let Some(page) = page {
         stack.set_visible_child_name(page);
     }
+    // what changed while the window was away, a computer asking to join or a sync that stopped
+    let weak = Rc::downgrade(&ui);
+    window.connect_is_active_notify(move |w| {
+        if let (true, Some(ui)) = (w.is_active(), weak.upgrade()) {
+            ui.refresh_quietly();
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    glib::timeout_add_seconds_local(60, move || match weak.upgrade() {
+        Some(ui) if ui.is_open() => {
+            if ui.window.is_active() {
+                ui.refresh_quietly();
+            }
+            glib::ControlFlow::Continue
+        }
+        _ => glib::ControlFlow::Break,
+    });
     ui.refresh();
     window.present();
 }
@@ -1217,8 +1342,41 @@ fn run_init(ui: &Rc<Ui>, args: Vec<String>, env: Vec<(String, String)>, wait: im
     let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
     let ui2 = ui.clone();
     let busy = waiting(ui, wait);
+    // A payment or a sign-in waits in the browser, for half an hour at most: Cancel stops it, and Open Again goes
+    // back to the page, once the CLI has said where it is.
+    let stoppable = Arc::new(Stoppable::default());
+    let cancelled = Rc::new(Cell::new(false));
+    busy.add_response("cancel", "");
+    busy.set_response_translated("cancel", "Cancel");
+    busy.set_response_closes("cancel", false);
+    let (asked, stop) = (stoppable.clone(), cancelled.clone());
+    busy.connect_response(move |dialog, response| match response {
+        "cancel" => {
+            stop.set(true);
+            dialog.set_response_enabled("cancel", false);
+            asked.stop();
+        }
+        "open" => {
+            if let Some(link) = asked.link() {
+                run_then(&["xdg-open", &link], |_| {});
+            }
+        }
+        _ => {}
+    });
+    let (asked, weak) = (stoppable.clone(), busy.downgrade());
+    glib::timeout_add_local(Duration::from_millis(500), move || match weak.upgrade() {
+        Some(_) if asked.link().is_none() => glib::ControlFlow::Continue,
+        Some(dialog) => {
+            dialog.add_response("open", "");
+            dialog.set_response_translated("open", "Open Again");
+            dialog.set_response_closes("open", false);
+            glib::ControlFlow::Break
+        }
+        None => glib::ControlFlow::Break,
+    });
     // creating an account prints its recovery code: only to a terminal
-    tty_then(&argv_ref, env, move |r| match r {
+    stoppable_then(&argv_ref, env, Some(stoppable), move |r| match r {
+        Err(_) if cancelled.get() => busy.force_close(),
         Err(e) => {
             busy.force_close();
             ui2.toast(&e.shown());
@@ -1741,6 +1899,20 @@ fn recall_row(ui: &Rc<Ui>) -> Option<Row> {
     Some(search)
 }
 
+/// What the daemon says in the bar when something's in the way: in the window's words, with its icon.
+fn daemon_says(said: &Value) -> Option<(String, Option<&'static str>)> {
+    let text = match said["text"].as_str()? {
+        "paused on battery" => tr("Paused on battery"),
+        "storage is full: changes here wait" => tr("Your storage is full: changes here wait"),
+        "waiting to be approved on another computer" => tr("Waiting to be approved on another computer"),
+        "couldn't sync, trying again" => tr("Couldn't sync, trying again"),
+        "your storage refused this computer's key" => tr("Your storage refused this computer's key"),
+        "a setting changed on two computers: choose one" => tr("A setting changed on two computers: choose one"),
+        _ => return None,
+    };
+    Some((text, Some(name::WARNING)))
+}
+
 fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let (page, column) = page();
 
@@ -1771,6 +1943,8 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let fresh = synced_at.is_some_and(|t| secs_since(t) < 3600);
     let (state, icon) = if !daemon {
         (tr("Not syncing"), Some(name::WARNING))
+    } else if let Some(said) = daemon_says(&s["daemon_says"]) {
+        said
     } else if fresh {
         (tr("Up to date"), Some(name::CHECK))
     } else if synced_at.is_some() {
@@ -1780,7 +1954,9 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     };
     let status = row(
         &state,
-        &if daemon {
+        &if s["offline"] == Value::Bool(true) {
+            tr("Your storage can't be reached: this is how things stood when it last could")
+        } else if daemon {
             tr!("{} · in {}", synced, place.trim())
         } else {
             tr("Nothing syncs until background sync starts")
@@ -2933,18 +3109,6 @@ fn if_you_lose_everything() -> Group {
     )
 }
 
-/// The iCloud for Omarchy command on PATH that leaves iCloud, if any:
-/// `icloud`, else `icloud-session`, its name before 0.17.0, whose `leave`
-/// takes the same arguments and prints the same result. The old name can go
-/// once iCloud for Omarchy older than 0.17.0 is no longer in use.
-fn icloud_command() -> Option<&'static str> {
-    icloud_command_in(std::env::var_os("PATH").as_deref())
-}
-
-fn icloud_command_in(path: Option<&std::ffi::OsStr>) -> Option<&'static str> {
-    ["icloud", "icloud-session"].into_iter().find(|bin| on_path(bin, path))
-}
-
 /// Whether `bin` is a program in one of `path`'s directories.
 fn on_path(bin: &str, path: Option<&std::ffi::OsStr>) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2963,20 +3127,19 @@ fn move_from_icloud(ui: &Rc<Ui>) {
     }
     let ui = ui.clone();
     // gone since the window opened: running it says so
-    let icloud = icloud_command().unwrap_or("icloud");
-    cli_then(&[icloud, "leave", "--dry-run"], Vec::new(), move |r| {
+    cli_then(&["icloud", "leave", "--dry-run"], Vec::new(), move |r| {
         ui.busy.icloud.set(false);
         if !ui.is_open() {
             return;
         }
         match r {
-            Ok(data) => leave_dialog(&ui, &data, icloud),
+            Ok(data) => leave_dialog(&ui, &data),
             Err(e) => ui.toast(&e.shown()),
         }
     });
 }
 
-fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
+fn leave_dialog(ui: &Rc<Ui>, data: &Value) {
     let home = std::env::var("HOME").unwrap_or_default();
     let (page, column) = page();
     // Everything it says follows a switch of language while it is open.
@@ -3119,7 +3282,7 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value, icloud: &'static str) {
             if id != "leave" {
                 return;
             }
-            let mut argv = vec![icloud.to_string(), "leave".to_string()];
+            let mut argv = vec!["icloud".to_string(), "leave".to_string()];
             argv.extend(chosen.borrow().iter().cloned());
             argv.push("--yes".to_string());
             let busy = waiting(&ui, || {
@@ -3355,14 +3518,16 @@ mod tests {
         let bin_str = bin.to_string_lossy().into_owned();
 
         let start = Instant::now();
-        let out =
-            super::cli_tty(&[bin_str.clone(), "recovery".into()], &[]).unwrap_or_else(|e| panic!("{}", e.shown()));
+        let out = super::cli_tty(&[bin_str.clone(), "recovery".into()], &[], None)
+            .unwrap_or_else(|e| panic!("{}", e.shown()));
         assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
         assert_eq!(out, "on a terminal\nanswer: []\nthe-secret\n");
 
-        let e = super::cli_tty(&[bin_str.clone(), "fail".into()], &[]).err().unwrap();
+        let e = super::cli_tty(&[bin_str.clone(), "fail".into()], &[], None)
+            .err()
+            .unwrap();
         assert_eq!(e.shown(), "it broke. Do this");
-        let ej = super::cli_tty(&[bin_str, "fail-json".into()], &[]).err().unwrap();
+        let ej = super::cli_tty(&[bin_str, "fail-json".into()], &[], None).err().unwrap();
         assert_eq!(ej.code, "key_refused");
         assert!(start.elapsed() < Duration::from_secs(2));
 
@@ -3440,29 +3605,24 @@ mod tests {
         assert!(widget.contains("run(\"omacloud open\")"));
     }
 
-    /// `icloud` leaves iCloud; `icloud-session`, from before iCloud for
-    /// Omarchy 0.17.0, only where `icloud` isn't; with neither there is no menu.
+    /// A program is on PATH when one of its directories holds it executable: the menu that leaves iCloud and
+    /// the Recall row show only then.
     #[test]
-    fn leaving_asks_icloud_and_else_icloud_session() {
-        let root = std::env::temp_dir().join(format!("omacloud-app-icloud-{}", std::process::id()));
-        let (old, new) = (root.join("old"), root.join("new"));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(old.join("icloud-session"), "").unwrap();
-        std::fs::set_permissions(old.join("icloud-session"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(new.join("icloud"), "").unwrap();
-        std::fs::set_permissions(new.join("icloud"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        // non-executable files on PATH are ignored
-        let nonexec = root.join("nonexec");
+    fn a_program_on_path_is_one_that_runs() {
+        let root = std::env::temp_dir().join(format!("omacloud-app-on-path-{}", std::process::id()));
+        let (bin, nonexec) = (root.join("bin"), root.join("nonexec"));
+        std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&nonexec).unwrap();
+        std::fs::write(bin.join("icloud"), "").unwrap();
+        std::fs::set_permissions(bin.join("icloud"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(nonexec.join("icloud"), "").unwrap();
         let path = |dirs: &[&std::path::Path]| std::env::join_paths(dirs).unwrap();
-        assert_eq!(super::icloud_command_in(Some(&path(&[&nonexec]))), None);
-        assert_eq!(super::icloud_command_in(Some(&path(&[&new]))), Some("icloud"));
-        assert_eq!(super::icloud_command_in(Some(&path(&[&old]))), Some("icloud-session"));
-        assert_eq!(super::icloud_command_in(Some(&path(&[&old, &new]))), Some("icloud"));
-        assert_eq!(super::icloud_command_in(Some(&path(&[&root]))), None);
-        assert_eq!(super::icloud_command_in(None), None);
+        assert!(super::on_path("icloud", Some(&path(&[&bin]))));
+        assert!(super::on_path("icloud", Some(&path(&[&nonexec, &bin]))));
+        assert!(!super::on_path("icloud", Some(&path(&[&nonexec]))));
+        assert!(!super::on_path("icloud", Some(&path(&[&root]))));
+        assert!(!super::on_path("recall", Some(&path(&[&bin]))));
+        assert!(!super::on_path("icloud", None));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
