@@ -1852,12 +1852,7 @@ fn hosted(
         }
     }
     let made = plan.storage()?;
-    let said = |name: &str| {
-        made[name]
-            .as_str()
-            .map(str::to_string)
-            .with_context(|| format!("omacloud.computer gave no {name}"))
-    };
+    let said = |name| answered(&made, name);
     let args = BucketArgs {
         provider: Some(Provider::S3),
         endpoint: Some(said("endpoint")?),
@@ -1896,6 +1891,14 @@ fn hosted(
     Ok((args, secret, plan))
 }
 
+/// What the site gave as `name`, in its answer `made`.
+fn answered(made: &Value, name: &str) -> Result<String> {
+    made[name]
+        .as_str()
+        .map(str::to_string)
+        .with_context(|| format!("omacloud.computer gave no {name}"))
+}
+
 /// Leave this account's key at the site with the site, sealed so only the
 /// account's recovery code opens it; noted once it's there.
 fn leave_for_recovery(paths: &Paths, plan: &plan::Plan) -> Result<()> {
@@ -1906,7 +1909,63 @@ fn leave_for_recovery(paths: &Paths, plan: &plan::Plan) -> Result<()> {
     Ok(())
 }
 
-/// `account`: the account a join code named, which the bucket must hold.
+/// The storage's key in `config`, as a key record carries it.
+fn bucket_key_of(config: &Config) -> Option<Credentials> {
+    let options = &config.repo.options;
+    Some(Credentials::S3 {
+        access_key_id: options.get("access_key_id")?.clone(),
+        secret_access_key: options.get("secret_access_key")?.clone(),
+    })
+}
+
+/// Leave the storage's `key` with the site that runs it, sealed to the
+/// account's computers: what one whose key was taken back gets in with.
+fn leave_key(plan: &plan::Plan, e: &Engine, key: &Credentials) -> Result<()> {
+    let Credentials::S3 { access_key_id, .. } = key else {
+        return Ok(());
+    };
+    plan.leave_key(access_key_id, &serde_json::to_string(&e.seal_bucket_key(key)?)?)
+}
+
+/// A key storage at Omacloud refuses: the account's newest, as another of
+/// its computers left it with the site, or else a new one, left there in
+/// turn for the others. `true` once the config has it. Storage still well
+/// over its plan gets no new key: a subscription is what gives one.
+fn regain_hosted_key(paths: &Paths, e: &Engine) -> Result<bool> {
+    let Some(plan) = plan::Plan::read(&paths.subscription()) else {
+        return Ok(false);
+    };
+    let mut config = load(paths)?;
+    let left = plan.storage_standing()?["record"].as_str().map(|record| {
+        serde_json::from_str(record)
+            .map_err(anyhow::Error::from)
+            .and_then(|record| e.open_bucket_key(&record))
+    });
+    let key = match left {
+        // this one: a key Cloudflare just made is refused for a while
+        Some(Ok(key)) if Some(&key) == bucket_key_of(&config).as_ref() => return Ok(false),
+        Some(Ok(key)) => key,
+        left => {
+            if let Some(Err(err)) = left {
+                info!("the key another computer left doesn't open here: {err:#}");
+            }
+            let made = plan.storage()?;
+            let key = Credentials::S3 {
+                access_key_id: answered(&made, "access_key_id")?,
+                secret_access_key: answered(&made, "secret_access_key")?,
+            };
+            if let Err(err) = leave_key(&plan, e, &key) {
+                warn!("leaving the new key for the other computers: {err:#}");
+            }
+            key
+        }
+    };
+    config.repo.set_key(&key);
+    save(paths, &config)?;
+    info!("this computer has a key to the storage again");
+    Ok(true)
+}
+
 /// Starts the packaged unit now, for this session: it starts at login by
 /// itself for a user with a config. False where there's no unit or no user
 /// systemd to ask.
@@ -1919,6 +1978,7 @@ fn start_unit() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// `account`: the account a join code named, which the bucket must hold.
 fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Option<String>) -> Out {
     // the refusals that need no account come before anything is made here:
     // no folder, device key or coordination skeleton is left behind. A
@@ -2369,6 +2429,13 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     }
                     // what this computer adds stops short of the quota
                     engine.set_room((quota > 0.0).then(|| (quota - used).max(0.0) as u64));
+                    // the key, for a computer whose key is taken back, if no computer left it
+                    if said["record"].is_null()
+                        && let Some(key) = bucket_key_of(config)
+                        && let Err(e) = leave_key(&plan, &engine, &key)
+                    {
+                        debug!("leaving the storage's key with the site: {e:#}");
+                    }
                     let now = quota > 0.0 && used >= quota;
                     if now != over {
                         over = now;
@@ -2570,6 +2637,14 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                 Synced::Refused => {
                     seen_marker = None;
                     refused_at = Some(Instant::now());
+                    // storage at Omacloud took it back: the account's newest key, and restart into it
+                    if paths.hosted().exists() {
+                        match regain_hosted_key(paths, &engine) {
+                            Ok(true) => return Ok(Ended::Upgraded),
+                            Ok(false) => {}
+                            Err(e) => warn!("getting a key to the storage again: {e:#}"),
+                        }
+                    }
                 }
             }
             // the account's new bucket key: saved, restart immediately into it. A
@@ -3242,6 +3317,14 @@ fn run(cli: Cli) -> Out {
                             .hint(format!("run `omacloud devices approve {me}` on a device that syncs"))
                             .into(),
                     );
+                }
+                // storage at Omacloud took the key back: the account's newest, and again with it
+                Err(err) if key_refused(&err) && paths.hosted().exists() => {
+                    if !regain_hosted_key(&paths, &e)? {
+                        return Err(err);
+                    }
+                    e = engine(&paths, &load(&paths)?)?;
+                    e.sync()?
                 }
                 other => other?,
             };

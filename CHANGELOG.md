@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A computer whose key storage at Omacloud took back gets back in by itself: the daemon, or
+  `omacloud sync`, takes the account's newest key from omacloud.computer, where a computer left
+  it signed and sealed so only the account's computers open it, or asks for a new key once a
+  subscription gives the storage room. Before, it had no way back in.
+
 ## 0.0.43 (2026-12-11)
 
 - Storage at Omacloud is free up to 1 GB, with no subscription: `omacloud init --provider

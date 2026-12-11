@@ -208,7 +208,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const standing = await said(await call(p, "/api/subscription", { key }));
 	assert.equal(standing.plan, "100gb");
 	assert.equal(standing.storage, 100e9);
-	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 0, requests: 0 });
+	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 0, requests: 0, record: null });
 
 	const bucket = `omacloud-${id.slice(0, 32)}`;
 	const made = await said(await call(p, "/api/storage", { method: "POST", key }));
@@ -222,7 +222,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 		quota: 100e9,
 	});
 	// how full it is and what it was asked this month, as Cloudflare counts them for that bucket
-	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 42e9, requests: 1000 });
+	assert.deepEqual(await said(await call(p, "/api/storage", { key })), { bucket, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "100gb", quota: 100e9, used: 42e9, requests: 1000, record: null });
 	assert.equal(JSON.parse(asked.find((a) => a.url.endsWith("/graphql"))?.body as string).variables.bucket, bucket);
 	// its key reaches that bucket and no other, and the browser page may read it
 	const token = JSON.parse(asked.find((a) => a.url.endsWith("/tokens") && a.method === "POST")?.body as string);
@@ -230,7 +230,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
 	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
 	// the key's id is kept, to take it back by; its secret isn't
-	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0 });
+	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0, record: null });
 
 	// the computer leaves this account's key here sealed, under the account in the bucket: what the recovery code gets back in with
 	const account = "c".repeat(64);
@@ -389,7 +389,7 @@ test("storage is free up to 1 GB, with no subscription and nothing asked of Stri
 
 	const { p, asked, held } = freeTier();
 	const bucket = `omacloud-${id.slice(0, 32)}`;
-	assert.deepEqual(await said(await ask(p, key, undefined, "GET")), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "free", quota: 1e9, used: 0, requests: 0 });
+	assert.deepEqual(await said(await ask(p, key, undefined, "GET")), { bucket: null, endpoint: "https://acct.r2.cloudflarestorage.com", plan: "free", quota: 1e9, used: 0, requests: 0, record: null });
 	const made = await said(await ask(p, key));
 	assert.equal(made.bucket, bucket);
 	assert.equal(made.access_key_id, "key-1");
@@ -471,7 +471,7 @@ test("the daily check takes back the keys of free storage well over 1 GB, and le
 	const since = asked.slice(before);
 	for (const k of ["key-1", "key-2"]) assert.ok(since.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
 	assert.equal(since.filter((a) => a.url.includes("/tokens/") && a.method === "DELETE").length, 2);
-	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now });
+	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now, record: null });
 	assert.equal((await p.store.storage(nearId))?.overdrawn, 0);
 	// paid storage isn't even measured
 	const measured = since.filter((a) => a.url.endsWith("/graphql")).map((a) => JSON.parse(String(a.body)).variables.bucket);
@@ -495,6 +495,37 @@ test("the daily check takes back the keys of free storage well over 1 GB, and le
 	assert.equal(back.quota, 100e9);
 	assert.equal((await p.store.storage(greedyId))?.overdrawn, 0);
 	assert.equal((await p.store.storage(greedyId))?.previous, null);
+});
+
+test("the key a computer left is kept for the key in use alone, and handed to the account's computers", async () => {
+	const { p, held } = freeTier();
+	const leave = (access_key_id: unknown, record: unknown, k = key) => call(p, "/api/storage/key", { method: "PUT", key: k, body: JSON.stringify({ access_key_id, record }) });
+	const left = async () => (await said(await ask(p, key, undefined, "GET"))).record;
+	// nothing to leave it for before there's storage
+	assert.equal((await leave("key-1", "sealed one")).status, 409);
+	await ask(p, key);
+	assert.equal((await leave("key-1", "")).status, 400);
+	assert.equal((await leave("key-1", "x".repeat(65537))).status, 400);
+	assert.equal((await leave(1, "sealed one")).status, 400);
+	assert.equal((await leave("key-1", "sealed one", keyOf(9))).status, 409);
+	assert.equal((await leave("key-1", "sealed one")).status, 200);
+	assert.equal(await left(), "sealed one");
+	// a new key clears it, and the one before is no longer the key in use
+	await ask(p, key);
+	assert.equal(await left(), null);
+	assert.equal((await leave("key-1", "sealed one")).status, 409);
+	assert.equal((await leave("key-2", "sealed two")).status, 200);
+	assert.equal(await left(), "sealed two");
+	// taken back with the keys: none is handed out, and nothing is left until a new key
+	held.set(`omacloud-${id.slice(0, 32)}`, 3.5e9);
+	await daily(p, () => {});
+	assert.equal(await left(), null);
+	assert.equal((await leave("key-2", "sealed two")).status, 409);
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	const back = await said(await ask(p, key));
+	assert.equal(back.access_key_id, "key-3");
+	assert.equal((await leave("key-3", "sealed three")).status, 200);
+	assert.equal(await left(), "sealed three");
 });
 
 test("a paid plan that ends holding 1 GB or less becomes free storage, which no sweep deletes", async () => {

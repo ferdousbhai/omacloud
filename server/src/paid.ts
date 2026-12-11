@@ -41,6 +41,10 @@ export interface Storage {
 	// when the daily check took the keys of free storage that held well over
 	// its quota, 0 otherwise: no key is handed out while it stays over
 	overdrawn?: number;
+	// `key` as a computer of the account left it here, signed and sealed to
+	// the account's computers so only they open it: what a computer whose
+	// key was taken back gets the newest with. A new key clears it.
+	record?: string | null;
 }
 // Storage in use, with the standing of the subscriber it's for, if any.
 export type InUse = Storage & { status: string | null; plan: string | null };
@@ -162,7 +166,7 @@ async function end(p: Paid, id: string): Promise<void> {
 		kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined,
 		emptyBucket(buckets, p.fetch, kept.bucket),
 	]);
-	await p.store.putStorage({ ...kept, previous: null, ended: p.now() });
+	await p.store.putStorage({ ...kept, previous: null, ended: p.now(), record: null });
 }
 
 // Delete the buckets of ended subscriptions that R2 has emptied by now. Run
@@ -198,7 +202,7 @@ export async function daily(p: Paid, say: (line: string) => void = console.log):
 			const held = await usage(buckets, p.fetch, kept.bucket, p.now());
 			if (!wellOver(held.bytes, FREE_BYTES)) continue;
 			await Promise.all([dropKey(buckets, p.fetch, kept.key), kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined]);
-			await p.store.putStorage({ ...kept, previous: null, overdrawn: p.now() });
+			await p.store.putStorage({ ...kept, previous: null, overdrawn: p.now(), record: null });
 			taken++;
 			say(`took back the keys of ${kept.bucket}: it holds ${gb(held.bytes)}, over the free ${gb(FREE_BYTES)}`);
 		} catch (e) {
@@ -372,9 +376,12 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			// (they are trusted to: the key itself has no limit, but the
 			// daily check takes back the keys of free storage well over it),
 			// and how many requests it took this month, to see what an
-			// account costs
-			const held = kept && !kept.ended ? await usage(p.buckets, p.fetch, kept.bucket, p.now()) : { bytes: 0, requests: 0 };
-			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), plan, quota, used: held.bytes, requests: held.requests });
+			// account costs; and the key a computer left, for one whose key
+			// was taken back
+			const live = kept && !kept.ended ? kept : null;
+			const held = live ? await usage(p.buckets, p.fetch, live.bucket, p.now()) : { bytes: 0, requests: 0 };
+			const record = live && !live.overdrawn ? (live.record ?? null) : null;
+			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), plan, quota, used: held.bytes, requests: held.requests, record });
 		}
 		if (req.method === "POST") {
 			if (plan === "free" && kept?.ended) {
@@ -407,6 +414,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 				account: live?.account ?? null,
 				sealed: live?.sealed ?? null,
 				overdrawn: 0,
+				record: null,
 			});
 			if (address) await p.store.noteFree(address, p.now());
 			// the key before the last goes; the last still works (one that
@@ -414,6 +422,19 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			if (keyed?.previous) await dropKey(p.buckets, p.fetch, keyed.previous);
 			return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, plan, quota });
 		}
+	}
+	// the key a computer was just given, sealed by it for the account's
+	// computers: kept for the key in use alone, so it's never an old one
+	if (path === "/api/storage/key" && req.method === "PUT" && p.buckets) {
+		const [kept, asked] = await Promise.all([p.store.storage(id), req.json().catch(() => ({})) as Promise<Record<string, unknown>>]);
+		if (typeof asked.access_key_id !== "string" || typeof asked.record !== "string" || !asked.record || asked.record.length > 65536) {
+			return refuse(400, "bad_key", "the key's id and its record, sealed");
+		}
+		if (!kept || kept.ended || kept.overdrawn || asked.access_key_id !== kept.key) {
+			return refuse(409, "not_in_use", "that isn't the storage's key now");
+		}
+		await p.store.putStorage({ ...kept, record: asked.record });
+		return json({ kept: true });
 	}
 	if (path === "/api/recovery" && req.method === "PUT" && p.buckets) {
 		const [kept, asked] = await Promise.all([p.store.storage(id), req.json().catch(() => ({})) as Promise<Record<string, unknown>>]);
@@ -443,7 +464,7 @@ export function d1Store(db: D1Database): Store {
 				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
 				db.prepare(
-					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0)",
+					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0, record TEXT)",
 				),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
@@ -454,7 +475,11 @@ export function d1Store(db: D1Database): Store {
 			.then(() =>
 				// added after the tables were: one that has them already says so
 				Promise.all(
-					["ALTER TABLE subscribers ADD COLUMN plan TEXT", "ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0"].map((sql) =>
+					[
+						"ALTER TABLE subscribers ADD COLUMN plan TEXT",
+						"ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0",
+						"ALTER TABLE storage ADD COLUMN record TEXT",
+					].map((sql) =>
 						db
 							.prepare(sql)
 							.run()
@@ -473,7 +498,7 @@ export function d1Store(db: D1Database): Store {
 	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());
 	const all = async <T>(sql: string, ...args: unknown[]) => (await made(), (await db.prepare(sql).bind(...args).all<T>()).results);
 	const run = async (sql: string, ...args: unknown[]) => void (await made(), await db.prepare(sql).bind(...args).run());
-	const STORAGE = "subscriber, bucket, key, previous, ended, account, sealed, overdrawn";
+	const STORAGE = "subscriber, bucket, key, previous, ended, account, sealed, overdrawn, record";
 	return {
 		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
 		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
@@ -483,7 +508,7 @@ export function d1Store(db: D1Database): Store {
 		storageOf: (account) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE account = ?`, account),
 		putStorage: (s) =>
 			run(
-				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				s.subscriber,
 				s.bucket,
 				s.key,
@@ -492,6 +517,7 @@ export function d1Store(db: D1Database): Store {
 				s.account ?? null,
 				s.sealed ?? null,
 				s.overdrawn ?? 0,
+				s.record ?? null,
 			),
 		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ? AND ended > 0", id),
 		inUse: () =>

@@ -145,6 +145,19 @@ impl Plan {
         self.call(reqwest::Method::GET, "/api/storage", None)
     }
 
+    /// Leave the storage's key `access_key_id` with the site, as `record`:
+    /// signed and sealed to the account's computers, for one whose key was
+    /// taken back. The site keeps it only while that's the key in use.
+    ///
+    /// # Errors
+    ///
+    /// If it isn't the key in use, or the site can't be reached.
+    pub fn leave_key(&self, access_key_id: &str, record: &str) -> Result<()> {
+        let body = serde_json::json!({ "access_key_id": access_key_id, "record": record }).to_string();
+        self.call(reqwest::Method::PUT, "/api/storage/key", Some(body))
+            .map(|_| ())
+    }
+
     /// Leave this key with the site, `sealed` so only the recovery code of
     /// `account` (its root's public key) opens it: what gets someone with
     /// the code and no computer back into their storage.

@@ -165,6 +165,32 @@ oc a subscribe --plan 500gb --yes | grep -q "now 500 GB of storage at \$9.99 a m
 [ "$(cat "$work/site/plan")" = 500gb ] || fail "the site wasn't told the new plan"
 oc a subscribe --plan 100gb | grep -q "on the 100 GB plan already" || fail "the plan one is on isn't said"
 
+# the daemon left the storage's key with the site, sealed for the account's computers
+[ -s "$work/site/record" ] || fail "no computer left the storage's key with the site"
+if grep -q secret-one "$work/site/record"; then fail "the key was left with the site unsealed"; fi
+
+# the daily check took the keys back: syncing says what gives one, and no new key comes while it's over
+grep -vx key-one "$work/keys" >"$work/keys.left"
+mv "$work/keys.left" "$work/keys"
+rm "$work/site/paid" "$work/site/record"
+touch "$work/site/taken"
+if oc a sync >/dev/null 2>"$work/err"; then fail "a computer synced with its key taken back"; fi
+grep -q "omacloud subscribe --plan 100gb" "$work/err" || fail "a key taken back doesn't say what gives one: $(cat "$work/err")"
+# subscribed: syncing gets a new key, left for the others, and a daemon takes that one and restarts into it
+touch "$work/site/paid"
+echo "key-three secret-three" >"$work/site/next-key"
+echo key-three >>"$work/keys"
+oc a sync >/dev/null 2>"$work/err" || fail "a computer didn't get back in once subscribed: $(cat "$work/err")"
+grep -q key-three "$work/a/config.toml" || fail "the computer didn't keep its new key"
+[ -s "$work/site/record" ] || fail "the new key wasn't left for the other computers"
+asked=$(wc -l <"$work/site/keys-asked")
+status=0
+at_home b timeout 60 "$OMACLOUD" --config "$work/b/config.toml" watch --poll 1 >"$work/b.log" 2>&1 || status=$?
+[ "$status" = 75 ] || fail "the daemon didn't restart into the key left for it ($status): $(cat "$work/b.log")"
+grep -q key-three "$work/b/config.toml" || fail "the daemon didn't take the key left for it: $(cat "$work/b.log")"
+[ "$(wc -l <"$work/site/keys-asked")" = "$asked" ] || fail "a computer asked for a key of its own, not the one left for it"
+oc b sync >/dev/null || fail "a computer can't sync with the key left for it"
+
 # every computer gone: the recovery code alone finds the storage again
 if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --no-settings --provider omacloud --device x 2>"$work/err"; then
   fail "a recovery code that's nobody's got into storage"

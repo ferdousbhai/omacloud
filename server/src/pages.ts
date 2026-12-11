@@ -85,7 +85,8 @@ account here. This site keeps the hash of that key.</p>
 computers encrypt everything before they send it, so Omacloud and Cloudflare cannot read it. Cloudflare sees the
 size of the bucket and the requests to it, and so does Omacloud, to apply the plan's size and to know what the
 storage costs. The key to the bucket reaches that bucket only. This site makes it, gives it to your computer once,
-and keeps only its ID.</p>
+and keeps only its ID. Your computer then leaves the key here encrypted so that only your computers can decrypt it:
+a computer whose key was cancelled gets the current one back that way.</p>
 <p>So that your recovery code alone gets you back in, this site keeps your account's key encrypted so that
 only your recovery code can decrypt it.</p>
 <h2>Free storage</h2>
@@ -94,7 +95,7 @@ address that set up each one, never the address itself, and deletes it after a d
 hash is of its first half, the part that names the network.</p>
 <p>Once a day, this site checks how much each free account stores. If one stores more than three times its
 1&nbsp;GB, the site cancels its key, and gives it no new one while it stays over. A subscription with room for
-what it stores gets a new key.</p>
+what it stores gets a new key, and its computers get it by themselves.</p>
 <h2>With a subscription</h2>
 <p>This site keeps the Stripe IDs of the customer and the subscription, the plan and the payment status. It keeps
 no name, email address or card number. Stripe takes the payment and keeps those details under

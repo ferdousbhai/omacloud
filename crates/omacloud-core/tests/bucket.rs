@@ -420,6 +420,43 @@ fn an_account_with_no_service() -> Result<()> {
     Ok(())
 }
 
+// The key a computer leaves with the site that runs the storage: another member opens it with the storage refusing
+// them both, and nobody else does
+#[test]
+fn a_key_left_with_the_site_opens_on_the_account_computers_alone() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let t = tmp.path();
+    let repo = repo_in(t);
+    let s3 = FakeS3::start()?;
+    let (ka, kb, kc) = (key(), key(), key());
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let mut b = engine(s3.coordinator()?, &created.root, "b", &kb, &repo, &t.join("B"))?;
+    let mut c = engine(s3.coordinator()?, &created.root, "c", &kc, &repo, &t.join("C"))?;
+    _ = a.refresh_devices()?;
+    _ = b.refresh_devices()?;
+    _ = c.refresh_devices()?;
+    drop(s3);
+
+    let new_key = Credentials::S3 {
+        access_key_id: "new-id".into(),
+        secret_access_key: "new-secret".into(),
+    };
+    // to the site as text, and back
+    let left: omacloud_core::bucket_key::KeyRecord =
+        serde_json::from_str(&serde_json::to_string(&a.seal_bucket_key(&new_key)?)?)?;
+    assert!(!serde_json::to_string(&left)?.contains("new-secret"));
+    assert_eq!(b.open_bucket_key(&left)?, new_key);
+    assert!(c.open_bucket_key(&left).is_err());
+    assert!(c.seal_bucket_key(&new_key).is_err());
+    // what the site might hand out instead doesn't verify
+    let mut forged = left.clone();
+    forged.devices += 1;
+    assert!(b.open_bucket_key(&forged).is_err());
+    Ok(())
+}
+
 #[test]
 fn a_write_others_need_moves_the_change_marker() -> Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -10,7 +10,10 @@ Storage is free up to 1 GB. A subscription with storage counts as paid for
 while the file `paid` is in the log folder, and then holds 100 GB. With
 `too-many` there, the network has set up as many free accounts as it may
 today. What a computer leaves for its recovery code is written to
-`recovery.json` there.
+`recovery.json` there, and the key it leaves for the others to `record`.
+With `taken` there the key was taken back: the storage is over its plan,
+and gets no new key until it's paid for. A new key is the one in `next-key`
+(its id and secret), once there's one, and stays the key handed out.
 """
 import json, re, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -67,11 +70,28 @@ class Handler(BaseHTTPRequestHandler):
             if not paid:
                 return self.answer(402, {"error": {"code": "not_subscribed", "message": "there's no subscription to manage"}})
             return self.answer(200, {"url": "https://billing.stripe.com/p/test"})
+        record, current = log / "record", log / "current"
+        in_use = current.read_text().split() if current.exists() else [key_id, key_secret]
         if method == "GET" and path == "/api/storage":
             # as full as the file `used` says, in bytes
             used = int((log / "used").read_text()) if (log / "used").exists() else 0
-            return self.answer(200, {"bucket": bucket, "endpoint": endpoint, "plan": plan, "quota": quota, "used": used, "requests": 0})
+            left = record.read_text() if record.exists() else None
+            return self.answer(200, {"bucket": bucket, "endpoint": endpoint, "plan": plan, "quota": quota, "used": used, "requests": 0, "record": left})
+        if method == "PUT" and path == "/api/storage/key":
+            asked = json.loads(body)
+            if (log / "taken").exists() or asked["access_key_id"] != in_use[0]:
+                return self.answer(409, {"error": {"code": "not_in_use", "message": "that isn't the storage's key now"}})
+            record.write_text(asked["record"])
+            return self.answer(200, {"kept": True})
         if method == "POST" and path == "/api/storage":
+            if (log / "taken").exists():
+                if not paid:
+                    return self.answer(402, {"error": {"code": "over_quota", "message": "the storage holds 3.5 GB, more than the free 1 GB: `omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month"}})
+                (log / "taken").unlink()
+            if (log / "next-key").exists():
+                (log / "next-key").replace(current)
+                in_use = current.read_text().split()
+                record.unlink(missing_ok=True)
             asked = log / "keys-asked"
             new = not asked.exists() or given[1] not in asked.read_text().split()
             if not paid and new and (log / "too-many").exists():
@@ -82,8 +102,8 @@ class Handler(BaseHTTPRequestHandler):
                 "bucket": bucket,
                 "endpoint": endpoint,
                 "region": "us-east-1",
-                "access_key_id": key_id,
-                "secret_access_key": key_secret,
+                "access_key_id": in_use[0],
+                "secret_access_key": in_use[1],
                 "plan": plan,
                 "quota": quota,
             })

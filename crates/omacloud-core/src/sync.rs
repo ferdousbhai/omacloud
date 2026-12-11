@@ -640,6 +640,29 @@ impl Engine {
         Ok(seq)
     }
 
+    /// `creds` signed here and sealed to the members and the root as this
+    /// computer last knew them, for the site that runs the storage to keep:
+    /// it asks the storage nothing, so it works with a key that's refused.
+    ///
+    /// # Errors
+    ///
+    /// If this device isn't a member.
+    pub fn seal_bucket_key(&self, creds: &crate::bucket_key::Credentials) -> Result<crate::bucket_key::KeyRecord> {
+        crate::bucket_key::KeyRecord::new(&self.signing, 0, &self.state.devices, creds)
+    }
+
+    /// The key in a record [`Self::seal_bucket_key`] made on a member, also
+    /// without asking the storage.
+    ///
+    /// # Errors
+    ///
+    /// If it doesn't verify against the members this computer knows, or
+    /// wasn't sealed to it.
+    pub fn open_bucket_key(&self, record: &crate::bucket_key::KeyRecord) -> Result<crate::bucket_key::Credentials> {
+        record.verify(&self.state.devices)?;
+        record.open(&self.signing)
+    }
+
     /// What the account's latest bucket key change, past `seen`, means here.
     ///
     /// # Errors
