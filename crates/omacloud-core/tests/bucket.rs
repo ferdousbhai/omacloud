@@ -27,6 +27,8 @@ use omacloud_core::{
 struct FakeS3 {
     endpoint: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Each request's method and key, in order.
+    requests: Arc<Mutex<Vec<(String, String)>>>,
     stop: Arc<AtomicBool>,
     addr: std::net::SocketAddr,
 }
@@ -36,8 +38,10 @@ impl FakeS3 {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let store = Arc::clone(&objects);
+        let log = Arc::clone(&requests);
         let flag = Arc::clone(&stop);
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -46,14 +50,16 @@ impl FakeS3 {
                 }
                 if let Ok(stream) = stream {
                     let store = Arc::clone(&store);
+                    let log = Arc::clone(&log);
                     let flag = Arc::clone(&flag);
-                    thread::spawn(move || handle_conn(stream, store, flag));
+                    thread::spawn(move || handle_conn(stream, store, log, flag));
                 }
             }
         });
         Ok(Self {
             endpoint: format!("http://{addr}"),
             objects,
+            requests,
             stop,
             addr,
         })
@@ -78,6 +84,15 @@ impl FakeS3 {
 
     fn remove_raw(&self, key: &str) {
         self.objects.lock().unwrap().remove(&format!("coordination/{key}"));
+    }
+
+    /// Heads read (GET) since the requests were last cleared.
+    fn head_reads(&self) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|(method, key)| method == "GET" && key.starts_with("coordination/heads/"))
+            .count()
     }
 
     fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
@@ -145,7 +160,12 @@ fn write_resp(stream: &mut TcpStream, status: &str, headers: &[(&str, &str)], bo
     stream.flush().is_ok()
 }
 
-fn handle_conn(stream: TcpStream, store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>, stop: Arc<AtomicBool>) {
+fn handle_conn(
+    stream: TcpStream,
+    store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    log: Arc<Mutex<Vec<(String, String)>>>,
+    stop: Arc<AtomicBool>,
+) {
     let _ = stream.set_nodelay(true);
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -190,6 +210,7 @@ fn handle_conn(stream: TcpStream, store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>, 
             .split_once('/')
             .map(|(_, k)| percent_decode(k))
             .unwrap_or_default();
+        log.lock().unwrap().push((method.to_string(), key.clone()));
         let ok = match method {
             "PUT" => {
                 let mut map = store.lock().unwrap();
@@ -452,15 +473,115 @@ fn a_stray_entry_far_ahead_is_refused() -> Result<()> {
     fs::write(t.join("A/hello.txt"), "hi\n")?;
     a.sync()?;
     let head = s3.get_raw("heads/00000000000000000001.json").expect("head 1");
+    let entry = s3.get_raw("devices/00000000000000000001.json").expect("device 1");
     for seq in [u64::MAX, 1 << 40] {
-        let key = format!("heads/{seq}.json");
+        // a computer starting fresh lists the log; tidying leaves gaps in
+        // the heads, so there it's the copy that gives the stray away
+        let key = format!("heads/{seq:020}.json");
         s3.put_raw(&key, head.clone());
-        // a computer starting fresh lists the log
         let c = s3.coordinator()?;
         assert!(c.head().is_err());
         assert!(c.since(0).is_err());
         s3.remove_raw(&key);
+        // in the other logs, the gap
+        let key = format!("devices/{seq:020}.json");
+        s3.put_raw(&key, entry.clone());
+        assert!(s3.coordinator()?.device_head().is_err());
+        s3.remove_raw(&key);
     }
-    assert!(s3.coordinator()?.head()?.is_some());
+    // a name not as entries are written is no entry
+    s3.put_raw("heads/1099511627776.json", head);
+    assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(1));
+    Ok(())
+}
+
+/// What a computer joining reads of the heads doesn't grow with them: the
+/// latest, signed by a member, is all it checks. The rest it reads once,
+/// when its versions are asked for, and the heads a sync fetches it keeps.
+#[test]
+fn a_computer_joining_reads_the_latest_head_alone() -> Result<()> {
+    let mut joining = Vec::new();
+    for pushes in [5, 50] {
+        let tmp = tempfile::tempdir()?;
+        let t = tmp.path();
+        let repo = repo_in(t);
+        let s3 = FakeS3::start()?;
+        let (ka, kb) = (key(), key());
+        let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+        let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+        // a file each, as one pushed over and over is held back
+        for n in 1..=pushes {
+            fs::write(t.join(format!("A/{n}.txt")), "x")?;
+            a.notice([format!("{n}.txt").into()]);
+            a.sync()?;
+        }
+        account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+        let mut b = engine(s3.coordinator()?, &created.root, "b", &kb, &repo, &t.join("B"))?;
+        s3.requests.lock().unwrap().clear();
+        b.sync()?;
+        assert!(t.join(format!("B/{pushes}.txt")).exists());
+        joining.push(s3.head_reads());
+        let first = Path::new("1.txt");
+        assert_eq!(b.versions(first)?.len(), 1);
+
+        fs::write(t.join("A/1.txt"), "one more")?;
+        a.notice([first.into()]);
+        a.sync()?;
+        b.sync()?;
+        // every look reads the latest head; nothing else is read again
+        s3.requests.lock().unwrap().clear();
+        assert_eq!(b.versions(first)?.len(), 2);
+        assert_eq!(s3.head_reads(), 1);
+    }
+    assert_eq!(joining, [1, 1]);
+    Ok(())
+}
+
+/// Heads tidying deleted are passed over wherever they are, by a computer
+/// reading them all; one that knew a head still takes every head after it,
+/// so it refuses one missing there.
+#[test]
+fn deleted_heads_are_passed_over_but_not_after_a_known_one() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let t = tmp.path();
+    let repo = repo_in(t);
+    let s3 = FakeS3::start()?;
+    let ka = key();
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let mut push = |n: u32| -> Result<()> {
+        fs::write(t.join("A/n.txt"), n.to_string())?;
+        a.notice(["n.txt".into()]);
+        a.sync().map(drop)
+    };
+    let seqs = |heads: Vec<Head>| heads.iter().map(|h| h.seq).collect::<Vec<_>>();
+    (1..=3).try_for_each(&mut push)?;
+    // one that looked when there were three, and reads on
+    let c = s3.coordinator()?;
+    let known = c.head()?.expect("head 3");
+    (4..=6).try_for_each(&mut push)?;
+    assert_eq!(seqs(c.since(3)?), [4, 5, 6]);
+    // another computer tidies
+    s3.coordinator()?.forget_heads(&[2, 4])?;
+    assert!(s3.get_raw("heads/00000000000000000004.json").is_none());
+    // where heads may be gone they're read by a listing, and passed over
+    assert_eq!(seqs(s3.coordinator()?.since(0)?), [1, 3, 5, 6]);
+    assert_eq!(seqs(c.since(0)?), [1, 3, 5, 6]);
+    assert_eq!(c.head()?.map(|h| h.seq), Some(6));
+
+    // after a head known, one missing isn't
+    assert!(c.since(3).is_err());
+    let mut chain = omacloud_core::DeviceChain::new(&created.root);
+    chain.advance(c.as_ref())?;
+    let err = omacloud_core::HeadTracker { known: Some(known) }
+        .advance(s3.coordinator()?.as_ref(), &chain)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<omacloud_core::HeadError>(),
+        Some(&omacloud_core::HeadError::Broken { seq: 5, after: 3 })
+    );
+    // one joining takes the latest, and reads the rest as kept
+    let mut fresh = omacloud_core::HeadTracker::default();
+    assert_eq!(fresh.advance(c.as_ref(), &chain)?.map(|h| h.seq), Some(6));
     Ok(())
 }

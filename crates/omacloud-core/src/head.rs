@@ -133,11 +133,15 @@ pub trait Coordinator: Send + Sync {
 
     /// The latest head, if any.
     fn head(&self) -> Result<Option<Head>>;
-    /// All heads with `seq > after`, in order.
+    /// All heads with `seq > after` still kept, in order.
     fn since(&self, after: u64) -> Result<Vec<Head>>;
     /// Append `head` if it is exactly the next one. `Ok(false)` if another
     /// head already took that position.
     fn append(&self, head: &Head) -> Result<bool>;
+    /// Delete heads whose versions tidying let go. The default keeps them.
+    fn forget_heads(&self, _seqs: &[u64]) -> Result<()> {
+        Ok(())
+    }
 
     /// The latest device entry, if any.
     fn device_head(&self) -> Result<Option<DeviceEntry>>;
@@ -335,6 +339,15 @@ impl Coordinator for DirCoordinator {
     fn append(&self, head: &Head) -> Result<bool> {
         self.append_seq("heads", head.seq, head)
     }
+    fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
+        for &seq in seqs {
+            match fs::remove_file(self.path("heads", seq)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
     fn device_head(&self) -> Result<Option<DeviceEntry>> {
         self.last("devices")
     }
@@ -436,6 +449,18 @@ impl HeadTracker {
     ///
     /// A [`HeadError`] if the coordinator misbehaves, or an I/O error.
     pub fn advance(&mut self, coord: &dyn Coordinator, devices: &DeviceChain) -> Result<Option<Head>> {
+        self.catch_up(coord, devices)?;
+        Ok(self.known.clone())
+    }
+
+    /// [`Self::advance`], returning the heads it fetched after the one known
+    /// before, in order: every head still kept when none was, and none when
+    /// the latest alone was enough.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advance`].
+    pub fn catch_up(&mut self, coord: &dyn Coordinator, devices: &DeviceChain) -> Result<Vec<Head>> {
         let known_seq = self.known.as_ref().map_or(0, |k| k.seq);
         let served = coord.head()?;
         match (&self.known, &served) {
@@ -457,25 +482,36 @@ impl HeadTracker {
                 if h != k {
                     return Err(HeadError::Fork { seq: h.seq }.into());
                 }
-                return Ok(Some(h.clone()));
+                return Ok(Vec::new());
             }
-            (None, None) => return Ok(None),
+            (None, None) => return Ok(Vec::new()),
+            // joining, with the latest signed by a member now: what came
+            // before it would tell nothing more (docs/design.md, Coordination)
+            (None, Some(h)) if devices.is_valid_at(&h.device, devices.len()) => {
+                check_kept(None, h, devices)?;
+                self.known = served;
+                return Ok(Vec::new());
+            }
             _ => {}
         }
-        let mut last = self.known.clone();
-        for head in coord.since(known_seq)? {
-            check(last.as_ref(), &head, devices)?;
+        // after a head it knows, a device takes every one, linked; joining,
+        // those tidying kept, each checked against the one before
+        let check = if self.known.is_some() { check } else { check_kept };
+        let fetched = coord.since(known_seq)?;
+        let mut last = self.known.as_ref();
+        for head in &fetched {
+            check(last, head, devices)?;
             last = Some(head);
         }
         // `since` may run ahead of `head` (a push landed in between), never behind
-        if last.as_ref().map_or(0, |l| l.seq) < served.as_ref().map_or(0, |s| s.seq) {
+        if last.map_or(0, |l| l.seq) < served.as_ref().map_or(0, |s| s.seq) {
             return Err(HeadError::Fork {
                 seq: served.map_or(0, |s| s.seq),
             }
             .into());
         }
-        self.known.clone_from(&last);
-        Ok(last)
+        self.known = last.cloned();
+        Ok(fetched)
     }
 
     /// Verify a head this device appended, then remember it.
@@ -497,10 +533,25 @@ impl HeadTracker {
 ///
 /// The [`HeadError`] that describes what's wrong.
 pub fn check(prev: Option<&Head>, head: &Head, devices: &DeviceChain) -> Result<(), HeadError> {
+    let after = prev.map_or(0, |p| p.seq);
+    if head.seq != after + 1 {
+        return Err(HeadError::Broken { seq: head.seq, after });
+    }
+    check_kept(prev, head, devices)
+}
+
+/// [`check`], where heads between `prev` and `head` may be gone (tidying
+/// deletes heads whose versions it let go): `head` links to `prev` by hash
+/// only when it directly follows it.
+///
+/// # Errors
+///
+/// The [`HeadError`] that describes what's wrong.
+pub fn check_kept(prev: Option<&Head>, head: &Head, devices: &DeviceChain) -> Result<(), HeadError> {
     let seq = head.seq;
     let after = prev.map_or(0, |p| p.seq);
-    let prev_hash = prev.map(Head::hash).unwrap_or_default();
-    if seq != after + 1 || head.prev != prev_hash {
+    let linked = seq == after + 1;
+    if seq <= after || (linked && head.prev != prev.map(Head::hash).unwrap_or_default()) {
         return Err(HeadError::Broken { seq, after });
     }
     if !verify_sig(&head.device, &head.sig, &head.bytes()) {
@@ -641,23 +692,26 @@ mod tests {
         c
     }
 
-    /// A coordinator that serves whatever heads it's told to.
+    /// A coordinator that serves whatever heads it's told to, counting the
+    /// heads `since` returned.
     #[derive(Default)]
-    struct Evil(std::sync::Mutex<Vec<Head>>);
+    struct Evil(std::sync::Mutex<Vec<Head>>, std::sync::atomic::AtomicUsize);
 
     impl Coordinator for Evil {
         fn head(&self) -> Result<Option<Head>> {
             Ok(self.0.lock().unwrap().last().cloned())
         }
         fn since(&self, after: u64) -> Result<Vec<Head>> {
-            Ok(self
+            let heads: Vec<Head> = self
                 .0
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|h| h.seq > after)
                 .cloned()
-                .collect())
+                .collect();
+            _ = self.1.fetch_add(heads.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(heads)
         }
         fn append(&self, head: &Head) -> Result<bool> {
             self.0.lock().unwrap().push(head.clone());
@@ -771,15 +825,81 @@ mod tests {
             err(fresh(vec![Head::next(&b, None, "s1", 1)])),
             HeadError::UntrustedDevice { seq: 1, devices: 1, .. }
         ));
+
+        // what a device that knew h1 refuses after it
+        let knowing_h1 = |heads: Vec<Head>| {
+            *evil.0.lock().unwrap() = heads;
+            HeadTracker {
+                known: Some(h1.clone()),
+            }
+            .advance(&evil, &devices)
+        };
         // going back to an older device list
         assert_eq!(
-            err(fresh(vec![h1.clone(), Head::next(&a, Some(&h1), "s2", 1)])),
+            err(knowing_h1(vec![h1.clone(), Head::next(&a, Some(&h1), "s2", 1)])),
             HeadError::StaleDevices { seq: 2 }
         );
         // a head that skips its parent
+        let other = Head::next(&a, None, "other", 2);
         assert_eq!(
-            err(fresh(vec![h1.clone(), Head::next(&a, None, "s2", 2)])),
-            HeadError::Broken { seq: 1, after: 1 }
+            err(knowing_h1(vec![h1.clone(), Head::next(&a, Some(&other), "s2", 2)])),
+            HeadError::Broken { seq: 2, after: 1 }
+        );
+        // or comes after one that's gone
+        let h3 = Head::next(&a, Some(&h2), "s3", 2);
+        assert_eq!(
+            err(knowing_h1(vec![h1.clone(), h3])),
+            HeadError::Broken { seq: 3, after: 1 }
+        );
+    }
+
+    #[test]
+    fn joining_checks_the_latest_alone_unless_a_removed_device_signed_it() {
+        let (a, b) = (key(), key());
+        let mut devices = chain(&a, &b);
+        let h1 = Head::next(&b, None, "s1", 2);
+        let h2 = Head::next(&a, Some(&h1), "s2", 2);
+        let h3 = Head::next(&b, Some(&h2), "s3", 2);
+        let evil = Evil::default();
+        evil.0.lock().unwrap().extend([h1.clone(), h2, h3.clone()]);
+        // a member signed the latest: it alone is read
+        let mut t = HeadTracker::default();
+        assert!(t.catch_up(&evil, &devices).unwrap().is_empty());
+        assert_eq!(t.known, Some(h3.clone()));
+        assert_eq!(evil.1.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // once b is removed, the latest it signed is read with the heads
+        // before it, as tidying kept them: each checked, and linked where
+        // one follows another
+        devices
+            .push(DeviceEntry::next(
+                &a,
+                devices.last(),
+                Action::Revoke { device: public_hex(&b) },
+            ))
+            .unwrap();
+        _ = evil.0.lock().unwrap().remove(1);
+        let mut t = HeadTracker::default();
+        assert_eq!(t.catch_up(&evil, &devices).unwrap(), [h1.clone(), h3.clone()]);
+        assert_eq!(t.known, Some(h3.clone()));
+        let other = Head::next(&a, None, "other", 2);
+        assert_eq!(
+            check_kept(Some(&h1), &Head::next(&a, Some(&other), "s2", 2), &devices),
+            Err(HeadError::Broken { seq: 2, after: 1 })
+        );
+        assert_eq!(
+            check_kept(Some(&h3), &h1, &devices),
+            Err(HeadError::Broken { seq: 1, after: 3 })
+        );
+
+        // so b, keeping its key, can't append a head naming the device list
+        // from before its removal once a member pushed after it
+        let h4 = Head::next(&a, Some(&h3), "s4", 3);
+        let h5 = Head::next(&b, Some(&h4), "s5", 2);
+        evil.0.lock().unwrap().extend([h4, h5]);
+        assert_eq!(
+            err(HeadTracker::default().advance(&evil, &devices)),
+            HeadError::StaleDevices { seq: 5 }
         );
     }
 }

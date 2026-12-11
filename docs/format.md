@@ -26,7 +26,8 @@ and restores it. What this page leaves out is listed at the end.
 - **Sequence numbers** in object names are decimal, zero padded to 20
   digits, with `.json`: `heads/00000000000000000042.json`
   (`omacloud-core/src/bucket.rs`, `BucketCoordinator::key`; `head.rs`,
-  `DirCoordinator::path`). Logs count from 1, with no gaps.
+  `DirCoordinator::path`). Logs count from 1, with no gaps, except where
+  tidying deleted heads (section 4, step 4).
 
 ## 1. Layout
 
@@ -123,7 +124,7 @@ key (`bucket.rs`, module docs and `beside`; `main.rs`, `Config::coordination_buc
 |---|---|---|
 | `account.json` | the anchor | create-only |
 | `devices/<seq:020>.json` | device chain entry `seq` | create-only, next seq only |
-| `heads/<seq:020>.json` | head `seq` | create-only, next seq only |
+| `heads/<seq:020>.json` | head `seq` | create-only, next seq only; tidying deletes old ones |
 | `epochs/<epoch+1:020>.json` | epoch record (epoch 0 is file 1) | create-only, next only |
 | `keys/<seq:020>.json` | bucket key record `seq` | create-only, next only |
 | `grants/<device key>-<epoch>.json` | grant | overwrite |
@@ -148,10 +149,14 @@ refused unless its seq is one past the last (`append_seq`). Every create-only
 write, grant, request and request removal rewrites `changed`; `synced/` and
 `key-acks/` writes don't (`create`, `put`, `put_quietly`, `touch`).
 
-Finding the last entry of a log: list it, take the highest seq, refuse if
-the highest is above the count (a gap: anyone with the bucket's key can
-write a stray entry), then probe `seq+1`, `seq+2`, ... until one is missing
-(`bucket.rs`, `last_seq`).
+Finding the last entry of a log: list it (only names padded as above
+count), take the highest seq, refuse if the highest is above the count (a
+gap: anyone with the bucket's key can write a stray entry), then probe
+`seq+1`, `seq+2`, ... until one is missing (`bucket.rs`, `last_seq`). In
+`heads/` gaps are allowed, as tidying deletes heads (design.md,
+Coordination): the heads up to the listing's highest are read as listed,
+and the last head must hold its own `seq`, so a stray entry far ahead is
+still refused (`heads_after`, `head`).
 
 ### The directory form
 
@@ -562,19 +567,29 @@ existing file.
    last record's hash; the signature verifies; `devices` is no more than the
    chain's length and no less than the previous record's; `signer` is valid
    at `devices`.
-4. **Heads.** Read `heads/` from 1 with no gaps. For each (`head.rs`,
-   `check`): `seq` and `prev` follow; the signature verifies under `device`;
+4. **Heads.** Read `heads/` as listed: tidying deletes the heads of
+   versions it let go, never the latest, and only below the lowest seq in
+   the members' `synced/` records. For each (`head.rs`, `check_kept`):
+   `seq` is more than the last one's, and when it's one more, `prev` is the
+   last one's hash (`""` for 1); the signature verifies under `device`;
    `devices` is no more than the verified chain's length and not less than
    the previous head's; `epoch` not less than the previous head's; `device`
    valid at `devices` (as of that position, not now: a revoked device's
-   older heads stay valid).
+   older heads stay valid). Where the head after one is gone, it stands on
+   its signature alone: count it only when its `device` is valid now, or
+   a later head that counts links to it (`sync.rs`, `vouched_for`).
 5. **Current head.** The head with the highest seq once all of 4 passes
-   (`HeadTracker::advance`). If its `epoch` has no record yet, a rotation is
-   under way (its head lands before its record); wait and read again
-   (`sync.rs`, `sync_rounds`, `EpochError::Pending`). A computer also
+   (`HeadTracker::advance`). A computer joining checks that head alone (as
+   in step 4 with no head before it) when its `device` is valid now, and
+   all of step 4 only when it isn't. If its `epoch` has no record yet, a
+   rotation is under way (its head lands before its record); wait and read
+   again (`sync.rs`, `sync_rounds`, `EpochError::Pending`). A computer also
    refuses a log that ends before, or differs at, the head it last saw
-   (`state.json` in its data directory, `heads.known`); a reader without
-   that state can't detect a rollback or a withheld tail, only forgery.
+   (`state.json` in its data directory, `heads.known`), and takes every
+   head after that one, with no gaps; a reader without that state can't
+   detect a rollback or a withheld tail, only forgery. The heads it
+   verified are kept beside it, one JSON head a line
+   (`state.heads.jsonl`), and checked again before they're used.
 6. **Key.** In the latest epoch record, open `keys[<your key>]`; if absent,
    find `grants/<your key>-<epoch>.json` with that epoch and device, check
    its signature and that its signer is the root or any device ever in the

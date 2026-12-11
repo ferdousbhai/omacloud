@@ -33,8 +33,9 @@ Poly1305-AES), deduplicates, and keeps each version as a snapshot, for 30
 days: once a day the lowest-key member among those standing on a version
 from the last 30 days (the lowest of all when none is), if its daemon runs,
 forgets older ones (`Engine::tidy`), keeping the one each member last synced (recorded in the
-`synced` records) and the one the window opens on, and prunes with
-rustic's lock-free two phases (packs younger than a day are left alone,
+`synced` records) and the one the window opens on, deletes the heads of
+those it forgot below where every member stands (Coordination, below),
+and prunes with rustic's lock-free two phases (packs younger than a day are left alone,
 packs marked for deletion wait a week, so data a computer takes up again
 in the meantime is kept). Two
 patches (`vendor/rustic_core/OMACLOUD.md`) pad pack files to Padmé sizes, so
@@ -87,6 +88,53 @@ records the device chain position its signer saw, and is signed by the
 computer that pushed it. Every computer remembers the last head it verified,
 so whoever can write to the storage can't roll history back, withhold it,
 fork it or forge it without the other computers noticing.
+
+A computer that knows a head takes every head after it, each linked by hash
+to the one before, and refuses a missing one, a rolled-back latest or a
+fork. A joining computer knows no head, so it has nothing to hold a rollback
+or a withheld tail against, whatever it reads: that was so when it read
+every head from the first, and is so now. It takes the latest head, checked
+alone (`HeadTracker::catch_up`), when a computer that is a member now signed
+it, so joining reads one head however long the history is. The heads before
+it would tell it nothing more: whoever can write to the storage could always
+delete them, and a head still takes a member's key to sign. When the latest
+head's signer has been removed, the joining computer reads the heads still
+kept instead, and checks each against the one before, so a removed computer
+that kept its key still can't add a head naming the device list from before
+its removal once a member has pushed after it (`StaleDevices`). What a
+removed computer could do before, it still can: with write access too,
+delete every head after its removal, add its own, and have a joining
+computer take it. A new key to the storage (`omacloud bucket set-key`) is
+what takes write access away.
+
+Tidying deletes the heads of the versions it let go
+(`Coordinator::forget_heads`), never the latest and only below where every
+member last synced (a member with no `synced` record keeps them all), so no
+member has a deleted head to read one by one again. Read across a deleted
+head (the joining computer above, and `versions`), each head is checked
+against the one before for its signature, device list and epoch, and for its
+hash link where it directly follows it (`head::check_kept`). Whoever can
+write to the storage could always delete heads; what's new is that a gap
+below every member is taken, and only by readers that knew no head there. In
+a gap a head stands on its signature alone, which a computer removed since
+could still make if it kept its key, and with the repository's key it could
+make the version too. So a head counts there only when a member now signed
+it, or a later head that counts links to it (`Engine::vouched_for`); one
+that doesn't isn't shown or copied by a rotation, and tidying deletes it. A
+version a removed computer pushed while it was a member drops out of
+`versions` that way once tidying has deleted the head after it. A forged
+`synced` record can make tidying delete heads a member still needs; that
+member then refuses to sync, as it does when the heads are deleted by hand.
+In a bucket, heads before where a computer first found their end are read as
+a listing finds them, never looked for by number, so a gap reads as deleted
+heads; only names zero padded as entries are written count, and the latest
+must hold its own seq, so a stray entry far ahead is still refused. In
+Google Drive each entry names the next one's ID, so heads stay there.
+
+The heads a computer fetched or pushed are kept beside its state
+(`state.heads.jsonl`), so `versions` and tidying fetch only those after the
+last kept. What's kept is checked again each time, as if fetched, and read
+whole again when it isn't this account's chain.
 
 The heads, device chain and epoch records are append-only logs
 (`head.rs`'s `Coordinator`), objects in the bucket (`bucket.rs`) or files in

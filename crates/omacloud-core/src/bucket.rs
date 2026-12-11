@@ -16,7 +16,7 @@
 //! every device holds it.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -300,6 +300,21 @@ impl Inbox {
 /// Parallel reads when catching up on a long history.
 const READERS: usize = 16;
 
+/// `f` on each of `items`, [`READERS`] at a time; the results in order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(READERS).max(1))
+            .map(|part| scope.spawn(|| part.iter().map(&f).collect::<Result<Vec<R>>>()))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for worker in workers {
+            out.extend(worker.join().expect("a reader")?);
+        }
+        Ok(out)
+    })
+}
+
 /// Whether `err` is the storage refusing this computer's key: deleted at the
 /// provider, most likely after a key change this computer missed.
 #[must_use]
@@ -382,6 +397,13 @@ pub struct BucketCoordinator {
     /// Logs [`Coordinator::look_ahead`] found the end of and nothing read
     /// since: the next read takes that end instead of looking again.
     fresh: Mutex<HashSet<&'static str>>,
+    /// Where the heads ended when this first looked, or the last head it
+    /// deleted. Heads after it are read by number: a computer reads there
+    /// after the head it knows, which tidying never deletes. Before it,
+    /// tidying may have, so reading goes by a listing.
+    heads_from: Mutex<Option<u64>>,
+    /// The heads the last listing found.
+    heads_listed: Mutex<Option<BTreeSet<u64>>>,
     /// The change marker as last written here, until asked for.
     touched: Mutex<Option<String>>,
 }
@@ -404,6 +426,8 @@ impl BucketCoordinator {
             once: Operator::new(once)?,
             last: Mutex::new(HashMap::new()),
             fresh: Mutex::new(HashSet::new()),
+            heads_from: Mutex::new(None),
+            heads_listed: Mutex::new(None),
             touched: Mutex::new(None),
         })
     }
@@ -517,10 +541,27 @@ impl BucketCoordinator {
             .collect())
     }
 
-    /// The last seq in a log: listed once, then probed forward. A log is
-    /// numbered from 1 without gaps (appends only add at the end), so an
-    /// entry listed past the count is stray: anyone with the bucket key can
-    /// write one, and it mustn't send a device reading up to it.
+    /// The entries a listing finds in a log, by seq: only names as entries
+    /// are written count.
+    fn listing(&self, kind: &'static str) -> Result<BTreeSet<u64>> {
+        Ok(self
+            .names(kind)?
+            .iter()
+            .filter_map(|n| {
+                let seq = n.strip_suffix(".json")?.parse::<u64>().ok()?;
+                (crate::head::seq_filename(seq) == *n).then_some(seq)
+            })
+            .collect())
+    }
+
+    /// The last seq in a log: listed once, then probed forward. A log other
+    /// than heads is numbered from 1 without gaps (appends only add at the
+    /// end), so an entry listed past the count is stray: anyone with the
+    /// bucket key can write one, and it mustn't send a device reading up to
+    /// it. Heads tidying deleted leave gaps, so there the listing's end is
+    /// taken, the heads before it are read as a listing finds them, never
+    /// by number (`heads_after`), and the last must hold its own seq
+    /// ([`Coordinator::head`]).
     fn last_seq(&self, kind: &'static str) -> Result<u64> {
         let known = self.last.lock().unwrap().get(kind).copied();
         if let Some(seq) = known
@@ -531,13 +572,12 @@ impl BucketCoordinator {
         let mut seq = match known {
             Some(s) => s,
             None => {
-                let seqs: Vec<u64> = self
-                    .names(kind)?
-                    .iter()
-                    .filter_map(|n| n.strip_suffix(".json")?.parse::<u64>().ok())
-                    .collect();
-                let last = seqs.iter().copied().max().unwrap_or(0);
-                if last > seqs.len() as u64 {
+                let seqs = self.listing(kind)?;
+                let last = seqs.last().copied().unwrap_or(0);
+                if kind == HEADS {
+                    _ = self.heads_from.lock().unwrap().get_or_insert(last);
+                    *self.heads_listed.lock().unwrap() = Some(seqs);
+                } else if last > seqs.len() as u64 {
                     bail!(
                         "the bucket's {kind} log has gaps: entry {last} among {} entries",
                         seqs.len()
@@ -546,9 +586,9 @@ impl BucketCoordinator {
                 last
             }
         };
-        loop {
-            match self.op.stat(&Self::key(kind, seq + 1)) {
-                Ok(_) => seq += 1,
+        while let Some(next) = seq.checked_add(1) {
+            match self.op.stat(&Self::key(kind, next)) {
+                Ok(_) => seq = next,
                 Err(e) if e.kind() == ErrorKind::NotFound => break,
                 Err(e) => return Err(e).context("looking for new entries"),
             }
@@ -564,21 +604,45 @@ impl BucketCoordinator {
     /// Entries after `after`, in order, read in parallel.
     fn after<T: DeserializeOwned + Send>(&self, kind: &'static str, after: u64) -> Result<Vec<T>> {
         let seqs: Vec<u64> = (after + 1..=self.last_seq(kind)?).collect();
-        let read = |seq: u64| {
+        in_parallel(&seqs, |&seq| {
             self.get::<T>(&Self::key(kind, seq))?
                 .with_context(|| format!("{kind} {seq} is missing"))
-        };
-        std::thread::scope(|scope| {
-            let readers: Vec<_> = seqs
-                .chunks(seqs.len().div_ceil(READERS).max(1))
-                .map(|part| scope.spawn(|| part.iter().map(|&seq| read(seq)).collect::<Result<Vec<T>>>()))
-                .collect();
-            let mut out = Vec::with_capacity(seqs.len());
-            for reader in readers {
-                out.extend(reader.join().expect("a reader")?);
-            }
-            Ok(out)
         })
+    }
+
+    /// Heads after `after`, in order, read in parallel (see `heads_from`).
+    fn heads_after(&self, after: u64) -> Result<Vec<Head>> {
+        let end = self.last_seq(HEADS)?;
+        let listed = after < self.heads_from.lock().unwrap().unwrap_or(end);
+        let seqs: Vec<u64> = if listed {
+            self.heads_listing(end)?.range(after + 1..=end).copied().collect()
+        } else {
+            (after + 1..=end).collect()
+        };
+        let read = in_parallel(&seqs, |&seq| self.get::<Head>(&Self::key(HEADS, seq)))?;
+        let mut out = Vec::with_capacity(read.len());
+        for (seq, head) in seqs.into_iter().zip(read) {
+            match head {
+                Some(h) if h.seq == seq => out.push(h),
+                Some(h) => bail!("heads {seq} holds head {}", h.seq),
+                // deleted since it was listed
+                None if listed => {}
+                None => bail!("heads {seq} is missing"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The heads a listing finds: the last one, while the heads still end
+    /// at `end` as they did then.
+    fn heads_listing(&self, end: u64) -> Result<BTreeSet<u64>> {
+        let cached = self.heads_listed.lock().unwrap().clone();
+        if let Some(listed) = cached.filter(|l| l.last() == Some(&end)) {
+            return Ok(listed);
+        }
+        let listed = self.listing(HEADS)?;
+        *self.heads_listed.lock().unwrap() = Some(listed.clone());
+        Ok(listed)
     }
 
     /// The last entry of a log.
@@ -602,7 +666,7 @@ impl BucketCoordinator {
         // the next after the last seen needs no look: a create-only write
         // refuses a position that's taken
         let known = self.last.lock().unwrap().get(kind).copied();
-        if known.map(|k| k + 1) != Some(seq) && self.last_seq(kind)? + 1 != seq {
+        if known.and_then(|k| k.checked_add(1)) != Some(seq) && self.last_seq(kind)?.checked_add(1) != Some(seq) {
             return Ok(false);
         }
         let ok = self.create(&Self::key(kind, seq), value)?;
@@ -618,7 +682,11 @@ impl BucketCoordinator {
 }
 
 /// The logs a sync reads, each numbered from 1.
-const LOGS: [&str; 4] = ["devices", "epochs", "keys", "heads"];
+const LOGS: [&str; 4] = ["devices", "epochs", "keys", HEADS];
+
+/// The one log with gaps: tidying deletes heads whose versions it let go
+/// ([`Coordinator::forget_heads`]). The others only grow at their end.
+const HEADS: &str = "heads";
 
 impl Coordinator for BucketCoordinator {
     /// Whether the key reaches the bucket and the bucket refuses to create
@@ -647,6 +715,10 @@ impl Coordinator for BucketCoordinator {
                 if let Some(&end) = ends.get(kind) {
                     let seen = last.entry(kind).or_insert(0);
                     *seen = (*seen).max(end);
+                    if kind == HEADS {
+                        // nothing is known of what's below where it ended
+                        _ = self.heads_from.lock().unwrap().get_or_insert(*seen);
+                    }
                 }
             }
         }
@@ -668,13 +740,36 @@ impl Coordinator for BucketCoordinator {
         self.fresh.lock().unwrap().clear();
     }
     fn head(&self) -> Result<Option<Head>> {
-        self.latest("heads")
+        let end = self.last_seq(HEADS)?;
+        if end == 0 {
+            return Ok(None);
+        }
+        let head: Option<Head> = self.get(&Self::key(HEADS, end))?;
+        // a copy of another head put there, as anyone with the bucket's key
+        // could, is refused
+        if let Some(h) = head.as_ref().filter(|h| h.seq != end) {
+            bail!("heads {end} holds head {}", h.seq);
+        }
+        Ok(head)
     }
     fn since(&self, after: u64) -> Result<Vec<Head>> {
-        self.after("heads", after)
+        self.heads_after(after)
     }
     fn append(&self, head: &Head) -> Result<bool> {
-        self.append_seq("heads", head.seq, head)
+        self.append_seq(HEADS, head.seq, head)
+    }
+    fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
+        // below the highest deleted, heads are read by a listing from now on
+        if let (Some(&top), Some(from)) = (seqs.iter().max(), self.heads_from.lock().unwrap().as_mut()) {
+            *from = (*from).max(top);
+        }
+        *self.heads_listed.lock().unwrap() = None;
+        in_parallel(seqs, |&seq| {
+            self.op
+                .delete(&Self::key(HEADS, seq))
+                .with_context(|| format!("deleting head {seq}"))
+        })?;
+        Ok(())
     }
     fn device_head(&self) -> Result<Option<DeviceEntry>> {
         self.latest("devices")

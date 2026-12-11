@@ -1607,6 +1607,9 @@ impl Coordinator for GdriveCoordinator {
         self.append_seq("heads", head.seq, head)
     }
 
+    // `forget_heads` keeps them: each entry names the next one's ID, so
+    // deleting one would cut the chain `sync_log` walks
+
     fn device_head(&self) -> Result<Option<DeviceEntry>> {
         self.latest("devices")
     }

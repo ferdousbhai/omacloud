@@ -763,6 +763,11 @@ fn recently_deleted_lists_what_is_still_gone() -> Result<()> {
     Ok(())
 }
 
+/// The heads a coordinator still keeps.
+fn seqs(coord: &dyn Coordinator) -> Result<Vec<u64>> {
+    Ok(coord.since(0)?.iter().map(|h| h.seq).collect())
+}
+
 /// The engine of the two that tidies (the member with the lowest key), first.
 fn tidier_first(a: Engine, b: Engine) -> (Engine, Engine) {
     if a.device_key() < b.device_key() {
@@ -788,12 +793,18 @@ fn versions_older_than_kept_go_and_syncing_goes_on() -> Result<()> {
     let a_is_tidier = a.device_key() < b.device_key();
     let (mut t, mut o) = tidier_first(a, b);
     assert_eq!(o.tidy_at_once(Duration::ZERO)?, None, "only one computer tidies");
-    // both stand on the latest: the two before it go
+    // both stand on the latest: the two before it go, and their heads
     assert_eq!(t.tidy_at_once(Duration::ZERO)?, Some(2));
+    assert_eq!(seqs(w.coord.as_ref())?, [3]);
     let v = t.versions(&f)?;
     assert_eq!(v.iter().map(|v| v.seq).collect::<Vec<_>>(), [3]);
     let e = t.restore_version(&f, 1, &w.tmp.path().join("old")).unwrap_err();
     assert!(format!("{e:#}").contains("older than versions are kept"), "{e:#}");
+    // the other computer's history lets them go at its next look
+    assert_eq!(o.tidy_at_once(Duration::ZERO)?, None);
+    let other = if a_is_tidier { "b" } else { "a" };
+    let kept = fs::read_to_string(w.tmp.path().join(format!("{other}.state.heads.jsonl")))?;
+    assert_eq!(kept.lines().count(), 1);
 
     let (mut a, _) = if a_is_tidier { (t, o) } else { (o, t) };
     write(&da, "notes.md", "v4\n");
@@ -802,6 +813,83 @@ fn versions_older_than_kept_go_and_syncing_goes_on() -> Result<()> {
     let mut b = w.engine("b")?;
     b.sync()?;
     assert_eq!(fs::read_to_string(db.join(&f))?, "v4\n");
+    Ok(())
+}
+
+/// Tidying deletes heads, not what a computer knows: one that knew a later
+/// head still refuses a rolled-back one.
+#[test]
+fn a_rolled_back_head_is_refused_after_tidying() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (a, b) = (w.engine("a")?, w.engine("b")?);
+    let (mut t, mut o, here) = if a.device_key() < b.device_key() {
+        (a, b, w.dir("a"))
+    } else {
+        (b, a, w.dir("b"))
+    };
+    let f = write(&here, "notes.md", "v1\n");
+    t.sync()?;
+    for v in ["v2\n", "v3\n"] {
+        write(&here, "notes.md", v);
+        t.notice([f.clone()]);
+        t.sync()?;
+    }
+    o.sync()?;
+    assert_eq!(t.tidy_at_once(Duration::ZERO)?, Some(2));
+    write(&here, "notes.md", "v4\n");
+    t.notice([f.clone()]);
+    t.sync()?;
+    o.sync()?;
+    assert_eq!(seqs(w.coord.as_ref())?, [3, 4]);
+
+    // the storage serves head 3 as the latest again
+    fs::remove_file(w.tmp.path().join(format!("coord/heads/{:020}.json", 4)))?;
+    let err = o.sync().unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<HeadError>(),
+        Some(&HeadError::Rollback {
+            known: 4,
+            served: Some(3)
+        })
+    );
+    Ok(())
+}
+
+/// Where tidying left a gap, a head stands on its signature alone: one by a
+/// computer removed since isn't shown, so that computer, keeping its key,
+/// can't slip a version in there.
+#[test]
+fn a_removed_computer_cant_slip_a_version_into_a_gap() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let f = Path::new("f.txt");
+    let push = |e: &mut Engine, dir: &Path, text: &str| -> Result<()> {
+        write(dir, "f.txt", text);
+        e.notice([f.into()]);
+        e.sync().map(drop)
+    };
+    push(&mut a, &w.dir("a"), "1\n")?;
+    b.sync()?;
+    push(&mut b, &w.dir("b"), "2\n")?;
+    a.sync()?;
+    push(&mut a, &w.dir("a"), "3\n")?;
+    push(&mut a, &w.dir("a"), "4\n")?;
+    a.revoke(&w.public("b"))?;
+    push(&mut a, &w.dir("a"), "5\n")?;
+    let heads = w.coord.since(0)?;
+    let at = |seq: u64| w.tmp.path().join(format!("coord/heads/{seq:020}.json"));
+
+    // heads 3 and 4 gone, b signs one of its own at 3, bringing back
+    // the first version
+    fs::remove_file(at(3))?;
+    fs::remove_file(at(4))?;
+    let forged = Head::next(&w.keys["b"], Some(&heads[1]), &heads[0].snapshot, heads[1].devices);
+    fs::write(at(3), serde_json::to_vec(&forged)?)?;
+    // a computer reading the history afresh shows neither of b's
+    fs::remove_file(w.tmp.path().join("a.state.heads.jsonl"))?;
+    let mut fresh = w.engine("a")?;
+    let shown: Vec<u64> = fresh.versions(f)?.iter().map(|v| v.seq).collect();
+    assert_eq!(shown, [1, 5]);
     Ok(())
 }
 
@@ -827,6 +915,8 @@ fn a_computer_away_keeps_the_version_it_stands_on() -> Result<()> {
     } else {
         assert_eq!(b.tidy_at_once(Duration::ZERO)?, Some(1));
     }
+    // its head stays: `b` takes every head after the one it stands on
+    assert_eq!(seqs(w.coord.as_ref())?, [1, 2, 3]);
     let mut b = w.engine("b")?;
     b.sync()?;
     assert_eq!(fs::read_to_string(w.dir("b").join(&f))?, "v3\n");
@@ -3334,32 +3424,38 @@ fn the_history_is_kept_here_and_only_what_came_after_is_fetched() -> Result<()> 
         a.notice([f]);
         a.sync()?;
     }
+    // kept beside the state, one head a line, as they were pushed
+    let kept = w.tmp.path().join("a.state.heads.jsonl");
+    let read = || -> Result<Vec<serde_json::Value>> {
+        fs::read_to_string(&kept)?
+            .lines()
+            .map(|l| Ok(serde_json::from_str(l)?))
+            .collect()
+    };
+    assert_eq!(read()?.len(), 3);
     assert_eq!(a.versions(Path::new("f.txt"))?.len(), 3);
-    // kept beside the state, the chain as verified
-    let kept = w.tmp.path().join("a.state.heads.json");
-    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
-    assert_eq!(heads.len(), 3);
 
-    // another computer moves the chain on; a fresh start here (the daemon
-    // restarted) takes the kept chain and adds to it
+    // another computer moves the chain on; the sync here that fetches its
+    // head keeps it too, and a fresh start (the daemon restarted) takes it
     b.sync()?;
     let f = write(&w.dir("b"), "f.txt", "from b");
     b.notice([f]);
     b.sync()?;
+    a.sync()?;
+    assert_eq!(read()?.len(), 4);
     let mut again = w.engine("a")?;
     assert_eq!(again.versions(Path::new("f.txt"))?.len(), 4);
-    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
-    assert_eq!(heads.len(), 4);
 
-    // what's kept isn't to be trusted over the account: a chain that isn't
+    // what's kept isn't to be trusted over the account: a history that isn't
     // this one (here, one cut short and with a head changed) is read again
-    let mut wrong = heads.clone();
+    let mut wrong = read()?;
     wrong.truncate(2);
     wrong[1]["snapshot"] = serde_json::json!("0".repeat(64));
-    fs::write(&kept, serde_json::to_vec(&wrong)?)?;
+    let lines: String = wrong.iter().map(|h| format!("{h}\n")).collect();
+    fs::write(&kept, lines)?;
     let mut fresh = w.engine("a")?;
     assert_eq!(fresh.versions(Path::new("f.txt"))?.len(), 4);
-    let heads: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&kept)?)?;
+    let heads = read()?;
     assert_eq!(heads.len(), 4);
     assert_ne!(heads[1]["snapshot"], serde_json::json!("0".repeat(64)));
 

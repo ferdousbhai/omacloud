@@ -22,7 +22,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    io::{self, ErrorKind, Read},
+    io::{self, ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -456,11 +456,13 @@ pub struct Engine {
     /// [`NOISY_EVERY`] and [`NOISY_CALM`], shorter in tests
     noisy_every: Duration,
     noisy_calm: Duration,
-    /// The chain of heads as last verified here, from the first. Heads are
-    /// written once and never change, so only what came after is fetched:
-    /// read whole, a long history cost a request per head each time the
-    /// daemon started or tidied. Kept beside the state, so a restart needs
-    /// it no more than a sync does.
+    /// The heads still kept as verified here, oldest first, up to the
+    /// latest this computer knows; empty until read. What's shown of it is
+    /// what [`Self::vouched_for`] lets through. Heads are written once
+    /// and never change, so the ones a sync fetched or pushed are added
+    /// here and never fetched again: read whole, a long history cost a
+    /// request per head each time `versions` ran or the daemon tidied. Kept
+    /// beside the state, so a restart needs it no more than a sync does.
     history: Vec<Head>,
     ignore_rules: Vec<String>,
     ignores: Ignores,
@@ -1413,9 +1415,7 @@ impl Engine {
         for _ in 0..MAX_ROUNDS {
             self.state.devices.advance(self.coord.as_ref())?;
             let head = self
-                .state
-                .heads
-                .advance(self.coord.as_ref(), &self.state.devices)?
+                .advance_heads()?
                 .context("nothing synced yet: there is nothing to rotate")?;
             anyhow::ensure!(
                 head.epoch == old_epoch,
@@ -1451,7 +1451,7 @@ impl Engine {
             self.state.pending_rotation = Some(record.clone());
             self.save_state()?;
             if self.coord.append_rotation(&next, &record)? {
-                self.state.heads.accept_own(&next, &self.state.devices)?;
+                self.accept_own_head(&next)?;
                 self.state.pending_rotation = None;
                 landed = Some((head.seq, next.seq, record));
                 break;
@@ -2140,7 +2140,6 @@ impl Engine {
     /// backups, and in this computer's record in the synced tree, which
     /// every computer's status reads (the daemon's log says only how many).
     fn record_conflicts(&mut self, s: &SettingsSetup, rel: &Path, lines: &[String]) {
-        use std::io::Write;
         if lines.is_empty() {
             return;
         }
@@ -2469,6 +2468,8 @@ impl Engine {
             );
             self.state = state;
             self.state_stamp = disk_stamp;
+            // and the history that process kept with it
+            self.history.clear();
         }
         Ok(Some(lock))
     }
@@ -2519,7 +2520,24 @@ impl Engine {
             self.save_state()?;
         }
         self.ensure_key()?;
-        self.state.heads.advance(self.coord.as_ref(), &self.state.devices)
+        self.advance_heads()
+    }
+
+    /// Bring the head tracker up to the latest head, keeping the heads it
+    /// fetched with the history.
+    fn advance_heads(&mut self) -> Result<Option<Head>> {
+        let before = self.state.heads.known.clone();
+        let fetched = self.state.heads.catch_up(self.coord.as_ref(), &self.state.devices)?;
+        self.keep_history(before.as_ref(), &fetched);
+        Ok(self.state.heads.known.clone())
+    }
+
+    /// Verify a head this computer appended and remember it, with the history.
+    fn accept_own_head(&mut self, head: &Head) -> Result<()> {
+        let before = self.state.heads.known.clone();
+        self.state.heads.accept_own(head, &self.state.devices)?;
+        self.keep_history(before.as_ref(), std::slice::from_ref(head));
+        Ok(())
     }
 
     fn sync_rounds(&mut self) -> Result<Stats> {
@@ -2644,12 +2662,13 @@ impl Engine {
         let members = self.state.devices.members().valid;
         let heads = self.verified_history()?;
         // the version each member stands on: an error here keeps them all
-        let standing_on: BTreeMap<String, String> = self
-            .coord
-            .synced()?
-            .into_iter()
-            .filter(|(device, _)| members.contains_key(device))
-            .filter_map(|(device, seq)| Some((device, self.snapshot_now(heads.iter().find(|h| h.seq == seq)?)?)))
+        let synced = self.coord.synced()?;
+        let standing_on: BTreeMap<String, String> = synced
+            .iter()
+            .filter(|(device, _)| members.contains_key(*device))
+            .filter_map(|(device, &seq)| {
+                Some((device.clone(), self.snapshot_now(heads.iter().find(|h| h.seq == seq)?)?))
+            })
             .collect();
         let repo = self.open_repo()?;
         let snaps = repo.get_all_snapshots()?;
@@ -2668,6 +2687,11 @@ impl Engine {
             .find(|d| synced_lately(d))
             .or_else(|| members.keys().next());
         if tidier != Some(&me) {
+            // the tidier deletes the heads of versions gone; this history
+            // lets them go too
+            let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
+            let gone = self.heads_let_go(&self.history, &synced, &kept);
+            self.forget_history(&gone);
             return Ok(None);
         }
         // the versions the members stand on stay, so a computer away for
@@ -2714,6 +2738,19 @@ impl Engine {
                 keep.as_secs() / 86_400
             );
         }
+        let kept: BTreeSet<String> = snaps
+            .iter()
+            .filter(|s| !gone.contains(&s.id))
+            .map(|s| snapshot_hex(&s.id))
+            .collect();
+        let forgotten = self.heads_let_go(&self.history, &synced, &kept);
+        if !forgotten.is_empty() {
+            // best effort: the next tidy tries again
+            match self.coord.forget_heads(&forgotten) {
+                Ok(()) => self.forget_history(&forgotten),
+                Err(e) => warn!("deleting the heads of versions let go: {e:#}"),
+            }
+        }
         // packs written in the last day may be a push still underway; packs
         // marked for deletion wait a week, for a computer reusing their data
         let repo = if gone.is_empty() { repo } else { self.open_repo()? };
@@ -2729,6 +2766,41 @@ impl Engine {
         let plan = repo.prune_plan(&opts)?;
         repo.prune(&opts, plan)?;
         Ok(Some(gone.len()))
+    }
+
+    /// The heads of `history` whose versions aren't `kept` (let go now, or
+    /// before), or that nothing vouches for ([`Self::vouched_for`]), below
+    /// where every member stands: a computer takes each head after the one
+    /// it knows, linked to the one before, and refuses one that's missing
+    /// (docs/design.md, Coordination).
+    fn heads_let_go(&self, history: &[Head], synced: &BTreeMap<String, u64>, kept: &BTreeSet<String>) -> Vec<u64> {
+        let latest = history.last().map_or(0, |h| h.seq);
+        // a member that never said where it stands keeps them all
+        let floor = self
+            .state
+            .devices
+            .members()
+            .valid
+            .keys()
+            .map(|d| synced.get(d).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
+            .min(latest);
+        let vouched: BTreeSet<u64> = self.vouched_for(history).iter().map(|h| h.seq).collect();
+        history
+            .iter()
+            .filter(|h| h.seq < floor)
+            .filter(|h| !vouched.contains(&h.seq) || self.snapshot_now(h).is_none_or(|id| !kept.contains(&id)))
+            .map(|h| h.seq)
+            .collect()
+    }
+
+    fn forget_history(&mut self, seqs: &[u64]) {
+        if !seqs.is_empty() {
+            debug!("forgetting {} heads of versions let go", seqs.len());
+            self.history.retain(|h| seqs.binary_search(&h.seq).is_err());
+            self.write_history();
+        }
     }
 
     /// Every version of `path` in the folder's history, oldest first: one
@@ -2826,10 +2898,13 @@ impl Engine {
     /// If the head or the path at that head doesn't exist, or on I/O errors.
     pub fn restore_version(&mut self, path: &Path, seq: u64, dest: &Path) -> Result<()> {
         let heads = self.verified_history()?;
-        let head = heads
-            .iter()
-            .find(|h| h.seq == seq)
-            .ok_or_else(|| anyhow!("no head {seq}"))?;
+        let Some(head) = heads.iter().find(|h| h.seq == seq) else {
+            // tidying deletes the heads of the versions it lets go
+            if heads.last().is_some_and(|l| seq < l.seq) {
+                bail!("version {seq} is older than versions are kept");
+            }
+            bail!("no head {seq}");
+        };
         let repo = self.open_repo()?;
         let (_, snap) = self
             .kept_history(&repo, std::slice::from_ref(head))?
@@ -2894,88 +2969,150 @@ impl Engine {
         self.state.epochs.map(&head.snapshot, head.epoch, now)
     }
 
-    /// The whole chain, checked from the first head: what was verified
-    /// here before, and what came after it, fetched. All of it is checked
-    /// again, which costs no request.
+    /// The heads still kept, verified, up to the latest this computer
+    /// knows: those kept here, and what came after them, fetched. All of it
+    /// is checked again, which costs no request.
     fn verified_history(&mut self) -> Result<Vec<Head>> {
         self.state.devices.advance(self.coord.as_ref())?;
         self.ensure_key()?;
-        self.state.heads.advance(self.coord.as_ref(), &self.state.devices)?;
+        let Some(known) = self.advance_heads()? else {
+            return Ok(Vec::new());
+        };
         if self.history.is_empty() {
             self.history = self.read_history();
         }
         let mut heads = std::mem::take(&mut self.history);
+        // what's past it comes through the tracker
+        heads.retain(|h| h.seq <= known.seq);
         let from = heads.last().map_or(0, |h| h.seq);
-        let checked = self.coord.since(from).and_then(|new| {
-            heads.extend(new);
-            self.check_history(&heads)
+        let mut fetched = from < known.seq;
+        let new = if fetched {
+            self.coord.since(from)
+        } else {
+            Ok(Vec::new())
+        };
+        let checked = new.and_then(|new| {
+            heads.extend(new.into_iter().filter(|h| h.seq <= known.seq));
+            self.check_history(&heads, &known)
         });
         // what was kept here isn't this chain (another account at this
         // path, or a file gone wrong): read it whole, as before
         if checked.is_err() && from > 0 {
             heads = self.coord.since(0)?;
-            self.check_history(&heads)?;
+            heads.retain(|h| h.seq <= known.seq);
+            self.check_history(&heads, &known)?;
+            fetched = true;
         } else {
             checked?;
         }
-        if heads.len() as u64 > from {
-            self.write_history(&heads);
+        self.history = heads;
+        if fetched {
+            self.write_history();
         }
-        self.history.clone_from(&heads);
-        Ok(heads)
+        Ok(self.vouched_for(&self.history))
     }
 
-    /// That `heads` is the chain from its first head, signed by members,
-    /// and ends on the head this device verified as the latest, or later.
-    fn check_history(&self, heads: &[Head]) -> Result<()> {
+    /// The heads of `history` that stand on more than their own signature:
+    /// linked by hash to a later one that does, or signed by a member now.
+    /// In a gap tidying left, a computer removed since, keeping its key,
+    /// could put a head of its own (docs/design.md, Coordination).
+    fn vouched_for(&self, history: &[Head]) -> Vec<Head> {
+        let now = self.state.devices.len();
+        let mut out: Vec<Head> = Vec::with_capacity(history.len());
+        for h in history.iter().rev() {
+            // `check_kept` checked the link where one directly follows another
+            let linked = out.last().is_none_or(|next| next.seq == h.seq + 1);
+            if linked || self.state.devices.is_valid_at(&h.device, now) {
+                out.push(h.clone());
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// That each of `heads` is signed by a member as of its place and
+    /// follows the one before ([`crate::head::check_kept`]: tidying deletes
+    /// heads), ending on the head this computer verified as the latest.
+    fn check_history(&self, heads: &[Head], known: &Head) -> Result<()> {
         let mut prev: Option<&Head> = None;
         for h in heads {
-            crate::head::check(prev, h, &self.state.devices)?;
+            crate::head::check_kept(prev, h, &self.state.devices)?;
             prev = Some(h);
         }
-        let known = self.state.heads.known.as_ref();
-        match (known, prev) {
-            (None, _) => Ok(()),
-            // the chain this device follows: its latest head is in it
-            (Some(k), Some(last)) if last.seq >= k.seq => {
-                let at = heads.get(usize::try_from(k.seq - 1).unwrap_or(usize::MAX));
-                anyhow::ensure!(
-                    at.is_some_and(|h| h.hash() == k.hash()),
-                    "the history isn't this account's chain"
-                );
-                Ok(())
-            }
-            (Some(k), _) => bail!(crate::head::HeadError::Rollback {
-                known: k.seq,
-                served: prev.map(|p| p.seq),
-            }),
+        anyhow::ensure!(prev == Some(known), "the history isn't this account's chain");
+        Ok(())
+    }
+
+    /// Add `new`, the heads verified after `before`, to the history, so
+    /// they're never fetched again: when they go on from where it ends, or
+    /// are all there is (after none). Otherwise [`Self::verified_history`]
+    /// fetches what it lacks.
+    fn keep_history(&mut self, before: Option<&Head>, new: &[Head]) {
+        if new.is_empty() {
+            return;
+        }
+        if before.is_none() {
+            self.history = new.to_vec();
+            self.write_history();
+            return;
+        }
+        if self.history.is_empty() {
+            self.history = self.read_history();
+        }
+        if self.history.last() == before {
+            self.history.extend_from_slice(new);
+            self.append_history(new);
         }
     }
 
     fn history_path(&self) -> Option<PathBuf> {
-        self.state_path.as_ref().map(|p| p.with_extension("heads.json"))
+        self.state_path.as_ref().map(|p| p.with_extension("heads.jsonl"))
     }
 
-    /// The chain as kept beside the state; empty if there's none, or it
-    /// doesn't read.
+    /// The history kept beside the state, one head a line; empty if there's
+    /// none. A line that doesn't read is left out: what's read is checked
+    /// before it's trusted.
     fn read_history(&self) -> Vec<Head> {
-        self.history_path()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let Some(text) = self.history_path().and_then(|p| fs::read_to_string(p).ok()) else {
+            return Vec::new();
+        };
+        let mut heads: Vec<Head> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        // two processes may have added the same heads
+        heads.sort_by_key(|h| h.seq);
+        heads.dedup();
+        heads
     }
 
-    /// Keep the chain beside the state. Failing only costs the next look
-    /// the requests it saves.
-    fn write_history(&self, heads: &[Head]) {
+    fn history_lines(heads: &[Head]) -> String {
+        heads
+            .iter()
+            .filter_map(|h| serde_json::to_string(h).ok())
+            .map(|l| l + "\n")
+            .collect()
+    }
+
+    /// Keep the history beside the state, whole. Failing only costs the
+    /// next look the requests it saves.
+    fn write_history(&self) {
         if let Some(path) = self.history_path() {
-            match serde_json::to_vec(heads) {
-                Ok(bytes) => {
-                    if let Err(e) = write_private(&path, &bytes) {
-                        debug!("keeping the history here: {e:#}");
-                    }
-                }
-                Err(e) => debug!("keeping the history here: {e:#}"),
+            if let Err(e) = write_private(&path, Self::history_lines(&self.history).as_bytes()) {
+                debug!("keeping the history here: {e:#}");
+            }
+            // as it was kept before, one JSON array
+            _ = fs::remove_file(path.with_extension("json"));
+        }
+    }
+
+    /// Add `new` to the history beside the state. Only to a file that's
+    /// there: begun anew, it would pass for a whole one.
+    fn append_history(&self, new: &[Head]) {
+        if let Some(path) = self.history_path() {
+            let added = fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(Self::history_lines(new).as_bytes()));
+            if let Err(e) = added {
+                debug!("keeping the history here: {e:#}");
             }
         }
     }
@@ -3608,7 +3745,7 @@ impl Engine {
             debug!("head {} taken by another device, retrying", head.seq);
             return Ok(None);
         }
-        self.state.heads.accept_own(&head, &self.state.devices)?;
+        self.accept_own_head(&head)?;
         self.state.base = Some(Base {
             seq: head.seq,
             snapshot: id,
