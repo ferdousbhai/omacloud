@@ -42,7 +42,7 @@ echo "first draft" >"$work/A/Notes/Shared/plan.md"
 printf 'alpha\nthe needle is here\nomega\n' >"$work/A/Notes/Shared/haystack.txt"
 echo "mine alone" >"$work/A/Notes/diary.md"
 echo "not for agents" >"$work/A/Private/secret.md"
-on_tty "$OMACLOUD" --config "$work/a.toml" init --folder "$work/A" --provider s3 --endpoint "$endpoint" \
+on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider s3 --endpoint "$endpoint" \
   --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
 oc sync >/dev/null 2>&1
 echo "second draft" >"$work/A/Notes/Shared/plan.md"
@@ -257,7 +257,7 @@ gd_endpoint=http://127.0.0.1:$(cat "$work/gd-port")
 export OMACLOUD_GDRIVE_API=$gd_endpoint OMACLOUD_GDRIVE_OAUTH=$gd_endpoint/oauth2
 mkdir -p "$work/G/Notes"
 echo "from google drive" >"$work/G/Notes/doc.md"
-on_tty "$OMACLOUD" --config "$work/g.toml" init --folder "$work/G" --provider gdrive --device g >/dev/null
+on_tty "$OMACLOUD" --config "$work/g.toml" init --no-settings --folder "$work/G" --provider gdrive --device g >/dev/null
 "$OMACLOUD" --config "$work/g.toml" --styled sync >/dev/null 2>&1
 export OMACLOUD_CONNECTOR=$work/bundle OMACLOUD_CONNECTOR_OUT=$work/gd-settings.json
 gd_shown=$(on_tty "$OMACLOUD" --config "$work/g.toml" agents connect Notes)

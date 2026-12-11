@@ -149,9 +149,10 @@ enum Cmd {
         /// leaves one out
         #[arg(long, value_delimiter = ',')]
         folders: Option<Vec<String>>,
-        /// Also sync Omarchy settings (`omacloud settings on`)
+        /// Leave Omarchy settings out on this computer: they sync by default
+        /// (`omacloud settings on` turns them on later)
         #[arg(long)]
-        settings: bool,
+        no_settings: bool,
         /// Name for this device [default: the hostname]
         #[arg(long)]
         device: Option<String>,
@@ -2063,6 +2064,18 @@ fn leave_for_recovery(paths: &Paths, plan: &plan::Plan) -> Result<()> {
 }
 
 /// `account`: the account a join code named, which the bucket must hold.
+/// Starts the packaged unit now, for this session: it starts at login by
+/// itself for a user with a config. False where there's no unit or no user
+/// systemd to ask.
+fn start_unit() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "start", "omacloud"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Option<String>) -> Out {
     // the refusals that need no account come before anything is made here:
     // no folder, device key or coordination skeleton is left behind. A
@@ -2158,9 +2171,11 @@ fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Op
     save(paths, &config)?;
     say!(out, "\naccount root: {}", fingerprint(&config.root));
     if paths.is_default() {
-        // the packaged unit starts at login for users with a config; start
-        // it now for this session
-        say!(out, "\nstart syncing now: systemctl --user start omacloud");
+        if start_unit() {
+            say!(out, "\nsyncing from now on (systemd user unit omacloud)");
+        } else {
+            say!(out, "\nstart syncing now: systemctl --user start omacloud");
+        }
     }
     let summary = match how {
         "created" => "created the account".to_string(),
@@ -3179,7 +3194,7 @@ fn run(cli: Cli) -> Out {
             repo,
             coordinator,
             folders: chosen,
-            settings,
+            no_settings,
             device,
         } => {
             // secrets never go on a command line
@@ -3275,7 +3290,7 @@ fn run(cli: Cli) -> Out {
                 repo: target.repo,
                 root: String::new(),
                 limits: Limits::default(),
-                settings,
+                settings: !no_settings,
                 settings_skip: std::collections::BTreeSet::new(),
                 settings_files: BTreeMap::new(),
                 notifications: true,
@@ -3803,13 +3818,7 @@ fn run(cli: Cli) -> Out {
                      omacloud secrets restore --from {from}"
                 );
             }
-            // the packaged unit runs for users with a config; start it now
-            let started = std::process::Command::new("systemctl")
-                .args(["--user", "start", "omacloud"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let started = start_unit();
             if started {
                 say!(out, "keeping in sync from now on (systemd user unit omacloud)");
             } else {

@@ -57,10 +57,10 @@ choice_reloads_gt() { [ "$(choice_reloads)" -gt "$1" ]; }
 echo hello >"$work/ha/Pictures/cat"
 echo keep >"$work/ha/Documents/Notes/note"
 echo top >"$work/ha/Documents/top"
-oc_tty a init --folders Pictures,Documents --provider s3 --endpoint "$endpoint" --region us-east-1 \
+oc_tty a init --no-settings --folders Pictures,Documents --provider s3 --endpoint "$endpoint" --region us-east-1 \
   --bucket one --access-key-id key-one --device a >/dev/null
 code=$(oc_tty a join-code | grep '^omacloud-join-')
-fp=$(OMACLOUD_JOIN_CODE=$code oc b init --folders Pictures,Documents --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
+fp=$(OMACLOUD_JOIN_CODE=$code oc b init --no-settings --folders Pictures,Documents --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
 oc a devices approve "$fp" >/dev/null
 oc a sync >/dev/null
 oc b sync >/dev/null

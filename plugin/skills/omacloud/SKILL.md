@@ -112,7 +112,7 @@ Storage is Omacloud's (the simplest, a subscription), the owner's own Google Dri
 (uses their Google One / Drive storage) or Dropbox, or an S3 bucket: Cloudflare R2,
 Hetzner or any other with create-only writes, or a folder on a drive or NAS of theirs
 (https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md). Agree on device name, folders, and whether
-to sync settings first.
+to sync settings first: `init` syncs them unless given `--no-settings`.
 
 - New account in storage at Omacloud (a subscription, $3.99 a month for 100 GB or $9.99
   for 500 GB; nothing to set up elsewhere): the owner runs `omacloud init --provider

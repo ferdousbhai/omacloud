@@ -58,7 +58,7 @@ png(f"{sys.argv[1]}/forest.png", 200, 320, lambda x, y: (int(30 + 60 * x), int(9
 PY
 on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/null | tr -d '\r'; }
 export OMACLOUD_SECRET_ACCESS_KEY=secret-one
-on_tty "$OMACLOUD" --config "$work/a.toml" init --folder "$work/A" --provider s3 --endpoint "$endpoint" \
+on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider s3 --endpoint "$endpoint" \
   --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
 "$OMACLOUD" --config "$work/a.toml" --styled sync >/dev/null 2>&1
 # something deleted since, for Recently Deleted

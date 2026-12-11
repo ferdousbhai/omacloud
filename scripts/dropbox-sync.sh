@@ -63,7 +63,7 @@ on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/n
 oc_tty() { local dev=$1; shift; on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
 join() {
   local fp
-  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
+  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices approve "$fp" >/dev/null
 }
 step() { echo "--- $(date +%T) $*"; }
@@ -84,7 +84,7 @@ if [ -f "$saved" ]; then
   OMACLOUD_DROPBOX_REFRESH_TOKEN=$(cat "$saved")
   export OMACLOUD_DROPBOX_REFRESH_TOKEN
 fi
-SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" init --folder "$work/A" --provider dropbox --root "$root" --device a)" "$work/init.log" </dev/null >/dev/null &
+SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider dropbox --root "$root" --device a)" "$work/init.log" </dev/null >/dev/null &
 initing=$!
 show_links "$work/init.log" "$initing" &
 wait "$initing" || { grep -a -i 'error\|hint\|Dropbox answered' "$work/init.log"; exit 1; }

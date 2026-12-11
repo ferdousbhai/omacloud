@@ -44,16 +44,16 @@ on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/n
 oc_tty() { local dev=$1; shift; on_tty "$OMACLOUD" --config "$work/$dev/config.toml" "$@"; }
 
 # what isn't a plan, or names a bucket of one's own, is refused before anything is made
-if oc a init --provider omacloud --plan 2tb --folder "$work/A" --device a 2>"$work/err"; then fail "a plan that isn't one was taken"; fi
+if oc a init --no-settings --provider omacloud --plan 2tb --folder "$work/A" --device a 2>"$work/err"; then fail "a plan that isn't one was taken"; fi
 grep -q "no plan is called 2tb" "$work/err" || fail "the plan refused isn't named: $(cat "$work/err")"
-if oc a init --provider omacloud --bucket mine --folder "$work/A" --device a 2>"$work/err"; then fail "a bucket was taken with storage at Omacloud"; fi
-if oc a init --provider s3 --plan 100gb --folder "$work/A" --device a 2>"$work/err"; then fail "--plan was taken without --provider omacloud"; fi
+if oc a init --no-settings --provider omacloud --bucket mine --folder "$work/A" --device a 2>"$work/err"; then fail "a bucket was taken with storage at Omacloud"; fi
+if oc a init --no-settings --provider s3 --plan 100gb --folder "$work/A" --device a 2>"$work/err"; then fail "--plan was taken without --provider omacloud"; fi
 [ ! -e "$work/a/config.toml" ] || fail "a refused setup left a config"
 oc a subscribe --plan 500gb | grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=500gb$" || fail "no address to subscribe to a plan with storage at: $(oc a subscribe --plan 500gb)"
 
 # not paid for yet: setting up says where to pay and waits, and goes on by itself once it is
 # (written as it comes: `tr` in on_tty would hold it back until the end)
-SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a/config.toml" init --provider omacloud --folder "$work/A" --device a)" /dev/null </dev/null >"$work/init.raw" 2>&1 &
+SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a/config.toml" init --no-settings --provider omacloud --folder "$work/A" --device a)" /dev/null </dev/null >"$work/init.raw" 2>&1 &
 waiting=$!
 pids+=("$waiting")
 for _ in $(seq 100); do grep -q "/subscribe/" "$work/init.raw" && break; sleep 0.1; done
@@ -93,7 +93,7 @@ oc a subscription manage | grep -q "omacloud export --to" || fail "ending a subs
 
 # a second computer joins with a code, which makes it the same subscriber at the site
 join=$(oc_tty a join-code | grep '^omacloud-join-')
-fp=$(OMACLOUD_JOIN_CODE=$join oc b init --folder "$work/B" --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
+fp=$(OMACLOUD_JOIN_CODE=$join oc b init --no-settings --folder "$work/B" --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
 oc a devices approve "$fp" >/dev/null
 oc b sync >/dev/null
 [ "$(cat "$work/B/docs/a.txt")" = "kept at omacloud" ] || fail "the second computer didn't get the files"
@@ -134,10 +134,10 @@ oc a subscribe --plan 500gb --yes | grep -q "now 500 GB of storage at \$9.99 a m
 oc a subscribe --plan 100gb | grep -q "on the 100 GB plan already" || fail "the plan one is on isn't said"
 
 # every computer gone: the recovery code alone finds the storage again
-if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --provider omacloud --folder "$work/X" --device x 2>"$work/err"; then
+if OMACLOUD_RECOVERY_CODE=AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG oc x init --no-settings --provider omacloud --folder "$work/X" --device x 2>"$work/err"; then
   fail "a recovery code that's nobody's got into storage"
 fi
-OMACLOUD_RECOVERY_CODE=$code oc c init --provider omacloud --folder "$work/C" --device c >/dev/null
+OMACLOUD_RECOVERY_CODE=$code oc c init --no-settings --provider omacloud --folder "$work/C" --device c >/dev/null
 oc c sync >/dev/null
 [ "$(cat "$work/C/docs/a.txt")" = "kept at omacloud" ] || fail "the recovered computer didn't get the files"
 # and it's the same account at the site, so the subscription is still its own
@@ -145,7 +145,7 @@ oc c sync >/dev/null
 
 # a subscription that ended: the recovery code is told so
 rm "$work/site/paid"
-if OMACLOUD_RECOVERY_CODE=$code oc d init --provider omacloud --folder "$work/D" --device d 2>"$work/err"; then
+if OMACLOUD_RECOVERY_CODE=$code oc d init --no-settings --provider omacloud --folder "$work/D" --device d 2>"$work/err"; then
   fail "storage was handed out for a subscription that ended"
 fi
 grep -q "isn't paid for" "$work/err" || fail "an ended subscription isn't said: $(cat "$work/err")"

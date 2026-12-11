@@ -39,7 +39,7 @@ on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/n
 oc_tty() { local dev=$1; shift; on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
 join() {
   local fp
-  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
+  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices 2>/dev/null | grep -q "$fp" || { echo "request not visible on $1"; exit 1; }
   oc "$1" devices approve "$fp" >/dev/null
 }
@@ -66,7 +66,7 @@ with_oauth() {
 }
 
 # 1. Create an account via loopback OAuth sign-in
-with_oauth "$work/init.log" "$OMACLOUD" --config "$work/a.toml" init --folder "$work/A" --provider gdrive --device a
+with_oauth "$work/init.log" "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider gdrive --device a
 [ "$(stat -c %a "$work/a.toml")" = 600 ] || { echo "config with Google Drive token is readable by others"; exit 1; }
 grep -q "in your Google Drive" "$work/init.log" || { cat "$work/init.log"; exit 1; }
 oc a status | grep -q "your Google Drive, its Omacloud folder" || { oc a status; exit 1; }

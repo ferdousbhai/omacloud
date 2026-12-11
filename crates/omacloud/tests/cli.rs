@@ -64,6 +64,7 @@ impl Home {
         let p = |s: &str| self.path(s).to_string_lossy().into_owned();
         vec![
             "init".into(),
+            "--no-settings".into(),
             "--folder".into(),
             p(&device.to_uppercase()),
             "--repo".into(),
@@ -562,6 +563,7 @@ fn an_account_in_a_folder_waits_for_its_drive() {
             device,
             &[
                 "init",
+                "--no-settings",
                 "--folder",
                 folder.to_str().unwrap(),
                 "--provider",
@@ -707,10 +709,7 @@ fn versions_find_a_folder_another_computer_added() {
     )
     .unwrap();
     let init = |device: &str, folders: &str| {
-        let mut c = h.cmd(
-            device,
-            &["init", "--folders", folders, "--settings", "--device", device],
-        );
+        let mut c = h.cmd(device, &["init", "--folders", folders, "--device", device]);
         _ = c.arg("--repo").arg(&repo).arg("--coordinator").arg(&coord);
         c
     };
@@ -1199,6 +1198,7 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
         "a",
         &[
             "init",
+            "--no-settings",
             "--repo",
             h.path("repo").to_str().unwrap(),
             "--coordinator",

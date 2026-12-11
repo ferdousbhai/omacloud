@@ -20,13 +20,13 @@ oc_tty() {
   SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/$dev.toml" "$@")" /dev/null </dev/null | tr -d '\r'
 }
 
-oc_tty a init --folder "$work/A" --repo "$work/repo" --coordinator "$work/coord" --device a >"$work/init.txt"
+oc_tty a init --no-settings --folder "$work/A" --repo "$work/repo" --coordinator "$work/coord" --device a >"$work/init.txt"
 password=$(oc_tty a export | sed -n 's/^password: *//p')
 recovery=$(sed -n 's/^recovery code: *//p' "$work/init.txt")
 [ -n "$recovery" ] || { echo "no recovery code in init output"; exit 1; }
 # b joins with the recovery code
 OMACLOUD_RECOVERY_CODE=$recovery \
-  oc b init --folder "$work/B" --repo "$work/repo" --coordinator "$work/coord" --device b >/dev/null 2>&1
+  oc b init --no-settings --folder "$work/B" --repo "$work/repo" --coordinator "$work/coord" --device b >/dev/null 2>&1
 
 mkdir -p "$work/A/docs/deep" "$work/B/src" "$work/A/empty/folder"
 echo "from a" >"$work/A/docs/deep/a.txt"

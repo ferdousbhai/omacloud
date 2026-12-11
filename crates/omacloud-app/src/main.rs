@@ -2413,8 +2413,8 @@ fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
             .map(|(n, _)| *n)
             .collect();
         let mut args = vec!["--folders".to_string(), chosen.join(",")];
-        if settings.is_active() {
-            args.push("--settings".into());
+        if !settings.is_active() {
+            args.push("--no-settings".into());
         }
         args
     };

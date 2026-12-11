@@ -51,14 +51,14 @@ s3() { echo --provider s3 --endpoint "$S3_ENDPOINT" --region "${S3_REGION:-us-ea
 # approves it by fingerprint
 join() {
   local fp
-  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
+  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices 2>/dev/null | grep -q "$fp" || { echo "request not visible on $1"; exit 1; }
   oc "$1" devices approve "$fp" >/dev/null
 }
 export OMACLOUD_SECRET_ACCESS_KEY=$S3_SECRET
 
 # shellcheck disable=SC2046
-oc_tty a init --folder "$work/A" $(s3 "$S3_BUCKET") --device a >/dev/null
+oc_tty a init --no-settings --folder "$work/A" $(s3 "$S3_BUCKET") --device a >/dev/null
 [ "$(stat -c %a "$work/a.toml")" = 600 ] || { echo "config with the bucket's key is readable by others"; exit 1; }
 
 # a second computer joins with a code, and is approved by fingerprint
@@ -119,7 +119,7 @@ if "$OMACLOUD" --config "$work/a.toml" status --json | grep -q "$S3_SECRET"; the
 fi
 
 # a wrong code for this bucket is refused
-OMACLOUD_RECOVERY_CODE=nonsense oc x init --folder "$work/X" $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \
+OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings --folder "$work/X" $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \
   && { echo "a bad recovery code got in"; exit 1; }
 
 # rotation moves the repository to a new root in the same bucket
@@ -144,7 +144,7 @@ fi
 # an invite: a second person's own account, that the first can't open
 # shellcheck disable=SC2046
 invite=$(oc_tty none invite $(s3 "$S3_BUCKET2") | grep '^omacloud-join-')
-OMACLOUD_JOIN_CODE=$invite oc_tty kid init --folder "$work/Kid" --device kid >"$work/kid.out"
+OMACLOUD_JOIN_CODE=$invite oc_tty kid init --no-settings --folder "$work/Kid" --device kid >"$work/kid.out"
 grep -q 'recovery code:' "$work/kid.out" || { cat "$work/kid.out"; echo "the invite made no account"; exit 1; }
 echo "theirs" >"$work/Kid/theirs.txt"
 oc kid sync >/dev/null
@@ -160,7 +160,7 @@ echo "invite: ok"
 
 # object-lock accounts keep their records in a second bucket
 # shellcheck disable=SC2046
-oc_tty lock init --folder "$work/Lock" $(s3 "$S3_BUCKET3") --root /data --coordination-bucket "$S3_BUCKET4" --device lock >"$work/lock.out" \
+oc_tty lock init --no-settings --folder "$work/Lock" $(s3 "$S3_BUCKET3") --root /data --coordination-bucket "$S3_BUCKET4" --device lock >"$work/lock.out" \
   || { grep -a -i 'error\|hint' "$work/lock.out"; exit 1; }
 echo "kept" >"$work/Lock/kept.txt"
 oc lock sync >/dev/null
