@@ -22,10 +22,10 @@ mod dropbox;
 mod fail;
 mod gdrive;
 mod loopback;
-mod mount;
 mod output;
 mod plan;
 mod power;
+mod signals;
 mod uploads;
 
 use anyhow::{Context, Result};
@@ -222,12 +222,6 @@ enum Cmd {
         /// How many days back to look
         #[arg(long, default_value_t = 30)]
         days: u32,
-    },
-    /// Show every file of the account as a read-only folder, each
-    /// fetched when it's opened (folders skipped here too), until Ctrl-C
-    Mount {
-        /// An empty folder outside the synced ones
-        dir: PathBuf,
     },
     /// Write a file as it was at a given version
     Restore {
@@ -1503,10 +1497,10 @@ const WEB_LINK_VALID: Duration = Duration::from_secs(300);
 fn not_in_a_browser(spec: &RepoSpec) -> CliError {
     if spec.is_gdrive() {
         fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox; Google Drive isn't supported there yet")
-            .hint("`omacloud mount` shows every file on a computer")
+            .hint("on a computer, your files are in the folders that sync")
     } else {
         fail::unsupported("Omacloud in a browser reads a bucket or a Dropbox")
-            .hint("this account's files are in neither; `omacloud mount` shows them on a computer")
+            .hint("this account's files are in neither; on a computer, they are in the folders that sync")
     }
 }
 
@@ -1573,7 +1567,7 @@ fn qr_for_terminal(text: &str) -> Option<String> {
 }
 
 /// Until Enter (or the terminal going away), SIGINT/SIGTERM, or `at_most`.
-/// Call [`mount::block_signals`] before starting threads so Ctrl-C wakes this
+/// Call [`signals::block_signals`] before starting threads so Ctrl-C wakes this
 /// and lets the caller clean up.
 fn wait_for_enter(at_most: Duration) {
     let (done, wait) = std::sync::mpsc::channel();
@@ -1590,7 +1584,7 @@ fn wait_for_enter(at_most: Duration) {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return;
         };
-        if mount::signalled(left.min(Duration::from_millis(200))) {
+        if signals::signalled(left.min(Duration::from_millis(200))) {
             return;
         }
     }
@@ -2149,7 +2143,8 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let stop_signal = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_flag = stop_signal.clone();
     std::thread::spawn(move || {
-        while !mount::signalled(Duration::from_secs(1)) {}
+        // sigtimedwait returns as the signal comes; the hour only bounds each wait
+        while !signals::signalled(Duration::from_secs(3600)) {}
         stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         _ = sig_wake.send(Some(Vec::new()));
     });
@@ -3002,7 +2997,7 @@ fn main() -> std::process::ExitCode {
     if let Cmd::Watch { poll } = cli.cmd {
         // block SIGINT/SIGTERM before spawning any threads so clean stops
         // unwind through `Bar::drop` and update `bar.json`
-        mount::block_signals();
+        signals::block_signals();
         // the daemon: systemd acts on these exit codes (contrib/omacloud.service)
         let ended = Paths::new(cli.config).and_then(|paths| watch(&paths, &load(&paths)?, Duration::from_secs(poll)));
         match ended {
@@ -3474,69 +3469,6 @@ fn run(cli: Cli) -> Out {
             })
             .ids(ids))
         }
-        Cmd::Mount { dir } => {
-            // before any thread starts, so Ctrl-C reaches the unmount
-            mount::block_signals();
-            let config = load(&paths)?;
-            let dir = absolute(&dir)?;
-            let mut e = engine(&paths, &config)?;
-            e.load_folders()?;
-            let inside = if config.folders.is_some() {
-                e.synced_folders().iter().any(|f| dir.starts_with(f))
-            } else {
-                dir.starts_with(&config.folder)
-            };
-            if inside {
-                return Err(fail::usage(format!("{} is inside a synced folder", dir.display()))
-                    .hint("mount outside the folders that sync, such as /tmp/all")
-                    .into());
-            }
-            fs::create_dir_all(&dir)?;
-            if fs::read_dir(&dir)?.next().is_some() {
-                return Err(fail::usage(format!("{} isn't empty", dir.display()))
-                    .hint("give an empty folder, or a new one")
-                    .into());
-            }
-            let browse = e.browse()?;
-            let mut seq = browse.seq;
-            eprintln!(
-                "{} shows every file as of version {seq}, read-only; each is fetched when opened.\n\
-                 Ctrl-C (or `fusermount3 -u {}`) unmounts it.",
-                dir.display(),
-                dir.display()
-            );
-            // the marker is one small read; the history is read again only
-            // when it changed
-            let mut marker = e.remote_marker().ok().flatten();
-            mount::run(
-                mount::View::new(browse),
-                &dir,
-                std::time::Duration::from_secs(60),
-                &mut || {
-                    let now = e.remote_marker().ok().flatten();
-                    if now.is_some() && now == marker {
-                        return None;
-                    }
-                    match e.browse() {
-                        Ok(b) => {
-                            marker = now;
-                            (b.seq != seq).then(|| {
-                                seq = b.seq;
-                                b
-                            })
-                        }
-                        Err(err) => {
-                            warn!("couldn't refresh the view: {err:#}");
-                            None
-                        }
-                    }
-                },
-            )?;
-            Ok(Response::new(
-                json!({ "dir": dir }),
-                format!("unmounted {}", dir.display()),
-            ))
-        }
         Cmd::Restore { path, at, to, yes } => {
             let config = load(&paths)?;
             let mut e = engine(&paths, &config)?;
@@ -3800,7 +3732,7 @@ fn run(cli: Cli) -> Out {
             }
             if !keep {
                 // block SIGINT/SIGTERM before any background threads start so Ctrl-C closes the link cleanly
-                mount::block_signals();
+                signals::block_signals();
             }
             let (config, code) = WebCode::with_upload(&paths)?;
             let seed: [u8; omacloud_web::link::SEED] = rand::random();

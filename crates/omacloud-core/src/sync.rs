@@ -2780,21 +2780,6 @@ impl Engine {
         Ok(out)
     }
 
-    /// The account's files as the latest head has them, every folder
-    /// included (those skipped here too), read on demand.
-    ///
-    /// # Errors
-    ///
-    /// On repository errors, or a history that fails verification.
-    pub fn browse(&mut self) -> Result<crate::browse::Browse> {
-        let heads = self.verified_history()?;
-        let repo = self.open_repo()?;
-        let Some((head, snap)) = self.kept_history(&repo, &heads)?.pop() else {
-            return Ok(crate::browse::Browse::new(repo, None, 0));
-        };
-        Ok(crate::browse::Browse::new(repo, Some(snap.tree), head.seq))
-    }
-
     /// Write `path` as it was at head `seq` to `dest`, outside the synced
     /// folder or inside it (then it syncs like any new file).
     ///

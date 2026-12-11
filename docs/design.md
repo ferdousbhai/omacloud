@@ -345,9 +345,8 @@ vendored `rustic_backend` each build.
 - Key transparency for device keys (#40); until then, approvals compare
   fingerprints out of band.
 - Direct computer-to-computer sync on a local network (#41).
-- Online-only files you can edit in place (#7): `omacloud mount` shows
-  every file read-only, fetched on open, but a folder is either kept here
-  in full or skipped, not freed file by file.
+- Online-only files (#7): a folder is either kept here in full or skipped,
+  not freed file by file.
 - Sharing with other people (#8, #15).
 - Adding a person, or removing a computer, in one click on your own storage.
   The plan: the computer of whoever pays the provider keeps a credential that

@@ -29,7 +29,7 @@ jobs:
       # to WebAssembly; libarchive's bsdtar and unzip for the packaging tests.
       - run: >
           pacman -Syu --noconfirm --needed base-devel git rust rust-wasm gtk4 ttf-dejavu jq restic quickshell qt6-declarative
-          python nodejs npm curl util-linux libarchive unzip fuse3
+          python nodejs npm curl util-linux libarchive unzip
       # All of history, so that the push before this one is there to compare with. No token kept: nothing here
       # pushes, and checkout keeps it in a file of root's outside the checkout that tester's git would have to read.
       - uses: actions/checkout@v7

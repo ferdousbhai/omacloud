@@ -657,6 +657,45 @@ fn watch_exits_2_once_this_computer_is_removed() {
     assert!(log.contains("refusing to sync"), "{log}");
 }
 
+/// Ctrl-C, or systemd stopping the unit, ends the daemon at once and
+/// cleanly: the thread waiting for it is woken by the signal, not a timer.
+#[test]
+fn watch_stops_at_once_on_sigterm() {
+    use std::io::BufRead;
+    let h = Home::new();
+    h.create();
+    let mut watch = h
+        .cmd("a", &["watch", "--poll", "60"])
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // it blocks the signals before it says anything
+    let mut err = std::io::BufReader::new(watch.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("watching ") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "watch ended before it started");
+    }
+    let rest = std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+    let sent = std::time::Instant::now();
+    // SAFETY: a signal to the child started here
+    unsafe { libc::kill(i32::try_from(watch.id()).unwrap(), libc::SIGTERM) };
+    let status = loop {
+        if let Some(status) = watch.try_wait().unwrap() {
+            break status;
+        }
+        if sent.elapsed() > std::time::Duration::from_secs(10) {
+            watch.kill().unwrap();
+            panic!("watch kept running after SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0));
+    _ = rest.join();
+}
+
 #[test]
 fn a_deleted_file_is_listed_and_put_back() {
     let h = Home::new();
@@ -917,46 +956,6 @@ fn versions_find_a_folder_another_computer_added() {
     // the instructions stay this computer's own, unasked
     let s = json(&h.run("b", &["settings", "status"]));
     assert_eq!(s["data"]["own"], serde_json::json!([".claude/CLAUDE.md"]), "{s}");
-}
-
-#[test]
-fn mount_shows_every_file_read_only() {
-    let fuse = std::path::Path::new("/dev/fuse").exists()
-        && std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("fusermount3").exists()));
-    if !fuse {
-        eprintln!("skipped: no FUSE here");
-        return;
-    }
-    let h = Home::new();
-    h.create();
-    std::fs::create_dir_all(h.path("A/trip")).unwrap();
-    std::fs::write(h.path("A/trip/photo.jpg"), "jpeg bytes").unwrap();
-    assert_eq!(code(&h.run("a", &["sync"])), 0);
-
-    let dir = h.path("view");
-    let mut child = h
-        .cmd("a", &["mount", &dir.to_string_lossy()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let photo = dir.join("trip/photo.jpg");
-    let start = std::time::Instant::now();
-    while !photo.exists() {
-        assert!(start.elapsed().as_secs() < 30, "not mounted");
-        assert!(child.try_wait().unwrap().is_none(), "mount exited");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "jpeg bytes");
-    let e = std::fs::write(&photo, "changed").unwrap_err();
-    assert_eq!(e.raw_os_error(), Some(libc::EROFS), "{e}");
-    assert!(!dir.join(".omacloud").exists());
-
-    // SAFETY: a signal to the child started here
-    unsafe { libc::kill(i32::try_from(child.id()).unwrap(), libc::SIGTERM) };
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "still mounted");
 }
 
 #[test]

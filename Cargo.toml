@@ -36,7 +36,6 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 tempfile = "3"
-fuser = { version = "0.19", default-features = false }
 
 # rustic_core 0.13 plus pack padding and splice_tree, see vendor/rustic_core/OMACLOUD.md
 [patch.crates-io]

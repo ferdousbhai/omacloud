@@ -10,6 +10,11 @@
   inbox each minute, since only the connector wrote to one. A connector you put in your own
   Cloudflare account keeps reading what it was given until you delete its Worker
   (`omacloud-agents` by default); what it uploads is turned away.
+- `omacloud mount` is gone, and with it the need for `fuse3`: it showed every file read-only,
+  and served neither the headline nor daily sync. `omacloud versions`, `deleted` and `restore`
+  still bring back any version, beside the file or over it.
+- The daemon looks for Ctrl-C or a stop once an hour instead of each second; either still wakes
+  it at once.
 
 ## 0.0.42 (2026-12-10)
 

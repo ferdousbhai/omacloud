@@ -7,7 +7,6 @@
 
 pub mod account;
 pub mod agents;
-pub mod browse;
 pub mod bucket;
 pub mod bucket_key;
 pub mod chromium;

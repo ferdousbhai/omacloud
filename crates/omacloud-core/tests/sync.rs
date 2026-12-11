@@ -11,10 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use omacloud_core::{
-    Anchor, Coordinator, DirCoordinator, Engine, Head, HeadError, JoinRequest, Membership, RepoSpec, Setup, Stats,
-    account,
-    devices::DeviceEntry,
-    epoch::{EpochRecord, Grant},
+    Coordinator, DirCoordinator, Engine, Head, HeadError, JoinRequest, Membership, RepoSpec, Setup, Stats, account,
     fingerprint,
 };
 use tempfile::TempDir;
@@ -668,116 +665,35 @@ fn concurrent_devices_converge_without_losing_writes() -> Result<()> {
 
     // every write is in the final folder or in history
     let mut seen: BTreeSet<String> = x.values().cloned().collect();
-    seen.extend(all_snapshot_contents(&w)?);
+    seen.extend(all_version_contents(
+        &mut engines[0],
+        &x,
+        &w.tmp.path().join("version"),
+    )?);
     let lost: Vec<_> = written.difference(&seen).collect();
     assert!(lost.is_empty(), "lost writes: {lost:?}");
     Ok(())
 }
 
-/// Contents of every file at every head, read directly through `Engine::browse`
-/// with a single `Engine` whose prefix coordinator advances one head at a time.
-fn all_snapshot_contents(w: &World) -> Result<BTreeSet<String>> {
-    fn walk(b: &omacloud_core::browse::Browse, dir: &Path, out: &mut BTreeSet<String>) -> Result<()> {
-        for entry in b.list(dir)? {
-            let path = dir.join(&entry.name);
-            match entry.kind {
-                omacloud_core::browse::Kind::Dir => walk(b, &path, out)?,
-                omacloud_core::browse::Kind::File => {
-                    let f = b.open(&path)?;
-                    let bytes = b.read(&f, 0, usize::try_from(entry.size)?)?;
-                    _ = out.insert(String::from_utf8_lossy(&bytes).into_owned());
-                }
-                omacloud_core::browse::Kind::Symlink => {
-                    _ = out.insert(format!("->{}", b.link(&path)?.display()));
-                }
+/// Contents of every version the history has of every file: the ones in the
+/// folder at the end and the ones deleted along the way.
+fn all_version_contents(e: &mut Engine, now: &BTreeMap<PathBuf, String>, scratch: &Path) -> Result<BTreeSet<String>> {
+    let mut paths: BTreeSet<PathBuf> = now.keys().cloned().collect();
+    paths.extend(
+        e.deleted(omacloud_core::jiff::Timestamp::UNIX_EPOCH)?
+            .into_iter()
+            .map(|d| d.path),
+    );
+    let mut out = BTreeSet::new();
+    for path in paths {
+        for v in e.versions(&path)? {
+            if v.size.is_some() {
+                e.restore_version(&path, v.seq, scratch)?;
+                _ = out.insert(fs::read_to_string(scratch)?);
             }
         }
-        Ok(())
-    }
-
-    let mut out = BTreeSet::new();
-    let heads = w.coord.since(0)?;
-    let limit = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prefix = Arc::new(Prefix {
-        heads: heads.clone(),
-        limit: limit.clone(),
-        inner: w.coord.clone(),
-    });
-    let dir = w.tmp.path().join("replay-browse");
-    fs::create_dir_all(&dir)?;
-    let member = w.keys.keys().next().unwrap().clone();
-    let mut e = Engine::new(w.setup(&member, dir, None), prefix)?;
-    for n in 1..=heads.len() {
-        limit.store(n, std::sync::atomic::Ordering::Relaxed);
-        let b = e.browse()?;
-        walk(&b, Path::new(""), &mut out)?;
     }
     Ok(out)
-}
-
-/// The first `limit` heads of a real coordinator; everything else passes through.
-struct Prefix {
-    heads: Vec<Head>,
-    limit: Arc<std::sync::atomic::AtomicUsize>,
-    inner: Arc<DirCoordinator>,
-}
-
-impl Prefix {
-    fn visible(&self) -> &[Head] {
-        let n = self
-            .limit
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .min(self.heads.len());
-        &self.heads[..n]
-    }
-}
-
-impl Coordinator for Prefix {
-    fn head(&self) -> Result<Option<Head>> {
-        Ok(self.visible().last().cloned())
-    }
-    fn since(&self, after: u64) -> Result<Vec<Head>> {
-        Ok(self.visible().iter().filter(|h| h.seq > after).cloned().collect())
-    }
-    fn append(&self, _: &Head) -> Result<bool> {
-        Ok(false)
-    }
-    fn device_head(&self) -> Result<Option<DeviceEntry>> {
-        self.inner.device_head()
-    }
-    fn devices_since(&self, after: u64) -> Result<Vec<DeviceEntry>> {
-        self.inner.devices_since(after)
-    }
-    fn append_device(&self, e: &DeviceEntry) -> Result<bool> {
-        self.inner.append_device(e)
-    }
-    fn anchor(&self) -> Result<Option<Anchor>> {
-        self.inner.anchor()
-    }
-    fn set_anchor(&self, a: &Anchor) -> Result<bool> {
-        self.inner.set_anchor(a)
-    }
-    fn epochs(&self) -> Result<Vec<EpochRecord>> {
-        self.inner.epochs()
-    }
-    fn append_epoch(&self, r: &EpochRecord) -> Result<bool> {
-        self.inner.append_epoch(r)
-    }
-    fn grants(&self, device: &str) -> Result<Vec<Grant>> {
-        self.inner.grants(device)
-    }
-    fn put_grant(&self, g: &Grant) -> Result<()> {
-        self.inner.put_grant(g)
-    }
-    fn requests(&self) -> Result<Vec<JoinRequest>> {
-        self.inner.requests()
-    }
-    fn request(&self, r: &JoinRequest) -> Result<()> {
-        self.inner.request(r)
-    }
-    fn remove_request(&self, d: &str) -> Result<()> {
-        self.inner.remove_request(d)
-    }
 }
 
 #[test]
@@ -844,34 +760,6 @@ fn recently_deleted_lists_what_is_still_gone() -> Result<()> {
     assert_eq!(fs::read_to_string(&out)?, "draft 1\n");
     // deletions before `since` aren't listed
     assert!(a.deleted(omacloud_core::jiff::Timestamp::now())?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn browsing_reads_the_latest_head_on_demand() -> Result<()> {
-    use omacloud_core::browse::Kind;
-    let w = World::new(&["a", "b"])?;
-    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
-    write(&w.dir("a"), "notes.md", "from a\n");
-    a.sync()?;
-    write(&w.dir("b"), "trip/photo.jpg", "jpeg bytes");
-    b.sync()?;
-
-    // a hasn't pulled b's photo, but sees it
-    let view = a.browse()?;
-    let mut top: Vec<_> = view
-        .list(Path::new(""))?
-        .into_iter()
-        .map(|e| (e.name, e.kind))
-        .collect();
-    top.sort_by(|x, y| x.0.cmp(&y.0));
-    assert_eq!(top, [("notes.md".into(), Kind::File), ("trip".into(), Kind::Dir)]);
-    let photo = Path::new("trip/photo.jpg");
-    assert_eq!(view.entry(photo)?.unwrap().size, 10);
-    let f = view.open(photo)?;
-    assert_eq!(view.read(&f, 5, 100)?, b"bytes");
-    assert!(view.entry(Path::new(".omacloud"))?.is_none());
-    assert!(view.open(Path::new("trip")).is_err());
     Ok(())
 }
 

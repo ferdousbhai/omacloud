@@ -29,7 +29,7 @@ them again. There is no object lock here: Google Drive's trash is what's left
 against a computer deleting files before it's cut off.
 
 Omacloud in a browser (`omacloud.computer/files/`) doesn't open Google Drive
-accounts yet; `omacloud mount` shows every file on a computer.
+accounts yet.
 
 Leaving: `omacloud export --to <folder>` copies everything here for plain restic
 to read; `omacloud export` prints the command for restic through rclone
@@ -143,10 +143,10 @@ encrypted there as anywhere else, so a lost drive gives nothing away.
   is.
 - **It's one copy, where you keep it.** A fire or a theft that takes the computers
   takes the drive too; a bucket or Dropbox is somewhere else.
-- **Not there:** Omacloud in a browser, which reads a bucket or a Dropbox
-  (`omacloud mount` shows every file on a computer), and a key to change after a
-  computer is lost: whoever reaches the folder reaches its encrypted files, so
-  `omacloud devices revoke <fingerprint> --rotate` moves to a new encryption key.
+- **Not there:** Omacloud in a browser, which reads a bucket or a Dropbox, and a
+  key to change after a computer is lost: whoever reaches the folder reaches its
+  encrypted files, so `omacloud devices revoke <fingerprint> --rotate` moves to a
+  new encryption key.
 
 ## Delete protection
 

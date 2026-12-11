@@ -57,10 +57,10 @@ next to it, never over it: `omacloud restore PATH --at N --to /tmp/PATH.vN`,
 and show the owner. Only once they say so, put it back in place with `--to
 PATH --yes`. A file is named by its path inside the synced folder.
 
-**Find something in an older state.** `omacloud mount DIR` (an empty folder)
-shows every file of the account read-only, with history, fetched as it's
-opened; run it in the background, search or read there, then stop it by its
-PID. Nothing there changes the account.
+**Find something in an older state.** There is no view of the whole account
+as it was, and a folder skipped on this computer isn't here to search: find
+the file with `omacloud versions PATH` or `omacloud deleted`, and restore the
+version beside it as above.
 
 **A file that keeps changing.** `omacloud status` lists in `noisy` the files
 something keeps rewriting (more than ten pushes in an hour: a log, a cache, an
@@ -189,7 +189,6 @@ device. Do not approve an unknown device based on its name alone.
 omacloud sync
 omacloud versions 'notes.md'
 omacloud deleted                # deleted lately, with the version to restore
-omacloud mount /tmp/all         # every file read-only in that empty folder, fetched on open; runs until Ctrl-C
 omacloud restore 'notes.md' --at 3 --to './notes-restored.md'
 ```
 
@@ -225,7 +224,7 @@ storage; optional BYO OAuth via `OMACLOUD_GDRIVE_CLIENT_ID` and
 `init --provider dropbox` (or `OMACLOUD_DROPBOX_REFRESH_TOKEN`) each need someone at
 a browser to allow once. Each person uses their own account, so `invite` doesn't
 apply; `bucket set-key` needs no key id there. Omacloud in a browser doesn't open
-Google Drive accounts yet (`mount` does).
+Google Drive accounts yet.
 
 Settings: `settings resolve PATH --keep local|remote|each`. What syncs per computer:
 `choose` shows every computer's; `choose WHAT sync|backup|off` changes this
