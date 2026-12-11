@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `omacloud init` syncs Omarchy settings unless given `--no-settings` (which replaces
+  `--settings`), and starts the background sync itself: setting up from a terminal is one
+  command, as in the app.
+- The bar widget, added from the marketplace where Omacloud isn't installed, says so, and a
+  click opens the install instructions.
+- The app has four tabs: Recovery is now the end of Keys. "What each computer keeps" is gone,
+  and the Recall row shows only where Recall is installed.
+- Offline, `status` answers with what this computer last heard and `"offline": true` instead
+  of failing, so the app shows its pages with a note rather than nothing. `status` carries the
+  daemon's own line (`daemon_says`: paused on battery, storage full, waiting to be approved),
+  which the app shows as the bar does.
+- The app opened again goes to the page asked for, and refreshes when brought to the front and
+  each minute while it is. Setup waiting for a payment can be cancelled, and the payment page
+  opened again. A computer removed from the account says so, instead of offering Start.
+- A quieter daemon: it wakes for file changes only (not reads), looks for browser uploads once
+  a minute, and keeps less memory (`MALLOC_ARENA_MAX=2`). `folders list` no longer syncs, and a
+  command run beside the daemon keeps the address other computers ring it at.
+- `omacloud init` names every missing option for a provider at once.
+- Release builds are about 15% smaller.
 - The connector for agents that aren't on your computers is gone: `omacloud agents` (`connect`,
   `disconnect`), the connector omacloud.computer ran for subscribers, and the legacy `connector`
   plan. It served neither keeping your files, settings, agents and keys the same on every
