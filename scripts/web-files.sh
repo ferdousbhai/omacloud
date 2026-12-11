@@ -57,11 +57,13 @@ png(f"{sys.argv[1]}/sea.png", 320, 200, lambda x, y: (int(20 + 40 * x), int(110 
 png(f"{sys.argv[1]}/forest.png", 200, 320, lambda x, y: (int(30 + 60 * x), int(90 + 120 * (1 - y)), int(50 + 40 * y)))
 PY
 on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/null | tr -d '\r'; }
+# the computer's home is $work/A, and its Notes, Photos and Work sync
+at_home() { HOME=$work/A XDG_CONFIG_HOME=$work/A/.config XDG_DATA_HOME=$work/A/.local/share "$@"; }
 export OMACLOUD_SECRET_ACCESS_KEY=secret-one
-on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider s3 --endpoint "$endpoint" \
-  --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
-"$OMACLOUD" --config "$work/a.toml" --styled sync >/dev/null 2>&1
-printed=$(on_tty "$OMACLOUD" --config "$work/a.toml" web-code | grep '^omacloud-web-')
+at_home on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folders Notes,Photos,Work --provider s3 \
+  --endpoint "$endpoint" --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
+at_home "$OMACLOUD" --config "$work/a.toml" --styled sync >/dev/null 2>&1
+printed=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" web-code | grep '^omacloud-web-')
 
 # a computer of the account, running: what the page uploads, it takes in
 # A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
@@ -69,7 +71,7 @@ for config in "$work/a.toml"; do
   sed -i 's/^pause_on_battery_below = .*/pause_on_battery_below = 0/' "$config"
   grep -qx 'pause_on_battery_below = 0' "$config" || { echo "no battery threshold in $config" >&2; exit 1; }
 done
-"$OMACLOUD" --config "$work/a.toml" watch --poll 2 >"$work/watch.log" 2>&1 &
+at_home "$OMACLOUD" --config "$work/a.toml" watch --poll 2 >"$work/watch.log" 2>&1 &
 pids+=($!)
 (cd "$work/site" && python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1) &
 pids+=($!)
@@ -82,7 +84,7 @@ Or follow a web link, what \`omacloud web-link\` shows (good for five minutes):
 
 END
 # the link's command waits for Enter, so it keeps a terminal of its own going
-OMACLOUD_WEB_URL=http://127.0.0.1:$port/ SHELL=/bin/bash script -qefc \
+OMACLOUD_WEB_URL=http://127.0.0.1:$port/ at_home env SHELL=/bin/bash script -qefc \
   "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" web-link)" /dev/null < <(sleep 290) | stdbuf -oL tr -d '\r' | grep --line-buffered '#link=' &
 pids+=($!)
 echo

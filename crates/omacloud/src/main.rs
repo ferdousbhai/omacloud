@@ -1,4 +1,5 @@
-//! `omacloud`: set up a synced folder, sync it once, or keep it synced.
+//! `omacloud`: set up the folders of home that sync, sync them once, or keep
+//! them synced.
 //!
 //! Output follows the shared product contract (`output.rs`): text on a
 //! terminal, a JSON envelope when piped; errors, on stderr with exit 1, in
@@ -122,10 +123,6 @@ enum Cmd {
     /// with the recovery code in OMACLOUD_RECOVERY_CODE and `--provider ...` as
     /// when it was made
     Init {
-        /// Sync this one folder, whole [default: Desktop, Documents and
-        /// Pictures in home, as iCloud does; `omacloud folders` changes them]
-        #[arg(long)]
-        folder: Option<PathBuf>,
         #[command(flatten)]
         bucket: BucketArgs,
         /// With `--provider omacloud`: how much storage, `100gb` ($3.99 a
@@ -166,7 +163,7 @@ enum Cmd {
     },
     /// Sync once and exit
     Sync,
-    /// Keep the folder in sync until stopped
+    /// Keep the folders in sync until stopped
     Watch {
         /// Seconds between checks for other devices' changes
         #[arg(long, default_value_t = 10)]
@@ -199,7 +196,7 @@ enum Cmd {
     },
     /// List the versions of a file, oldest first
     Versions {
-        /// Path inside the synced folder
+        /// Path inside a folder that syncs
         path: PathBuf,
     },
     /// List files deleted lately and not made again, newest first
@@ -210,7 +207,7 @@ enum Cmd {
     },
     /// Write a file as it was at a given version
     Restore {
-        /// Path inside the synced folder
+        /// Path inside a folder that syncs
         path: PathBuf,
         /// Version (head number) from `omacloud versions`
         #[arg(long)]
@@ -791,6 +788,7 @@ enum DevicesCmd {
 #[derive(Serialize, Deserialize, Clone)]
 struct Config {
     device: String,
+    /// Home: the folders that sync are folders of it
     folder: PathBuf,
     /// `bucket` (coordination beside the files, in `repo`'s bucket), or the
     /// shared directory computers keep in step through, for development
@@ -816,10 +814,9 @@ struct Config {
     /// need a choice, this device being removed
     #[serde(default = "yes")]
     notifications: bool,
-    /// Sync chosen folders of home (then `folder` is home); without it, all
-    /// of `folder`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folders: Option<FolderChoice>,
+    /// The folders of home that sync here. A config without them synced one
+    /// folder whole, which Omacloud no longer does (`read_config`)
+    folders: FolderChoice,
     /// With `coordinator = "bucket"`: a second bucket for the coordination,
     /// at the same endpoint and with the same key
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -832,9 +829,6 @@ struct Config {
 /// `coordinator = "bucket"`: coordination lives in the account's bucket,
 /// beside the files.
 const BUCKET: &str = "bucket";
-
-/// `coordinator` of a computer set up on the Omacloud network, which is gone.
-const OLD_NETWORK: &str = "network";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct FolderChoice {
@@ -1162,16 +1156,17 @@ fn read_config(paths: &Paths) -> Result<Config> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(fail::not_set_up().into()),
         other => other.with_context(|| format!("reading {}", paths.config.display()))?,
     };
-    Ok(toml_edit::de::from_str(&text)?)
+    let doc: toml_edit::DocumentMut = text.parse()?;
+    if !doc.contains_key("folders") {
+        return Err(fail::whole_folder().into());
+    }
+    Ok(toml_edit::de::from_document(doc)?)
 }
 
 /// What a config kept its files on, if that's storage Omacloud dropped: the
-/// network, the earlier Dropbox (its token in the keyring, for an app that's gone)
-/// and Omacloud storage. The computer needs setting up again.
+/// earlier Dropbox (its token in the keyring, for an app that's gone) and
+/// Omacloud storage. The computer needs setting up again.
 fn storage_gone(config: &Config) -> Option<&'static str> {
-    if config.coordinator == OLD_NETWORK {
-        return Some("the Omacloud network");
-    }
     if config.repo.is_dropbox() && !config.repo.options.contains_key("refresh_token") {
         return Some("the earlier Dropbox app");
     }
@@ -1191,44 +1186,16 @@ fn storage_gone(config: &Config) -> Option<&'static str> {
     .then_some("a bucket set up by an older version")
 }
 
-/// What a computer on the network kept in its data directory: others' blobs
-/// and its own keys and records for a network that's gone.
-const OLD_NETWORK_FILES: &[&str] = &[
-    "node",
-    "node.key",
-    "account.seed",
-    "wallet.json",
-    "mirror.db",
-    "mirror.db-wal",
-    "mirror.db-shm",
-    "shares.json",
-    "holders.json",
-    "suspects.json",
-    "space.json",
-    "renewed",
-];
-
-/// Before setting up again over a config on storage that's gone: keep it and
-/// its sync state aside, under `.before-bucket`, and drop what the network left
-/// here. True if there was one.
+/// Before setting up again over a config on storage that's gone, or of one
+/// whole folder: keep it and its sync state aside, under `.before-bucket`.
+/// True if there was one.
 fn set_aside_old_setup(paths: &Paths) -> Result<bool> {
-    let Some(old) = read_config(paths).ok().filter(|c| storage_gone(c).is_some()) else {
-        return Ok(false);
+    let again = match read_config(paths) {
+        Ok(old) => storage_gone(&old).is_some(),
+        Err(e) => fail::classify(&e).code == "whole_folder",
     };
-    if old.coordinator == OLD_NETWORK {
-        for name in OLD_NETWORK_FILES {
-            let path = paths.data.join(name);
-            let gone = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-            if let Err(e) = gone
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e).with_context(|| format!("removing {}", path.display()));
-            }
-        }
+    if !again {
+        return Ok(false);
     }
     for path in [&paths.config, &paths.state()] {
         if path.exists() {
@@ -1590,12 +1557,12 @@ fn engine(paths: &Paths, config: &Config) -> Result<Engine> {
             None
         },
         choices: Some(paths.data.join("choices")),
-        folders: config.folders.as_ref().map(|f| omacloud_core::Folders {
-            add: f.add.clone(),
-            skip: f.skip.clone(),
+        folders: Some(omacloud_core::Folders {
+            add: config.folders.add.clone(),
+            skip: config.folders.skip.clone(),
             local_names: xdg_names(&config.folder),
-            exclude: f.exclude.clone(),
-            include_held: f.include_held.clone(),
+            exclude: config.folders.exclude.clone(),
+            include_held: config.folders.include_held.clone(),
         }),
     };
     let mut e = Engine::new(setup, coord)?;
@@ -2225,18 +2192,16 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     || c.folder != config.folder
                     || c.coordinator != config.coordinator
                     || c.coordination_bucket != config.coordination_bucket
-                    || c.folders.is_some() != config.folders.is_some()
                 {
                     info!("config changed; restarting into it");
                     return Ok(Ended::Upgraded);
                 }
                 if c.folders != current_folders {
                     current_folders = c.folders.clone();
-                    if let Some(choice) = c.folders {
-                        info!("folder choice changed");
-                        engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
-                        folders_changed = true;
-                    }
+                    info!("folder choice changed");
+                    let choice = c.folders;
+                    engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
+                    folders_changed = true;
                 }
             }
         }
@@ -2262,18 +2227,14 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             info!("omacloud was upgraded; restarting into the new version");
             return Ok(Ended::Upgraded);
         }
-        // syncing folders of home: watch those, never all of home. Folders
-        // appear as the account adds them, and one deleted and made again
-        // is watched again
-        let mut wanted: Vec<(PathBuf, RecursiveMode)> = if config.folders.is_none() {
-            vec![(config.folder.clone(), RecursiveMode::Recursive)]
-        } else {
-            engine
-                .synced_folders()
-                .into_iter()
-                .map(|d| (d, RecursiveMode::Recursive))
-                .collect()
-        };
+        // the folders of home that sync, never all of home. Folders appear as
+        // the account adds them, and one deleted and made again is watched
+        // again
+        let mut wanted: Vec<(PathBuf, RecursiveMode)> = engine
+            .synced_folders()
+            .into_iter()
+            .map(|d| (d, RecursiveMode::Recursive))
+            .collect();
         // settings live in a few directories under home; watch just those
         wanted.extend(engine.settings_watch_dirs().into_iter().map(|(d, deep)| {
             let mode = if deep {
@@ -2524,14 +2485,11 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         }
         // what a browser uploaded: saved here, for the next sync to carry
         if let (Some(u), false) = (uploads.as_mut(), paused || refused) {
-            let names: Option<Vec<String>> = config
-                .folders
-                .is_some()
-                .then(|| engine.folder_list().into_iter().map(|(name, _)| name).collect());
-            u.take_in(&mut engine, &config.folder, names.as_deref());
+            let names: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
+            u.take_in(&mut engine, &config.folder, &names);
         }
         // a folder made in home: offer to sync it, once
-        if let (Some(a), true) = (alerts.as_mut(), config.folders.is_some()) {
+        if let Some(a) = alerts.as_mut() {
             let synced: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
             a.new_folders(&config.folder, &paths.data, &home_folders(&config.folder), &synced);
         }
@@ -2923,8 +2881,9 @@ fn main() -> std::process::ExitCode {
             Ok(Ended::Stopped) => std::process::exit(2),
             Err(e) => {
                 let e = fail::classify(&e);
-                // set up on storage that's gone: restarting won't help
-                let stop = e.code == "storage_gone";
+                // set up on storage that's gone, or for one whole folder:
+                // restarting won't help
+                let stop = e.code == "storage_gone" || e.code == "whole_folder";
                 e.report(mode);
                 std::process::exit(if stop { 2 } else { 1 })
             }
@@ -2995,7 +2954,6 @@ fn run(cli: Cli) -> Out {
     let paths = Paths::new(cli.config)?;
     match cli.cmd {
         Cmd::Init {
-            folder,
             bucket,
             plan: plan_name,
             repo,
@@ -3047,40 +3005,32 @@ fn run(cli: Cli) -> Out {
                 (bucket, None, None)
             };
             let target = init_target(coordinator, repo, &bucket, join_code.as_deref(), recovering, key_secret)?;
-            let (folder, folders) = match folder {
-                Some(f) => (absolute(&f)?, None),
-                None => {
-                    // folders this computer points at home itself don't exist
-                    let home = home_dir()?;
-                    let at_home = xdg_at_home(&home);
-                    // chosen: those sync here, and the other usual ones are
-                    // skipped here even if the account has them
-                    let skip = chosen.as_ref().map_or_else(Default::default, |c| {
-                        USUAL_FOLDERS
-                            .iter()
-                            .filter(|u| !c.iter().any(|n| n == *u))
-                            .filter(|u| !at_home.iter().any(|h| h == *u))
-                            .map(|u| (*u).to_string())
-                            .collect()
-                    });
-                    let add = chosen
-                        .map_or_else(
-                            || DEFAULT_FOLDERS.iter().map(|s| (*s).to_string()).collect(),
-                            |c| c.into_iter().collect::<std::collections::BTreeSet<_>>(),
-                        )
-                        .into_iter()
-                        .filter(|n| !at_home.contains(n))
-                        .collect();
-                    (
-                        home,
-                        Some(FolderChoice {
-                            add,
-                            skip,
-                            exclude: std::collections::BTreeSet::new(),
-                            include_held: std::collections::BTreeSet::new(),
-                        }),
-                    )
-                }
+            // folders this computer points at home itself don't exist
+            let home = home_dir()?;
+            let at_home = xdg_at_home(&home);
+            // chosen: those sync here, and the other usual ones are skipped
+            // here even if the account has them
+            let skip = chosen.as_ref().map_or_else(Default::default, |c| {
+                USUAL_FOLDERS
+                    .iter()
+                    .filter(|u| !c.iter().any(|n| n == *u))
+                    .filter(|u| !at_home.iter().any(|h| h == *u))
+                    .map(|u| (*u).to_string())
+                    .collect()
+            });
+            let add = chosen
+                .map_or_else(
+                    || DEFAULT_FOLDERS.iter().map(|s| (*s).to_string()).collect(),
+                    |c| c.into_iter().collect::<std::collections::BTreeSet<_>>(),
+                )
+                .into_iter()
+                .filter(|n| !at_home.contains(n))
+                .collect();
+            let folders = FolderChoice {
+                add,
+                skip,
+                exclude: std::collections::BTreeSet::new(),
+                include_held: std::collections::BTreeSet::new(),
             };
             let device = device.unwrap_or_else(hostname);
             // a join request is signed as lines, the name one of them
@@ -3092,7 +3042,7 @@ fn run(cli: Cli) -> Out {
             let site_key = target.site_key.clone();
             let config = Config {
                 device,
-                folder,
+                folder: home,
                 coordinator: target.coordinator,
                 repo: target.repo,
                 root: String::new(),
@@ -3284,7 +3234,7 @@ fn run(cli: Cli) -> Out {
             let versions = e.versions(&rel)?;
             if versions.is_empty() {
                 return Err(fail::not_found(format!("no versions of {}", rel.display()))
-                    .hint("give a path inside the synced folder, as it was synced")
+                    .hint("give a path inside a folder that syncs, as it was synced")
                     .into());
             }
             let mut out = String::new();
@@ -4396,7 +4346,7 @@ fn choose(paths: &Paths, what: Option<String>, choice: Option<Choice>) -> Out {
         Chosen::InFolder(abs, account) => {
             let name = account.to_string_lossy().into_owned();
             let top = account.components().count() == 1;
-            if config.folders.is_some() && (top || abs.is_dir()) {
+            if top || abs.is_dir() {
                 // adding takes a skipped folder back too, and also one that
                 // was left out here and never synced (Music, at setup)
                 let action = match (top, on) {
@@ -4454,9 +4404,7 @@ fn chosen(paths: &Paths, config: &Config, what: &str) -> Result<Chosen> {
     let mut e = engine(paths, config)?;
     e.load_folders()?;
     let mut names: std::collections::BTreeSet<String> = e.folder_list().into_iter().map(|(n, _)| n).collect();
-    if let Some(f) = &config.folders {
-        names.extend(f.skip.iter().cloned());
-    }
+    names.extend(config.folders.skip.iter().cloned());
     // whether a path is in a folder of the account, by its first part
     let in_account = |p: &Path| {
         p.components()
@@ -4479,7 +4427,7 @@ fn chosen(paths: &Paths, config: &Config, what: &str) -> Result<Chosen> {
             let held_sub = account.components().count() == 2
                 && !account.to_string_lossy().starts_with('.')
                 && abs.join(omacloud_core::sync::HELD_MARKER).is_file();
-            config.folders.is_none() || in_account(account) || new_folder || held_sub
+            in_account(account) || new_folder || held_sub
         });
     Ok(match in_folder {
         Some(account) => Chosen::InFolder(abs, account),
@@ -4504,7 +4452,7 @@ fn unescape_ignore_rule(rule: &str) -> String {
     out
 }
 
-/// Leave one path of the synced folder out here, or take it back, through
+/// Leave one path of a folder that syncs out here, or take it back, through
 /// this computer's ignore rules (`~/.config/omacloud/ignore`).
 fn set_ignore_rule(paths: &Paths, account: &Path, dir: bool, off: bool) -> Result<()> {
     let mut rule = String::from("/");
@@ -4547,21 +4495,20 @@ fn set_ignore_rule(paths: &Paths, account: &Path, dir: bool, off: bool) -> Resul
 /// of settings and settings file with a choice made (or made for it).
 fn my_choices(paths: &Paths, config: &Config, e: &mut Engine, own_settings: Option<&[PathBuf]>) -> Value {
     let mut folders = serde_json::Map::new();
-    if let Some(f) = &config.folders {
-        _ = e.load_folders();
-        let synced = e.folder_list();
-        for (name, _) in &synced {
+    let f = &config.folders;
+    _ = e.load_folders();
+    let synced = e.folder_list();
+    for (name, _) in &synced {
+        _ = folders.insert(name.clone(), json!("sync"));
+    }
+    for name in &f.include_held {
+        let parent = name.split('/').next().unwrap_or("");
+        if synced.iter().any(|(n, _)| n == parent) && !f.exclude.contains(name) {
             _ = folders.insert(name.clone(), json!("sync"));
         }
-        for name in &f.include_held {
-            let parent = name.split('/').next().unwrap_or("");
-            if synced.iter().any(|(n, _)| n == parent) && !f.exclude.contains(name) {
-                _ = folders.insert(name.clone(), json!("sync"));
-            }
-        }
-        for name in f.skip.iter().chain(&f.exclude).chain(e.held_folders()) {
-            _ = folders.insert(name.clone(), json!("off"));
-        }
+    }
+    for name in f.skip.iter().chain(&f.exclude).chain(e.held_folders()) {
+        _ = folders.insert(name.clone(), json!("off"));
     }
     // paths `choose` left out through the ignore rules
     for line in fs::read_to_string(paths.ignore()).unwrap_or_default().lines() {
@@ -4790,7 +4737,7 @@ fn groups_text(groups: &[omacloud_core::merged::Item], indent: &str) -> String {
     out
 }
 
-/// A path given on the command line, relative to the synced folder, or
+/// A path given on the command line, relative to home, or
 /// (for a setting under home) under the settings prefix.
 fn relative(config: &Config, e: &mut Engine, path: &Path) -> Result<PathBuf> {
     // the account's folders, those other computers added among them
@@ -4801,15 +4748,14 @@ fn relative(config: &Config, e: &mut Engine, path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
     if let Ok(rel) = abs.strip_prefix(&config.folder) {
-        // with folders the folder is home: what's outside them is settings
+        // what's outside the folders that sync is settings
         if let Some(path) = e.account_path(rel) {
             // a folder skipped here is still the account's folder
-            let skipped = config.folders.as_ref().is_some_and(|f| {
-                path.components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|n| f.skip.contains(n))
-            });
+            let skipped = path
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .is_some_and(|n| config.folders.skip.contains(n));
             if e.syncs(&path) || skipped || !config.settings {
                 return Ok(path);
             }
@@ -4825,7 +4771,7 @@ fn relative(config: &Config, e: &mut Engine, path: &Path) -> Result<PathBuf> {
     }
     Err(
         fail::usage(format!("{} is not inside {}", path.display(), config.folder.display()))
-            .hint("give a path inside the synced folder")
+            .hint("give a path inside a folder that syncs")
             .into(),
     )
 }
@@ -5097,15 +5043,11 @@ fn status(paths: &Paths) -> Out {
     let mut out = String::new();
     say!(out, "device   {}", config.device);
     say!(out, "account  {}", config.root);
-    if config.folders.is_some() {
-        let dirs: Vec<String> = synced
-            .iter()
-            .map(|(_, d)| format!("~/{}", d.file_name().unwrap_or_default().to_string_lossy()))
-            .collect();
-        say!(out, "folders  {}", dirs.join(", "));
-    } else {
-        say!(out, "folder   {}", config.folder.display());
-    }
+    let dirs: Vec<String> = synced
+        .iter()
+        .map(|(_, d)| format!("~/{}", d.file_name().unwrap_or_default().to_string_lossy()))
+        .collect();
+    say!(out, "folders  {}", dirs.join(", "));
     match bucket_name {
         Some(b) => say!(
             out,
@@ -5176,45 +5118,44 @@ fn status(paths: &Paths) -> Out {
             |b| format!("synced head {}", b.seq)
         )
     );
+    let folders = {
+        let f = &config.folders;
+        // the usual folders this computer doesn't sync, with where they'd be
+        let dirs = UserDirs::load(&config.folder);
+        let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
+        let others: Vec<_> = other_folders(&dirs, &synced, &f.skip).into_iter().map(here).collect();
+        let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
+        let held: Vec<_> = held_folders(&config.folder, &dirs, &synced, f)
+            .into_iter()
+            .map(|(name, path, syncing, parent_synced)| {
+                json!({
+                    "name": name,
+                    "path": path,
+                    "syncing": syncing,
+                    "parent_synced": parent_synced,
+                })
+            })
+            .collect();
+        json!({
+            "synced": synced.iter()
+                .map(|(name, path)| json!({ "name": name, "path": path }))
+                .collect::<Vec<_>>(),
+            "skipped": skipped,
+            "others": others,
+            "more": more_folders(&config.folder, &dirs, &synced, &f.skip)
+                .iter()
+                .map(|n| here(n))
+                .collect::<Vec<_>>(),
+            "held": held,
+        })
+    };
     let data = json!({
         "set_up": true,
         "device": config.device,
         "account": config.root,
         "account_fingerprint": fingerprint(&config.root),
         "folder": config.folder,
-        "folders": config.folders.as_ref().map(|f| {
-            // the usual folders this computer doesn't sync, with where they'd be
-            let dirs = UserDirs::load(&config.folder);
-            let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
-            let others: Vec<_> = other_folders(&dirs, &synced, &f.skip)
-                .into_iter()
-                .map(here)
-                .collect();
-            let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
-            let held: Vec<_> = held_folders(&config.folder, &dirs, &synced, f)
-                .into_iter()
-                .map(|(name, path, syncing, parent_synced)| {
-                    json!({
-                        "name": name,
-                        "path": path,
-                        "syncing": syncing,
-                        "parent_synced": parent_synced,
-                    })
-                })
-                .collect();
-            json!({
-                "synced": synced.iter()
-                    .map(|(name, path)| json!({ "name": name, "path": path }))
-                    .collect::<Vec<_>>(),
-                "skipped": skipped,
-                "others": others,
-                "more": more_folders(&config.folder, &dirs, &synced, &f.skip)
-                    .iter()
-                    .map(|n| here(n))
-                    .collect::<Vec<_>>(),
-                "held": held,
-            })
-        }),
+        "folders": folders,
         "repo": {
             "kind": kind,
             "repository": repo.repository,
@@ -5251,20 +5192,14 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     // though it's also another's name here (an account folder `Bilder`
     // where Pictures is `~/Bilder`)
     let known: std::collections::BTreeSet<String> = match &action {
-        FoldersCmd::Skip { .. } | FoldersCmd::Include { .. } if config.folders.is_some() => {
+        FoldersCmd::Skip { .. } | FoldersCmd::Include { .. } => {
             let mut e = engine(paths, &config)?;
             e.load_folders()?;
             e.folder_list().into_iter().map(|(name, _)| name).collect()
         }
         _ => Default::default(),
     };
-    let Some(choice) = config.folders.as_mut() else {
-        return Err(fail::unsupported(format!(
-            "this device syncs all of {}; folders are for setups that sync folders of home",
-            config.folder.display()
-        ))
-        .into());
-    };
+    let choice = &mut config.folders;
     let (mut back, mut removing) = (None, None);
     // what's weighed is for choosing: not after every change
     let weigh = matches!(action, FoldersCmd::List);
@@ -5372,7 +5307,7 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     for (_, dir) in &synced {
         say!(out, "{}", dir.display());
     }
-    let choice = config.folders.as_ref().expect("checked above");
+    let choice = &config.folders;
     let skipped = &choice.skip;
     if !skipped.is_empty() {
         let list: Vec<&str> = skipped.iter().map(String::as_str).collect();

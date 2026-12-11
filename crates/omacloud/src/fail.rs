@@ -9,7 +9,7 @@
 //! | code | kind | exit before |
 //! |---|---|---|
 //! | `error` (anything unrecognised), `verification_failed`, `pending`, `command_failed`, `cancelled` | `error` | 1 |
-//! | `usage`, `confirmation_required`, `terminal_required`, `ambiguous`, `already_set_up`, `exists`, `unsupported`, `same_key` | `usage` | 2 |
+//! | `usage`, `confirmation_required`, `terminal_required`, `ambiguous`, `already_set_up`, `exists`, `unsupported`, `same_key`, `whole_folder` | `usage` | 2 |
 //! | `not_set_up`, `storage_gone`, `dropbox_not_allowed`, `dropbox_code_rejected`, `gdrive_not_allowed`, `gdrive_code_rejected`, `gdrive_not_configured`, `not_approved`, `removed`, `recovery_code_rejected`, `join_code_rejected`, `no_account`, `key_refused`, `settings_off`, `no_hard_links`, `folder_not_writable`, `not_subscribed` | `setup` | 3 |
 //! | `not_found` | `not_found` | 4 |
 //! | `unavailable` | `unavailable` | 5 |
@@ -31,6 +31,16 @@ pub fn storage_gone(kind: &str) -> CliError {
         format!("this computer was set up on {kind}, which Omacloud no longer uses"),
     )
     .hint("run `omacloud init` with Google Drive, Dropbox, a bucket or a folder to set it up again (the old config is kept aside); the files here stay as they are")
+}
+
+/// A computer set up to sync one folder whole, as the first versions did.
+pub fn whole_folder() -> CliError {
+    CliError::new(
+        "whole_folder",
+        Kind::Usage,
+        "this computer syncs one folder whole, which Omacloud no longer does",
+    )
+    .hint("run `omacloud init` again to sync folders of home (`--folders` chooses them); the old config is kept aside, and the files here stay as they are")
 }
 
 /// The storage refusing a key this command was just given.

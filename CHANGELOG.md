@@ -30,6 +30,11 @@
 - `omacloud recovery split` and `recovery combine` are gone: keep a copy of the recovery code with
   someone you trust. Shares given out before still rebuild the code with an earlier version, so
   they stay as secret as the code.
+- `init --folder`, syncing one folder whole, is gone: a computer syncs folders of home, Desktop,
+  Documents and Pictures to start, and `--folders` or `omacloud folders` chooses them. A computer
+  set up the old way is told to run `omacloud init` again, which keeps its config aside; its
+  files stay where they are. Setting up again no longer clears what the old Omacloud network
+  left in the data folder.
 
 ## 0.0.42 (2026-12-10)
 

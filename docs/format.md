@@ -88,10 +88,9 @@ one behind for a while (`State::leftover`).
 On Dropbox the repository is created without the 256 `data/` subfolders;
 Dropbox makes them as packs arrive (`vendor/rustic_backend/OMACLOUD.md`).
 
-**What a snapshot holds.** A snapshot's tree is the synced folder itself
-(home, when folders of home are chosen), not a tree from `/`: the
-snapshot's `paths` names the folder, and its `tree` is the folder's contents
-spliced together (`sync.rs`, `Engine::push`). `hostname` is the device's name. At the top of the
+**What a snapshot holds.** A snapshot's tree is home's synced folders, not
+a tree from `/`: the snapshot's `paths` names home, and its `tree` is the
+folders' contents spliced together (`sync.rs`, `Engine::push`). `hostname` is the device's name. At the top of the
 tree:
 
 | tree path | what | source |

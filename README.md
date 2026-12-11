@@ -494,7 +494,7 @@ usually branches on:
 
 | kind | meaning |
 |---|---|
-| `usage` | invalid usage or request: a bucket that can't hold an account, a destructive command (`devices revoke`, `restore` over a file) without `--yes` where nobody can be asked, a secret asked for where no terminal shows it, an ambiguous fingerprint, already set up |
+| `usage` | invalid usage or request: a bucket that can't hold an account, a destructive command (`devices revoke`, `restore` over a file) without `--yes` where nobody can be asked, a secret asked for where no terminal shows it, an ambiguous fingerprint, already set up, or set up to sync one folder whole (as early versions did) |
 | `setup` | not set up (or set up on storage Omacloud no longer uses), not approved, settings sync off, or a bucket key, recovery code or join code refused |
 | `not_found` | not found: a device, a version, a package list, a secrets bundle |
 | `unavailable` | out of reach: the storage, the network, or (for `restore-machine`, after its result on stdout) systemd |
@@ -559,9 +559,8 @@ is yours to update (`omarchy plugin update`); `omacloud bar on` leaves it alone.
 
 Ignore rules use gitignore syntax, from three places: built-in defaults
 (editor swap files, desktop junk), `~/.config/omacloud/ignore` for this
-computer only, and `.omacloudignore` at the folder root: syncing folders of
-home (the default) that's `~/.omacloudignore`, for this computer too;
-syncing one whole folder, it syncs, so every computer follows it. Ignored paths are neither pushed nor pulled.
+computer only, and `~/.omacloudignore`, for this computer too. Ignored paths
+are neither pushed nor pulled.
 
 The daemon runs at nice 10 with idle I/O priority. The bandwidth cap
 holds on average across all transfers: each one, large or small, waits for

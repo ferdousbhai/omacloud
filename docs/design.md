@@ -294,10 +294,6 @@ open your files in (above).
 - On Dropbox, the old refresh token is revoked only by the computer that
   changed the key, once every computer has switched. If that computer dies
   first, the old token stays live.
-- A folder removed from the cloud is told by its absence from the account's
-  tree. So when a computer that syncs one folder whole (`init --folder`)
-  deletes a folder at its top, the others take it as a removal: they keep
-  their copies and stop syncing it.
 
 These cost requests to the storage, not correctness, and are left as they
 are until there are numbers measured on R2 (the idle figures in

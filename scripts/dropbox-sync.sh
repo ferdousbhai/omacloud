@@ -58,16 +58,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-oc() { local dev=$1; shift; "$OMACLOUD" --config "$work/$dev.toml" --styled "$@"; }
+# each computer's home is a directory of the test's, its Documents the folder that syncs
+at_home() {
+  local home=$work/${1^^}; shift
+  mkdir -p "$home/Documents"
+  HOME=$home XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share "$@"
+}
+oc() { local dev=$1; shift; at_home "$dev" "$OMACLOUD" --config "$work/$dev.toml" --styled "$@"; }
 on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/null | tr -d '\r'; }
-oc_tty() { local dev=$1; shift; on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
+oc_tty() { local dev=$1; shift; at_home "$dev" on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
+A=$work/A/Documents B=$work/B/Documents C=$work/C/Documents
+# computer $2 asks to join with code $3, and $1 approves it by fingerprint
 join() {
   local fp
-  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
+  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices approve "$fp" >/dev/null
 }
 # a computer's fingerprint, as its status says
-fingerprint() { "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
+fingerprint() { at_home "$1" "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
 step() { echo "--- $(date +%T) $*"; }
 # the link to allow Omacloud, as soon as it's printed; it holds no secret
 show_links() {
@@ -86,7 +94,7 @@ if [ -f "$saved" ]; then
   OMACLOUD_DROPBOX_REFRESH_TOKEN=$(cat "$saved")
   export OMACLOUD_DROPBOX_REFRESH_TOKEN
 fi
-SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" init --no-settings --folder "$work/A" --provider dropbox --root "$root" --device a)" "$work/init.log" </dev/null >/dev/null &
+at_home a env SHELL=/bin/bash script -qefc "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" init --no-settings --provider dropbox --root "$root" --device a)" "$work/init.log" </dev/null >/dev/null &
 initing=$!
 show_links "$work/init.log" "$initing" &
 wait "$initing" || { grep -a -i 'error\|hint\|Dropbox answered' "$work/init.log"; exit 1; }
@@ -99,24 +107,24 @@ grep -q 'your Dropbox' "$work/status.txt" || { cut -c1-120 "$work/status.txt"; f
 echo "an account on Dropbox, which refused a second create-only write: ok"
 
 # a second computer, by join code
-join a b "$(oc_tty a join-code | grep '^omacloud-join-')" B
-mkdir -p "$work/A/docs"
-echo "over dropbox" >"$work/A/docs/a.txt"
-head -c 5000000 /dev/urandom >"$work/A/big.bin"
+join a b "$(oc_tty a join-code | grep '^omacloud-join-')"
+mkdir -p "$A/docs"
+echo "over dropbox" >"$A/docs/a.txt"
+head -c 5000000 /dev/urandom >"$A/big.bin"
 oc a sync >/dev/null
 oc b sync >/dev/null
-echo "back from b" >"$work/B/docs/b.txt"
-rm "$work/B/big.bin"
+echo "back from b" >"$B/docs/b.txt"
+rm "$B/big.bin"
 oc b sync >/dev/null
 oc a sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/B"
-[ ! -e "$work/A/big.bin" ]
+diff -r --no-dereference "$A" "$B"
+[ ! -e "$A/big.bin" ]
 echo "two computers: ok"
 
 # both at once: one takes the position, the other pulls and goes after it
 for round in 1 2 3; do
-  echo "a $round" >"$work/A/docs/race-a-$round"
-  echo "b $round" >"$work/B/docs/race-b-$round"
+  echo "a $round" >"$A/docs/race-a-$round"
+  echo "b $round" >"$B/docs/race-b-$round"
   oc a sync >/dev/null &
   racer=$!
   oc b sync >/dev/null
@@ -125,29 +133,29 @@ done
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc a sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/B"
-[ "$(find "$work/A/docs" -name 'race-*' | wc -l)" = 6 ]
+diff -r --no-dereference "$A" "$B"
+[ "$(find "$A/docs" -name 'race-*' | wc -l)" = 6 ]
 echo "racing for a position, three rounds: ok"
 
 # many small files: what Dropbox limits
-mkdir -p "$work/A/small"
-for i in $(seq 300); do echo "file $i" >"$work/A/small/$i.txt"; done
+mkdir -p "$A/small"
+for i in $(seq 300); do echo "file $i" >"$A/small/$i.txt"; done
 start=$(date +%s)
 oc a sync >/dev/null
 pushed=$(date +%s)
 oc b sync >/dev/null
 pulled=$(date +%s)
-diff -r --no-dereference "$work/A" "$work/B"
+diff -r --no-dereference "$A" "$B"
 echo "300 small files: pushed in $((pushed - start))s, pulled in $((pulled - pushed))s: ok"
 
 # rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new folder
-join a r "$(oc_tty a join-code | grep '^omacloud-join-')" R
+join a r "$(oc_tty a join-code | grep '^omacloud-join-')"
 oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
-echo "after rotation" >"$work/A/docs/rotated.txt"
+echo "after rotation" >"$A/docs/rotated.txt"
 oc a sync >/dev/null
 oc b sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/B"
+diff -r --no-dereference "$A" "$B"
 echo "rotation: ok"
 
 # leaving: a copy on this computer, which plain restic reads
@@ -162,7 +170,7 @@ fi
 
 # a computer lost: removed, then a new token, then the old one is revoked once
 # the others have switched. A copy of a config is all a thief would have
-join a c "$(oc_tty a join-code | grep '^omacloud-join-')" C
+join a c "$(oc_tty a join-code | grep '^omacloud-join-')"
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null
@@ -178,12 +186,12 @@ oc c sync >/dev/null
 rm -f "$saved"
 oc a bucket status | grep -q 'the old Dropbox token is revoked' || { oc a bucket status; echo "the old token wasn't revoked"; exit 1; }
 # a failure is the error object on stderr's last line; stdout holds only a result
-says=$("$OMACLOUD" --config "$work/b-stolen.toml" sync --json 2>&1 >/dev/null | tail -n 1 || true)
+says=$(at_home b "$OMACLOUD" --config "$work/b-stolen.toml" sync --json 2>&1 >/dev/null | tail -n 1 || true)
 echo "$says" | grep -q '"key_refused"' || { echo "$says" | cut -c1-300; echo "the old token still works"; exit 1; }
-echo "after the key change" >"$work/A/docs/rekeyed.txt"
+echo "after the key change" >"$A/docs/rekeyed.txt"
 oc a sync >/dev/null
 oc c sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/C"
+diff -r --no-dereference "$A" "$C"
 echo "lost computer: ok"
 
 finished=1

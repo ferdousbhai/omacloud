@@ -27,10 +27,12 @@ impl Home {
     }
 
     /// `omacloud --config <tmp>/<device>.toml` with everything the user's own
-    /// kept out: home, config and data directories, systemd.
+    /// kept out: home, config, data, cache and state directories, systemd.
+    /// Each computer has a home of its own, `<tmp>/<DEVICE>`, with a
+    /// Documents folder in it, which syncs by default.
     fn cmd(&self, device: &str, args: &[&str]) -> Command {
-        let home = self.path("home");
-        std::fs::create_dir_all(&home).unwrap();
+        let home = self.path(&device.to_uppercase());
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_omacloud"));
         c.arg("--config")
             .arg(self.path(&format!("{device}.toml")))
@@ -61,14 +63,13 @@ impl Home {
         self.cmd(device, args).output().unwrap()
     }
 
-    /// A device's init arguments on the shared repository and directory.
+    /// A device's init arguments on the shared repository and directory,
+    /// syncing the usual folders of its home.
     fn init_args(&self, device: &str) -> Vec<String> {
         let p = |s: &str| self.path(s).to_string_lossy().into_owned();
         vec![
             "init".into(),
             "--no-settings".into(),
-            "--folder".into(),
-            p(&device.to_uppercase()),
             "--repo".into(),
             p("repo"),
             "--coordinator".into(),
@@ -289,7 +290,7 @@ fn devices_ids_count_and_flag_combinations() {
 fn sync_reports_what_it_did() {
     let h = Home::new();
     h.create();
-    std::fs::write(h.path("A/hello.txt"), "hi").unwrap();
+    std::fs::write(h.path("A/Documents/hello.txt"), "hi").unwrap();
     let v = json(&h.run("a", &["sync"]));
     // the file, and what syncs on this computer (`omacloud choose`)
     assert_eq!(v["data"]["pushed"], 2, "{v}");
@@ -301,13 +302,17 @@ fn sync_reports_what_it_did() {
         stdout(&text)
     );
 
-    let versions = h.run("a", &["versions", &h.path("A/hello.txt").to_string_lossy()]);
+    let versions = h.run("a", &["versions", &h.path("A/Documents/hello.txt").to_string_lossy()]);
     let v = json(&versions);
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["data"][0]["device"], "a");
     let ids = h.run(
         "a",
-        &["versions", &h.path("A/hello.txt").to_string_lossy(), "--ids-only"],
+        &[
+            "versions",
+            &h.path("A/Documents/hello.txt").to_string_lossy(),
+            "--ids-only",
+        ],
     );
     assert_eq!(stdout(&ids), format!("{}\n", v["data"][0]["seq"]));
 }
@@ -401,13 +406,19 @@ fn usage_errors_follow_the_contract() {
 fn commands_that_print_a_secret_refuse_anywhere_but_a_terminal() {
     let h = Home::new();
     // creating an account shows its recovery code: refused before anything
-    // is made, no config, folder, device key, repository or coordination
+    // is made, no config, device key, repository or coordination, and
+    // nothing in home beside the Documents the harness made
     let args = h.init_args("a");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     machine_error(&h.run("a", &args), "terminal_required", "usage");
-    for left in ["a.toml", "a.d", "A", "repo", "coord"] {
+    for left in ["a.toml", "a.d", "repo", "coord"] {
         assert!(!h.path(left).exists(), "{left} made by a refused init");
     }
+    let home: Vec<_> = std::fs::read_dir(h.path("A"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(home, ["Documents"], "made in home by a refused init");
 
     let recovery = h.create_fresh();
     for args in [&["export"][..], &["web-code"], &["web-link"], &["web-link", "--keep"]] {
@@ -484,7 +495,7 @@ fn failures_exit_1_and_their_kind_says_what_went_wrong() {
     let e = machine_error(&h.run("a", &["devices", "approve", "ffff"]), "not_found", "not_found");
     assert!(e["hint"].as_str().unwrap().contains("devices list"));
     machine_error(
-        &h.run("a", &["versions", &h.path("A/nothing.txt").to_string_lossy()]),
+        &h.run("a", &["versions", &h.path("A/Documents/nothing.txt").to_string_lossy()]),
         "not_found",
         "not_found",
     );
@@ -533,14 +544,11 @@ fn an_account_in_a_folder_waits_for_its_drive() {
     let drive = h.path("drive");
     std::fs::create_dir_all(&drive).unwrap();
     let init = |device: &str| {
-        let folder = h.path(&device.to_uppercase());
         h.cmd(
             device,
             &[
                 "init",
                 "--no-settings",
-                "--folder",
-                folder.to_str().unwrap(),
                 "--provider",
                 "folder",
                 "--path",
@@ -576,10 +584,13 @@ fn an_account_in_a_folder_waits_for_its_drive() {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     let fp = json(&out)["data"]["fingerprint"].as_str().unwrap().to_string();
     assert_eq!(code(&h.run("a", &["devices", "approve", &fp])), 0);
-    std::fs::write(h.path("A/note.txt"), "hello").unwrap();
+    std::fs::write(h.path("A/Documents/note.txt"), "hello").unwrap();
     assert_eq!(code(&h.run("a", &["sync"])), 0);
     assert_eq!(code(&h.run("b", &["sync"])), 0);
-    assert_eq!(std::fs::read_to_string(h.path("B/note.txt")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(h.path("B/Documents/note.txt")).unwrap(),
+        "hello"
+    );
 
     // the drive unplugged: where it mounts is an empty folder, and stays one
     let away = h.path("drive.away");
@@ -688,7 +699,7 @@ fn watch_stops_at_once_on_sigterm() {
 fn a_deleted_file_is_listed_and_put_back() {
     let h = Home::new();
     h.create();
-    let file = h.path("A/gone.txt");
+    let file = h.path("A/Documents/gone.txt");
     std::fs::write(&file, "keep me").unwrap();
     assert_eq!(code(&h.run("a", &["sync"])), 0);
     std::fs::remove_file(&file).unwrap();
@@ -696,9 +707,9 @@ fn a_deleted_file_is_listed_and_put_back() {
 
     let v = json(&h.run("a", &["deleted"]));
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(v["data"][0]["relative"], "gone.txt");
+    assert_eq!(v["data"][0]["relative"], "Documents/gone.txt");
     assert_eq!(v["data"][0]["path"], file.to_string_lossy().as_ref());
-    assert_eq!(stdout(&h.run("a", &["deleted", "--ids-only"])), "gone.txt\n");
+    assert_eq!(stdout(&h.run("a", &["deleted", "--ids-only"])), "Documents/gone.txt\n");
     let path = file.to_string_lossy().into_owned();
     let at = v["data"][0]["version"].to_string();
     let back = json(&h.run("a", &["restore", &path, "--at", &at, "--to", &path]));
@@ -715,13 +726,15 @@ fn a_deleted_file_is_listed_and_put_back() {
 fn versions_find_a_folder_another_computer_added() {
     let h = Home::new();
     let (repo, coord) = (h.path("repo"), h.path("coord"));
-    // Pictures named in another language here
-    std::fs::create_dir_all(h.path("home/.config")).unwrap();
-    std::fs::write(
-        h.path("home/.config/user-dirs.dirs"),
-        "XDG_PICTURES_DIR=\"$HOME/Bilder\"\n",
-    )
-    .unwrap();
+    // Pictures named in another language on both computers
+    for home in ["A", "B"] {
+        std::fs::create_dir_all(h.path(&format!("{home}/.config"))).unwrap();
+        std::fs::write(
+            h.path(&format!("{home}/.config/user-dirs.dirs")),
+            "XDG_PICTURES_DIR=\"$HOME/Bilder\"\n",
+        )
+        .unwrap();
+    }
     let init = |device: &str, folders: &str| {
         let mut c = h.cmd(device, &["init", "--folders", folders, "--device", device]);
         _ = c.arg("--repo").arg(&repo).arg("--coordinator").arg(&coord);
@@ -735,11 +748,11 @@ fn versions_find_a_folder_another_computer_added() {
         .unwrap()
         .trim()
         .to_string();
-    let song = h.path("home/Notes/song.txt");
+    let song = h.path("A/Notes/song.txt");
     std::fs::create_dir_all(song.parent().unwrap()).unwrap();
     std::fs::write(&song, "la").unwrap();
     // and one that b skips
-    let cat = h.path("home/Bilder/cat.txt");
+    let cat = h.path("A/Bilder/cat.txt");
     std::fs::create_dir_all(cat.parent().unwrap()).unwrap();
     std::fs::write(&cat, "meow").unwrap();
     // any other folder of home is offered, and added by its path too
@@ -753,7 +766,7 @@ fn versions_find_a_folder_another_computer_added() {
             .collect()
     };
     assert_eq!(more(&list), ["Notes"], "{list}");
-    let notes = format!("{}/", h.path("home/Notes").display());
+    let notes = format!("{}/", h.path("A/Notes").display());
     let list = json(&h.run("a", &["folders", "add", &notes]));
     assert!(more(&list).is_empty(), "{list}");
     assert!(
@@ -772,8 +785,9 @@ fn versions_find_a_folder_another_computer_added() {
         .unwrap();
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     assert_eq!(code(&h.run("b", &["sync"])), 0);
-    for f in [&song, &cat] {
-        let v = json(&h.run("b", &["versions", &f.to_string_lossy()]));
+    // by where they are, or would be, on b
+    for f in ["B/Notes/song.txt", "B/Bilder/cat.txt"] {
+        let v = json(&h.run("b", &["versions", &h.path(f).to_string_lossy()]));
         assert_eq!(v["ok"], true, "{v}");
     }
     // skipped, with where it lives here
@@ -783,7 +797,7 @@ fn versions_find_a_folder_another_computer_added() {
         .iter()
         .find(|f| f["name"] == "Pictures")
         .expect("Pictures skipped");
-    assert_eq!(pictures["path"], h.path("home/Bilder").to_string_lossy().as_ref());
+    assert_eq!(pictures["path"], h.path("B/Bilder").to_string_lossy().as_ref());
     // added by its name here, it's the account's Pictures
     let ids = stdout(&h.run("b", &["folders", "add", "Bilder", "--ids-only"]));
     assert!(ids.lines().any(|l| l == "Pictures"), "{ids}");
@@ -825,7 +839,7 @@ fn versions_find_a_folder_another_computer_added() {
         serde_json::json!(["Pictures"]),
         "{list}"
     );
-    assert!(cat.exists());
+    assert!(cat.exists() && h.path("B/Bilder/cat.txt").exists());
 
     // groups of settings
     let s = json(&h.run("b", &["settings", "skip", "agents"]));
@@ -835,7 +849,7 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(s["data"]["skipped"], serde_json::json!([]), "{s}");
 
     // choosing, one thing at a time
-    let claude = h.path("home/.claude/keybindings.json");
+    let claude = h.path("B/.claude/keybindings.json");
     std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
     std::fs::write(&claude, "only here\n").unwrap();
     let claude = claude.to_string_lossy();
@@ -843,12 +857,12 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(s["data"]["choice"], "backup", "{s}");
     let s = json(&h.run("b", &["settings", "status"]));
     assert_eq!(s["data"]["own"], serde_json::json!([".claude/keybindings.json"]), "{s}");
-    let monitors = h.path("home/.config/hypr/monitors.lua");
+    let monitors = h.path("B/.config/hypr/monitors.lua");
     let monitors = monitors.to_string_lossy();
     // about the computer: backed up or off, never synced
     machine_error(&h.run("b", &["choose", &monitors, "sync"]), "usage", "usage");
     // an agent's instructions for every project are backed up only until chosen
-    let instructions = h.path("home/.claude/CLAUDE.md");
+    let instructions = h.path("B/.claude/CLAUDE.md");
     std::fs::write(&instructions, "on this computer, use its own tools\n").unwrap();
     let instructions = instructions.to_string_lossy();
     let s = json(&h.run("b", &["settings", "status"]));
@@ -878,9 +892,9 @@ fn versions_find_a_folder_another_computer_added() {
     machine_error(&h.run("b", &["choose", "Documents", "backup"]), "usage", "usage");
     machine_error(&h.run("b", &["choose", &claude]), "usage", "usage");
     // a link would be neither synced nor backed up from here
-    let real = h.path("home/dots-bashrc");
+    let real = h.path("B/dots-bashrc");
     std::fs::write(&real, "x\n").unwrap();
-    let bashrc = h.path("home/.bashrc");
+    let bashrc = h.path("B/.bashrc");
     std::os::unix::fs::symlink(&real, &bashrc).unwrap();
     machine_error(
         &h.run("b", &["choose", &bashrc.to_string_lossy(), "backup"]),
@@ -889,7 +903,7 @@ fn versions_find_a_folder_another_computer_added() {
     );
     std::fs::remove_file(&bashrc).unwrap();
     // a file in a folder, by this computer's ignore rules
-    let note = h.path("home/Documents/draft.md");
+    let note = h.path("B/Documents/draft.md");
     std::fs::create_dir_all(note.parent().unwrap()).unwrap();
     std::fs::write(&note, "x\n").unwrap();
     json(&h.run("b", &["choose", &note.to_string_lossy(), "off"]));
@@ -900,7 +914,7 @@ fn versions_find_a_folder_another_computer_added() {
     assert!(!rules.contains("draft.md"), "{rules}");
 
     // a folder of one's own, by name alone, and a usual one never synced
-    std::fs::create_dir_all(h.path("home/Work")).unwrap();
+    std::fs::create_dir_all(h.path("B/Work")).unwrap();
     let s = json(&h.run("b", &["choose", "Work", "sync"]));
     assert_eq!(s["data"]["what"], "Work", "{s}");
     let s = json(&h.run("b", &["choose", "Music", "sync"]));
@@ -955,7 +969,8 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
         &config,
         format!(
             "device = \"a\"\nfolder = \"{}\"\ncoordinator = \"bucket\"\nroot = \"{}\"\n\
-             [repo]\nrepository = \"opendal:dropbox\"\n[repo.options]\nroot = \"/omacloud\"\n",
+             [repo]\nrepository = \"opendal:dropbox\"\n[repo.options]\nroot = \"/omacloud\"\n\
+             [folders]\nadd = [\"Documents\"]\n",
             h.path("A").display(),
             "ab".repeat(32)
         ),
@@ -968,31 +983,33 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
     assert!(e["hint"].as_str().unwrap().contains("omacloud init"), "{e}");
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
-    // Old Omacloud network config: also told, and init cleans up network leftovers while keeping other files
+    // one folder synced whole, as the first versions did: every command says to
+    // set up again, and the daemon stops for good
     std::fs::write(
         &config,
         format!(
-            "device = \"a\"\nfolder = \"{}\"\ncoordinator = \"network\"\nroot = \"{}\"\n\
-             [repo]\nrepository = \"network\"\n[network]\nurl = \"https://omacloud.computer\"\n",
+            "device = \"a\"\nfolder = \"{}\"\ncoordinator = \"{}\"\nroot = \"{}\"\n\
+             [repo]\nrepository = \"{}\"\n",
             h.path("A").display(),
-            "ab".repeat(32)
+            h.path("coord").display(),
+            "ab".repeat(32),
+            h.path("repo").display(),
         ),
     )
     .unwrap();
-    let v = json(&h.run("a", &["status"]));
-    assert_eq!(v["data"]["storage_gone"], "the Omacloud network", "{v}");
-    machine_error(&h.run("a", &["sync"]), "storage_gone", "setup");
+    for command in ["status", "sync", "folders"] {
+        let e = machine_error(&h.run("a", &[command]), "whole_folder", "usage");
+        assert!(e["hint"].as_str().unwrap().contains("omacloud init"), "{e}");
+    }
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
     let data = h.path("a.d");
-    std::fs::create_dir_all(data.join("node/blobs")).unwrap();
-    std::fs::write(data.join("node/blobs/others"), "ciphertext").unwrap();
-    std::fs::write(data.join("account.seed"), "seed").unwrap();
+    std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("keep.me"), "mine").unwrap();
-    // init keeps the old setup aside, drops old network state, and sets up again
+    std::fs::write(h.path("A/Documents/mine.txt"), "mine").unwrap();
+    // init keeps the old setup aside and sets up again; the files stay
     h.create_fresh();
-    assert!(!data.join("node").exists() && !data.join("account.seed").exists());
-    assert!(data.join("keep.me").exists());
+    assert!(data.join("keep.me").exists() && h.path("A/Documents/mine.txt").exists());
     assert!(h.path("a.toml.before-bucket").exists());
     assert_eq!(json(&h.run("a", &["status"]))["data"]["repo"]["kind"], "path");
 }
@@ -1038,7 +1055,7 @@ fn a_damaged_join_code_or_an_old_invite_is_refused() {
 fn restore_over_an_existing_file_needs_yes() {
     let h = Home::new();
     h.create();
-    let file = h.path("A/hello.txt");
+    let file = h.path("A/Documents/hello.txt");
     std::fs::write(&file, "one").unwrap();
     assert_eq!(code(&h.run("a", &["sync"])), 0);
     let file_arg = file.to_string_lossy().into_owned();
@@ -1165,7 +1182,7 @@ fn gdrive_refuses_bucket_flags_under_either_name() {
 #[test]
 fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
     let h = Home::new();
-    let home = h.path("home");
+    let home = h.path("A");
     std::fs::create_dir_all(home.join("Documents/Notes/.icloud-notes")).unwrap();
     std::fs::write(home.join("Documents/Notes/.nosync"), "").unwrap();
     std::fs::write(home.join("Documents/Notes/.icloud-notes/state.json"), "local\n").unwrap();
@@ -1174,8 +1191,7 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
     std::fs::write(home.join("iCloud Drive/.nosync"), "").unwrap();
     std::fs::write(home.join("iCloud Drive/deck.txt"), "slides\n").unwrap();
 
-    // home-folders mode (`--folder` omitted, HOME set to scratch home)
-    let mut init = h.cmd(
+    let init = h.cmd(
         "a",
         &[
             "init",
@@ -1190,11 +1206,10 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
             "Documents",
         ],
     );
-    init.env("HOME", &home);
     let (out, exit) = on_tty(init);
     assert_eq!(exit, 0, "{out}");
 
-    let run_in = |args: &[&str]| h.cmd("a", args).env("HOME", &home).output().unwrap();
+    let run_in = |args: &[&str]| h.run("a", args);
 
     // both held folders are listed under `held` and off by default
     let list = json(&run_in(&["folders", "list"]));

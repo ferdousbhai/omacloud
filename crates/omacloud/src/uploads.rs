@@ -29,7 +29,7 @@ pub struct Uploads {
     seen: Option<Option<String>>,
     /// Inbox entry names left for another computer under this `(marker, folders)` pair,
     /// so we don't re-download them every minute while nothing changed.
-    skipped_for: Option<(Option<String>, Option<Vec<String>>)>,
+    skipped_for: Option<(Option<String>, Vec<String>)>,
     skipped: HashSet<String>,
     looked: Option<Instant>,
 }
@@ -53,10 +53,9 @@ impl Uploads {
     }
 
     /// Take in what's waiting, if it's time to look and something changed.
-    /// `folders` are the names this computer syncs, or `None` when it syncs
-    /// the whole of `root`. A failure is only logged: the next look tries
-    /// again.
-    pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: Option<&[String]>) {
+    /// `folders` are the names of the folders of `root` this computer syncs.
+    /// A failure is only logged: the next look tries again.
+    pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: &[String]) {
         if self.looked.is_some_and(|t| t.elapsed() < self.look_every) {
             return;
         }
@@ -65,7 +64,7 @@ impl Uploads {
             Ok(marker) => marker,
             Err(e) => return warn!("looking at the inbox: {e:#}"),
         };
-        let key = (marker.clone(), folders.map(<[String]>::to_vec));
+        let key = (marker.clone(), folders.to_vec());
         if self.skipped_for.as_ref() != Some(&key) {
             self.skipped.clear();
             self.skipped_for = Some(key);

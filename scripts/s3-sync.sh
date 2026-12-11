@@ -41,42 +41,48 @@ if [ -z "${S3_ENDPOINT:-}" ]; then
   S3_ENDPOINT=http://127.0.0.1:$(cat "$work/port")
 fi
 
-oc() { local dev=$1; shift; "$OMACLOUD" --config "$work/$dev.toml" --styled "$@"; }
+# each computer's home is a directory of the test's, its Documents the folder that syncs
+at_home() {
+  local home=$work/${1^^}; shift
+  mkdir -p "$home/Documents"
+  HOME=$home XDG_CONFIG_HOME=$home/.config XDG_DATA_HOME=$home/.local/share "$@"
+}
+oc() { local dev=$1; shift; at_home "$dev" "$OMACLOUD" --config "$work/$dev.toml" --styled "$@"; }
 # what prints a secret prints only to a terminal: give it one, as stdin and
 # stdout (stderr shows there too)
 on_tty() { SHELL=/bin/bash script -qefc "$(printf '%q ' "$@")" /dev/null </dev/null | tr -d '\r'; }
-oc_tty() { local dev=$1; shift; on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
+oc_tty() { local dev=$1; shift; at_home "$dev" on_tty "$OMACLOUD" --config "$work/$dev.toml" "$@"; }
 s3() { echo --provider s3 --endpoint "$S3_ENDPOINT" --region "${S3_REGION:-us-east-1}" --bucket "$1" --access-key-id "$S3_KEY"; }
-# computer $2, its files in folder $4, asks to join with code $3, and $1
-# approves it by fingerprint
+# computer $2 asks to join with code $3, and $1 approves it by fingerprint
 join() {
   local fp
-  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --folder "$work/$4" --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
+  fp=$(OMACLOUD_JOIN_CODE=$3 oc "$2" init --no-settings --device "$2" 2>&1 | sed -n "s/^this device's fingerprint: //p")
   oc "$1" devices 2>/dev/null | grep -q "$fp" || { echo "request not visible on $1"; exit 1; }
   oc "$1" devices approve "$fp" >/dev/null
 }
 # a computer's fingerprint, as its status says
-fingerprint() { "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
+fingerprint() { at_home "$1" "$OMACLOUD" --config "$work/$1.toml" --quiet status | python3 -c 'import json, sys; print(json.load(sys.stdin)["this_device"]["fingerprint"])'; }
 export OMACLOUD_SECRET_ACCESS_KEY=$S3_SECRET
 
 # shellcheck disable=SC2046
-oc_tty a init --no-settings --folder "$work/A" $(s3 "$S3_BUCKET") --device a >/dev/null
+oc_tty a init --no-settings $(s3 "$S3_BUCKET") --device a >/dev/null
 [ "$(stat -c %a "$work/a.toml")" = 600 ] || { echo "config with the bucket's key is readable by others"; exit 1; }
 
 # a second computer joins with a code, and is approved by fingerprint
-join a b "$(oc_tty a join-code | grep '^omacloud-join-')" B
+join a b "$(oc_tty a join-code | grep '^omacloud-join-')"
+A=$work/A/Documents B=$work/B/Documents C=$work/C/Documents
 
-mkdir -p "$work/A/docs"
-echo "over s3" >"$work/A/docs/a.txt"
-head -c 5000000 /dev/urandom >"$work/A/big.bin"
+mkdir -p "$A/docs"
+echo "over s3" >"$A/docs/a.txt"
+head -c 5000000 /dev/urandom >"$A/big.bin"
 oc a sync >/dev/null
 oc b sync >/dev/null
-echo "back from b" >"$work/B/docs/b.txt"
-rm "$work/B/big.bin"
+echo "back from b" >"$B/docs/b.txt"
+rm "$B/big.bin"
 oc b sync >/dev/null
 oc a sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/B"
-[ ! -e "$work/A/big.bin" ]
+diff -r --no-dereference "$A" "$B"
+[ ! -e "$A/big.bin" ]
 # the code that opens the files in a browser names this bucket and its key
 code=$(oc_tty a web-code | grep '^omacloud-web-')
 python3 - "${code#omacloud-web-}" "$S3_BUCKET" "$S3_KEY" <<'PY'
@@ -106,17 +112,17 @@ echo "two computers: ok"
 # a provider having a moment: reads are tried again, and nothing shows
 if [ -n "$keys" ]; then
   echo flaky >>"$keys"
-  echo "through a bad moment" >"$work/A/docs/flaky.txt"
+  echo "through a bad moment" >"$A/docs/flaky.txt"
   oc a sync >/dev/null
   oc b sync >/dev/null
-  diff -r --no-dereference "$work/A" "$work/B"
+  diff -r --no-dereference "$A" "$B"
   sed -i '/^flaky$/d' "$keys"
   echo "retries: ok"
 fi
 
 # the status names the bucket, and never its key
 oc a status | grep -q "bucket $S3_BUCKET"
-if "$OMACLOUD" --config "$work/a.toml" status --json | grep -q "$S3_SECRET"; then
+if at_home a "$OMACLOUD" --config "$work/a.toml" status --json | grep -q "$S3_SECRET"; then
   echo "the bucket's secret in status"; exit 1
 fi
 # out of reach (a laptop offline): the status as last heard, and says so
@@ -131,17 +137,17 @@ echo "status offline took $((SECONDS - started)) s"
 rm -rf "$work/off.d" "$work/off.toml"
 
 # a wrong code for this bucket is refused
-OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings --folder "$work/X" $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \
+OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings $(s3 "$S3_BUCKET") --device x >/dev/null 2>&1 \
   && { echo "a bad recovery code got in"; exit 1; }
 
 # rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new root in the same bucket
-join a r "$(oc_tty a join-code | grep '^omacloud-join-')" R
+join a r "$(oc_tty a join-code | grep '^omacloud-join-')"
 oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
-echo "after rotation" >"$work/A/docs/rotated.txt"
+echo "after rotation" >"$A/docs/rotated.txt"
 oc a sync >/dev/null
 oc b sync >/dev/null
-diff -r --no-dereference "$work/A" "$work/B"
+diff -r --no-dereference "$A" "$B"
 echo "rotation: ok"
 
 # leaving: plain restic reads the bucket with what export prints
@@ -157,14 +163,14 @@ fi
 
 # object-lock accounts keep their records in a second bucket
 # shellcheck disable=SC2046
-oc_tty lock init --no-settings --folder "$work/Lock" $(s3 "$S3_BUCKET2") --root /data --coordination-bucket "$S3_BUCKET3" --device lock >"$work/lock.out" \
+oc_tty lock init --no-settings $(s3 "$S3_BUCKET2") --root /data --coordination-bucket "$S3_BUCKET3" --device lock >"$work/lock.out" \
   || { grep -a -i 'error\|hint' "$work/lock.out"; exit 1; }
-echo "kept" >"$work/Lock/kept.txt"
+echo "kept" >"$work/LOCK/Documents/kept.txt"
 oc lock sync >/dev/null
 echo "second bucket: ok"
 
 # a lost computer: removed, then the key changes, sealed to the rest
-join a c "$(oc_tty a join-code | grep '^omacloud-join-')" C
+join a c "$(oc_tty a join-code | grep '^omacloud-join-')"
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null
@@ -185,7 +191,7 @@ if [ -n "${S3_KEY2:-}" ]; then
   done
   # a daemon running when its key changes restarts into the new one
   ended=0
-  timeout 30 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >"$work/a-watch.log" 2>&1 &
+  at_home a timeout 30 "$OMACLOUD" --config "$work/a.toml" watch --poll 1 >"$work/a-watch.log" 2>&1 &
   daemon=$!
   for _ in $(seq 50); do
     grep -q "watching " "$work/a-watch.log" 2>/dev/null && break
@@ -200,13 +206,13 @@ if [ -n "${S3_KEY2:-}" ]; then
     # the old key goes at the provider: the removed computer has only that
     echo "$S3_KEY2" >"$keys"
     # a failure is the error object on stderr's last line; stdout holds only a result
-    b_says=$("$OMACLOUD" --config "$work/b.toml" sync --json 2>&1 >/dev/null | tail -n 1 || true)
+    b_says=$(at_home b "$OMACLOUD" --config "$work/b.toml" sync --json 2>&1 >/dev/null | tail -n 1 || true)
     echo "$b_says" | grep -q '"key_refused"' || { echo "$b_says"; echo "the old key still works"; exit 1; }
   fi
-  echo "after the key change" >"$work/A/docs/rekeyed.txt"
+  echo "after the key change" >"$A/docs/rekeyed.txt"
   oc a sync >/dev/null
   oc c sync >/dev/null
-  diff -r --no-dereference "$work/A" "$work/C"
+  diff -r --no-dereference "$A" "$C"
 fi
 echo "lost computer: ok"
 
