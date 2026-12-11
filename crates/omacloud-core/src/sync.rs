@@ -302,6 +302,11 @@ pub struct State {
     /// The head this device last told the coordinator it synced.
     #[serde(default)]
     pub told_synced: u64,
+    /// Where the coordinator's logs ended at the last sync (see
+    /// [`Coordinator::look_ahead`]): a log only grows at its end, so the
+    /// next sync looks on from there instead of listing it whole.
+    #[serde(default)]
+    pub logs: BTreeMap<String, u64>,
     /// What `base` has that was left out here as of the last sync: folders,
     /// subfolders and settings. One that comes back was out of step with
     /// `base` while it was away.
@@ -2499,26 +2504,35 @@ impl Engine {
         }
     }
 
+    /// The account's devices, keys and latest head, verified.
+    fn read_account(&mut self) -> Result<Option<Head>> {
+        // head first, then the index: a writer's index lands before its
+        // head, so this index covers every blob the head needs
+        self.state.devices.advance(self.coord.as_ref())?;
+        self.check_membership()?;
+        // Resume any rotation interrupted between `append(head)` and `append_epoch(record)`.
+        if let Some(pending) = self.state.pending_rotation.clone() {
+            if self.coord.head()?.is_some_and(|h| h.epoch >= pending.epoch) {
+                _ = self.coord.append_epoch(&pending)?;
+            }
+            self.state.pending_rotation = None;
+            self.save_state()?;
+        }
+        self.ensure_key()?;
+        self.state.heads.advance(self.coord.as_ref(), &self.state.devices)
+    }
+
     fn sync_rounds(&mut self) -> Result<Stats> {
         let mut stats = Stats::default();
         for _ in 0..MAX_ROUNDS {
             // the folder's rules file syncs too, so reread it every cycle
             self.ignores = Ignores::load(&self.folder, &self.ignore_rules)?;
             self.refresh_dormant();
-            // head first, then the index: a writer's index lands before its
-            // head, so this index covers every blob the head needs
-            self.state.devices.advance(self.coord.as_ref())?;
-            self.check_membership()?;
-            // Resume any rotation interrupted between `append(head)` and `append_epoch(record)`.
-            if let Some(pending) = self.state.pending_rotation.clone() {
-                if self.coord.head()?.is_some_and(|h| h.epoch >= pending.epoch) {
-                    _ = self.coord.append_epoch(&pending)?;
-                }
-                self.state.pending_rotation = None;
-                self.save_state()?;
-            }
-            self.ensure_key()?;
-            let head = self.state.heads.advance(self.coord.as_ref(), &self.state.devices)?;
+            self.state.logs = self.coord.look_ahead(&self.state.logs)?;
+            let head = self.read_account();
+            // reads after the sync's own look for themselves
+            self.coord.look_again();
+            let head = head?;
             let epoch = self.secret()?.0;
             if let Some(h) = head.as_ref().filter(|h| h.epoch > epoch) {
                 // a rotation's head lands before its key record

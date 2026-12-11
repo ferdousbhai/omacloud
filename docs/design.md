@@ -301,8 +301,9 @@ are until there are numbers measured on R2 (the idle figures in
 
 - Each sync round opens the repository again, two billed listings.
 - Each sync reads every epoch record again (`EpochChain::advance`).
-- Each process lists each log once when it starts, then finds new entries
-  one HEAD at a time (`last_seq`).
+- A computer lists a log only the first time it reads it; after that it
+  keeps where each log ended and looks for new entries from there, one HEAD
+  at a time, the four logs side by side (`look_ahead`).
 - A computer writes its `synced` record each time its base moves.
 - Reading a computer's grants lists all of `grants/`.
 - Coordination reads with its own 16 readers, whatever the `connections`

@@ -121,6 +121,16 @@ pub enum HeadError {
 /// the account's bucket ([`crate::BucketCoordinator`]) and a directory (tests,
 /// development). It is trusted for availability only.
 pub trait Coordinator: Send + Sync {
+    /// Find where each log ends, all at once, from `ends` (what this
+    /// returned last time) on, so the next read of each needn't look again;
+    /// returns the ends found. The default finds nothing: each read looks.
+    fn look_ahead(&self, _ends: &BTreeMap<String, u64>) -> Result<BTreeMap<String, u64>> {
+        Ok(BTreeMap::new())
+    }
+    /// Forget the ends [`Self::look_ahead`] found that no read took yet:
+    /// from here on each read looks again.
+    fn look_again(&self) {}
+
     /// The latest head, if any.
     fn head(&self) -> Result<Option<Head>>;
     /// All heads with `seq > after`, in order.

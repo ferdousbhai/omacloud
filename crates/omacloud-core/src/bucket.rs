@@ -16,7 +16,7 @@
 //! every device holds it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -379,6 +379,9 @@ pub struct BucketCoordinator {
     /// The last seq seen per log; appends only add at the end, so finding
     /// the latest is probing forward from here.
     last: Mutex<HashMap<&'static str, u64>>,
+    /// Logs [`Coordinator::look_ahead`] found the end of and nothing read
+    /// since: the next read takes that end instead of looking again.
+    fresh: Mutex<HashSet<&'static str>>,
     /// The change marker as last written here, until asked for.
     touched: Mutex<Option<String>>,
 }
@@ -400,6 +403,7 @@ impl BucketCoordinator {
             op: Operator::new(op)?,
             once: Operator::new(once)?,
             last: Mutex::new(HashMap::new()),
+            fresh: Mutex::new(HashSet::new()),
             touched: Mutex::new(None),
         })
     }
@@ -519,6 +523,11 @@ impl BucketCoordinator {
     /// write one, and it mustn't send a device reading up to it.
     fn last_seq(&self, kind: &'static str) -> Result<u64> {
         let known = self.last.lock().unwrap().get(kind).copied();
+        if let Some(seq) = known
+            && self.fresh.lock().unwrap().remove(kind)
+        {
+            return Ok(seq);
+        }
         let mut seq = match known {
             Some(s) => s,
             None => {
@@ -608,6 +617,9 @@ impl BucketCoordinator {
     }
 }
 
+/// The logs a sync reads, each numbered from 1.
+const LOGS: [&str; 4] = ["devices", "epochs", "keys", "heads"];
+
 impl Coordinator for BucketCoordinator {
     /// Whether the key reaches the bucket and the bucket refuses to create
     /// an object twice, which everything here relies on: [`NoCreateOnly`] if
@@ -626,6 +638,34 @@ impl Coordinator for BucketCoordinator {
         anyhow::ensure!(!second?, NoCreateOnly);
         deleted.context("deleting from the storage")?;
         Ok(())
+    }
+    fn look_ahead(&self, ends: &BTreeMap<String, u64>) -> Result<BTreeMap<String, u64>> {
+        self.look_again();
+        {
+            let mut last = self.last.lock().unwrap();
+            for kind in LOGS {
+                if let Some(&end) = ends.get(kind) {
+                    let seen = last.entry(kind).or_insert(0);
+                    *seen = (*seen).max(end);
+                }
+            }
+        }
+        // a log is read one entry at a time: the logs side by side
+        let found = std::thread::scope(|scope| {
+            let lookers: Vec<_> = LOGS
+                .map(|kind| scope.spawn(move || self.last_seq(kind).map(|seq| (kind, seq))))
+                .into_iter()
+                .collect();
+            lookers
+                .into_iter()
+                .map(|l| l.join().expect("a look"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        self.fresh.lock().unwrap().extend(LOGS);
+        Ok(found.into_iter().map(|(kind, seq)| (kind.to_string(), seq)).collect())
+    }
+    fn look_again(&self) {
+        self.fresh.lock().unwrap().clear();
     }
     fn head(&self) -> Result<Option<Head>> {
         self.latest("heads")
