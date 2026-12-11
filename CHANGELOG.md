@@ -21,6 +21,18 @@
   command run beside the daemon keeps the address other computers ring it at.
 - `omacloud init` names every missing option for a provider at once.
 - Release builds are about 15% smaller.
+- Faster, lighter sync:
+  - A computer joining pulls big files a few at a time: its first pull peaked at 1.3 GB of
+    memory and now stays near 300 MB, and the daemon hands memory back after each sync.
+  - Files already in place are compared by hashing them here instead of downloading the other
+    copy: a computer whose files were copied over joins in 0.75 s instead of 4 s, with no
+    conflict copies.
+  - A sync after 1,000 new files takes under a second instead of 50.
+  - A sync asks pacman only when packages changed, and needs fewer round trips to storage.
+  - A computer joining reads only the newest version's record, and tidying deletes the records
+    of versions it let go.
+- A new computer's Omarchy settings that were never changed take the account's edits instead of
+  waiting to be resolved.
 - The connector for agents that aren't on your computers is gone: `omacloud agents` (`connect`,
   `disconnect`), the connector omacloud.computer ran for subscribers, and the legacy `connector`
   plan. It served neither keeping your files, settings, agents and keys the same on every
