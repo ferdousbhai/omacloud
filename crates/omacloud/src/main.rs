@@ -401,7 +401,6 @@ enum Page {
     Devices,
     Settings,
     Secrets,
-    Recovery,
 }
 
 /// Where the window's program is: OMACLOUD_APP, else `lib/omacloud/omacloud-app` beside this program's

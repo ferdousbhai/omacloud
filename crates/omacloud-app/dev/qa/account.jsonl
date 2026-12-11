@@ -102,16 +102,10 @@
 {"do":"wait","toasts":["Synced"]}
 {"do":"wait","role":"label","name":"Synced just now · in harbour-files at https://fsn1.your-objectstorage.com","visible":true}
 
-# Devices. A file's choice is a drop-down, which End and Enter change to its last; the join code is shown.
+# Devices: the join code is shown.
 {"do":"click","role":"toggle-button","name":"Devices"}
 {"do":"wait","role":"button","name":"Approve…","visible":true}
 {"do":"shot","path":"devices.png"}
-{"do":"click","role":"combo-box","in":{"role":"list-item","name":".claude/CLAUDE.md"}}
-{"do":"key","keys":"End"}
-{"do":"wait","focus":{"role":"list-item","name":"Off"}}
-{"do":"key","keys":"Return"}
-{"do":"wait","toasts":["Changed here"]}
-{"do":"wait","focus":{"role":"combo-box","name":""}}
 {"do":"click","role":"button","name":"Show Join Code"}
 {"do":"wait","dialog":"Join code"}
 {"do":"shot","path":"join-code.png"}
@@ -198,9 +192,8 @@
 {"do":"wait","dialog":null}
 {"do":"wait","toasts":["Wrote 2 files"]}
 
-{"do":"click","role":"toggle-button","name":"Recovery"}
 {"do":"wait","role":"group","name":"If you lose everything","visible":true}
-{"do":"shot","path":"recovery.png"}
+{"do":"shot","path":"keys.png"}
 
 # A narrow window: the tabs keep their icons, and the pages their column. The first resize stops at the width the
 # tabs need with their labels, which drop below 700 px; the second then gets there.

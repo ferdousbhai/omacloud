@@ -1,12 +1,12 @@
-//! The Omacloud window: account, devices, settings sync, secrets and
-//! recovery. It works through the `omacloud` CLI (`status` to read, the
+//! The Omacloud window: account, devices, settings sync, and the keys and
+//! recovery code. It works through the `omacloud` CLI (`status` to read, the
 //! usual subcommands to act, all with `--json`: it reads the envelope's
 //! `data`, or its `error`), so it holds no keys or state of its own and never
 //! races the daemon over them. The commands that print a secret (`init`,
 //! `join-code`) print it only to a terminal: the app runs those on a
 //! pseudo-terminal of its own.
 //!
-//! `omacloud open [overview|devices|settings|secrets|recovery]` starts it on
+//! `omacloud open [overview|devices|settings|secrets]` starts it on
 //! that page: the CLI execs this program, installed as
 //! /usr/lib/omacloud/omacloud-app. `OMACLOUD_BIN` picks the CLI (default:
 //! `omacloud` on PATH; `omacloud open` hands on itself) and `OMACLOUD_CONFIG`
@@ -408,7 +408,6 @@ struct Ui {
     devices: gtk::Box,
     settings: gtk::Box,
     secrets: gtk::Box,
-    recovery: gtk::Box,
     /// Whether the overview page holds setup, which may be partway through.
     setting_up: Cell<bool>,
     /// Setup's pages while they are shown, for drawing them again in another language.
@@ -425,8 +424,6 @@ struct Ui {
     sizes: RefCell<HashMap<String, (u64, Instant)>>,
     /// Paths currently being weighed by a background `du`.
     sizing: RefCell<HashSet<String>>,
-    /// The desktop's file chooser, through its portal (the scripted QA answers in the portal's place).
-    picker: Rc<dyn omui::FilePicker>,
 }
 
 /// Makes `child` all that a page of the window holds.
@@ -529,7 +526,6 @@ impl Ui {
                 put(&self.devices, &devices(self, &s));
                 put(&self.settings, &settings(self, &s));
                 put(&self.secrets, &secrets(self, &s));
-                put(&self.recovery, &recovery());
                 if let Some(path) = focus {
                     focus_at(root, &path);
                 }
@@ -545,13 +541,7 @@ impl Ui {
                     "unavailable" if e.omacloud => tr!("Can't reach your storage: {}", e.shown()),
                     _ => e.shown(),
                 };
-                for page in [
-                    &self.overview,
-                    &self.devices,
-                    &self.settings,
-                    &self.secrets,
-                    &self.recovery,
-                ] {
+                for page in [&self.overview, &self.devices, &self.settings, &self.secrets] {
                     put(
                         page,
                         &EmptyState::new(Some(name::CLOUD), &tr("Nothing to show yet"), Some(&why)).widget,
@@ -637,12 +627,11 @@ type Response = (&'static str, fn() -> String, Appearance);
 /// typed into. A dialog holds them back while it is open (omui's `Dialog`).
 /// Ctrl+Q and Ctrl+W are omui's [`omui::quit_keys`]; `?` and F1 open the
 /// list of them all ([`shortcut_sections`]).
-const SHORTCUTS: [(&str, &[&str], &str); 12] = [
+const SHORTCUTS: [(&str, &[&str], &str); 11] = [
     ("win.page('overview')", &["<Control>1"], "Ctrl+1"),
     ("win.page('devices')", &["<Control>2"], "Ctrl+2"),
     ("win.page('settings')", &["<Control>3"], "Ctrl+3"),
     ("win.page('secrets')", &["<Control>4"], "Ctrl+4"),
-    ("win.page('recovery')", &["<Control>5"], "Ctrl+5"),
     ("win.sync", &["<Control>r"], "Ctrl+R"),
     // a page's own: each presses the button of that name on the page in view
     ("win.press('Show…')", &["<Control>d"], "Ctrl+D"),
@@ -668,7 +657,6 @@ fn shortcut_sections() -> Vec<omui::ShortcutSection> {
                 ("Ctrl+2", &tr("Devices")),
                 ("Ctrl+3", &tr("Omarchy settings")),
                 ("Ctrl+4", &tr("Keys")),
-                ("Ctrl+5", &tr("Recovery")),
             ],
         ),
         omui::ShortcutSection::new(
@@ -784,8 +772,7 @@ fn page_title(tag: &str) -> String {
         "devices" => tr("Devices"),
         // Omarchy is a name: the page of its settings
         "settings" => tr("Omarchy"),
-        "secrets" => tr("Keys"),
-        _ => tr("Recovery"),
+        _ => tr("Keys"),
     }
 }
 
@@ -799,12 +786,11 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     let stack = gtk::Stack::new();
     // the tabs follow the pages as they are added, and their titles
     let header = omui::header(Some(omui::tabs(&stack).upcast_ref()));
-    const PAGES: [(&str, &str); 5] = [
+    const PAGES: [(&str, &str); 4] = [
         ("overview", name::CLOUD),
         ("devices", name::COMPUTER),
         ("settings", name::SETTINGS),
         ("secrets", name::KEY),
-        ("recovery", name::USERS),
     ];
     let holders: Vec<gtk::Box> = PAGES
         .iter()
@@ -859,8 +845,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         .height_request(400)
         .build();
     window.set_titlebar(Some(&header));
-    let [overview, devices, settings, secrets, recovery]: [gtk::Box; 5] =
-        holders.try_into().expect("a holder for each page");
+    let [overview, devices, settings, secrets]: [gtk::Box; 4] = holders.try_into().expect("a holder for each page");
     let ui = Rc::new(Ui {
         window: window.clone(),
         stack: stack.clone(),
@@ -870,7 +855,6 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         devices,
         settings,
         secrets,
-        recovery,
         setting_up: Cell::new(false),
         setup_nav: RefCell::new(None),
         status: RefCell::new(None),
@@ -878,7 +862,6 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         busy: InFlight::default(),
         sizes: RefCell::default(),
         sizing: RefCell::default(),
-        picker: Rc::new(omui::PortalFilePicker::new()),
     });
     shortcuts(app, &ui);
     // the same action as Ctrl+R
@@ -1725,10 +1708,11 @@ fn synced_when(t: u64) -> String {
     }
 }
 
-fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
-    let (page, column) = page();
-
-    let sync = Group::new("", "");
+/// Find files by meaning: opens Recall. Only where Recall is installed.
+fn recall_row(ui: &Rc<Ui>) -> Option<Row> {
+    if !on_path("recall", std::env::var_os("PATH").as_deref()) {
+        return None;
+    }
     let search = row(
         &tr("Find files by meaning"),
         &tr("Optional Recall · searches folders selected in Recall settings"),
@@ -1754,6 +1738,13 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         );
     });
     search.add_suffix(&launch);
+    Some(search)
+}
+
+fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
+    let (page, column) = page();
+
+    let sync = Group::new("", "");
     let folders = &s["folders"];
     let mut folder_groups = Vec::new();
     let mut folder_group_row = None;
@@ -1837,7 +1828,9 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         files.add(&online.widget);
     }
     files.add(&deleted.widget);
-    files.add(&search.widget);
+    if let Some(search) = recall_row(ui) {
+        files.add(&search.widget);
+    }
     column.append(&files.widget);
 
     // for support and the curious
@@ -2528,52 +2521,6 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     }
     column.append(&g.widget);
 
-    let browsers = array(&s["browsers"]);
-    if !browsers.is_empty() {
-        let g = Group::new(
-            &tr("Browsers that stay signed in"),
-            &tr("A phone or another device that opens your files in its browser without a new code each time."),
-        );
-        for b in browsers {
-            let (name, id) = (text(&b["name"]), text(&b["id"]));
-            let lock = if b["lock"] == "passkey" {
-                tr("Opens with its fingerprint or face")
-            } else {
-                tr("Opens for anyone who can unlock it")
-            };
-            let rw = row(&name, &lock);
-            let remove = button(&tr("Remove…"), Some("flat"));
-            let ui2 = ui.clone();
-            remove.connect_clicked(move |_| {
-                let ui3 = ui2.clone();
-                let id = id.clone();
-                let name = name.clone();
-                ui2.confirm(
-                    move || tr!("Remove {}?", name),
-                    || {
-                        tr(
-                            "Omacloud changes your keys so it can't open anything. That uploads everything again, so \
-                             it can take a while, and every browser that stays signed in has to be paired again.",
-                        )
-                    },
-                    &[("remove", || tr("Remove"), Appearance::Destructive)],
-                    move |_| {
-                        cut_off(
-                            &ui3,
-                            &["omacloud", "browsers", "remove", id.as_str(), "--yes"],
-                            storage_kind,
-                        )
-                    },
-                );
-            });
-            rw.add_suffix(&remove);
-            g.add(&rw.widget);
-        }
-        column.append(&g.widget);
-    }
-
-    column.append(&each_computer(ui, &s["choices"]).widget);
-
     let removed = array(&s["removed"]);
     if !removed.is_empty() {
         let g = Group::new(&tr("Removed"), "");
@@ -2585,157 +2532,6 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     page
 }
 
-/// What a computer's choice for something is called.
-fn choice_label(word: &str) -> String {
-    match word {
-        "sync" => tr("Synced"),
-        "backup" => tr("Backed up only"),
-        "off" => tr("Off"),
-        _ => tr("Not known"),
-    }
-}
-
-/// What each computer keeps, one expandable row per computer: its folders,
-/// settings and settings files, each marked synced, backed up only or off.
-/// This computer's settings files are chosen here; folders and settings by
-/// their switches.
-fn each_computer(ui: &Rc<Ui>, choices: &Value) -> Group {
-    const WORDS: [&str; 3] = ["sync", "backup", "off"];
-    let marker = |w: &str| match w {
-        "sync" => name::REFRESH,
-        "backup" => name::DRIVE,
-        "off" => name::UNAVAILABLE,
-        _ => name::QUESTION,
-    };
-    let g = Group::new(
-        &tr("What each computer keeps"),
-        &tr("Synced: the same on every computer. Backed up only: kept from that computer, not synced. Off: neither."),
-    );
-    let me = text(&choices["this_device"]);
-    let items = array(&choices["items"]);
-    for device in array(&choices["devices"]) {
-        let device = text(device);
-        let here = device == me;
-        let x = ExpanderRow::new(&device, &if here { tr("This computer") } else { String::new() });
-        x.set_expanded(here);
-        x.add_prefix(&omui::icon(name::COMPUTER));
-        let all_settings = items
-            .iter()
-            .find(|i| i["name"] == "settings")
-            .and_then(|i| i["choices"][&device].as_str())
-            .unwrap_or("-");
-        let mut heading = "";
-        for item in items {
-            let word = item["choices"][&device].as_str().unwrap_or("-");
-            let name = text(&item["name"]);
-            let section = if item["kind"] == "folders" {
-                "folders"
-            } else {
-                "settings"
-            };
-            // with settings off, its groups and files say nothing more
-            if section == "settings" && all_settings != "sync" && name != "settings" {
-                continue;
-            }
-            if section != heading {
-                heading = section;
-                let h = gtk::Label::builder()
-                    .label(if section == "folders" {
-                        tr("Folders")
-                    } else {
-                        tr("Settings")
-                    })
-                    .xalign(0.0)
-                    .margin_top(12)
-                    .margin_bottom(6)
-                    .margin_start(12)
-                    .build();
-                h.add_css_class("heading");
-                x.add_row(&h);
-            }
-            let kind = match item["kind"].as_str().unwrap_or_default() {
-                "folders" => String::new(),
-                "settings" if name == "settings" => tr("All of them"),
-                "settings" => tr("A group"),
-                _ => tr("A file"),
-            };
-            let title = if name == "settings" {
-                tr("Omarchy settings")
-            } else {
-                name.clone()
-            };
-            let r = Row::new(&title, &kind);
-            let icon = omui::icon(marker(word));
-            icon.set_tooltip_text(Some(&choice_label(word)));
-            if word != "sync" {
-                icon.add_css_class("dim-label");
-            }
-            r.add_prefix(&icon);
-            if here && item["kind"] == "files" {
-                let labels: Vec<String> = WORDS.iter().map(|w| choice_label(w)).collect();
-                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-                let pick = gtk::DropDown::from_strings(&labels);
-                pick.set_valign(gtk::Align::Center);
-                if let Some(i) = WORDS.iter().position(|w| *w == word) {
-                    pick.set_selected(i as u32);
-                }
-                let ui = ui.clone();
-                pick.connect_selected_notify(move |p| {
-                    if let Some(w) = WORDS.get(p.selected() as usize) {
-                        ui.act(&["omacloud", "choose", "--", &name, w], &tr("Changed here"));
-                    }
-                });
-                r.add_suffix(&pick);
-            } else {
-                let l = gtk::Label::new(Some(&choice_label(word)));
-                l.add_css_class("dim-label");
-                r.add_suffix(&l);
-            }
-            x.add_row(&r.widget);
-        }
-        if here && all_settings == "sync" {
-            // a settings file not listed yet: backed up only, to start
-            let add = row(
-                &tr("Back up a settings file only"),
-                &tr("like ~/.claude/CLAUDE.md, not synced"),
-            );
-            let b = button(&tr("Choose…"), Some("flat"));
-            let ui = ui.clone();
-            b.connect_clicked(move |_| back_up_only(&ui));
-            add.add_suffix(&b);
-            x.add_row(&add.widget);
-        }
-        g.add(&x.widget);
-    }
-    g
-}
-
-/// Asks the desktop's file chooser for a settings file to back up only. A
-/// chooser that can't be shown says why, in the window.
-fn back_up_only(ui: &Rc<Ui>) {
-    let options = omui::PickOptions {
-        folder: std::env::var_os("HOME").map(Into::into),
-        accept_label: Some(tr("Back Up")),
-        ..omui::PickOptions::new(&tr("Back up only"))
-    };
-    let ui2 = ui.clone();
-    ui.picker.open(
-        options,
-        Box::new(move |picked| match picked {
-            Ok(files) => {
-                if let Some(path) = files.first() {
-                    ui2.act(
-                        &["omacloud", "choose", "--", &path.to_string_lossy(), "backup"],
-                        &tr("Backed up only"),
-                    );
-                }
-            }
-            Err(omui::PickError::Cancelled) => {}
-            Err(failed) => ui2.toast(&failed.to_string()),
-        }),
-    );
-}
-
 #[derive(Clone, Copy)]
 enum StorageKind {
     Bucket,
@@ -2743,8 +2539,8 @@ enum StorageKind {
     Gdrive,
 }
 
-/// A computer lost or stolen, or a browser that stayed signed in: removed by
-/// `argv`, and cut off as far as the storage allows.
+/// A computer lost or stolen: removed by `argv`, and cut off as far as the
+/// storage allows.
 fn cut_off(ui: &Rc<Ui>, argv: &[&str], storage: StorageKind) {
     let wait = move || match storage {
         StorageKind::Dropbox => tr(
@@ -2976,6 +2772,7 @@ fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
             &tr("ssh and gpg keys and tokens travel with settings sync. Turn it on under Omarchy."),
         );
         column.append(&g.widget);
+        column.append(&if_you_lose_everything().widget);
         return page;
     }
     let g = Group::new(
@@ -3022,6 +2819,7 @@ fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         g.add(&rw.widget);
     }
     column.append(&g.widget);
+    column.append(&if_you_lose_everything().widget);
     page
 }
 
@@ -3123,20 +2921,16 @@ fn restore_secrets(ui: &Rc<Ui>, device: &str) {
     dialog.present(&ui.window);
 }
 
-fn recovery() -> gtk::ScrolledWindow {
-    let (page, column) = page();
-    column.append(
-        &Group::new(
-            &tr("If you lose everything"),
-            &tr(
-                "If you lose your recovery code and every computer, your files can't be recovered. Keep a copy of \
-                 the recovery code with someone you trust, or split it among several people with `omacloud \
-                 recovery split`.",
-            ),
-        )
-        .widget,
-    );
-    page
+/// What's lost with the recovery code and every computer: said at the end of Keys.
+fn if_you_lose_everything() -> Group {
+    Group::new(
+        &tr("If you lose everything"),
+        &tr(
+            "If you lose your recovery code and every computer, your files can't be recovered. Keep a copy of \
+             the recovery code with someone you trust, or split it among several people with `omacloud \
+             recovery split`.",
+        ),
+    )
 }
 
 /// The iCloud for Omarchy command on PATH that leaves iCloud, if any:
@@ -3148,9 +2942,13 @@ fn icloud_command() -> Option<&'static str> {
 }
 
 fn icloud_command_in(path: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    ["icloud", "icloud-session"].into_iter().find(|bin| on_path(bin, path))
+}
+
+/// Whether `bin` is a program in one of `path`'s directories.
+fn on_path(bin: &str, path: Option<&std::ffi::OsStr>) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    let path = path?;
-    ["icloud", "icloud-session"].into_iter().find(|bin| {
+    path.is_some_and(|path| {
         std::env::split_paths(path)
             .any(|d| std::fs::metadata(d.join(bin)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     })

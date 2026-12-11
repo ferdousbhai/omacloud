@@ -210,7 +210,6 @@ for it to close.
 | `Ctrl+2` | Devices |
 | `Ctrl+3` | Omarchy (settings sync) |
 | `Ctrl+4` | Keys |
-| `Ctrl+5` | Recovery |
 | `Ctrl+R` | Syncs now |
 | `Ctrl+D` | Overview: shows Recently Deleted |
 | `Ctrl+P` | Overview: opens your files on a phone |

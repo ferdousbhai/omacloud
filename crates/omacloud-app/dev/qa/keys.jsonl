@@ -31,8 +31,6 @@
 {"do":"wait","dialog":null}
 
 # The other pages. On one with a control, the keyboard goes to its first.
-{"do":"key","keys":"<Control>5"}
-{"do":"wait","role":"toggle-button","name":"Recovery","checked":true}
 {"do":"key","keys":"<Control>3"}
 {"do":"wait","role":"toggle-button","name":"Omarchy","checked":true}
 {"do":"wait","focus":{"role":"switch","name":"Sync settings on this device"}}
