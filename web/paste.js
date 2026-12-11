@@ -103,8 +103,12 @@ export function linked(hash) {
 export function pasted(words) {
 	const fromCode = webCode(words);
 	if (fromCode) return fromCode;
-	// a value in single quotes after NAME=, without the breaks a copy put in it
-	const quoted = (name) => words.match(new RegExp(`${loose(name)}\\s*=\\s*'([^']*)'`))?.[1].replace(/\s+/g, "");
+	// the value after NAME=, without the breaks a copy put in it: in single
+	// quotes, or bare up to the next space, as export leaves a plain one
+	const value = (name) => {
+		const found = words.match(new RegExp(`${loose(name)}\\s*=\\s*(?:'([^']*)'|([^ \\t'\\\\]+))`));
+		return (found?.[1] ?? found?.[2])?.replace(/\s+/g, "");
+	};
 	// the address runs from "-r s3:" to "restore"
 	const repo = words.match(new RegExp(`-r\\s+${loose("s3:")}([\\s\\S]*?)\\s+${loose("restore")}`))?.[1].replace(/[\s\\]+/g, "");
 	if (!repo) return null;
@@ -120,9 +124,9 @@ export function pasted(words) {
 		endpoint: url.origin,
 		bucket,
 		root: root.join("/"),
-		region: quoted("AWS_DEFAULT_REGION") || "auto",
-		key: quoted("AWS_ACCESS_KEY_ID") || "",
-		secret: quoted("AWS_SECRET_ACCESS_KEY") || "",
-		password: quoted("RESTIC_PASSWORD") || "",
+		region: value("AWS_DEFAULT_REGION") || "auto",
+		key: value("AWS_ACCESS_KEY_ID") || "",
+		secret: value("AWS_SECRET_ACCESS_KEY") || "",
+		password: value("RESTIC_PASSWORD") || "",
 	};
 }

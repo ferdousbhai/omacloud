@@ -32,6 +32,11 @@ test("what omacloud export prints is read, however a terminal wrapped the copy",
 	}
 	// all on one line, as some terminals copy it
 	assert.deepEqual(pasted(printed.replaceAll("\\\n", " ")), want);
+	// export quotes only a value that needs it, and these don't
+	const bare = printed.replaceAll("'", "");
+	assert.deepEqual(pasted(bare), want);
+	const wrapped = bare.split("\n").flatMap((line) => line.match(/.{1,23}/g) ?? [""]).join("\n");
+	assert.deepEqual(pasted(wrapped), want);
 });
 
 test("a web code is read, whole or wrapped", () => {
