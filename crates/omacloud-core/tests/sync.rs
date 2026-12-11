@@ -1002,6 +1002,7 @@ impl World {
             secrets: self.tmp.path().join(format!("{device}-secrets")),
             merged: self.tmp.path().join(format!("{device}-merged")),
             groups: Vec::new(),
+            defaults: Some(self.tmp.path().join("omarchy-config")),
         });
         Engine::new(setup, self.coord.clone())
     }
@@ -1025,6 +1026,7 @@ impl World {
             secrets: self.tmp.path().join(format!("{device}-secrets")),
             merged: self.tmp.path().join(format!("{device}-merged")),
             groups: Vec::new(),
+            defaults: Some(self.tmp.path().join("omarchy-config")),
         });
         Engine::new(setup, self.coord.clone())
     }
@@ -1499,6 +1501,37 @@ fn settings_that_already_differ_lose_nothing_when_computers_first_meet() -> Resu
     a.sync()?;
     assert_eq!(fs::read_to_string(hb.join(differs))?, "a's bindings\n");
     assert!(b.settings_status().held.is_empty());
+    Ok(())
+}
+
+/// Omarchy's own copy of a setting is where every computer's started: a
+/// new computer whose copy is still Omarchy's takes the account's edits
+/// (keeping its own in the backups), and one edited on both still waits.
+#[test]
+fn an_untouched_omarchy_setting_takes_the_accounts_edits() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (ha, hb) = (w.home("a"), w.home("b"));
+    let (bindings, prompt) = (".config/hypr/bindings.lua", ".config/starship.toml");
+    let omarchy = w.tmp.path().join("omarchy-config");
+    write(&omarchy, "hypr/bindings.lua", "bind one\nbind two\nbind three\n");
+    write(&omarchy, "starship.toml", "format = \"$all\"\n");
+    write(&ha, bindings, "bind one\nbind 2\nbind three\n");
+    write(&hb, bindings, "bind one\nbind two\nbind three\n");
+    write(&ha, prompt, "format = \"$directory\"\n");
+    write(&hb, prompt, "format = \"$git_branch\"\n");
+    let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
+    a.sync()?;
+    // taking the account's version is no change to send back
+    assert_eq!(b.sync()?.pushed, 0);
+    a.sync()?;
+
+    assert_eq!(fs::read_to_string(hb.join(bindings))?, "bind one\nbind 2\nbind three\n");
+    let kept: Vec<String> = fs::read_dir(w.tmp.path().join("b-backups/history"))?
+        .filter_map(|e| fs::read_to_string(e.ok()?.path().join(bindings)).ok())
+        .collect();
+    assert_eq!(kept, ["bind one\nbind two\nbind three\n"]);
+    assert_eq!(fs::read_to_string(hb.join(prompt))?, "format = \"$git_branch\"\n");
+    assert_eq!(b.settings_status().held, [PathBuf::from(prompt)]);
     Ok(())
 }
 
@@ -2384,6 +2417,7 @@ impl World {
             secrets: self.tmp.path().join(format!("{device}-secrets")),
             merged,
             groups,
+            defaults: Some(self.tmp.path().join("omarchy-config")),
         });
         Engine::new(setup, self.coord.clone())
     }
@@ -3180,6 +3214,7 @@ impl World {
             secrets: self.tmp.path().join(format!("{device}-secrets")),
             merged: self.tmp.path().join(format!("{device}-merged")),
             groups: vec![group],
+            defaults: Some(self.tmp.path().join("omarchy-config")),
         });
         Engine::new(setup, self.coord.clone())
     }

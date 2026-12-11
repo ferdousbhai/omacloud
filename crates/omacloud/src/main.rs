@@ -1552,6 +1552,7 @@ fn engine(paths: &Paths, config: &Config) -> Result<Engine> {
                 secrets: paths.data.join("secrets"),
                 merged,
                 groups,
+                defaults: Some(omarchy.join("config")),
             })
         } else {
             None

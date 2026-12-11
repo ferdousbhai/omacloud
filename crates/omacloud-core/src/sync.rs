@@ -202,6 +202,10 @@ pub struct SettingsSetup {
     pub merged: PathBuf,
     /// Apps whose settings sync as merged documents: Chromium, Wi-Fi.
     pub groups: Vec<Arc<dyn Group>>,
+    /// Omarchy's own copies of what it puts in `~/.config`
+    /// (`$OMARCHY_PATH/config`): where a setting started on every computer,
+    /// before any of them synced it.
+    pub defaults: Option<PathBuf>,
 }
 
 /// Where package lists live in the synced tree, one file per device.
@@ -3415,17 +3419,26 @@ impl Engine {
                 }
                 let dest = self.local(&path).ok_or_else(|| anyhow!("settings sync is off"))?;
                 let base = Trees::new(repo).lookup(base_tree, &path)?.filter(Node::is_file);
-                let ancestor = base.as_ref().map(dump).transpose()?.unwrap_or_default();
+                let ancestor = match &base {
+                    Some(b) => dump(b)?,
+                    None => self.omarchy_default(&path).unwrap_or_default(),
+                };
                 let (ours, theirs) = (fs::read(&dest)?, dump(&r)?);
                 _ = local.remove(&path);
                 if path.starts_with(MERGED) {
                     return self.merge_doc(&path, &dest, &ancestor, &ours, &theirs);
                 }
                 if let Some(merged) = settings::merge(&ancestor, &ours, &theirs) {
-                    info!("merged {} with another computer's changes", path.display());
                     self.back_up(&path)?;
                     replace_file(&dest, &merged)?;
-                    _ = self.pending.insert(path);
+                    if merged == theirs {
+                        // nothing of this side's left to send
+                        info!("{} took another computer's changes", path.display());
+                        self.adopt_metadata(&path, &r)?;
+                    } else {
+                        info!("merged {} with another computer's changes", path.display());
+                        _ = self.pending.insert(path);
+                    }
                 } else if base.is_none() && settings::holds_lines(&theirs, &ours) {
                     info!(
                         "{} here only lacked lines the account's version has; took that one",
@@ -3451,6 +3464,14 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Omarchy's own copy of a setting it puts in `~/.config`: when nothing
+    /// synced it before, what both sides started from, so a copy left as
+    /// Omarchy made it takes another computer's edits.
+    fn omarchy_default(&self, path: &Path) -> Option<Vec<u8>> {
+        let rest = self.home_rest(path)?.strip_prefix(".config").ok()?;
+        fs::read(self.settings.as_ref()?.defaults.as_ref()?.join(rest)).ok()
     }
 
     /// A merged document changed here and elsewhere: its group merges it,
