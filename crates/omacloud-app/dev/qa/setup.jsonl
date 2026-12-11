@@ -23,7 +23,7 @@
 {"do":"wait","role":"button","name":"Add This Computer","visible":true}
 {"do":"shot","path":"join.png"}
 {"do":"click","role":"button","name":"Add This Computer"}
-{"do":"wait","toasts":["Paste the join code or invite"]}
+{"do":"wait","toasts":["Paste the join code"]}
 {"do":"click","role":"button","name":"Back"}
 {"do":"wait","role":"button","name":"Add This Computer","visible":false}
 

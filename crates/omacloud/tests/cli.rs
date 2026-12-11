@@ -939,11 +939,16 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(find("Work")["choices"]["b"], "sync", "{all}");
     assert_eq!(find("Music")["choices"]["b"], "sync", "{all}");
     // a command run beside the daemon keeps the address its doorbell answers at, which only the daemon knows
-    let key = json(&h.run("b", &["device-key"]))["data"]["public_key"]
-        .as_str()
+    // its own record is the one named by the key whose fingerprint `status` gives
+    let me = json(&h.run("b", &["status"]))["data"]["this_device"]["fingerprint"].clone();
+    let mine = std::fs::read_dir(h.path("b.d/choices"))
         .unwrap()
-        .to_owned();
-    let mine = h.path(&format!("b.d/choices/{key}.json"));
+        .map(|f| f.unwrap().path())
+        .find(|p| {
+            p.file_stem()
+                .is_some_and(|k| omacloud_core::fingerprint(&k.to_string_lossy()) == me)
+        })
+        .expect("b's own choices");
     let mut recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&mine).unwrap()).unwrap();
     recorded["doorbell"] = "192.168.1.79:41999".into();
     std::fs::write(&mine, recorded.to_string()).unwrap();
@@ -984,7 +989,8 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
     // one folder synced whole, as the first versions did: every command says to
-    // set up again, and the daemon stops for good
+    // set up again, `status` that it isn't set up (so the app offers setup), and
+    // the daemon stops for good
     std::fs::write(
         &config,
         format!(
@@ -997,10 +1003,12 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
         ),
     )
     .unwrap();
-    for command in ["status", "sync", "folders"] {
+    for command in ["sync", "folders"] {
         let e = machine_error(&h.run("a", &[command]), "whole_folder", "usage");
         assert!(e["hint"].as_str().unwrap().contains("omacloud init"), "{e}");
     }
+    let said = json(&h.run("a", &["status"]))["data"].clone();
+    assert_eq!(said, serde_json::json!({ "set_up": false, "whole_folder": true }));
     assert_eq!(code(&h.run("a", &["watch"])), 2);
 
     let data = h.path("a.d");

@@ -577,13 +577,19 @@ impl Ui {
             }
             if let Ok(s) = &status
                 && s["set_up"] == Value::Bool(false)
-                && let Some(kind) = s["storage_gone"].as_str()
             {
-                ui.toast(&tr!(
-                    "This computer was set up on {}, which Omacloud no longer uses. Set it up again: your files \
-                     here stay as they are.",
-                    kind
-                ));
+                if let Some(kind) = s["storage_gone"].as_str() {
+                    ui.toast(&tr!(
+                        "This computer was set up on {}, which Omacloud no longer uses. Set it up again: your files \
+                         here stay as they are.",
+                        kind
+                    ));
+                } else if s["whole_folder"] == Value::Bool(true) {
+                    ui.toast(&tr(
+                        "This computer synced one folder whole, which Omacloud no longer does. Set it up again to \
+                         choose folders of your home: your files here stay as they are.",
+                    ));
+                }
             }
             ui.status.replace(Some(status));
             ui.render(false);
@@ -1805,8 +1811,7 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         &tr(
             "Set up with Google Drive or Dropbox on your other computer? Go back and choose the same here: this \
              computer then asks to join, and that one approves it. Otherwise, on your other computer, open \
-             Omacloud, go to Devices and click Show Join Code, then paste it here. If someone gave you an invite, \
-             paste that instead, and you get an account of your own.",
+             Omacloud, go to Devices and click Show Join Code, then paste it here.",
         ),
     );
     let (jcode_row, jcode) = omui::password_row(&tr("Join code"));
@@ -1818,7 +1823,7 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         join_button.connect_clicked(move |_| {
             let j = jcode.text().trim().to_string();
             if j.is_empty() {
-                ui.toast(&tr("Paste the join code or invite"));
+                ui.toast(&tr("Paste the join code"));
                 return;
             }
             let Some(mut env) = recovery_env(&ui, &code) else {
@@ -1832,21 +1837,6 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     column.append(&what.widget);
     column.append(&rescue_group.widget);
     step(Some(nav), &tr("Add This Computer"), &page, Some(&join_button))
-}
-
-/// A button that opens `path` in the file manager.
-fn open_button(window: &gtk::ApplicationWindow, path: String) -> gtk::Button {
-    let open = omui::icon_button(name::FOLDER_OPEN, &tr("Open"));
-    open.set_valign(gtk::Align::Center);
-    let window = window.clone();
-    open.connect_clicked(move |_| {
-        gtk::FileLauncher::new(Some(&gio::File::for_path(&path))).launch(
-            Some(&window),
-            None::<&gio::Cancellable>,
-            |_| {},
-        );
-    });
-    open
 }
 
 /// When this computer last synced, `t` in seconds since the epoch: a while
@@ -1917,17 +1907,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let (page, column) = page();
 
     let sync = Group::new("", "");
-    let folders = &s["folders"];
-    let mut folder_groups = Vec::new();
-    let mut folder_group_row = None;
-    if folders.is_object() {
-        folder_groups = what_syncs(ui, s, again);
-    } else {
-        let folder = text(&s["folder"]);
-        let folder_row = row(&tr("Folder"), &folder);
-        folder_row.add_suffix(&open_button(&ui.window, folder));
-        folder_group_row = Some(folder_row);
-    }
+    let folder_groups = what_syncs(ui, s, again);
     let daemon = s["daemon"].as_bool().unwrap_or(false);
     let synced_at = s["synced_at"].as_u64();
     let synced = synced_at.map_or_else(|| tr("Not synced yet"), synced_when);
@@ -1974,9 +1954,6 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         status.add_suffix(&start);
     }
     sync.add(&status.widget);
-    if let Some(r) = folder_group_row {
-        sync.add(&r.widget);
-    }
     let deleted = row(
         &tr("Recently Deleted"),
         &tr("Files deleted in the last 30 days, to put back"),
@@ -1986,7 +1963,6 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     show.connect_clicked(move |_| show_deleted(&ui2));
     deleted.add_suffix(&show);
     column.append(&sync.widget);
-    let whole_folder = folder_groups.is_empty();
     for g in &folder_groups {
         column.append(&g.widget);
     }
@@ -1994,15 +1970,6 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         &tr("Your files"),
         &tr("Anything named like name.nosync stays on this computer only."),
     );
-    // syncing one whole folder, there's no Folders group to open them from
-    if whole_folder && repo["kind"] != "gdrive" {
-        let online = row(
-            &tr("On another device"),
-            &tr("Your files in a browser, at omacloud.computer/files"),
-        );
-        online.add_suffix(&phone_button(ui));
-        files.add(&online.widget);
-    }
     files.add(&deleted.widget);
     if let Some(search) = recall_row(ui) {
         files.add(&search.widget);
@@ -3103,8 +3070,7 @@ fn if_you_lose_everything() -> Group {
         &tr("If you lose everything"),
         &tr(
             "If you lose your recovery code and every computer, your files can't be recovered. Keep a copy of \
-             the recovery code with someone you trust, or split it among several people with `omacloud \
-             recovery split`.",
+             the recovery code with someone you trust.",
         ),
     )
 }

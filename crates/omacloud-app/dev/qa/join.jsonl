@@ -10,7 +10,7 @@
 {"do":"key","keys":"<Control>2"}
 {"do":"key","keys":"<Control>r"}
 {"do":"key","keys":"<Control>Return"}
-{"do":"wait","toasts":["Paste the join code or invite"]}
+{"do":"wait","toasts":["Paste the join code"]}
 {"do":"wait","role":"button","name":"Add This Computer","visible":true}
 # In a field `?` is typed, and F1 still lists the keys.
 {"do":"type","text":"?","role":"text-box","name":"Join code"}

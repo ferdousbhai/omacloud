@@ -1,0 +1,8 @@
+# A computer set up to sync one folder whole, which Omacloud no longer does: setup is back, and the toast says why.
+# dev/qa.sh target/debug/omacloud-app dev/qa/whole.jsonl [directory for the shots]
+# state: whole
+
+{"do":"wait","role":"button","name":"Set Up With Dropbox","visible":true}
+{"do":"wait","toasts":["This computer synced one folder whole, which Omacloud no longer does. Set it up again to choose folders of your home: your files here stay as they are."]}
+{"do":"shot","path":"whole.png"}
+{"do":"quit"}

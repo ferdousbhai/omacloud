@@ -4983,7 +4983,20 @@ fn status(paths: &Paths) -> Out {
         return Ok(Response::new(json!({ "set_up": false }), "this computer isn't set up")
             .human("this computer isn't set up: run `omacloud init`, or set it up in the Omacloud app"));
     }
-    let config = read_config(paths)?;
+    // set up in a way that's no longer kept: not set up, and why, so the app offers its setup again
+    let config = match read_config(paths) {
+        Err(err) if fail::classify(&err).code == "whole_folder" => {
+            let e = fail::whole_folder();
+            return Ok(
+                Response::new(json!({ "set_up": false, "whole_folder": true }), e.message.clone()).human(format!(
+                    "{}: {}",
+                    e.message,
+                    e.hint.clone().unwrap_or_default()
+                )),
+            );
+        }
+        other => other?,
+    };
     if let Some(kind) = storage_gone(&config) {
         let e = fail::storage_gone(kind);
         return Ok(
