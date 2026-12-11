@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Everything an account does in a bucket: computers converge, a rotation, an
-# invite starting a second person's account, a second bucket for records, a lost
-# computer removed and cut off by a key change, and a daemon following a new key.
+# Everything an account does in a bucket: computers converge, a rotation, a
+# second bucket for records, a lost computer removed and cut off by a key change,
+# and a daemon following a new key.
 #
 #   scripts/s3-sync.sh [path/to/omacloud]
 #
 # On scripts/fake-s3.py, which needs nothing installed. To prove a provider,
-# set S3_ENDPOINT, S3_REGION, S3_KEY, S3_SECRET and four empty buckets S3_BUCKET{,2,3,4};
+# set S3_ENDPOINT, S3_REGION, S3_KEY, S3_SECRET and three empty buckets S3_BUCKET{,2,3};
 # with S3_KEY2 and S3_SECRET2, a second key, the key change runs there too (a
 # provider can't be told to retire the first from here).
 set -euo pipefail
@@ -29,10 +29,10 @@ trap cleanup EXIT
 keys=
 if [ -z "${S3_ENDPOINT:-}" ]; then
   S3_KEY=key-one S3_SECRET=secret-one S3_KEY2=key-two S3_SECRET2=secret-two
-  S3_BUCKET=one S3_BUCKET2=two S3_BUCKET3=three S3_BUCKET4=four
+  S3_BUCKET=one S3_BUCKET2=two S3_BUCKET3=three
   keys=$work/keys
   printf '%s\n%s\n' "$S3_KEY" "$S3_KEY2" >"$keys"
-  python3 "$here/fake-s3.py" "$work/port" "$keys" one two three four &
+  python3 "$here/fake-s3.py" "$work/port" "$keys" one two three &
   server=$!
   for _ in $(seq 50); do
     [ -s "$work/port" ] && break
@@ -155,26 +155,9 @@ else
   echo "plain restic: skipped, not installed"
 fi
 
-# an invite: a second person's own account, that the first can't open
-# shellcheck disable=SC2046
-invite=$(oc_tty none invite $(s3 "$S3_BUCKET2") | grep '^omacloud-join-')
-OMACLOUD_JOIN_CODE=$invite oc_tty kid init --no-settings --folder "$work/Kid" --device kid >"$work/kid.out"
-grep -q 'recovery code:' "$work/kid.out" || { cat "$work/kid.out"; echo "the invite made no account"; exit 1; }
-echo "theirs" >"$work/Kid/theirs.txt"
-oc kid sync >/dev/null
-# the same invite again: that person's second computer asks to join
-join kid kid2 "$invite" Kid2
-oc kid2 sync >/dev/null
-diff -r "$work/Kid" "$work/Kid2"
-# and a bucket holding an account takes no invite
-# shellcheck disable=SC2046
-refused=$(oc_tty none invite $(s3 "$S3_BUCKET2") 2>&1 || true)
-echo "$refused" | grep -q 'already holds an account' || { echo "$refused"; exit 1; }
-echo "invite: ok"
-
 # object-lock accounts keep their records in a second bucket
 # shellcheck disable=SC2046
-oc_tty lock init --no-settings --folder "$work/Lock" $(s3 "$S3_BUCKET3") --root /data --coordination-bucket "$S3_BUCKET4" --device lock >"$work/lock.out" \
+oc_tty lock init --no-settings --folder "$work/Lock" $(s3 "$S3_BUCKET2") --root /data --coordination-bucket "$S3_BUCKET3" --device lock >"$work/lock.out" \
   || { grep -a -i 'error\|hint' "$work/lock.out"; exit 1; }
 echo "kept" >"$work/Lock/kept.txt"
 oc lock sync >/dev/null

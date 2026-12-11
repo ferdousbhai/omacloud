@@ -170,12 +170,10 @@ computer does until the key changes, still can't put a file on your computers.
 
 One person is one account: a recovery code, a device chain, a repository. Every
 computer of an account can read all of it, so a family isn't one account. Each
-person uses their own Dropbox, or a bucket and key of their own: `omacloud invite` checks a bucket
-and prints a join code that names no account, and the first computer to use it
-creates that person's account, with a recovery code only they see. The person
-who made the bucket holds its key and can delete what's in it, as a provider
-can, but can't read it. A join code that names an account refuses a bucket
-holding another.
+person uses their own Dropbox, or a bucket and key of their own, and sets up
+their own account, with a recovery code only they see. Whoever made the bucket
+holds its key and can delete what's in it, as a provider can, but can't read
+it. A join code names its account, and refuses a bucket holding another.
 
 ## Settings
 
@@ -279,7 +277,7 @@ open your files in (above).
 
 - **Programs you run, AI agents included,** can run `omacloud` as you. The
   commands that print a secret (the recovery code, a join code,
-  shares, an invite, a web code or link, the repository password) print it
+  shares, a web code or link, the repository password) print it
   only in text
   mode with stdin and stdout on a terminal, and refuse as JSON or into a
   pipe, so it doesn't land in a script's output, a JSON consumer or an

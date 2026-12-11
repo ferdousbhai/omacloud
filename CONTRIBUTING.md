@@ -40,15 +40,15 @@ app's. It needs someone at a browser to allow Omacloud, so it's not in `bin/chec
 ## Buckets in development
 
 `scripts/s3-sync.sh [path/to/omacloud]`, which `bin/check` runs, takes accounts
-through everything in a bucket: two computers converging, a rotation, an invite,
-a second bucket for records, and a lost computer cut off by a key change. It runs
+through everything in a bucket: two computers converging, a rotation, a second
+bucket for records, and a lost computer cut off by a key change. It runs
 on `scripts/fake-s3.py`, a stand-in that needs nothing installed and enforces
 create-only writes and retired keys, but checks no signatures: it proves how
 Omacloud uses S3, not that a provider accepts it. To prove a provider, give it one:
 
 ```sh
 S3_ENDPOINT=... S3_KEY=... S3_SECRET=... S3_KEY2=... S3_SECRET2=... \
-S3_BUCKET=... S3_BUCKET2=... S3_BUCKET3=... S3_BUCKET4=... scripts/s3-sync.sh
+S3_BUCKET=... S3_BUCKET2=... S3_BUCKET3=... scripts/s3-sync.sh
 ```
 
 The buckets must be empty. `crates/omacloud-core/tests/bucket.rs` runs the

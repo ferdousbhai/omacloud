@@ -212,21 +212,16 @@ for it to close.
 
 Each person gets an account of their own. On Google Drive or Dropbox they run
 `omacloud init --provider gdrive` or `omacloud init --provider dropbox` on their
-computer and sign in to their own account, with no invite needed. With buckets,
-each has a bucket of their own, and you can do the setting up. Sharing one
-account wouldn't do: every computer of an account reads all its files and Wi-Fi keys.
-Separate storage also means a computer that's lost or infected can't reach anyone else's backups.
-
-1. At your provider, make a bucket for them and a key limited to it.
-2. Run `omacloud invite` with that bucket, as for `init` above. It checks the
-   bucket and prints a code; pass it privately.
-3. They run `omacloud init` with the code in `OMACLOUD_JOIN_CODE`, or paste it
-   into the app. They get a recovery code only they hold.
+computer and sign in to their own account. With buckets, each has a bucket of
+their own: make one for them at your provider, with a key limited to it, and
+they run `omacloud init` with it, as above, on their computer. They get a
+recovery code only they hold. Sharing one account wouldn't do: every computer
+of an account reads all its files and Wi-Fi keys. Separate storage also means a
+computer that's lost or infected can't reach anyone else's backups.
 
 You pay for their storage, and neither of you can read the other's files. A
 recovery code you keep for them is the one thing that would change that, so
-let them keep it, or split it (below). Using the same invite again on another
-of their computers asks to join their account, as a join code does.
+let them keep it, or split it (below).
 
 On Hetzner, a key reaches every bucket of its project, so give each person a
 project of their own ([docs/providers.md](docs/providers.md)).
@@ -514,7 +509,7 @@ from `--yes`.
 
 What prints a secret prints it only to your terminal, in text mode with
 stdin and stdout on it, and refuses (`terminal_required`) as JSON or into a pipe: `init`
-when it creates an account (the recovery code), `join-code`, `invite`, `web-code`, `web-link`, `export`,
+when it creates an account (the recovery code), `join-code`, `web-code`, `web-link`, `export`,
 and `recovery split` and `combine`
 (`combine` reads its shares from stdin, so only its stdout must be a
 terminal). Joining with a join code or the recovery code prints no secret

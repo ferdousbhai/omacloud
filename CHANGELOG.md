@@ -25,6 +25,8 @@
 - `omacloud rotate` and `omacloud device-key` are gone. Removing a computer with
   `devices revoke --rotate` (or `--lost`) still moves to a new key, and `status` still shows this
   computer's fingerprint.
+- `omacloud invite` is gone, and a join code with no account in it (what it printed) starts
+  none: each person sets up their own account with `omacloud init` in a bucket made for them.
 
 ## 0.0.42 (2026-12-10)
 

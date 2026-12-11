@@ -1023,35 +1023,22 @@ fn init_says_where_the_files_should_live() {
 }
 
 #[test]
-fn a_damaged_join_code_is_refused_and_an_invite_needs_a_terminal() {
+fn a_damaged_join_code_or_an_old_invite_is_refused() {
     let h = Home::new();
-    let e = machine_error(
-        &h.cmd("a", &["init"])
-            .env("OMACLOUD_JOIN_CODE", "omacloud-join-00")
-            .output()
-            .unwrap(),
-        "join_code_rejected",
-        "setup",
-    );
-    assert!(e["hint"].as_str().unwrap().contains("join-code"), "{e}");
-    machine_error(
-        &h.run(
-            "a",
-            &[
-                "invite",
-                "--provider",
-                "s3",
-                "--endpoint",
-                "http://localhost:1",
-                "--bucket",
-                "b",
-                "--access-key-id",
-                "k",
-            ],
-        ),
-        "terminal_required",
-        "usage",
-    );
+    // an invite was a join code with no account in it; it starts none now
+    let invite = r#"{"repo":{"repository":"opendal:s3","options":{"bucket":"b"}}}"#;
+    for code in [
+        "omacloud-join-00".to_string(),
+        format!("omacloud-join-{}", hex::encode(invite)),
+    ] {
+        let e = machine_error(
+            &h.cmd("a", &["init"]).env("OMACLOUD_JOIN_CODE", &code).output().unwrap(),
+            "join_code_rejected",
+            "setup",
+        );
+        assert!(e["hint"].as_str().unwrap().contains("join-code"), "{e}");
+    }
+    assert!(!h.path("a.toml").exists());
 }
 
 #[test]
@@ -1161,35 +1148,25 @@ fn the_cli_links_no_gtk_and_needs_no_display() {
 }
 
 #[test]
-fn gdrive_validates_arguments_and_needs_no_invite() {
+fn gdrive_refuses_bucket_flags_under_either_name() {
     let h = Home::new();
-    // refuses bucket flags
-    machine_error(
-        &h.cmd("a", &["init", "--provider", "gdrive", "--bucket", "b"])
-            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
-            .output()
-            .unwrap(),
-        "usage",
-        "usage",
-    );
-    // refuses invite (each person signs in to their own Google account)
-    machine_error(
-        &h.cmd("a", &["invite", "--provider", "gdrive"])
-            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
-            .output()
-            .unwrap(),
-        "usage",
-        "usage",
-    );
-    // also accepts the google-drive alias
-    machine_error(
-        &h.cmd("a", &["invite", "--provider", "google-drive"])
-            .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
-            .output()
-            .unwrap(),
-        "usage",
-        "usage",
-    );
+    for provider in ["gdrive", "google-drive"] {
+        let e = machine_error(
+            &h.cmd("a", &["init", "--provider", provider, "--bucket", "b"])
+                .env("OMACLOUD_GDRIVE_CLIENT_ID", "cid")
+                .output()
+                .unwrap(),
+            "usage",
+            "usage",
+        );
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Google Drive takes no bucket"),
+            "{e}"
+        );
+    }
 }
 
 #[test]

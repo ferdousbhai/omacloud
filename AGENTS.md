@@ -55,7 +55,7 @@ qmllint; see CONTRIBUTING.md.
   and a failure goes to stderr (the error object on one line when piped), so
   the app and scripts read errors there. Piped output is the JSON envelope,
   so scripts parsing text pass `--styled`. Commands that print a secret (a recovery code, join code,
-  shares, an invite, a web code or link, export's password) check `output::to_terminal` (stdin and
+  shares, a web code or link, export's password) check `output::to_terminal` (stdin and
   stdout a terminal; `combine` stdout only) first and refuse otherwise;
   tests and scripts run them under a pty (`script`), the app on its own.
   `watch` keeps its exit codes (2 stopped, 75 upgraded): the systemd unit's

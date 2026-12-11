@@ -14,8 +14,7 @@ allow Omacloud in your browser. Omacloud requests the `drive.file` scope, so it
 reaches only the `Omacloud` folder it creates in your Drive — never your other
 Drive files, Docs or Photos — and everything in it is encrypted before it leaves.
 
-Each person signs in to their own Google account, so there are no invites: they
-run the same command. Because Google Drive allows duplicate filenames and has no
+Each person signs in to their own Google account and runs the same command. Because Google Drive allows duplicate filenames and has no
 path-based `If-None-Match`, Omacloud coordinates with pre-generated Drive file
 IDs (`files.generateIds`), which Google Drive enforces as unique (409 Conflict
 on a race).
@@ -57,8 +56,7 @@ app), then allow Omacloud in your browser. There's nothing to make or paste. Oma
 reaches only its `Apps/Omacloud` folder, and everything there is encrypted before it
 leaves, so Dropbox can't read it.
 
-Each person signs in to their own Dropbox, so there are no invites: they run the same
-command. Dropbox limits how fast an app may write, so a large first upload takes longer
+Each person signs in to their own Dropbox and runs the same command. Dropbox limits how fast an app may write, so a large first upload takes longer
 than on a bucket; 300 small files took about 20 seconds up and 30 down. Space is your
 Dropbox plan's. If the Dropbox desktop app runs on the computer, exclude
 `Apps/Omacloud` from it, or it downloads the encrypted copy too.
@@ -75,7 +73,7 @@ read; `omacloud export` prints the command for restic through rclone.
 ## A bucket
 
 Any S3-compatible storage with create-only writes (`If-None-Match: *`) works:
-`omacloud init` and `omacloud invite` check, and refuse a bucket without them.
+`omacloud init` checks, and refuses a bucket without them.
 
 | | Cloudflare R2 | Hetzner Object Storage |
 |---|---|---|

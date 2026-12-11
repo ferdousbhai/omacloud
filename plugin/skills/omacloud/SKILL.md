@@ -100,9 +100,9 @@ owner's `--yes`.
 share of the owner's. With Google Drive or Dropbox, they set up on their own
 computer with their own account (`omacloud init --provider gdrive` or `--provider
 dropbox`, in their terminal). With a bucket, the owner makes them a bucket and
-key (docs/providers.md), and runs `omacloud invite --provider ...` with those
-details in their own terminal; the family member runs `omacloud init` with that
-code in `OMACLOUD_JOIN_CODE`, and keeps the recovery code it shows them alone.
+key (docs/providers.md), and the family member runs `omacloud init --provider
+...` with those details in their own terminal, and keeps the recovery code it
+shows them alone.
 
 **A computer is lost or stolen.** `omacloud devices list` to find it, then the
 owner runs `omacloud devices revoke FINGERPRINT --lost`; the rest is in
@@ -133,10 +133,10 @@ to sync settings first: `init` syncs them unless given `--no-settings`.
   and asks to join; the owner approves with `omacloud devices approve
   <fingerprint>` after comparing fingerprints. With `--provider ...` and
   `OMACLOUD_RECOVERY_CODE` instead, `init` gets in without approval.
-- Someone else (family, a friend): the owner makes them a bucket and key, and
-  runs `omacloud invite` with those details; the person runs `omacloud init` with
-  the code in `OMACLOUD_JOIN_CODE`, and gets an account and recovery code of their
-  own. Never put two people on one account: its computers read all of it.
+- Someone else (family, a friend): the owner makes them a bucket and key; the
+  person runs `omacloud init` with those details, and gets an account and
+  recovery code of their own. Never put two people on one account: its
+  computers read all of it.
 - A folder: `omacloud init --provider folder --path <folder>` on a drive or a NAS's
   share with hard links (ext4, btrfs, NFS; `no_hard_links` otherwise), in the owner's
   terminal. Another computer joins by running the same with the folder as it sees it,
@@ -170,7 +170,7 @@ the provider, run `bucket set-key`, then delete the old key once `bucket status`
 every computer switched. Each step needs the owner.
 
 The owner must retain the recovery code privately. Commands that print a
-secret (`init` creating an account, `join-code`, `invite`, `web-code`, `web-link`, `export`,
+secret (`init` creating an account, `join-code`, `web-code`, `web-link`, `export`,
 `recovery split|combine`) refuse with `terminal_required`
 off a terminal: have the owner run them in their own terminal. Never work
 around that refusal (no pseudo-terminals, no `script`), and never run them
@@ -221,8 +221,8 @@ Google Drive and Dropbox: `init --provider gdrive` (uses Google One / Google Dri
 storage; optional BYO OAuth via `OMACLOUD_GDRIVE_CLIENT_ID` and
 `OMACLOUD_GDRIVE_CLIENT_SECRET`, or a token in `OMACLOUD_GDRIVE_REFRESH_TOKEN`) and
 `init --provider dropbox` (or `OMACLOUD_DROPBOX_REFRESH_TOKEN`) each need someone at
-a browser to allow once. Each person uses their own account, so `invite` doesn't
-apply; `bucket set-key` needs no key id there. Omacloud in a browser doesn't open
+a browser to allow once. Each person uses their own account; `bucket set-key`
+needs no key id there. Omacloud in a browser doesn't open
 Google Drive accounts yet.
 
 Settings: `settings resolve PATH --keep local|remote|each`. What syncs per computer:

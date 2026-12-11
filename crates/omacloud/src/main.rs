@@ -77,7 +77,7 @@ secrets),
 a result goes to stdout; a failure goes to stderr (below).
 
 Commands that print a secret (init when it creates an account, join-code,
-invite, export, web-code, web-link, recovery split and combine) print only to a
+export, web-code, web-link, recovery split and combine) print only to a
 terminal, in text mode, with stdin a terminal too (combine excepted: its shares
 may come on stdin).
 
@@ -106,6 +106,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// made once a run, so Init's size beside the rest costs nothing
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the Omacloud window, on one of its pages [default: overview].
@@ -116,10 +118,10 @@ enum Cmd {
         page: Option<Page>,
     },
     /// Set up this device: create the account in Google Drive, Dropbox, a bucket or a folder
-    /// (`--provider ...`), or join one with the code from `omacloud join-code` or `omacloud
-    /// invite` in OMACLOUD_JOIN_CODE (joining is then approved on a computer
-    /// already in), or with the recovery code in OMACLOUD_RECOVERY_CODE and
-    /// `--provider ...` as when it was made
+    /// (`--provider ...`), or join one with the code from `omacloud join-code` in
+    /// OMACLOUD_JOIN_CODE (joining is then approved on a computer already in), or
+    /// with the recovery code in OMACLOUD_RECOVERY_CODE and `--provider ...` as
+    /// when it was made
     Init {
         /// Sync this one folder, whole [default: Desktop, Documents and
         /// Pictures in home, as iCloud does; `omacloud folders` changes them]
@@ -158,14 +160,6 @@ enum Cmd {
     /// Print a code another computer joins this account with (`omacloud
     /// init` with it in OMACLOUD_JOIN_CODE)
     JoinCode,
-    /// Print a code that starts someone else's own account, in a bucket you
-    /// made for them; they run `omacloud init` with it in OMACLOUD_JOIN_CODE,
-    /// and get a recovery code only they hold. Their key's secret comes from
-    /// OMACLOUD_SECRET_ACCESS_KEY, or is asked for
-    Invite {
-        #[command(flatten)]
-        bucket: BucketArgs,
-    },
     /// The key to your storage: change it, to cut off a lost or removed computer
     Bucket {
         #[command(subcommand)]
@@ -1306,15 +1300,13 @@ fn given_key_refused(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// What a join code carries: where the account is, and the key to reach it.
-/// With no `account` it's an invite: the first to use it creates the account.
+/// What a join code carries: the account, where it is, and the key to reach it.
 #[derive(Serialize, Deserialize)]
 struct JoinCode {
     repo: RepoSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coordination_bucket: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    account: Option<String>,
+    account: String,
     /// The account's key at omacloud.computer, when its storage is there:
     /// every computer of the account is the same subscriber
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1736,7 +1728,7 @@ fn init_target(
             coordinator: BUCKET.to_string(),
             repo: joined.repo,
             coordination_bucket: joined.coordination_bucket,
-            account: joined.account,
+            account: Some(joined.account),
             site_key: joined.site_key,
         });
     }
@@ -3439,7 +3431,7 @@ fn run(cli: Cli) -> Out {
             let code = JoinCode {
                 repo: config.repo.clone(),
                 coordination_bucket: config.coordination_bucket.clone(),
-                account: Some(config.root.clone()),
+                account: config.root.clone(),
                 // storage at Omacloud: the new computer is the same subscriber
                 site_key: paths
                     .hosted()
@@ -3454,47 +3446,6 @@ fn run(cli: Cli) -> Out {
                  in the app), and then needs your approval (or your recovery code)."
             );
             Ok(Response::new(Value::Null, "join code").human(code))
-        }
-        Cmd::Invite { bucket } => {
-            let mut repo = bucket.repo()?;
-            if repo.is_dropbox() {
-                return Err(fail::usage("Dropbox needs no invite")
-                    .hint("each person runs `omacloud init --provider dropbox` and signs in to their own Dropbox")
-                    .into());
-            }
-            if repo.is_gdrive() {
-                return Err(fail::usage("Google Drive needs no invite")
-                    .hint("each person runs `omacloud init --provider gdrive` and signs in to their own Google account")
-                    .into());
-            }
-            if !output::to_terminal(mode()) {
-                return Err(fail::terminal_required("an invite (it holds the bucket's key)").into());
-            }
-            _ = repo.options.insert("secret_access_key".into(), read_key_secret()?);
-            let coord = BucketCoordinator::beside(&repo, bucket.coordination_bucket.as_deref())?;
-            check_bucket(&coord)?;
-            if anchor_of(&coord)?.is_some() {
-                return Err(CliError::new(
-                    "exists",
-                    Kind::Usage,
-                    "this bucket already holds an account",
-                )
-                .hint("each person gets a bucket and key of their own; another computer of theirs uses `omacloud join-code`")
-                .into());
-            }
-            let code = JoinCode {
-                repo,
-                coordination_bucket: bucket.coordination_bucket.clone(),
-                account: None,
-                site_key: None,
-            }
-            .encode()?;
-            eprintln!(
-                "Pass it privately: it holds this bucket's key. They run `omacloud init` with it in\n\
-                 OMACLOUD_JOIN_CODE (or paste it under Or Use a Code in the app) and get a recovery code only they hold:\n\
-                 you can't read their files, nor they yours."
-            );
-            Ok(Response::new(Value::Null, "invite").human(code))
         }
         Cmd::Folders { action } => folders(&paths, action.unwrap_or(FoldersCmd::List)),
         Cmd::Bucket { action } => bucket(&paths, action.unwrap_or(BucketCmd::Status)),
