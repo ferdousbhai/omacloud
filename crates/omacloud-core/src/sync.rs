@@ -132,6 +132,9 @@ const KEEP_BACKUPS: usize = 100;
 const BIG_FILE: u64 = 1 << 20;
 /// Concurrent fetches during a pull; they wait on the network, not the CPU.
 const PULL_THREADS: usize = 32;
+/// Of those, how many may fetch a file over [`BIG_FILE`]: each holds several
+/// of its blobs in memory, and 32 of them held well over a gigabyte.
+const BIG_PULLS: usize = 4;
 
 /// What a device needs to sync one folder.
 #[derive(Debug, Clone)]
@@ -3668,21 +3671,32 @@ impl Engine {
             dests.push((path, dest, node, base, order));
         }
         dests.sort_by_key(|d| d.4);
+        // the big files come last; only the first few threads go on to them
+        let small = dests.partition_point(|d| !d.4.0);
         let total: u64 = dests.iter().map(|d| d.2.meta.size).sum();
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (next, next_big) = (
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(small),
+        );
         let done_bytes = std::sync::atomic::AtomicU64::new(0);
         let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let kept: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
         let last_report = Mutex::new(Instant::now());
         std::thread::scope(|scope| {
-            for _ in 0..PULL_THREADS.min(dests.len()) {
-                scope.spawn(|| {
+            for t in 0..PULL_THREADS.min(dests.len()) {
+                let (dests, next, next_big, done_bytes, failed, kept, last_report) =
+                    (&dests, &next, &next_big, &done_bytes, &failed, &kept, &last_report);
+                scope.spawn(move || {
                     use std::sync::atomic::Ordering::Relaxed;
                     loop {
                         if failed.lock().unwrap().is_some() {
                             return;
                         }
-                        let i = next.fetch_add(1, Relaxed);
+                        let i = match next.fetch_add(1, Relaxed) {
+                            i if i < small => i,
+                            _ if t < BIG_PULLS => next_big.fetch_add(1, Relaxed),
+                            _ => return,
+                        };
                         let Some((_, dest, node, base, _)) = dests.get(i) else {
                             return;
                         };

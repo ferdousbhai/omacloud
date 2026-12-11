@@ -7,3 +7,9 @@ crates.io rustic_core 0.13.0 plus the two patches in `vendor/upstream-patches`:
 
 Applied with `patch -p3`; test hunks skipped (the crates.io package has no
 tests). Drop this copy once both land upstream and a release includes them.
+
+Changes of Omacloud's own, not meant for upstream:
+
+- `commands/dump.rs`: a dump reads 4 blobs at once with 8 buffered, not
+  pariter's default of a thread per CPU with twice that buffered, which held
+  about 110 MB per file while a pull wrote several big files at once.

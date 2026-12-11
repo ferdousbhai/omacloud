@@ -59,11 +59,14 @@ pub(crate) fn dump<S: IndexedFull>(
         })
         .collect::<RusticResult<_>>()?;
 
+    // Omacloud: a few blobs in flight per file. pariter's default (a thread per
+    // CPU, twice that buffered) held about 110 MB per file, and a sync dumps
+    // several files at once.
     let be = repo.dbe();
     scope(|s| -> RusticResult<()> {
         index_entries
             .iter()
-            .parallel_map_scoped(s, |ie| ie.read_data(be))
+            .parallel_map_scoped_custom(s, |b| b.threads(4).buffer_size(8), |ie| ie.read_data(be))
             .try_for_each(|res| write_blob(w, &res?))
     })
 }

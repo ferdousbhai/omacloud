@@ -2021,6 +2021,7 @@ const UPGRADED: i32 = 75;
 fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let _watch_lock = acquire_watch_lock(paths)?;
     power::be_nice();
+    keep_memory_small();
     let mut engine = engine(paths, config)?;
     let exe = Exe::running();
     let mut refused_at: Option<Instant> = None;
@@ -2475,6 +2476,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     Err(e) => warn!("checking for a new bucket key: {e:#}"),
                 }
             }
+            give_back_memory();
         }
         // check join requests and held settings even while idle
         if !paused
@@ -2544,6 +2546,30 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(e) => return Err(e.into()),
         }
+    }
+}
+
+/// Keep glibc's allocator from holding on to what a sync frees. Left to
+/// itself it raises its thresholds after each large buffer it frees, up to
+/// 32 MB to hand big blocks back and 64 MB of spare at the top of each
+/// thread's arena, which `malloc_trim` doesn't reach: a daemon that once
+/// pulled twelve big files held over 800 MB while idle. Fixed at glibc's own
+/// starting value, blocks over it go back to the system as they're freed.
+fn keep_memory_small() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: mallopt only changes the allocator's thresholds
+    unsafe {
+        _ = libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
+/// Hand what a sync freed back to the system: the free blocks left in each
+/// arena, between the ones still in use.
+fn give_back_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim only releases memory that is free
+    unsafe {
+        _ = libc::malloc_trim(0);
     }
 }
 
