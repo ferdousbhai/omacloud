@@ -84,6 +84,20 @@ pub unsafe extern "C" fn open(password: *const u8, password_len: usize, key: *co
     })())
 }
 
+/// Open with the repository's master key itself (JSON, as a web code
+/// carries it): no password to work out.
+///
+/// # Safety
+///
+/// As [`open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open_key(master: *const u8, len: usize) -> *mut u8 {
+    answer((|| {
+        READER.set(Some(Reader::with_key(unsafe { bytes(master, len) })?));
+        Ok(Vec::new())
+    })())
+}
+
 /// # Safety
 ///
 /// As [`open`].

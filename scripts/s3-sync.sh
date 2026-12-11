@@ -83,13 +83,15 @@ oc b sync >/dev/null
 oc a sync >/dev/null
 diff -r --no-dereference "$A" "$B"
 [ ! -e "$A/big.bin" ]
-# the code that opens the files in a browser names this bucket and its key
+# the code that opens the files in a browser names this bucket and its key,
+# and carries the repository's key in place of its password
 code=$(oc_tty a web-code | grep '^omacloud-web-')
 python3 - "${code#omacloud-web-}" "$S3_BUCKET" "$S3_KEY" <<'PY'
 import base64, json, sys
 code, bucket, key = sys.argv[1:]
 said = json.loads(base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)))
-assert said["bucket"] == bucket and said["key"] == key and said["password"], said.keys()
+assert said["bucket"] == bucket and said["key"] == key and said["master"]["encrypt"], said.keys()
+assert "password" not in said, said.keys()
 PY
 # a web link: the web code waits in the bucket, sealed, at an address that
 # needs no key, until the link is closed

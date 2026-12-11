@@ -159,8 +159,16 @@ async function makeBucket(found) {
 	});
 }
 
-// The storage, and the repository's key that the account's password opens.
+// The storage, and the repository's key: the one a code carries, or the
+// one the password opens.
 async function unlock(found) {
+	if (found.master) {
+		[bucket] = await Promise.all([makeBucket(found), reader.load(WASM_URL)]);
+		reader.openKey(found.master);
+		return;
+	}
+	// let "Opening…" show before the password is worked out, which takes a moment
+	await new Promise((shown) => setTimeout(shown, 20));
 	// Overlap WASM compilation with loading the storage backend and listing keys.
 	const [, keys] = await Promise.all([
 		reader.load(WASM_URL),
@@ -183,14 +191,14 @@ async function unlock(found) {
 export async function connectAccount(found, upload = null) {
 	const status = (words) => ($("signin-status").textContent = words);
 	status("Opening…");
-	// let that show before the password is worked out, which takes a moment
-	await new Promise((shown) => setTimeout(shown, 20));
 	uploader = upload;
 	await unlock(found);
 
 	status("Finding your files…");
 	const [, latest] = await Promise.all([readIndexes(), newest()]);
-	if (!latest) throw new Error("No files are synced yet.");
+	// a code's key opens only the repository it was made for: after a key
+	// rotation, that one is gone
+	if (!latest) throw new Error(found.master ? "There are no files here. Make a new code on one of your computers." : "No files are synced yet.");
 	trail = [{ name: "Files", tree: latest.tree }];
 	$("connect").reset();
 	$("pasted").value = "";

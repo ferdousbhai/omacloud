@@ -1,8 +1,9 @@
-// What signs a person in, taken apart: where the bucket is, its key and the
-// repository's password. Either the one-line code `omacloud web-code`
-// prints, or what `omacloud export` prints for restic. A terminal wraps long
-// lines, and copying from one can break a line anywhere, in the middle of a
-// name, a key or the address. So nothing here counts on where the lines end.
+// What signs a person in, taken apart: where the bucket is, its key, and
+// the repository's key or password. Either the one-line code `omacloud
+// web-code` prints (the key), or what `omacloud export` prints for restic
+// (the password). A terminal wraps long lines, and copying from one can
+// break a line anywhere, in the middle of a name, a key or the address. So
+// nothing here counts on where the lines end.
 
 // `text` with any whitespace allowed between its characters, as a pattern.
 const loose = (text) =>
@@ -21,18 +22,24 @@ function allowedOrigin(raw) {
 }
 
 // What a web code says, as the page uses it: { endpoint, bucket, root,
-// region, key, secret, password }, or for an account in Dropbox { dropbox:
-// { appKey, refreshToken, root }, password }; null if it names neither.
+// region, key, secret, master }, or for an account in Dropbox { dropbox:
+// { appKey, refreshToken, root }, master }; null if it names neither.
+// `master` is the repository's key, as JSON; a code made before codes
+// carried it has the repository's `password` instead.
 export function account(said) {
 	try {
 		const text = (name) => (typeof said[name] === "string" ? said[name] : "");
 		const parsedUpload = uploadKey(said.upload);
-		const upload = parsedUpload ? { upload: parsedUpload } : {};
+		// what only some codes hold: a link's upload key, and the repository's key
+		const extra = {
+			...(parsedUpload ? { upload: parsedUpload } : {}),
+			...(said.master && typeof said.master === "object" ? { master: JSON.stringify(said.master) } : {}),
+		};
 		// an account in Dropbox: the token in place of a bucket and its key
 		const box = said.dropbox;
 		if (typeof box?.refresh_token === "string" && box.refresh_token && typeof box.app_key === "string") {
 			const dropbox = { appKey: box.app_key, refreshToken: box.refresh_token, root: typeof box.root === "string" ? box.root : "" };
-			return { dropbox, password: text("password"), ...upload };
+			return { dropbox, password: text("password"), ...extra };
 		}
 		const endpoint = allowedOrigin(text("endpoint"));
 		if (!text("bucket") || !endpoint) return null;
@@ -44,7 +51,7 @@ export function account(said) {
 			key: text("key"),
 			secret: text("secret"),
 			password: text("password"),
-			...upload,
+			...extra,
 		};
 	} catch {
 		return null;

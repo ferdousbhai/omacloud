@@ -159,7 +159,8 @@ impl Reader {
     /// Open with the repository's master key itself, as a key file holds it
     /// once opened (JSON: `mac.k`, `mac.r`, `encrypt`): no password is worked
     /// out, which is most of what opening costs. For a computer of the
-    /// account, which holds the key (the daemon taking in uploads).
+    /// account, which holds the key (the daemon taking in uploads), and a
+    /// browser given it in a web code or link.
     ///
     /// # Errors
     ///

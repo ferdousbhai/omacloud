@@ -37,11 +37,11 @@ $("pasted").addEventListener("input", (event) => {
 	loadBrowser();
 	// a Dropbox has nothing more to enter: open it
 	if (found.dropbox) {
-		return found.password
+		return found.master || found.password
 			? run(async () => (await loadBrowser()).connectAccount(found))
 			: status("Found your Dropbox, but the password is missing. Paste the full code.");
 	}
-	const missing = !found.key || !found.secret || !found.password;
+	const missing = !found.key || !found.secret || !(found.master || found.password);
 	status(
 		missing
 			? `Found ${found.bucket}, but its key or the password is missing. Paste the full code.`
@@ -53,12 +53,16 @@ $("pasted").addEventListener("input", (event) => {
 $("connect").addEventListener("invalid", () => ($("byhand").open = true), true);
 $("connect").addEventListener("submit", (event) => {
 	event.preventDefault();
+	const code = pasted($("pasted").value.trim());
+	// by hand, every field is needed; a code may hold what no field does (the
+	// repository's key, a Dropbox)
+	if (!code && !event.target.reportValidity()) return;
 	// the fields, typed or filled from a paste, over what a paste said that
 	// no field holds (a Dropbox)
 	const typed = [...new FormData(event.target)]
 		.map(([name, value]) => [name, name === "password" ? value : value.trim()])
 		.filter(([, value]) => value);
-	const found = { ...pasted($("pasted").value.trim()), ...Object.fromEntries(typed) };
+	const found = { ...code, ...Object.fromEntries(typed) };
 	run(async () => (await loadBrowser()).connectAccount(found));
 });
 

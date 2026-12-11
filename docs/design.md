@@ -186,7 +186,7 @@ anything is read from.
 Omacloud in a browser (omacloud.computer/files/) is a static page: it reads the
 repository from the person's bucket and decrypts it in the tab (`web/`,
 `crates/omacloud-web`), so it needs what a computer has, the bucket's key and
-the repository password. A computer hands them over with a web link
+the repository's key. A computer hands them over with a web link
 (`omacloud web-link`): it seals them under a random seed, leaves that in the
 bucket under `omacloud-links/`, and shows a link to the page with the seed and
 a presigned address of the object, good for five minutes, after the `#`, which
@@ -195,6 +195,16 @@ file, which works until the file is removed). So the storage holds only what it 
 site sees nothing, and the link opens nothing once the object is removed (when
 the command ends, or by the next link). For those five minutes the link is as
 good as the keys, so it's shown as a code for a camera and only to a terminal.
+A web code (`omacloud web-code`) holds the same, to paste, and doesn't run out.
+
+Both carry the current epoch's master key, not the repository password: the
+page opens the repository with it and works out nothing, where the password
+would cost scrypt (a third of a second and 128 MiB on a laptop, more on a
+phone), a listing of `keys/` and a read of a key file. The key has the same
+power as the password, and like it dies with a key rotation (`epoch.rs`): a
+code made before one opens nothing after it. The page still opens with the
+password, for what `omacloud export` prints and codes made before this.
+
 The page runs whatever the site serves, so using it trusts the site's code that
 day, as any web app does; the computers' sync never depends on it.
 

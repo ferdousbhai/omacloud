@@ -73,6 +73,9 @@
   Signed In kept in a browser the next time it opens there. `omacloud browsers` is gone, `status`
   lists no browsers, and omacloud.computer keeps no passkeys. `omacloud deleted` and `restore`,
   and Recently Deleted in the app, still bring back a deleted file.
+- Omacloud in a browser opens half a second sooner: a web code or link carries the repository's
+  key instead of its password, so the page works out no password. Older codes still open, and
+  what `omacloud export` prints opens again (the page couldn't read its unquoted values).
 - `omacloud rotate` and `omacloud device-key` are gone. Removing a computer with
   `devices revoke --rotate` (or `--lost`) still moves to a new key, and `status` still shows this
   computer's fingerprint.

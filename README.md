@@ -405,7 +405,7 @@ reads them from your storage and decrypts them there, so the site sees neither a
 has your folders (Files), every picture in them (Photos) and what changed last (Recents), each file
 to look at or download. To open it on a phone, press Open on a Phone in the app (or run `omacloud
 web-link`) and point the phone's camera at the code: nothing is typed. The link works for five
-minutes, for whoever has it. A computer leaves the key to your storage and the password to your
+minutes, for whoever has it. A computer leaves the key to your storage and the key to your
 files in your storage for those minutes, sealed, and the link carries what opens them, in the part
 of an address that's never sent to a server. Signed in that way you can upload too: Upload, or drop
 files on a folder (up to 100 MB a file). The browser encrypts each one and leaves it in your

@@ -48,6 +48,15 @@ test("a web code is read, whole or wrapped", () => {
 	assert.equal(pasted("omacloud-web-e30"), null);
 });
 
+test("a web code carries the repository's key in place of its password", () => {
+	const master = { mac: { k: "a2s=", r: "cjI=" }, encrypt: "ZQ==" };
+	const { password: _, ...bucket } = want;
+	const code = `omacloud-web-${Buffer.from(JSON.stringify({ v: 2, ...bucket, master })).toString("base64url")}`;
+	assert.deepEqual(pasted(code), { ...bucket, password: "", master: JSON.stringify(master) });
+	// only an object is a key
+	assert.equal("master" in account({ ...want, master: "x" })!, false);
+});
+
 test("a web link is read from after the #", () => {
 	const b64 = (text: string | Uint8Array) => Buffer.from(text).toString("base64url");
 	const seed = new Uint8Array(32).map((_, i) => i);

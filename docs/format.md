@@ -341,14 +341,18 @@ the sealed web code (section 3). The web code, JSON
 (`main.rs`, `WebCode`, `DropboxKey`, `UploadKey`):
 
 ```json
-{"v":1,"endpoint":"https://acct.r2.cloudflarestorage.com","bucket":"my-omacloud","root":"","region":"auto",
- "key":"AKIA…","secret":"…","password":"k7m2…",
+{"v":2,"endpoint":"https://acct.r2.cloudflarestorage.com","bucket":"my-omacloud","root":"","region":"auto",
+ "key":"AKIA…","secret":"…","master":{"mac":{"k":"…","r":"…"},"encrypt":"…"},
  "upload":{"inbox":"omacloud-inbox","seed":"<base64url 32 bytes>",
   "endorsement":{"key":"0e44…","until":1795000000,"device":"5d2e…71b0","sig":"…"}}}
 ```
 
-`root` and `password` are the current epoch's (`WebCode::read`, via
+`root` and `master` are the current epoch's (`WebCode::read`, via
 `Engine::repository`), so `root` ends in `omacloud-e<n>` after a rotation.
+`master` is the repository's master key as its key file holds it (section 3),
+so the page opens the repository with it and needs no password. An older
+code (`"v":1`) has `"password"` in its place, which the page still opens
+with.
 For Dropbox the bucket fields are empty and
 `"dropbox":{"app_key":…,"refresh_token":…,"root":…}` is added. `upload` is
 only in a web link. Only the newest link is kept; others are deleted when

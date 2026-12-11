@@ -269,7 +269,7 @@ enum Cmd {
     },
     /// Print a code that opens your files in a browser, at
     /// omacloud.computer/files (it holds the key to your storage and the
-    /// password to your files)
+    /// key to your files)
     WebCode,
     /// Show how sync stands in Omarchy's bar (a cloud; a click opens
     /// Omacloud), or take it out
@@ -1278,8 +1278,8 @@ impl JoinCode {
 
 /// What the browser page needs to read an account's files from its
 /// bucket in a browser: where the bucket is, its key, and the repository's
-/// password. One line with no spaces, so a terminal's wrapping can't break
-/// a copy of it.
+/// master key, which opens it with no password to work out (scrypt). One
+/// line with no spaces, so a terminal's wrapping can't break a copy of it.
 #[derive(Serialize)]
 struct WebCode {
     v: u8,
@@ -1289,7 +1289,9 @@ struct WebCode {
     region: String,
     key: String,
     secret: String,
-    password: String,
+    /// The current epoch's, as its key file holds it once opened: as
+    /// powerful as the password, and gone with it at a key rotation.
+    master: Value,
     /// For an account in Dropbox, in place of the bucket's fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     dropbox: Option<DropboxKey>,
@@ -1360,14 +1362,14 @@ impl WebCode {
             root: opt("root"),
         });
         let code = Self {
-            v: 1,
+            v: 2,
             endpoint: opt("endpoint"),
             bucket: opt("bucket"),
             root: opt("root").trim_matches('/').to_string(),
             region: opt("region"),
             key: opt("access_key_id"),
             secret: opt("secret_access_key"),
-            password: secret.password,
+            master: serde_json::to_value(&secret.key)?,
             dropbox,
             upload: None,
         };
@@ -3615,8 +3617,9 @@ fn run(cli: Cli) -> Out {
             let code = WebCode::of(&paths)?.1.encode()?;
             eprintln!(
                 "Paste it at {} to open your files in a browser. Keep it\n\
-                 private: it holds the key to your storage and the password to your files, so whoever has\n\
-                 it can read them. It stops working when the bucket's key is changed.",
+                 private: it holds the key to your storage and the key to your files, so whoever has it\n\
+                 can read them. It stops working when the bucket's key is changed, or when a computer is\n\
+                 removed with a new key.",
                 web_page()
             );
             Ok(Response::new(Value::Null, "web code").human(code))
