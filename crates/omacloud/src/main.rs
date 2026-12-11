@@ -125,8 +125,9 @@ enum Cmd {
     Init {
         #[command(flatten)]
         bucket: BucketArgs,
-        /// With `--provider omacloud`: how much storage, `100gb` ($3.99 a
-        /// month) or `500gb` ($9.99) [default: 100gb]
+        /// With `--provider omacloud`: subscribe for more storage than the
+        /// free 1 GB, `100gb` ($3.99 a month) or `500gb` ($9.99), paid before
+        /// setting up goes on [default: free]
         #[arg(long)]
         plan: Option<String>,
         /// For development, without a bucket: where the files live, a path
@@ -177,10 +178,10 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
     },
-    /// Start a subscription to storage at Omacloud ($3.99 a month for 100
-    /// GB, $9.99 for 500 GB). Shows the address where you pay; no account, no
-    /// email kept here. With a subscription already, `--plan` moves it to
-    /// another plan
+    /// Start a subscription to storage at Omacloud, for more than the free 1
+    /// GB ($3.99 a month for 100 GB, $9.99 for 500 GB). Shows the address
+    /// where you pay; no account, no email kept here. With a subscription
+    /// already, `--plan` moves it to another plan
     Subscribe {
         /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
         #[arg(long)]
@@ -408,8 +409,8 @@ enum SubscriptionCmd {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
-    /// Storage Omacloud runs for you, with a subscription: nothing to set
-    /// up at a provider (`init` only)
+    /// Storage Omacloud runs for you, free up to 1 GB and more with a
+    /// subscription: nothing to set up at a provider (`init` only)
     Omacloud,
     Dropbox,
     /// Your own Google Drive (uses your Google One / Google Drive storage)
@@ -488,7 +489,7 @@ impl BucketArgs {
         let provider = self.provider.ok_or_else(|| {
             fail::usage("say where the files live").hint(
                 "`--provider gdrive` or `--provider dropbox` (your own, nothing more to pay), `--provider omacloud` \
-                 (storage Omacloud keeps, by subscription), a bucket (`--provider r2 --account <id> --bucket <name> \
+                 (storage Omacloud keeps, free up to 1 GB), a bucket (`--provider r2 --account <id> --bucket <name> \
                  --access-key-id <id>`, or `hetzner --location fsn1`, or `s3 --endpoint <url>`), or `--provider \
                  folder --path <folder>`; to join your other computer, choose its storage again, or put a join code \
                  in OMACLOUD_JOIN_CODE. The Omacloud app walks through the same.",
@@ -1112,6 +1113,11 @@ impl Paths {
     fn hosted(&self) -> PathBuf {
         self.data.join("hosted")
     }
+    /// How full that storage is, its quota and its plan, as the daemon last
+    /// asked the site: what `status` shows, with no request of its own.
+    fn storage_standing(&self) -> PathBuf {
+        self.data.join("storage.json")
+    }
     /// There once the site took what the recovery code needs to reach that
     /// storage (`leave_for_recovery`).
     fn recovery_left(&self) -> PathBuf {
@@ -1710,6 +1716,20 @@ fn init_target(
 /// charges for each.
 const STORAGE_PLANS: [(&str, &str, &str); 2] = [("100gb", "100 GB", "$3.99"), ("500gb", "500 GB", "$9.99")];
 
+/// "1 GB", "1.2 GB": a size the way the site's plans say theirs.
+fn gigabytes(bytes: f64) -> String {
+    format!("{} GB", (bytes / 1e8).round() / 10.0)
+}
+
+/// What makes room in full storage at Omacloud on `plan`, as the site names it.
+fn more_room(plan: &str) -> &'static str {
+    match plan {
+        "free" => "`omacloud subscribe --plan 100gb` makes room: 100 GB for $3.99 a month",
+        "100gb" => "`omacloud subscribe --plan 500gb` makes room: 500 GB for $9.99 a month",
+        _ => "deleting files makes room once their versions are 30 days old",
+    }
+}
+
 fn storage_plan(name: Option<&str>) -> Result<(&'static str, &'static str, &'static str), CliError> {
     let name = name.unwrap_or(STORAGE_PLANS[0].0);
     STORAGE_PLANS
@@ -1719,11 +1739,12 @@ fn storage_plan(name: Option<&str>) -> Result<(&'static str, &'static str, &'sta
 }
 
 /// Storage Omacloud runs (`--provider omacloud`): the site makes a bucket
-/// for this account and a key to it alone, once the subscription is paid
-/// for, which this waits for. From there it's a bucket like any other: the
-/// arguments naming it, its key's secret, and this account's key at the
-/// site. With a recovery code, that key is the one the account left sealed
-/// at the site when it was made, and the bucket the one it had.
+/// for this account and a key to it alone, free up to its quota. With a plan
+/// named, once the subscription is paid for, which this waits for. From
+/// there it's a bucket like any other: the arguments naming it, its key's
+/// secret, and this account's key at the site. With a recovery code, that key
+/// is the one the account left sealed at the site when it was made, and the
+/// bucket the one it had.
 fn hosted(
     paths: &Paths,
     given: &BucketArgs,
@@ -1740,7 +1761,7 @@ fn hosted(
     {
         return Err(fail::usage("storage at Omacloud takes no bucket or key: the site makes them").into());
     }
-    let (name, size, price) = storage_plan(plan_name)?;
+    let paying = plan_name.map(|name| storage_plan(Some(name))).transpose()?;
     if recovery.is_none() {
         need_terminal_for_recovery_code()?;
     }
@@ -1753,7 +1774,7 @@ fn hosted(
                     "no_account",
                     "omacloud.computer keeps no storage for that recovery code",
                 )
-                .hint("a subscription that ended took its storage with it")
+                .hint("a subscription that ended holding more than the free 1 GB took its storage with it")
             })?;
             let key: String = omacloud_core::epoch::open(&root, &sealed)
                 .map_err(|e| fail::recovery_code_rejected(format!("{e:#}")))?;
@@ -1762,19 +1783,21 @@ fn hosted(
         None => plan::Plan::make(&paths.subscription())?,
     };
     fs::write(paths.subscribing(), "")?;
-    if plan.storage_paid() == 0 {
+    if let Some((name, size, price)) = paying
+        && plan.storage_paid() == 0
+    {
         if recovery.is_some() {
             return Err(
                 fail::setup("not_subscribed", "that account's subscription isn't paid for")
-                    .hint("`omacloud subscribe --plan 100gb` starts one again; what was stored is gone")
+                    .hint("`omacloud subscribe --plan 100gb` starts one again, or leave out --plan for the free 1 GB")
                     .into(),
             );
         }
         eprintln!(
-            "Storage at Omacloud is a subscription: {price} a month for {size}, paid through Stripe. It renews \
-             each month until you end it. When it ends, what is stored there is deleted: `omacloud export --to` \
-             copies it to storage of your own first.\n\nOpen this to subscribe, and setting up goes on by \
-             itself:\n\n     {}\n",
+            "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month until \
+             you end it. If it ends while the storage holds more than the free 1 GB, what is stored there is \
+             deleted: `omacloud export --to` copies it to storage of your own first.\n\nOpen this to subscribe, \
+             and setting up goes on by itself:\n\n     {}\n",
             plan.subscribe_url_for(name)
         );
         // the window runs this too, with nobody reading the terminal
@@ -1809,6 +1832,13 @@ fn hosted(
         ..BucketArgs::default()
     };
     let secret = said("secret_access_key")?;
+    if made["plan"] == json!("free") {
+        eprintln!(
+            "Storage at Omacloud is free up to {}. For more, `omacloud subscribe --plan 100gb` is 100 GB for $3.99 \
+             a month.",
+            gigabytes(made["quota"].as_f64().unwrap_or(0.0))
+        );
+    }
     // a key Cloudflare just made is refused for a while: wait until the
     // storage takes it, rather than fail the setup on it
     let mut repo = args.repo()?;
@@ -2121,8 +2151,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
     let mut pace = Pace::new(Instant::now());
     let pace_file = paths.data.join("pace.json");
     pace.load(&pace_file);
-    // storage at Omacloud that's full: asked hourly, and pushes wait for room
-    let mut over = false;
+    // storage at Omacloud that's full, on the plan it's on: asked hourly, and
+    // pushes wait for room
+    let (mut over, mut plan_name, mut short) = (false, String::from("free"), false);
     let (mut quota_at, mut adding): (Option<Instant>, bool) = (None, false);
     // none until the daemon finds one: what was noted before is over
     let mut last_noisy: Vec<omacloud_core::Noisy> = Vec::new();
@@ -2281,16 +2312,24 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                         said["used"].as_f64().unwrap_or(0.0),
                         said["quota"].as_f64().unwrap_or(0.0),
                     );
+                    plan_name = said["plan"].as_str().unwrap_or("free").to_string();
+                    // for `status`, which asks the site nothing
+                    let standing = json!({ "used": used as u64, "quota": quota as u64, "plan": plan_name });
+                    if let Err(e) = write_private(&paths.storage_standing(), standing.to_string().as_bytes()) {
+                        debug!("noting how full the storage is: {e:#}");
+                    }
+                    // what this computer adds stops short of the quota
+                    engine.set_room((quota > 0.0).then(|| (quota - used).max(0.0) as u64));
                     let now = quota > 0.0 && used >= quota;
                     if now != over {
                         over = now;
-                        engine.set_full(over);
                         if over {
                             warn!(
-                                "the storage at Omacloud is full ({:.0} of {:.0} GB): changes made here wait; \
-                                 others' still come in. `omacloud subscribe --plan 500gb` makes room",
-                                used / 1e9,
-                                quota / 1e9
+                                "the storage at Omacloud is full ({} of {}): changes made here wait; others' still \
+                                 come in. {}",
+                                gigabytes(used),
+                                gigabytes(quota),
+                                more_room(&plan_name)
                             );
                         } else {
                             info!("the storage at Omacloud has room again");
@@ -2365,7 +2404,7 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         }
         // noisy files whose turn came go up with the rest
         _ = engine.noisy_due();
-        let turn = if over {
+        let turn = if over || short {
             Some(Duration::from_secs(3600))
         } else {
             pace.wait(Instant::now())
@@ -2406,13 +2445,24 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
                     .collect();
                 bell.set_published(published);
             }
+            // what changed here, too much for the room left, waits for more
+            if engine.short_of_room() != short {
+                short = engine.short_of_room();
+                if short && !over {
+                    warn!(
+                        "what changed here doesn't fit in the room left in the storage at Omacloud: it waits; \
+                         others' changes still come in. {}",
+                        more_room(&plan_name)
+                    );
+                }
+            }
             let has_held = !engine.held_settings().is_empty();
             match &synced {
                 Synced::Ok if has_held => bar.say(
                     bar::Standing::Attention,
                     "a setting changed on two computers: choose one",
                 ),
-                Synced::Ok if over => bar.say(bar::Standing::Attention, "storage is full: changes here wait"),
+                Synced::Ok if over || short => bar.say(bar::Standing::Attention, "storage is full: changes here wait"),
                 Synced::Ok => bar.say(bar::Standing::Synced, "up to date"),
                 Synced::Failed if waiting => {
                     bar.say(bar::Standing::Attention, "waiting to be approved on another computer");
@@ -3181,12 +3231,18 @@ fn run(cli: Cli) -> Out {
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));
             }
             let url = plan.subscribe_url_for(name);
+            // free storage at Omacloud grows to the plan by itself
+            let then = if paths.hosted().exists() {
+                "Your computers see the new plan within an hour of paying."
+            } else {
+                "Then `omacloud init --provider omacloud` sets a computer up on it."
+            };
             Ok(
                 Response::new(json!({ "url": url, "plan": name }), "open the address to subscribe").human(format!(
                     "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month \
-                     until you end it (`omacloud subscription manage`). When it ends, what is stored there is \
-                     deleted: `omacloud export --to` copies it to storage of your own first.\n\n     {url}\n\nThen `omacloud init --provider omacloud` sets a \
-                     computer up on it. `--plan 500gb` is 500 GB for $9.99."
+                     until you end it (`omacloud subscription manage`). If it ends while the storage holds more \
+                     than the free 1 GB, that storage is deleted: `omacloud export --to` copies it to storage of \
+                     your own first.\n\n     {url}\n\n{then} `--plan 500gb` is 500 GB for $9.99."
                 )),
             )
         }
@@ -3207,10 +3263,11 @@ fn run(cli: Cli) -> Out {
                     // said before the page that ends it: what ends with it
                     let stored = paths.hosted().exists() || plan.storage_paid() > 0;
                     let warning = if stored {
-                        "Your files are kept in storage at Omacloud. If you end the subscription, that storage is \
-                         deleted when the month you paid for is over, and the files in it can't be brought back. \
-                         The files on your computers stay. To keep the versions and deleted files too, copy \
-                         everything to storage of your own first: `omacloud export --to`.\n\n"
+                        "Your files are kept in storage at Omacloud. If you end the subscription while it holds more \
+                         than the free 1 GB, that storage is deleted when the month you paid for is over, and the \
+                         files in it can't be brought back. The files on your computers stay. To keep the versions \
+                         and deleted files too, copy everything to storage of your own first: `omacloud export \
+                         --to`.\n\n"
                     } else {
                         ""
                     };
@@ -3239,6 +3296,10 @@ fn run(cli: Cli) -> Out {
                     let said = plan.status()?;
                     let human = if said["active"] == json!(true) {
                         "Subscribed.".to_string()
+                    } else if said["status"] == json!("none") && paths.hosted().exists() {
+                        "No subscription: storage at Omacloud is free up to 1 GB. `omacloud subscribe --plan 100gb` \
+                         gets 100 GB for $3.99 a month."
+                            .to_string()
                     } else if said["status"] == json!("none") {
                         format!("Not paid for yet. Open {} to subscribe.", plan.subscribe_url())
                     } else {
@@ -5129,6 +5190,28 @@ fn status(paths: &Paths) -> Out {
         ),
         None => say!(out, "repo     {}", repo.repository),
     }
+    // storage at Omacloud: how full, as the daemon last asked the site
+    let standing = paths
+        .hosted()
+        .exists()
+        .then(|| fs::read(paths.storage_standing()).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if let Some(s) = &standing {
+        say!(
+            out,
+            "used     {} of {} ({})",
+            gigabytes(s["used"].as_f64().unwrap_or(0.0)),
+            gigabytes(s["quota"].as_f64().unwrap_or(0.0)),
+            match s["plan"].as_str() {
+                Some("free") | None => "free: `omacloud subscribe --plan 100gb` for 100 GB".to_string(),
+                Some(plan) => format!(
+                    "the {} plan",
+                    storage_plan(Some(plan)).map_or(plan, |(_, size, _)| size)
+                ),
+            }
+        );
+    }
     match &st.base {
         Some(b) => say!(
             out,
@@ -5229,6 +5312,8 @@ fn status(paths: &Paths) -> Out {
             "bucket": bucket_name,
             "endpoint": repo.options.get("endpoint"),
         },
+        // storage at Omacloud: `used` and `quota` in bytes, and the `plan`, as the daemon last heard
+        "storage": standing,
         "synced_head": st.base.as_ref().map(|b| b.seq),
         "synced_at": (st.synced_at > 0).then_some(st.synced_at),
         "epoch": st.secret.as_ref().map(|s| s.0),

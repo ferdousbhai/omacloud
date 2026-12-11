@@ -1738,6 +1738,57 @@ fn bandwidth_cap_holds() -> Result<()> {
     Ok(())
 }
 
+/// Storage with a size (storage at Omacloud): what changed here goes up only
+/// while it fits in the room left, which each push takes from; the rest
+/// waits, others' changes still come in, and deleting goes up when full.
+#[test]
+fn a_push_waits_for_room_in_storage_with_a_size() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    write(&da, "kept.txt", "kept\n");
+    a.sync()?;
+    b.sync()?;
+
+    a.set_room(Some(100));
+    let fits = write(&da, "fits.txt", &"x".repeat(60));
+    a.notice([fits]);
+    assert_eq!(a.sync()?.pushed, 1);
+    assert!(!a.short_of_room());
+    // 60 of the 100 went: 40 is left, and 50 more doesn't fit, even when the
+    // storage says 100 again, not having counted the 60 yet
+    a.set_room(Some(100));
+    let big = write(&da, "big.txt", &"y".repeat(50));
+    a.notice([big.clone()]);
+    assert_eq!(a.sync()?.pushed, 0);
+    assert!(a.short_of_room());
+    // the others' changes still come in, and what waits stays here
+    let from_b = write(&db, "from-b.txt", "b\n");
+    b.notice([from_b]);
+    assert_eq!(b.sync()?.pushed, 1);
+    a.sync()?;
+    assert!(da.join("from-b.txt").exists());
+    b.sync()?;
+    assert!(!db.join("big.txt").exists());
+    // full, a delete still goes: it adds nothing
+    a.set_room(Some(0));
+    fs::remove_file(da.join(&big))?;
+    fs::remove_file(da.join("kept.txt"))?;
+    a.notice([big, "kept.txt".into()]);
+    assert_eq!(a.sync()?.pushed, 1);
+    assert!(!a.short_of_room());
+    b.sync()?;
+    assert!(!db.join("kept.txt").exists());
+    // with no size, everything goes
+    write(&da, "big.txt", &"y".repeat(50));
+    a.notice(["big.txt".into()]);
+    a.set_room(None);
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(digest(&da), digest(&db));
+    Ok(())
+}
+
 #[test]
 fn alone_reloads_state_written_by_another_engine_without_contention() -> Result<()> {
     let w = World::new(&["a", "b"])?;

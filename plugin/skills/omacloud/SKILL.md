@@ -110,17 +110,20 @@ owner runs `omacloud devices revoke FINGERPRINT --lost`; the rest is in
 
 ## Setup (only when requested)
 
-Storage is Omacloud's (the simplest, a subscription), the owner's own Google Drive
+Storage is Omacloud's (the simplest, free up to 1 GB, more by subscription), the owner's own Google Drive
 (uses their Google One / Drive storage) or Dropbox, or an S3 bucket: Cloudflare R2,
 Hetzner or any other with create-only writes, or a folder on a drive or NAS of theirs
 (https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md). Agree on device name, folders, and whether
 to sync settings first: `init` syncs them unless given `--no-settings`.
 
-- New account in storage at Omacloud (a subscription, $3.99 a month for 100 GB or $9.99
-  for 500 GB; nothing to set up elsewhere): the owner runs `omacloud init --provider
-  omacloud` (`--plan 500gb` for more) in their own terminal, pays on the page it opens,
-  and is shown the recovery code once. Say first that the storage is deleted when the
-  subscription ends. Never start one unasked.
+- New account in storage at Omacloud (free up to 1 GB; nothing to set up elsewhere): the
+  owner runs `omacloud init --provider omacloud` in their own terminal and is shown the
+  recovery code once. More is a subscription, $3.99 a month for 100 GB or $9.99 for 500 GB:
+  `omacloud subscribe --plan 100gb` shows the page to pay at (or `init --plan 100gb` pays
+  before setting up). Say first that storage holding more than 1 GB is deleted when the
+  subscription ends. Never start one unasked. `omacloud status` says how full it is
+  (`storage`, as the daemon last asked, hourly): past the quota, or for a change too big for
+  the room left, what changed here waits and the bar says the storage is full.
 - New account: on Google Drive or Dropbox, the owner runs `omacloud init --provider
   gdrive` or `omacloud init --provider dropbox` in their own terminal, allows Omacloud
   in the browser, and is shown the recovery code once.

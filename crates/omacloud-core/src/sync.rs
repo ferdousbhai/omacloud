@@ -444,9 +444,14 @@ pub struct Engine {
     state_stamp: Option<(SystemTime, u64, u64)>,
     pending: BTreeSet<PathBuf>,
     rescan: bool,
-    /// The storage is full: others' changes still come in, this computer's
-    /// wait.
-    full: bool,
+    /// How much more the storage takes, when it has a size (storage at
+    /// Omacloud): what changed here waits while it wouldn't fit, and others'
+    /// changes still come in. `None`: no limit.
+    room: Option<u64>,
+    /// The room as the storage last said, before what went up since.
+    room_said: Option<u64>,
+    /// The last sync held back what changed here for want of room.
+    short: bool,
     /// When each path went up, within the last [`NOISY_WINDOW`].
     pushed: HashMap<PathBuf, std::collections::VecDeque<Instant>>,
     /// Files that change all the time, each held to a push every
@@ -579,7 +584,9 @@ impl Engine {
             state_stamp,
             pending: BTreeSet::new(),
             rescan: true,
-            full: false,
+            room: None,
+            room_said: None,
+            short: false,
             history: Vec::new(),
             pushed: HashMap::new(),
             noisy: BTreeMap::new(),
@@ -1098,11 +1105,23 @@ impl Engine {
         self.coord.marker()
     }
 
-    /// The storage is full, or has room again: while it's full a sync brings
-    /// in what the other computers changed and pushes nothing, and what
-    /// changed here stays pending.
-    pub fn set_full(&mut self, full: bool) {
-        self.full = full;
+    /// How much more the storage takes, in bytes (`None`: no limit), as it
+    /// says. While the files that changed here hold more, a sync brings in
+    /// what the other computers changed and pushes nothing, and what changed
+    /// here stays pending; each push takes what it sent off the room left.
+    /// The same figure again hasn't caught up with those pushes, so the room
+    /// left stays as counted here.
+    pub fn set_room(&mut self, room: Option<u64>) {
+        if room != self.room_said {
+            self.room_said = room;
+            self.room = room;
+        }
+    }
+
+    /// Whether the last sync held back what changed here for want of room.
+    #[must_use]
+    pub fn short_of_room(&self) -> bool {
+        self.short
     }
 
     /// The change marker as this computer's last sync left it, told once:
@@ -2593,13 +2612,24 @@ impl Engine {
             self.hold_noisy(&mut local);
 
             if local.is_empty() {
+                self.short = false;
                 self.pending.clear();
                 self.state.synced_at = unix_now();
                 // the device chain may have moved even when no files did
                 self.save_state()?;
                 return Ok(stats);
             }
-            if self.full {
+            // what goes up is about the files' own size: less once
+            // compressed and deduplicated, a little more for the records
+            let adding: u64 = local
+                .values()
+                .map(|change| match change {
+                    Local::Put { node, source: Some(_) } => node.meta.size,
+                    _ => 0,
+                })
+                .sum();
+            self.short = self.room.is_some_and(|room| adding > room);
+            if self.short {
                 // what changed here waits for room
                 self.save_state()?;
                 return Ok(stats);
@@ -2608,6 +2638,7 @@ impl Engine {
             match self.push(&repo, local)? {
                 Some((pushed, moved)) => {
                     stats.pushed += pushed;
+                    self.room = self.room.map(|room| room.saturating_sub(adding));
                     self.note_pushed(&going);
                     self.pending = moved;
                     if self.pending.is_empty() {
