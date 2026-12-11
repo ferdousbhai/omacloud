@@ -95,7 +95,7 @@ restarts it into that).";
 #[command(
     name = "omacloud",
     version,
-    about = "Omacloud: your files and settings on every computer, end to end encrypted",
+    about = "Omacloud: your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted",
     after_help = AFTER_HELP
 )]
 struct Cli {
@@ -592,7 +592,6 @@ impl BucketArgs {
     /// The repository these name, with all of its key but the secret: what's
     /// missing is refused before anything is asked for.
     fn repo(&self) -> Result<RepoSpec, CliError> {
-        let missing = |what: &str, flag: &str| fail::usage(format!("this provider needs {what}: {flag}"));
         let provider = self.provider.ok_or_else(|| {
             fail::usage("say where the files live").hint(
                 "`--provider gdrive` or `--provider dropbox` (your own, nothing more to pay), `--provider omacloud` \
@@ -602,7 +601,7 @@ impl BucketArgs {
                  in OMACLOUD_JOIN_CODE. The Omacloud app walks through the same.",
             )
         })?;
-        let (endpoint, region) = match provider {
+        match provider {
             Provider::Folder => {
                 return Err(fail::usage("a folder holds the account of the one who set it up").hint(
                     "the other person sets up their own: `omacloud init --provider folder --path <their folder>`",
@@ -664,41 +663,41 @@ impl BucketArgs {
                     options,
                 });
             }
+            Provider::R2 | Provider::Hetzner | Provider::S3 => {}
+        };
+        // a bucket: everything it still needs, said at once
+        let (place, flag) = match provider {
+            Provider::R2 => (&self.account, "--account <id>"),
+            Provider::Hetzner => (&self.location, "--location <fsn1, nbg1 or hel1>"),
+            _ => (&self.endpoint, "--endpoint <url>"),
+        };
+        let needs: Vec<&str> = [
+            (place.is_none(), flag),
+            (self.bucket.is_none(), "--bucket <name>"),
+            (self.access_key_id.is_none(), "--access-key-id <id>"),
+        ]
+        .into_iter()
+        .filter_map(|(missing, flag)| missing.then_some(flag))
+        .collect();
+        let (Some(place), Some(bucket), Some(key_id)) = (place, &self.bucket, &self.access_key_id) else {
+            return Err(fail::usage(format!("this provider also needs {}", needs.join(" ")))
+                .hint("make the bucket private, at your provider; the key's secret is asked for after"));
+        };
+        let (endpoint, region) = match provider {
             Provider::R2 => {
-                let account = self
-                    .account
-                    .as_ref()
-                    .ok_or_else(|| missing("your account id", "--account"))?;
                 let eu = if self.eu { ".eu" } else { "" };
                 (
-                    format!("https://{account}{eu}.r2.cloudflarestorage.com"),
+                    format!("https://{place}{eu}.r2.cloudflarestorage.com"),
                     "auto".to_string(),
                 )
             }
-            Provider::Hetzner => {
-                let location = self
-                    .location
-                    .as_ref()
-                    .ok_or_else(|| missing("a location", "--location"))?;
-                (format!("https://{location}.your-objectstorage.com"), location.clone())
-            }
-            Provider::S3 => {
-                let endpoint = self
-                    .endpoint
-                    .as_ref()
-                    .ok_or_else(|| missing("an endpoint", "--endpoint"))?;
-                let region = self.region.clone().unwrap_or_else(|| "auto".to_string());
-                (endpoint.trim_end_matches('/').to_string(), region)
-            }
+            Provider::Hetzner => (format!("https://{place}.your-objectstorage.com"), place.clone()),
+            _ => (
+                place.trim_end_matches('/').to_string(),
+                self.region.clone().unwrap_or_else(|| "auto".to_string()),
+            ),
         };
-        let bucket = self
-            .bucket
-            .clone()
-            .ok_or_else(|| fail::usage("give the bucket's name: --bucket").hint("make it private, at your provider"))?;
-        let key_id = self
-            .access_key_id
-            .clone()
-            .ok_or_else(|| fail::usage("give the key's id: --access-key-id"))?;
+        let (bucket, key_id) = (bucket.clone(), key_id.clone());
         let mut options: BTreeMap<String, String> = [
             ("endpoint", endpoint),
             ("region", region),
@@ -2257,20 +2256,21 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         _ = sig_wake.send(Some(Vec::new()));
     });
-    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        _ = files.send(match res {
-            // a file or folder opened or read changed nothing, and this
-            // daemon's own looks raise them: woken by them, it would look
-            // again, once a second for good
-            Ok(event) if event.kind.is_access() => return,
-            Ok(event) if !event.need_rescan() => Some(event.paths),
-            Ok(_) => None,
-            Err(e) => {
-                warn!("watching files: {e}");
-                None
-            }
-        });
-    })?;
+    // changes only: a file or folder opened or read changes nothing, and asked for those too,
+    // inotify wakes this daemon for every read on the computer, its own looks included
+    let watcher = notify::RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| {
+            _ = files.send(match res {
+                Ok(event) if !event.need_rescan() => Some(event.paths),
+                Ok(_) => None,
+                Err(e) => {
+                    warn!("watching files: {e}");
+                    None
+                }
+            });
+        },
+        notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+    )?;
     let mut watches = Watches::new(watcher);
     // another computer that pushed rings this one, over Tailscale or the
     // local network: it looks at once instead of at the next poll
@@ -2731,9 +2731,9 @@ fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<Ended> {
         let until = engine
             .next_noisy_due()
             .map_or(until, |due| due.max(Duration::from_secs(1)).min(until));
-        // cap sleep so bar heartbeats, uploads, new-folder offers, config/ignore
-        // reloads, battery checks, and upgrade detection never starve
-        let until = until.min(Duration::from_secs(10));
+        // wake at least once a bar beat, for the beat itself and the rest the loop looks at
+        // (uploads, new folders, config and ignore reloads, the battery, an upgrade)
+        let until = until.min(bar::AGAIN);
         // what `status` shows of them, when it changed
         let now_noisy = engine.noisy();
         if now_noisy != last_noisy {
@@ -5496,8 +5496,15 @@ fn my_choices(paths: &Paths, config: &Config, e: &mut Engine, own_settings: Opti
             _ = files.insert(format!("~/{}", p.display()), json!(c.word()));
         }
     }
+    // where the daemon's doorbell answers. A command run beside it has none of its own: it keeps the
+    // address recorded last, or the other computers would stop ringing this one until the daemon wrote it again
+    let doorbell = doorbell::reach().or_else(|| {
+        e.choices().remove(&e.device_key())?["doorbell"]
+            .as_str()
+            .map(str::to_owned)
+    });
     json!({ "name": config.device, "folders": folders, "settings": settings, "files": files,
-            "doorbell": doorbell::reach() })
+            "doorbell": doorbell })
 }
 
 /// Publish this computer's choices, for `omacloud choose` on the others;
@@ -6319,13 +6326,16 @@ fn folders(paths: &Paths, action: FoldersCmd) -> Out {
     if changed {
         save(paths, &config)?;
     }
-    // the account's folders are the ones in its history: sync to see them
+    // the account's folders are the ones in its history: a change syncs to see them, a look reads them as
+    // last synced, which pushes nothing and takes no round of storage requests
     let mut e = engine(paths, &config)?;
     if let Some(name) = &back {
         e.take_back(name);
     }
     if let Some(name) = &removing {
         e.remove_from_cloud(name)?;
+    } else if weigh {
+        e.load_folders()?;
     } else {
         e.sync()?;
     }

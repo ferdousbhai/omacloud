@@ -36,9 +36,9 @@ pub struct Uploads {
 
 impl Uploads {
     /// For an account at a provider; `None` for one kept in a folder.
-    /// Honors faster daemon `--poll` intervals while keeping the default 60 s cadence at `--poll 30`.
+    /// Once a minute at the daemon's default `--poll 10`, and sooner with a faster one, as the tests use.
     pub fn new(repo: &RepoSpec, poll: Duration) -> Option<Self> {
-        let look_every = poll.saturating_mul(2).clamp(Duration::from_secs(1), LOOK_EVERY);
+        let look_every = poll.saturating_mul(6).clamp(Duration::from_secs(1), LOOK_EVERY);
         repo.is_remote()
             .then(|| Inbox::beside(repo).ok())
             .flatten()

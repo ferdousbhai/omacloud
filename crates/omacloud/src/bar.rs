@@ -57,7 +57,7 @@ pub struct Bar {
 }
 
 /// How often what was said is said again, so it doesn't go old.
-const AGAIN: Duration = Duration::from_secs(30);
+pub const AGAIN: Duration = Duration::from_secs(30);
 
 impl Bar {
     /// For the account the packaged daemon runs, the file the widget

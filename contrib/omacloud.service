@@ -1,5 +1,5 @@
 [Unit]
-Description=Keep the omacloud folder in sync
+Description=Omacloud: keep files, settings and keys in sync
 Documentation=https://github.com/ferdousbhai/omacloud
 # the package enables this for every user; it runs for those who set up
 # omacloud (`omacloud init`)
@@ -7,6 +7,9 @@ ConditionPathExists=%E/omacloud/config.toml
 
 [Service]
 ExecStart=/usr/bin/omacloud watch
+# two malloc arenas instead of one per thread that ever allocated: the same
+# work in under half the memory, for a daemon that is mostly waiting
+Environment=MALLOC_ARENA_MAX=2
 KillMode=process
 Restart=on-failure
 RestartSec=10

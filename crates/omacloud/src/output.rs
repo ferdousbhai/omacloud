@@ -5,7 +5,7 @@
 //! precedence: ids-only > count > quiet > json > styled > (terminal ? text :
 //! envelope).
 //!
-//! Envelope: `{"ok":true,"data":…,"summary":"…","meta":{…}}` on stdout. A
+//! Envelope: `{"ok":true,"data":…,"summary":"…"}` on stdout. A
 //! failure goes to stderr, so that stdout only ever holds a result: the
 //! object `{"ok":false,"error":{"code","kind","message","hint"?}}` on one line
 //! in the machine modes, `error:`/`hint:` lines in text mode. `ok` is always
@@ -20,7 +20,7 @@ use std::fmt;
 use std::io::{IsTerminal, Write};
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const EXIT_OK: u8 = 0;
 /// Any failure: the error's `code` and `kind` say which.
@@ -256,21 +256,18 @@ pub fn parse<P: clap::Parser>() -> Result<P, u8> {
 pub struct Response {
     data: Value,
     summary: String,
-    meta: Map<String, Value>,
     human: String,
     ids: Option<Vec<String>>,
     count: Option<usize>,
     short: Option<CliError>,
 }
 
-/// `{"ok":true,"data","summary","meta"?}`, in this key order.
+/// `{"ok":true,"data","summary"}`, in this key order.
 #[derive(Serialize)]
 struct Envelope<'a> {
     ok: bool,
     data: &'a Value,
     summary: &'a str,
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    meta: &'a Map<String, Value>,
 }
 
 impl Response {
@@ -313,14 +310,6 @@ impl Response {
         self
     }
 
-    /// One `meta` entry of the envelope (omitted when there are none).
-    #[allow(dead_code)]
-    pub fn meta(mut self, key: &str, value: impl Serialize) -> Self {
-        self.meta
-            .insert(key.into(), serde_json::to_value(value).unwrap_or(Value::Null));
-        self
-    }
-
     /// The data, for a command built from another's result.
     pub fn data(&self) -> &Value {
         &self.data
@@ -340,7 +329,6 @@ impl Response {
             ok: true,
             data: &self.data,
             summary: &self.summary,
-            meta: &self.meta,
         }
     }
 
@@ -564,15 +552,10 @@ mod tests {
     }
 
     #[test]
-    fn envelope_is_ok_data_summary_meta_in_order() {
-        let r = Response::new(json!({ "z": 1 }), "2 things").meta("more", true);
+    fn envelope_is_ok_data_summary_in_order() {
+        let r = Response::new(json!({ "z": 1 }), "2 things");
         let s = compact(&r.envelope());
-        assert_eq!(
-            s,
-            r#"{"ok":true,"data":{"z":1},"summary":"2 things","meta":{"more":true}}"#
-        );
-        let s = compact(&Response::new(json!([]), "x").envelope());
-        assert_eq!(s, r#"{"ok":true,"data":[],"summary":"x"}"#);
+        assert_eq!(s, r#"{"ok":true,"data":{"z":1},"summary":"2 things"}"#);
         let (out, note) = r.render(Mode::Json);
         assert!(note.is_none());
         let v: Value = serde_json::from_str(&out).unwrap();

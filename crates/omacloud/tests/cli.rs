@@ -38,6 +38,8 @@ impl Home {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
@@ -788,6 +790,20 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(list["data"]["excluded"], serde_json::json!([]), "{list}");
     let list = json(&h.run("b", &["folders", "list"]));
     assert!(list["data"]["synced"][0]["size"].is_u64(), "{list}");
+    // a look pushes nothing, not even a file waiting to go: that's for the next sync
+    let folder = list["data"]["synced"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| PathBuf::from(f["path"].as_str().unwrap()))
+        .find(|p| p.is_dir())
+        .unwrap();
+    std::fs::write(folder.join("new.txt"), "waiting\n").unwrap();
+    let history = || std::fs::read_dir(h.path("repo/snapshots")).unwrap().count();
+    let before = history();
+    json(&h.run("b", &["folders", "list"]));
+    assert_eq!(history(), before);
+    std::fs::remove_file(folder.join("new.txt")).unwrap();
 
     // removing asks first, which a script can't answer
     assert_ne!(code(&h.run("b", &["folders", "remove", "Pictures"])), 0);
@@ -896,6 +912,18 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(find("agents")["choices"]["a"], "sync", "{all}");
     assert_eq!(find("Work")["choices"]["b"], "sync", "{all}");
     assert_eq!(find("Music")["choices"]["b"], "sync", "{all}");
+    // a command run beside the daemon keeps the address its doorbell answers at, which only the daemon knows
+    let key = json(&h.run("b", &["device-key"]))["data"]["public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mine = h.path(&format!("b.d/choices/{key}.json"));
+    let mut recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&mine).unwrap()).unwrap();
+    recorded["doorbell"] = "192.168.1.79:41999".into();
+    std::fs::write(&mine, recorded.to_string()).unwrap();
+    json(&h.run("b", &["choose"]));
+    let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(&mine).unwrap()).unwrap();
+    assert_eq!(recorded["doorbell"], "192.168.1.79:41999", "{recorded}");
     // back to synced
     assert_eq!(
         json(&h.run("b", &["choose", &claude, "sync"]))["data"]["choice"],
@@ -1002,11 +1030,15 @@ fn init_says_where_the_files_should_live() {
     let h = Home::new();
     let e = machine_error(&h.run("a", &["init"]), "usage", "usage");
     assert!(e["hint"].as_str().unwrap().contains("--provider"), "{e}");
-    // a provider's shorthand needs what it's made from
-    machine_error(
+    // a provider's shorthand needs what it's made from: all of what's missing, said at once
+    let e = machine_error(
         &h.run("a", &["init", "--provider", "r2", "--bucket", "b"]),
         "usage",
         "usage",
+    );
+    assert_eq!(
+        e["message"], "this provider also needs --account <id> --access-key-id <id>",
+        "{e}"
     );
     assert!(!h.path("a.toml").exists());
 }

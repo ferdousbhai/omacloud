@@ -88,10 +88,10 @@ unplugged and below 20% battery (by default), and ends once charging.
 on a computer already in, and on the new one runs `omacloud init` with the code
 in `OMACLOUD_JOIN_CODE`, in their own terminal; on the old one they compare the
 fingerprint the new one shows and run `omacloud devices approve FINGERPRINT`.
-Then, on the new computer, `omacloud restore-machine --from OLD` shows what
-would come over (settings, files, packages); `--yes` does it (pacman still
-asks), and `--replacing` also brings what OLD kept as its own, when the new one
-takes its place. Retiring the old one afterwards is `devices revoke` with the
+Then, on the new computer, `omacloud restore-machine --from OLD` turns settings
+sync on, brings the files and settings over, starts the daemon and lists OLD's
+packages; `--yes` also installs those (pacman still asks), and `--replacing`
+also brings what OLD kept as its own, when the new one takes its place. Retiring the old one afterwards is `devices revoke` with the
 owner's `--yes`.
 
 **Add a family member.** Each person gets an account of their own, never a
@@ -140,7 +140,7 @@ to sync settings first: `init` syncs them unless given `--no-settings`.
   terminal. Another computer joins by running the same with the folder as it sees it,
   and is approved. `unavailable` with "the account's folder isn't there" means the
   drive isn't plugged in or mounted: nothing to fix in Omacloud. No Omacloud in a browser
-  in a browser and no `bucket` commands there.
+  and no `bucket` commands there.
 - `init --repo <path> --coordinator <directory>` uses plain directories, for
   development and tests only. Point test accounts at `OMACLOUD_CONFIG`, never
   the owner's real `~/.config/omacloud`.

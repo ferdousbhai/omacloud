@@ -54,6 +54,12 @@ want() { [[ " $run " == *" $1 "* ]]; }
 skipped=
 for group in $groups; do want "$group" || skipped+=" $group"; done
 
+# Scratch logs for parallel phases (app QA and end-to-end checks), cleaned up on any exit. The tests' caches and
+# state go there too: rustic keeps a cache for every repository a test makes, and the owner's own is no place for them.
+logs=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${logs:?}"' EXIT
+export XDG_CACHE_HOME=$logs/cache XDG_STATE_HOME=$logs/state
+
 # Validate vendored support before the more expensive product checks.
 python3 bin/check-shared-support
 
@@ -74,10 +80,6 @@ if want rust; then
   step "cargo test"
   cargo test --locked --workspace
 fi
-
-# Scratch logs for parallel phases (app QA and end-to-end checks), cleaned up on any exit.
-logs=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "${logs:?}"' EXIT
 
 # The app is built for its QA, and that build is the one whose links are checked.
 if want app || want rust; then
