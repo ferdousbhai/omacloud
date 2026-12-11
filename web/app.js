@@ -38,7 +38,7 @@ $("pasted").addEventListener("input", (event) => {
 	// a Dropbox has nothing more to enter: open it
 	if (found.dropbox) {
 		return found.password
-			? run(async () => (await loadBrowser()).connectAccount(found, form))
+			? run(async () => (await loadBrowser()).connectAccount(found))
 			: status("Found your Dropbox, but the password is missing. Paste the full code.");
 	}
 	const missing = !found.key || !found.secret || !found.password;
@@ -53,8 +53,13 @@ $("pasted").addEventListener("input", (event) => {
 $("connect").addEventListener("invalid", () => ($("byhand").open = true), true);
 $("connect").addEventListener("submit", (event) => {
 	event.preventDefault();
-	const fromPaste = pasted($("pasted").value.trim());
-	run(async () => (await loadBrowser()).connectForm(event.target, fromPaste));
+	// the fields, typed or filled from a paste, over what a paste said that
+	// no field holds (a Dropbox)
+	const typed = [...new FormData(event.target)]
+		.map(([name, value]) => [name, name === "password" ? value : value.trim()])
+		.filter(([, value]) => value);
+	const found = { ...pasted($("pasted").value.trim()), ...Object.fromEntries(typed) };
+	run(async () => (await loadBrowser()).connectAccount(found));
 });
 
 // Warm the browser module on first sign-in interaction so a click is instant.

@@ -69,9 +69,6 @@ const nameCollator = new Intl.Collator(undefined, { numeric: true });
 const coarsePointer = matchMedia("(pointer: coarse)");
 
 let bucket;
-// what a link or a pasted code said, when it names a Dropbox: the form has
-// no fields for one
-let dropbox = null;
 // what lets this session upload, if a web link brought it (see paste.js)
 let uploader = null;
 // files sent from here that no version has yet: [{ name, where, size, mtime }]
@@ -146,35 +143,34 @@ async function readFile(node, progress) {
 	return new Blob(parts, { type: kindOf(node.name).type });
 }
 
-async function makeBucket(form) {
-	if (dropbox) {
+async function makeBucket(found) {
+	if (found.dropbox) {
 		const { Dropbox } = await import("./dropbox.js");
-		return new Dropbox(dropbox);
+		return new Dropbox(found.dropbox);
 	}
 	const { Bucket } = await import("./s3.js");
-	const field = (name) => form.elements[name].value.trim();
 	return new Bucket({
-		endpoint: field("endpoint"),
-		bucket: field("bucket"),
-		root: field("root"),
-		region: field("region"),
-		accessKeyId: field("key"),
-		secretAccessKey: form.elements.secret.value,
+		endpoint: found.endpoint,
+		bucket: found.bucket,
+		root: found.root,
+		region: found.region,
+		accessKeyId: found.key,
+		secretAccessKey: found.secret,
 	});
 }
 
-// The storage, and the repository's key that the form's password opens.
-async function unlock(form) {
+// The storage, and the repository's key that the account's password opens.
+async function unlock(found) {
 	// Overlap WASM compilation with loading the storage backend and listing keys.
 	const [, keys] = await Promise.all([
 		reader.load(WASM_URL),
-		makeBucket(form).then((b) => ((bucket = b), b.list("keys"))),
+		makeBucket(found).then((b) => ((bucket = b), b.list("keys"))),
 	]);
-	if (!keys.length) throw new Error(dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
+	if (!keys.length) throw new Error(found.dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
 	let opened = false;
 	for (const key of keys) {
 		try {
-			reader.open(form.elements.password.value, await bucket.read(`keys/${key}`));
+			reader.open(found.password, await bucket.read(`keys/${key}`));
 			opened = true;
 			break;
 		} catch {}
@@ -182,44 +178,26 @@ async function unlock(form) {
 	if (!opened) throw new Error("The password does not open these files.");
 }
 
-async function connect(form) {
+// Open an account: what a pasted code, the form or a web link said (see
+// paste.js). Only a link's session may upload.
+export async function connectAccount(found, upload = null) {
 	const status = (words) => ($("signin-status").textContent = words);
 	status("Opening…");
 	// let that show before the password is worked out, which takes a moment
 	await new Promise((shown) => setTimeout(shown, 20));
-	await unlock(form);
+	uploader = upload;
+	await unlock(found);
 
 	status("Finding your files…");
-	const [, , latest] = await Promise.all([bucket.read("config").then((b) => reader.file(b)), readIndexes(), newest()]);
+	const [, latest] = await Promise.all([readIndexes(), newest()]);
 	if (!latest) throw new Error("No files are synced yet.");
 	trail = [{ name: "Files", tree: latest.tree }];
-	form.reset();
+	$("connect").reset();
 	$("pasted").value = "";
 	status("");
 	$("signin").hidden = true;
 	await Promise.all([sidebar(), cssReady]);
 	home();
-}
-
-const fill = (form, found) => {
-	for (const [name, value] of Object.entries(found)) if (form.elements[name]) form.elements[name].value = value || "";
-};
-
-// What opens an account (a code's or a link's) into the form and this
-// page's memory, in place of whatever an earlier try left there.
-function take(found, upload = null) {
-	fill($("connect"), found);
-	dropbox = found.dropbox ?? null;
-	uploader = upload;
-}
-export async function connectAccount(found, form) {
-	take(found);
-	await connect(form);
-}
-export async function connectForm(form, fromPaste) {
-	dropbox = fromPaste?.dropbox ?? null;
-	uploader = null;
-	await connect(form);
 }
 
 // Take in the index files not read yet.
@@ -620,8 +598,7 @@ export async function follow({ seed, address }) {
 		found = account(reader.unseal(seed, new Uint8Array(await response.arrayBuffer())));
 	} catch {}
 	if (!found) throw new Error(`This link is damaged. ${again}`);
-	take(found, found.upload);
-	await connect($("connect"));
+	await connectAccount(found, found.upload);
 }
 
 // Delegated item clicks (avoids per-row listener closures; second click, including double-click, opens).
