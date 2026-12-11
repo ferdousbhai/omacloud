@@ -351,6 +351,21 @@ impl<S> Repository<S> {
         self.open_may_use_hot(credentials, true)
     }
 
+    /// Omacloud: open with the master key and the config [`Repository::config`]
+    /// gave when it was opened before, without listing and reading the config
+    /// file again: two requests fewer.
+    ///
+    /// # Errors
+    ///
+    /// * If the config's `is_hot` doesn't match the repository's
+    pub fn open_with_config(
+        self,
+        key: &MasterKey,
+        config: ConfigFile,
+    ) -> RusticResult<Repository<OpenStatus>> {
+        self.open_raw(key.key(), None, config)
+    }
+
     /// Open the repository with a given password using only the cold repository.
     ///
     /// This gets the decryption key and reads the config file

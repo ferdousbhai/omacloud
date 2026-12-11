@@ -36,7 +36,7 @@ use log::{debug, info, trace, warn};
 use rustic_core::{
     CheckOptions, Id, LimitOption, PruneOptions, SnapshotOptions, TreeEdit, TreeId,
     jiff::{self, Timestamp, tz::TimeZone},
-    repofile::{Metadata, Node, NodeType, SnapshotFile},
+    repofile::{ConfigFile, Metadata, Node, NodeType, SnapshotFile},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -278,6 +278,11 @@ pub struct State {
     /// This device's key for the epoch it syncs in.
     #[serde(default)]
     pub secret: Option<(u64, EpochSecret)>,
+    /// The repository's config as last read, under [`RepoSpec::mark`] for
+    /// where and with what key: a sync opens with it instead of listing and
+    /// reading the config file again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_config: Option<(String, ConfigFile)>,
     /// Settings changed on both sides that didn't merge: tree path to the
     /// parked remote version. Held back from pushing until resolved.
     #[serde(default)]
@@ -1364,9 +1369,29 @@ impl Engine {
         Ok((self.repo.for_epoch(epoch), secret, epoch))
     }
 
-    fn open_repo(&self) -> Result<Repo> {
+    /// The repository [`Engine::load_folders`] opened, if no head came since:
+    /// a writer's index lands before its head, so one read since this head
+    /// was known covers it. Otherwise opened again.
+    fn latest_repo(&mut self) -> Result<Repo> {
+        let latest = (self.secret()?.0, self.state.heads.known.as_ref().map(|h| h.seq));
+        match self.opened.take() {
+            Some((epoch, seq, repo)) if (epoch, seq) == latest => Ok(repo),
+            _ => self.open_repo(),
+        }
+    }
+
+    /// Open the repository, with its config as kept from the last time if
+    /// it's the same repository and key; one read afresh is kept.
+    fn open_repo(&mut self) -> Result<Repo> {
         let (spec, secret, _) = self.repository()?;
-        spec.open(&secret.key)
+        let mark = spec.mark(&secret.key)?;
+        let kept = self.state.repo_config.as_ref().filter(|(m, _)| *m == mark);
+        let fresh = kept.is_none();
+        let repo = spec.open_known(&secret.key, kept.map(|(_, config)| config.clone()))?;
+        if fresh {
+            self.state.repo_config = Some((mark, repo.config().clone()));
+        }
+        Ok(repo)
     }
 
     /// Verify the epoch records and hold the latest epoch's key. On moving
@@ -2333,7 +2358,7 @@ impl Engine {
         };
         let (current, removed) = (named(&members.valid), named(&members.revoked));
         let heads = self.verified_history()?;
-        let repo = self.open_repo()?;
+        let repo = self.latest_repo()?;
         // a member's own are as the latest version has them, gone or not; a
         // removed computer's are in the history only
         let history = self.kept_history(&repo, &heads)?;
@@ -2666,12 +2691,7 @@ impl Engine {
                 // a rotation's head lands before its key record
                 bail!(EpochError::Pending { epoch: h.epoch });
             }
-            // a writer's index lands before its head, so one read since this
-            // head was known covers it
-            let repo = match self.opened.take() {
-                Some((e, seq, repo)) if e == epoch && seq == head.as_ref().map(|h| h.seq) => repo,
-                _ => self.open_repo()?,
-            };
+            let repo = self.latest_repo()?;
             let base = self.base_tree()?;
             self.refresh_synced(&repo, base)?;
             self.held = self.find_held();
@@ -2938,7 +2958,7 @@ impl Engine {
     /// On repository errors, or a history that fails verification.
     pub fn versions(&mut self, path: &Path) -> Result<Vec<Version>> {
         let heads = self.verified_history()?;
-        let repo = self.open_repo()?;
+        let repo = self.latest_repo()?;
         let trees = Trees::new(&repo);
         let mut out: Vec<Version> = Vec::new();
         let mut last: Option<Node> = None;
@@ -2974,7 +2994,7 @@ impl Engine {
     /// On repository errors, or a history that fails verification.
     pub fn deleted(&mut self, since: Timestamp) -> Result<Vec<Deleted>> {
         let heads = self.verified_history()?;
-        let repo = self.open_repo()?;
+        let repo = self.latest_repo()?;
         let history: Vec<_> = self
             .kept_history(&repo, &heads)?
             .into_iter()
@@ -3031,7 +3051,7 @@ impl Engine {
             }
             bail!("no head {seq}");
         };
-        let repo = self.open_repo()?;
+        let repo = self.latest_repo()?;
         let (_, snap) = self
             .kept_history(&repo, std::slice::from_ref(head))?
             .pop()

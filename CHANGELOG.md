@@ -11,6 +11,10 @@
   system's two minutes, and once connections have failed for ten seconds the storage counts as
   out of reach for half a minute, so requests fail at once instead of each being retried. The
   daemon tries again at its next look.
+- Fewer requests to storage: the repository's config, read the first time, is kept with this
+  computer's state, so a sync with nothing new makes 9 requests instead of 11; and
+  `omacloud versions`, `deleted` and `restore` open the repository once instead of twice
+  (`versions`: 11 requests instead of 15).
 - `omacloud --help` lists the commands in the order they're needed, from setting up to the rare
   ones, each said in one line; `omacloud <command> --help` has the rest.
 

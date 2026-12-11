@@ -227,6 +227,46 @@ fn round_trip_edits_deletes_and_symlinks() -> Result<()> {
     Ok(())
 }
 
+// a computer keeps the repository's config from the first time it reads it:
+// later syncs, a restart's too, don't read it again, until the repository
+// or its key is another
+#[test]
+fn the_repository_config_is_read_once() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    write(&da, "notes.md", "one\n");
+    a.sync()?;
+    b.sync()?;
+
+    let config = Path::new(&w.repo.repository).join("config");
+    let body = fs::read(&config)?;
+    fs::remove_file(&config)?;
+    let edited = write(&da, "notes.md", "two\n");
+    a.notice([edited]);
+    a.sync()?;
+    drop(b);
+    let mut b = w.engine("b")?;
+    b.sync()?;
+    assert_eq!(digest(&db)[Path::new("notes.md")], "two\n");
+
+    // kept for another repository or key: read afresh, and here it's gone
+    drop(b);
+    let state = w.tmp.path().join("b.state.json");
+    let mut kept: serde_json::Value = serde_json::from_slice(&fs::read(&state)?)?;
+    kept["repo_config"][0] = "another".into();
+    fs::write(&state, serde_json::to_vec(&kept)?)?;
+    let mut b = w.engine("b")?;
+    let refused = b.sync().unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("No repository config file"),
+        "{refused:#}"
+    );
+    fs::write(&config, body)?;
+    b.sync()?;
+    Ok(())
+}
+
 #[test]
 fn conflicting_edits_keep_both_versions() -> Result<()> {
     let w = World::new(&["a", "b"])?;

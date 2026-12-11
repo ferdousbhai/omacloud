@@ -9,9 +9,10 @@ use rustic_backend::BackendOptions;
 use rustic_core::{
     ALL_FILE_TYPES, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus, IndexedIdsStatus, KeyOptions,
     Repository, RepositoryBackends, RepositoryOptions,
-    repofile::{MasterKey, SnapshotFile, SnapshotId},
+    repofile::{ConfigFile, MasterKey, SnapshotFile, SnapshotId},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub(crate) type Repo = Repository<IndexedFullStatus>;
 
@@ -263,9 +264,25 @@ impl RepoSpec {
 
     /// Open with the master key (no key derivation) and load the full index.
     pub(crate) fn open(&self, key: &MasterKey) -> Result<Repo> {
-        Ok(Repository::new(&RepositoryOptions::default(), &self.backends()?)?
-            .open(&Credentials::Masterkey(key.clone()))?
-            .to_indexed()?)
+        self.open_known(key, None)
+    }
+
+    /// [`RepoSpec::open`], with the config as read before if given: without
+    /// listing and reading the config file again.
+    pub(crate) fn open_known(&self, key: &MasterKey, config: Option<ConfigFile>) -> Result<Repo> {
+        let repo = Repository::new(&RepositoryOptions::default(), &self.backends()?)?;
+        Ok(match config {
+            Some(config) => repo.open_with_config(key, config)?,
+            None => repo.open(&Credentials::Masterkey(key.clone()))?,
+        }
+        .to_indexed()?)
+    }
+
+    /// What a config read here with `key` is kept under: it holds for the
+    /// same location, credentials and key alone. Storage emptied and given
+    /// back comes with other credentials, so its missing config is noticed.
+    pub(crate) fn mark(&self, key: &MasterKey) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(self, key))?)))
     }
 }
 
