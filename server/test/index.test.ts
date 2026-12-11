@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import worker, { googleToken } from "../src/index.ts";
@@ -66,6 +67,8 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 		assert.ok(csp.includes(part), part);
 	}
 	assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'|\*/);
+	// the one policy: a second in the page itself would be enforced too, and the two drift
+	assert.doesNotMatch(readFileSync(new URL("../../web/index.html", import.meta.url).pathname, "utf8"), /http-equiv="Content-Security-Policy"/i);
 	assert.equal(page.headers.get("x-frame-options"), "DENY");
 	assert.equal(page.headers.get("cache-control"), "no-cache");
 	// hashed chunks and versioned WASM are cached immutably; unversioned WASM is not

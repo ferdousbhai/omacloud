@@ -1,7 +1,8 @@
 // Build web/ into server/public/ using Vite (already a devDependency):
 // - bundles sign-in JS into one tiny content-hashed entry chunk (zero waterfall)
 // - splits the post-sign-in browser, S3, and Dropbox clients into lazy chunks
-// - inlines minified sign-in CSS with a SHA-256 CSP hash (zero render-blocking CSS)
+// - inlines minified sign-in CSS, its SHA-256 hash pinned in the Worker's
+//   policy (zero render-blocking CSS)
 // - emits minified, content-hashed browser CSS loaded lazily by browser.js
 // - fetches omacloud_web.wasm as ?v=<hash> (wasm.js), for immutable caching.
 
@@ -102,7 +103,6 @@ rmSync(cssPath);
 
 const styleHash = `sha256-${createHash("sha256").update(css).digest("base64")}`;
 html = html.replace(cssMatch[0], `<style>${css}</style>`);
-html = html.replace(/style-src 'self'/, `style-src 'self' '${styleHash}'`);
 html = html.replace(/<script type="module" crossorigin /g, '<script type="module" ');
 
 // Minify HTML while keeping <style>, <script>, <code>, <pre>, <textarea> verbatim.
@@ -119,5 +119,6 @@ html = html
 html = html.replace(/\0KEEP(\d+)\0/g, (_, i) => kept[Number(i)]);
 
 writeFileSync(htmlPath, `${html}\n`);
-// for vite.config.ts; the Worker serves only the page and what it loads, not this
+// for vite.config.ts, which bakes it into the Worker's policy for the page
+// (the page's only one); the Worker serves only the page and what it loads
 writeFileSync(path.resolve(serverDir, "public/style-hash.txt"), styleHash);

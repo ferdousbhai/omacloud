@@ -17,10 +17,12 @@ export function secureDocument(response: Response, extra?: Record<string, string
 	return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
-// The browser page's policy: this site's own scripts, styles and WebAssembly;
-// pictures, sound and documents only as the page itself decrypted them; and
-// requests only to storage over HTTPS. When build-files.sh inlines the minified
-// sign-in stylesheet, its SHA-256 hash is pinned here instead of 'unsafe-inline'.
+// The browser page's policy, its only one (the page sets none of its own):
+// this site's own scripts, styles and WebAssembly; pictures, sound and
+// documents only as the page itself decrypted them; and requests only to this
+// site (the WebAssembly) and to storage over HTTPS (a bucket, Dropbox). When
+// build-files.sh inlines the minified sign-in stylesheet, its SHA-256 hash is
+// pinned here instead of 'unsafe-inline'.
 export function filesCsp(styleHash = ""): string {
 	const styleSrc = /^sha256-[A-Za-z0-9+/]+=*$/.test(styleHash) ? `style-src 'self' '${styleHash}'` : "style-src 'self'";
 	return [
