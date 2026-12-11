@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.44 (2026-12-11)
 
 - A computer whose key storage at Omacloud took back gets back in by itself: the daemon, or
   `omacloud sync`, takes the account's newest key from omacloud.computer, where a computer left
