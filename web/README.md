@@ -16,7 +16,8 @@ Lock, leaves nothing of the account in the browser.
   (lazy-loaded only for the provider in use). `gdrive.js` does the same for
   Google Drive; nothing loads it yet.
 - `reader.js`: calls `omacloud_web.wasm`, built from `crates/omacloud-web`,
-  which decrypts what the page fetched.
+  which decrypts what the page fetched. `wasm.js` starts fetching it as soon
+  as someone starts to sign in, beside `browser.js`.
 
 It opens with a web link (`omacloud web-link`, or Open on a Phone in the
 app), which the page takes out of its address at once

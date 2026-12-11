@@ -3,8 +3,7 @@
 // - splits the post-sign-in browser, S3, and Dropbox clients into lazy chunks
 // - inlines minified sign-in CSS with a SHA-256 CSP hash (zero render-blocking CSS)
 // - emits minified, content-hashed browser CSS loaded lazily by browser.js
-// - keeps omacloud_web.wasm at /files/omacloud_web.wasm for the CLI while
-//   versioning browser fetches with ?v=<hash> for immutable caching.
+// - fetches omacloud_web.wasm as ?v=<hash> (wasm.js), for immutable caching.
 
 import { createHash } from "node:crypto";
 import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -60,10 +59,9 @@ await build({
 		{
 			name: "omacloud-asset-urls",
 			transform(code, id) {
-				if (!id.endsWith("browser.js")) return null;
-				return code
-					.replace('"omacloud_web.wasm"', JSON.stringify(`omacloud_web.wasm?v=${wasmHash}`))
-					.replace('"browser.css"', JSON.stringify(browserCssHref));
+				if (id.endsWith("/wasm.js")) return code.replace('"omacloud_web.wasm"', JSON.stringify(`omacloud_web.wasm?v=${wasmHash}`));
+				if (id.endsWith("/browser.js")) return code.replace('"browser.css"', JSON.stringify(browserCssHref));
+				return null;
 			},
 		},
 	],
@@ -81,7 +79,7 @@ await build({
 					groups: [
 						{
 							name: "app",
-							test: /(?:web\/(?:app|paste)\.js|preload-helper)/,
+							test: /(?:web\/(?:app|paste|wasm)\.js|preload-helper)/,
 						},
 					],
 				},

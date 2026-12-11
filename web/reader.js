@@ -1,27 +1,17 @@
 // The decrypting half, compiled from crates/omacloud-web: bytes go in, the
 // answer comes back as a length, a status byte and the content (see abi.rs).
 
+import { response } from "./wasm.js";
+
 const text = new TextEncoder();
 const words = new TextDecoder();
 let wasm;
 let loading;
 
-export async function load(url) {
+export async function load() {
 	if (wasm) return;
-	loading ??= WebAssembly.instantiateStreaming(fetch(url))
+	loading ??= WebAssembly.instantiateStreaming(response())
 		.then((r) => (wasm = r.instance.exports))
-		.catch((e) => {
-			loading = null;
-			throw e;
-		});
-	await loading;
-}
-// the same from a module already at hand, where there's no address to fetch
-// (a Worker imports it)
-export async function loadModule(module) {
-	if (wasm) return;
-	loading ??= WebAssembly.instantiate(module)
-		.then((r) => (wasm = r.exports))
 		.catch((e) => {
 			loading = null;
 			throw e;

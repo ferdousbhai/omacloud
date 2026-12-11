@@ -2,16 +2,20 @@
 // storage clients, and WebAssembly reader load only when opening an account.
 
 import { linked, pasted } from "./paste.js";
+import { prefetch } from "./wasm.js";
 
 const $ = (id) => document.getElementById(id);
 const status = (words) => ($("signin-status").textContent = words);
 
+// the file browser, and the WebAssembly it decrypts with, side by side
 let browserMod;
-const loadBrowser = () =>
-	(browserMod ??= import("./browser.js").catch((e) => {
+const loadBrowser = () => {
+	prefetch();
+	return (browserMod ??= import("./browser.js").catch((e) => {
 		browserMod = undefined;
 		throw e;
 	}));
+};
 
 async function run(work) {
 	try {

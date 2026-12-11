@@ -5,7 +5,6 @@
 import { account } from "./paste.js";
 import * as reader from "./reader.js";
 
-const WASM_URL = "omacloud_web.wasm";
 const BROWSER_CSS_URL = "browser.css";
 const cssReady = new Promise((resolve) => {
 	const link = document.createElement("link");
@@ -163,7 +162,7 @@ async function makeBucket(found) {
 // one the password opens.
 async function unlock(found) {
 	if (found.master) {
-		[bucket] = await Promise.all([makeBucket(found), reader.load(WASM_URL)]);
+		[bucket] = await Promise.all([makeBucket(found), reader.load()]);
 		reader.openKey(found.master);
 		return;
 	}
@@ -171,7 +170,7 @@ async function unlock(found) {
 	await new Promise((shown) => setTimeout(shown, 20));
 	// Overlap WASM compilation with loading the storage backend and listing keys.
 	const [, keys] = await Promise.all([
-		reader.load(WASM_URL),
+		reader.load(),
 		makeBucket(found).then((b) => ((bucket = b), b.list("keys"))),
 	]);
 	if (!keys.length) throw new Error(found.dropbox ? "There are no Omacloud files in this Dropbox." : "There are no Omacloud files here. Check the bucket and its folder.");
@@ -596,7 +595,7 @@ export async function follow({ seed, address }) {
 	status("Opening your link…");
 	let response;
 	try {
-		[, response] = await Promise.all([reader.load(WASM_URL), fetch(address, { cache: "no-store" })]);
+		[, response] = await Promise.all([reader.load(), fetch(address, { cache: "no-store" })]);
 	} catch {
 		throw new Error("The bucket did not answer. Make sure that its CORS rule lets this site read it.");
 	}
