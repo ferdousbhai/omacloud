@@ -3,8 +3,9 @@
 # dev/qa.sh target/debug/omacloud-app dev/qa/own-storage.jsonl [directory for the shots]
 # state: new
 
-# Nothing to say about storage Omacloud left; the keyboard starts on what most people want: storage at Omacloud.
-{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage"}}
+# Nothing to say about storage Omacloud left; the keyboard starts on what most people have already, at no more cost:
+# their own Google Drive.
+{"do":"wait","focus":{"role":"button","name":"Set Up With Google Drive"}}
 {"do":"wait","toasts":[]}
 
 # The provider is a drop-down the keyboard opens: its last, any S3, asks for an endpoint.

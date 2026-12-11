@@ -292,9 +292,8 @@ fi
 
 cat <<EOT
 
-Done. Set up this computer with "Omacloud" in the app launcher (Super +
-Space), or in a terminal (you'll need your own Dropbox or storage bucket):
-omacloud init --help
-Updates arrive with the rest of the system through:
-omarchy update
+Done. Open Omacloud from the app launcher (Super+Space) to set it up. Your
+own Google Drive or Dropbox costs nothing more; in a terminal that's:
+omacloud init --provider gdrive
+Updates arrive with the rest of the system through omarchy update.
 EOT

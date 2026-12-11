@@ -1389,10 +1389,10 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     first.set_halign(gtk::Align::Center);
     let welcome = EmptyState::new(
         Some(name::CLOUD),
-        &tr("Your files on all your computers"),
+        &tr("Your files, settings, agents and keys, the same on every Omarchy computer"),
         Some(&tr(
-            "Omacloud keeps your files and Omarchy settings the same on every computer. They're encrypted here \
-                  before they leave, so only your computers can read them.",
+            "They're encrypted here before they leave, so only your computers can read them. Your own Google \
+                  Drive or Dropbox costs nothing more.",
         )),
     );
     welcome.set_child(Some(first.upcast_ref()));
@@ -1428,10 +1428,10 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         b.connect_clicked(move |_| open(tag));
         first.append(&b);
     };
-    // storage Omacloud runs: nothing to set up anywhere else
-    choice(&tr("Use Omacloud's Storage"), Some("suggested-action"), "hosted");
-    choice(&tr("Set Up With Google Drive"), None, "gdrive");
+    // storage most people already have, at no more cost, first; then storage Omacloud runs
+    choice(&tr("Set Up With Google Drive"), Some("suggested-action"), "gdrive");
     choice(&tr("Set Up With Dropbox"), None, "dropbox");
+    choice(&tr("Use Omacloud's Storage"), None, "hosted");
     choice(&tr("I Already Use Omacloud"), None, "join");
     choice(&tr("Use My Own Storage"), Some("flat"), "bucket");
     if let Some(tag) = at {
@@ -1662,9 +1662,10 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let join = Group::new(
         &tr("Your code"),
         &tr(
-            "On your other computer, open Omacloud, go to Devices and click Show Join Code, then paste it here. \
-             That computer then approves this one. If someone gave you an invite, paste that instead, and you get \
-             an account of your own.",
+            "Set up with Google Drive or Dropbox on your other computer? Go back and choose the same here: this \
+             computer then asks to join, and that one approves it. Otherwise, on your other computer, open \
+             Omacloud, go to Devices and click Show Join Code, then paste it here. If someone gave you an invite, \
+             paste that instead, and you get an account of your own.",
         ),
     );
     let (jcode_row, jcode) = omui::password_row(&tr("Join code"));

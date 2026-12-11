@@ -595,10 +595,11 @@ impl BucketArgs {
         let missing = |what: &str, flag: &str| fail::usage(format!("this provider needs {what}: {flag}"));
         let provider = self.provider.ok_or_else(|| {
             fail::usage("say where the files live").hint(
-                "give your bucket: `--provider r2 --account <id> --bucket <name> --access-key-id <id>` (or \
-                 `hetzner --location fsn1`, or `s3 --endpoint <url>`), `--provider gdrive`, `--provider dropbox`, or \
-                 `--provider folder --path <folder>`; to set up with a code, put it in OMACLOUD_JOIN_CODE. The \
-                 Omacloud app walks through the same.",
+                "`--provider gdrive` or `--provider dropbox` (your own, nothing more to pay), `--provider omacloud` \
+                 (storage Omacloud keeps, by subscription), a bucket (`--provider r2 --account <id> --bucket <name> \
+                 --access-key-id <id>`, or `hetzner --location fsn1`, or `s3 --endpoint <url>`), or `--provider \
+                 folder --path <folder>`; to join your other computer, choose its storage again, or put a join code \
+                 in OMACLOUD_JOIN_CODE. The Omacloud app walks through the same.",
             )
         })?;
         let (endpoint, region) = match provider {
@@ -3075,11 +3076,13 @@ fn main() -> std::process::ExitCode {
     _ = MODE.set(mode);
     // a program reading the output gets warnings, not progress; the
     // daemon's journal gets both. OpenDAL's retries are left out: one that
-    // finally fails is an error
+    // finally fails is an error. So are its services' warnings, such as the
+    // missing config a new account is checked for: one that matters comes
+    // back as an error
     let filter = if mode.is_machine() && !daemon {
-        "warn,opendal::layers::retry=error,tracing=warn"
+        "warn,opendal::layers::retry=error,opendal::services=error,tracing=warn"
     } else {
-        "info,rustic_core=warn,opendal::layers::retry=error,tracing=warn"
+        "info,rustic_core=warn,opendal::layers::retry=error,opendal::services=error,tracing=warn"
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).init();
     if let Some(home) = agent_skill::home() {

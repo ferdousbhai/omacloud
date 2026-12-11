@@ -60,7 +60,7 @@ button {
 	fill: var(--accent);
 }
 
-/* signing in: the site's first screen, what it's for and nothing about it */
+/* the site's first screen: what Omacloud is and how to install it, and beside or under it, opening your files */
 #signin {
 	--ink: #f5f5f0;
 	--soft: #a3a3ad;
@@ -71,7 +71,7 @@ button {
 	--accent: #d2ff4d;
 	min-height: 100%;
 	display: grid;
-	/* the form fills the first screen; what Omacloud is comes under it */
+	/* the first screen is that; more on what Omacloud is comes under it */
 	grid-template: auto minmax(calc(100vh - 4.5rem), auto) auto auto / minmax(0, 1fr);
 	background: var(--side);
 	color: var(--ink);
@@ -153,18 +153,41 @@ button {
 	grid-template-columns: minmax(0, 1fr);
 	gap: 0.875rem;
 }
-#connect {
-	place-self: center;
-	width: min(100%, 29rem);
-	gap: 1rem;
+#first {
+	display: grid;
+	grid-template-columns: minmax(0, 34rem);
+	place-content: center;
+	align-items: center;
+	gap: 3rem;
 	padding: 1.5rem;
 }
-#connect h1 {
-	margin: 0 0 0.75rem;
-	font-size: 4rem;
-	line-height: 0.94;
+@media (min-width: 60rem) {
+	#first {
+		grid-template-columns: minmax(0, 34rem) minmax(0, 26rem);
+		gap: 5rem;
+	}
+}
+#hero h1 {
+	margin: 0 0 1rem;
+	font-size: clamp(2.25rem, 4.5vw, 3.5rem);
+	line-height: 1.02;
 	font-weight: 700;
-	letter-spacing: -0.05em;
+	letter-spacing: -0.04em;
+}
+#hero p {
+	margin: 0 0 1.75rem;
+	font-size: 1.125rem;
+	color: var(--soft);
+}
+#connect {
+	gap: 1rem;
+	padding: 1.5rem;
+	border: 1px solid #2a2a33;
+	border-radius: 1rem;
+}
+#connect h2 {
+	margin: 0;
+	font-size: 1.125rem;
 }
 #connect p {
 	margin: 0;
@@ -223,9 +246,6 @@ button {
 }
 #install {
 	gap: 0.5rem;
-	margin-top: 0.75rem;
-	padding-top: 1.5rem;
-	border-top: 1px solid #2a2a33;
 	font-size: 0.875rem;
 	color: var(--soft);
 }
@@ -250,8 +270,12 @@ button {
 	min-height: 2.75rem;
 	padding: 0 1rem;
 	border-radius: 0.5rem;
-	background: var(--ink);
+	background: var(--accent);
 	color: var(--ground);
+}
+/* one bright button on the first screen: installing's */
+#connect .primary {
+	background: var(--ink);
 }
 :focus-visible {
 	outline: 2px solid var(--accent);

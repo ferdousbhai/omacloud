@@ -1,51 +1,15 @@
 # Omacloud
 
-iCloud-style sync for [Omarchy](https://omarchy.org): your files and settings
-on every Omarchy computer, end to end encrypted, in storage you own.
+Your files, settings, agents and keys, the same on every [Omarchy](https://omarchy.org)
+computer, end to end encrypted.
+
 The folders you choose (Desktop, Documents, Pictures, Music, any other in
-home) sync in place, as iCloud does; Omarchy settings, AI agent settings,
-Chromium's bookmarks and extensions, Wi-Fi networks, package lists and ssh
-and gpg keys follow; earlier versions and deleted files come back.
+home) sync in place, as iCloud does. Omarchy settings, your AI agents'
+instructions, skills and settings, Chromium's bookmarks and extensions, Wi-Fi
+networks, package lists and ssh and gpg keys follow. Earlier versions and
+deleted files come back.
 
 ![The Omacloud app's overview: sync is up to date, and each folder of home has a switch](docs/overview.png)
-
-Everything is encrypted on your computer before it leaves it: the storage
-only ever holds what it can't read. Underneath it's plain restic, so you can
-always restore without Omacloud. [docs/design.md](docs/design.md) explains
-how it protects your data.
-
-Storage is your choice. Omacloud can keep it for you: 100 GB for $3.99 a
-month or 500 GB for $9.99, with nothing to set up ([below](#storage-at-omacloud)).
-Or use your own: your Google Drive (including a Google One subscription), your
-Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any other provider with
-create-only writes, or a folder on a drive or NAS of yours
-([docs/providers.md](docs/providers.md)). Then you pay your provider, if
-anything, and Omacloud is free. Either way the storage holds only what your
-computers encrypted. Your family and friends each get an account of their own
-([below](#family-and-friends)).
-
-## Made for your AI agents
-
-Omacloud is AI first: tell the agent you use (Claude Code, Codex, pi,
-opencode, Antigravity) what you want, such as "bring back the draft I deleted
-last week" or "set up my new laptop like this one", and it does it through the
-`omacloud` command ([below](#agent-skill)). What you taught your agents follows
-you too: their instructions, skills and settings, and Claude Code's memory.
-
-An agent that isn't on your computers (claude.ai, one on your phone) can
-reach your folders too, through a connector: `omacloud agents connect`
-(every folder you sync, or only those you name). It's there only if you set it
-up, and it's the one thing here that reads your files without you at it:
-once an agent you gave its passphrase to signs in, the connector opens
-them. With storage at Omacloud, Omacloud runs it; otherwise it runs in your own
-Cloudflare account: [docs/cloud-agents.md](docs/cloud-agents.md) says what it
-trades.
-
-Omacloud has no AI of its own, and no analytics. On your own storage there's
-no account with us, and unless you ask for it nothing of yours reaches a
-server of ours: Omacloud talks only to your storage, and omacloud.computer
-serves the installer and the browser page. `omacloud export` gives you the
-plain restic command that restores everything without Omacloud.
 
 ## Install
 
@@ -59,45 +23,22 @@ sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
 
 Root downloads the installer to a file of its own, checks it is the file this
 page was written for (its SHA-256), and runs that same file, so nothing
-unchecked runs as root, and nothing can change it in between.
-
-Where Omarchy's own `[omarchy]` package repository carries Omacloud, the
-installer installs it from there, as do Install > Service > Omacloud in the
-Omarchy menu (where it's listed) and `omarchy pkg add omacloud`. Otherwise
-it adds Omacloud's signed package repository for your architecture (key
-fingerprint `5213 0299 581D AD68 5226 900C A89C A1A6 A1E7 4251`) and
-installs from that. Either way `omarchy update` keeps it current.
-
-If you installed from Omacloud's repository and Omarchy's comes to carry
-Omacloud, run the install command again: it switches you over and removes
-the repository and Omarchy hook it added. pacman takes a package from the
-first repository that has it, and `[omarchy]` comes first, so Omacloud's
-own would go unused. New versions then reach you once Omarchy publishes
-them, which can be a day or more after a release here.
-
-Releases use separate signed package databases for x86_64 (`[omacloud]`)
-and aarch64 (`[omacloud-aarch64]`). The installer selects the native
-architecture and, on ARM, removes the incompatible repository left by
-older installers. This requires a release containing both architectures;
-releases through 0.0.13 contain x86_64 packages only.
-
-To build locally on either architecture, run as your desktop user with
-Rust/Cargo and the base-devel tools installed:
-
-```sh
-git clone https://github.com/ferdousbhai/omacloud.git
-cd omacloud/pkgbuild
-makepkg -si
-```
-
-Locally built packages must be rebuilt from an updated checkout to receive
-new versions until you install the signed repository.
+unchecked runs as root, and nothing can change it in between. Then open
+Omacloud (Super+Space, then Omacloud) to set it up.
 
 ## Set up
 
-The simplest way is storage at Omacloud: on the first computer, click Use
-Omacloud's Storage in the Omacloud app (Omacloud in the app launcher, or
-`omacloud open`), or run this:
+On the first computer, open Omacloud and pick where the encrypted copy
+lives. Your own Google Drive (with your Google One storage) or Dropbox costs
+nothing more: click Set Up With Google Drive or Set Up With Dropbox, or run one
+of these and allow Omacloud in your browser:
+
+```sh
+omacloud init --provider gdrive
+omacloud init --provider dropbox
+```
+
+Or let Omacloud keep it: click Use Omacloud's Storage, or run this:
 
 ```sh
 omacloud init --provider omacloud              # 100 GB; --plan 500gb for 500 GB
@@ -105,15 +46,6 @@ omacloud init --provider omacloud              # 100 GB; --plan 500gb for 500 GB
 
 It opens Stripe's payment page, and setting up goes on by itself once the
 subscription is paid for ([below](#storage-at-omacloud)).
-
-Or use your own Google Drive (with your Google One storage) or Dropbox: click
-Set Up With Google Drive or Set Up With Dropbox, or run one of these and allow
-Omacloud in your browser:
-
-```sh
-omacloud init --provider gdrive
-omacloud init --provider dropbox
-```
 
 Or use a bucket: make a private one and a key that reaches it at your provider
 ([docs/providers.md](docs/providers.md) has the steps), then:
@@ -163,6 +95,80 @@ history.
 Without a bucket, `omacloud init --repo <path> --coordinator <directory>`
 keeps the repository and the records that keep computers in step in two
 directories you share yourself, for development.
+
+## How it keeps your data
+
+Everything is encrypted on your computer before it leaves it: the storage
+only ever holds what it can't read. Underneath it's plain restic, so you can
+always restore without Omacloud. [docs/design.md](docs/design.md) explains
+how it protects your data.
+
+Storage is your choice. Omacloud can keep it for you: 100 GB for $3.99 a
+month or 500 GB for $9.99, with nothing to set up ([below](#storage-at-omacloud)).
+Or use your own: your Google Drive (including a Google One subscription), your
+Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any other provider with
+create-only writes, or a folder on a drive or NAS of yours
+([docs/providers.md](docs/providers.md)). Then you pay your provider, if
+anything, and Omacloud is free. Either way the storage holds only what your
+computers encrypted. Your family and friends each get an account of their own
+([below](#family-and-friends)).
+
+## Made for your AI agents
+
+Omacloud is AI first: tell the agent you use (Claude Code, Codex, pi,
+opencode, Antigravity) what you want, such as "bring back the draft I deleted
+last week" or "set up my new laptop like this one", and it does it through the
+`omacloud` command ([below](#agent-skill)). What you taught your agents follows
+you too: their instructions, skills and settings, and Claude Code's memory.
+
+An agent that isn't on your computers (claude.ai, one on your phone) can
+reach your folders too, through a connector: `omacloud agents connect`
+(every folder you sync, or only those you name). It's there only if you set it
+up, and it's the one thing here that reads your files without you at it:
+once an agent you gave its passphrase to signs in, the connector opens
+them. With storage at Omacloud, Omacloud runs it; otherwise it runs in your own
+Cloudflare account: [docs/cloud-agents.md](docs/cloud-agents.md) says what it
+trades.
+
+Omacloud has no AI of its own, and no analytics. On your own storage there's
+no account with us, and unless you ask for it nothing of yours reaches a
+server of ours: Omacloud talks only to your storage, and omacloud.computer
+serves the installer and the browser page. `omacloud export` gives you the
+plain restic command that restores everything without Omacloud.
+
+## Where the package comes from
+
+Where Omarchy's own `[omarchy]` package repository carries Omacloud, the
+installer installs it from there, as do Install > Service > Omacloud in the
+Omarchy menu (where it's listed) and `omarchy pkg add omacloud`. Otherwise
+it adds Omacloud's signed package repository for your architecture (key
+fingerprint `5213 0299 581D AD68 5226 900C A89C A1A6 A1E7 4251`) and
+installs from that. Either way `omarchy update` keeps it current.
+
+If you installed from Omacloud's repository and Omarchy's comes to carry
+Omacloud, run the install command again: it switches you over and removes
+the repository and Omarchy hook it added. pacman takes a package from the
+first repository that has it, and `[omarchy]` comes first, so Omacloud's
+own would go unused. New versions then reach you once Omarchy publishes
+them, which can be a day or more after a release here.
+
+Releases use separate signed package databases for x86_64 (`[omacloud]`)
+and aarch64 (`[omacloud-aarch64]`). The installer selects the native
+architecture and, on ARM, removes the incompatible repository left by
+older installers. This requires a release containing both architectures;
+releases through 0.0.13 contain x86_64 packages only.
+
+To build locally on either architecture, run as your desktop user with
+Rust/Cargo and the base-devel tools installed:
+
+```sh
+git clone https://github.com/ferdousbhai/omacloud.git
+cd omacloud/pkgbuild
+makepkg -si
+```
+
+Locally built packages must be rebuilt from an updated checkout to receive
+new versions until you install the signed repository.
 
 ## Storage at Omacloud
 

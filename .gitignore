@@ -5,3 +5,4 @@
 /dist/
 .cloudflare/
 /web/omacloud_web.wasm
+__pycache__/
