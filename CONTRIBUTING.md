@@ -147,6 +147,11 @@ builds the packages.
 
 ## Releases
 
+First commit the version to master as "Release X.Y.Z": `version` in
+Cargo.toml, `cargo update --workspace` for Cargo.lock, and the changelog's
+`## Unreleased` renamed `## X.Y.Z (date)`. The script checks master has them,
+and master must not change again until it has published.
+
 From a regular terminal with the existing signing key imported, publish
 packages built by a CI run that the script starts on master's commit:
 
