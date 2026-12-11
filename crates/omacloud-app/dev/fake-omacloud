@@ -4,8 +4,10 @@
 It answers what the app asks (`status` above all) from the state named in $OMACLOUD_FAKE_STATE/state:
 `new` (not set up), `gone` (set up on storage Omacloud left), `whole` (set up to sync one folder whole), `error`
 (`status` failing), `offline` (the account as last heard, storage out of reach, the daemon paused on battery),
-`removed` (this computer removed from the account) or `account`.
-`init` makes the account and prints its recovery code, to a terminal only, as the real one does. What the
+`removed` (this computer removed from the account), `hosted` (the account in storage at Omacloud, on the free 1 GB)
+or `account`.
+`init` makes the account and prints its recovery code, to a terminal only, as the real one does; with Google Drive,
+or a plan to pay for, it waits for the browser first. What the
 app then changes (a folder, settings sync, a device, a choice, a held file, saved secrets, a sync) shows in
 the next `status`, so that a page drawn again from it can be told from the one before. Nothing is read or
 written outside that directory. Each call is added to its `calls.log`, with the names (never the values) of
@@ -31,7 +33,7 @@ def folder(name):
     return {'name': name, 'path': f'{HOME}/{name}'}
 
 
-def account():
+def account(hosted=False):
     made_up = {
         'set_up': True,
         'daemon': True,
@@ -81,6 +83,9 @@ def account():
         },
         'secrets': [OTHER],
     }
+    if hosted:
+        made_up['repo'] = {'kind': 'bucket', 'bucket': 'omacloud-b3f1c2d49a7e', 'endpoint': 'https://acct.r2.cloudflarestorage.com'}
+        made_up['storage'] = {'used': 420_000_000, 'quota': 1_000_000_000, 'plan': 'free'}
     for call in (STATE / 'calls.jsonl').read_text().splitlines():
         change(made_up, json.loads(call))
     return made_up
@@ -123,6 +128,9 @@ def change(a, call):
             a['secrets'].insert(0, ME)
         case ['sync']:
             a['synced_at'] = int(time.time())
+        case ['subscribe', '--plan', plan] if 'storage' in a:
+            # paid for at once, in a made-up world
+            a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
 
 
 def status():
@@ -139,6 +147,8 @@ def status():
         # as the real one out of reach: what it last heard, said to be that, and the daemon's own line
         return {**account(), 'offline': True,
                 'daemon_says': {'state': 'paused', 'text': 'paused on battery', 'at': int(time.time())}}
+    if state == 'hosted':
+        return account(hosted=True)
     if state == 'removed':
         # removed from the account on another computer: the daemon stopped for good
         made_up = account()
@@ -181,14 +191,21 @@ match args:
         data = status()
     case ['init', *rest]:
         secret('a recovery code')
-        if 'omacloud' in rest:
-            # As the real one: where the payment waits, on stderr, and the wait goes on until it's paid
+        # As the real one: where the payment or the sign-in waits, on stderr, and the wait goes on until it's done
+        if '--plan' in rest:
             print('Open this to subscribe, and setting up goes on by itself:\n\n     '
-                  'https://omacloud.computer/subscribe/made-up\n', file=sys.stderr, flush=True)
+                  'https://omacloud.computer/subscribe/made-up?plan=100gb\n', file=sys.stderr, flush=True)
             time.sleep(float(os.environ.get('OMACLOUD_FAKE_PAY_DELAY', '600')))
+        elif 'gdrive' in rest:
+            print("Allow Omacloud in Google Drive in your browser. If it didn't open, go to:\n\n  "
+                  'https://accounts.google.com/o/oauth2/v2/auth?client_id=made-up\n', file=sys.stderr, flush=True)
+            time.sleep(float(os.environ.get('OMACLOUD_FAKE_PAY_DELAY', '600')))
+        elif 'omacloud' in rest:
+            print('Storage at Omacloud is free up to 1 GB. For more, `omacloud subscribe --plan 100gb` is 100 GB for '
+                  '$3.99 a month.', file=sys.stderr, flush=True)
         # Setup takes a while: long enough to see what the app shows meanwhile.
         time.sleep(float(os.environ.get('OMACLOUD_FAKE_INIT_DELAY', '2.5')))
-        (STATE / 'state').write_text('account')
+        (STATE / 'state').write_text('hosted' if 'omacloud' in rest else 'account')
         if 'OMACLOUD_JOIN_CODE' in os.environ:
             print(f"asked to join the account\n\nthis device's fingerprint: {fingerprint(2)}\n")
         else:
@@ -202,6 +219,10 @@ match args:
         secret('a web link')
         print('https://omacloud.computer/files/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
+    case ['subscribe', '--plan', plan]:
+        data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan}
+    case ['subscription', 'manage']:
+        data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
     case ['deleted']:
         data = [
             {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,

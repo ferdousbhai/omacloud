@@ -1666,23 +1666,13 @@ fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     })
 }
 
-/// The plans with storage, as `init --plan` names them.
-const STORAGE_PLANS: [&str; 2] = ["100gb", "500gb"];
-
 fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    // the page's title says what it is
+    // the page's title says what it is; it starts free, and the Overview has Upgrade
     let storage = Group::new(
         "",
-        &tr(
-            "Nothing to set up at a provider. Your files are encrypted here first, so Omacloud can't read them. It's a \
-             subscription that renews each month until you end it; when it ends, what is stored there is deleted.",
-        ),
+        &tr("1 GB is free. A subscription adds more: 100 GB for $3.99 a month, or 500 GB for $9.99."),
     );
-    let sizes = [tr("100 GB, $3.99 a month"), tr("500 GB, $9.99 a month")];
-    let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
-    let (plan_row, plan) = omui::combo_row(&tr("Plan"), "", &gtk::StringList::new(&sizes), 0);
-    storage.add(&plan_row.widget);
     column.append(&storage.widget);
     let (what, sync_args) = choose_what_syncs(ui);
     column.append(&what.widget);
@@ -1694,16 +1684,9 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         let Some(env) = recovery_env(&ui, &rescue) else {
             return;
         };
-        let chosen = STORAGE_PLANS[usize::try_from(plan.selected())
-            .unwrap_or(0)
-            .min(STORAGE_PLANS.len() - 1)];
-        let mut args: Vec<String> = ["--provider", "omacloud", "--plan", chosen]
-            .map(str::to_string)
-            .to_vec();
+        let mut args = vec!["--provider".to_string(), "omacloud".to_string()];
         args.extend(sync_args());
-        run_init(&ui, args, env, || {
-            tr("Pay for the subscription in your browser. Setting up goes on by itself once it's paid for.")
-        });
+        run_init(&ui, args, env, setting_up_text);
     });
     step(Some(nav), &tr("Storage at Omacloud"), &page, Some(&connect))
 }
@@ -1960,6 +1943,9 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         status.add_suffix(&start);
     }
     sync.add(&status.widget);
+    if s["storage"].is_object() {
+        sync.add(&storage_row(ui, &s["storage"]).widget);
+    }
     let deleted = row(
         &tr("Recently Deleted"),
         &tr("Files deleted in the last 30 days, to put back"),
@@ -2005,6 +1991,72 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     more.add(&details.widget);
     column.append(&more.widget);
     page
+}
+
+/// Storage at Omacloud: how full it is, as the daemon last heard, and more of
+/// it: Upgrade on the free 1 GB, Manage on a subscription.
+fn storage_row(ui: &Rc<Ui>, storage: &Value) -> Row {
+    let (used, quota) = (
+        human(storage["used"].as_u64().unwrap_or(0)),
+        human(storage["quota"].as_u64().unwrap_or(0)),
+    );
+    let free = storage["plan"].as_str().is_none_or(|plan| plan == "free");
+    let (subtitle, label, act): (String, String, fn(&Rc<Ui>)) = if free {
+        (tr!("{} of the free {} used", used, quota), tr("Upgrade"), upgrade)
+    } else {
+        (tr!("{} of {} used", used, quota), tr("Manage"), manage)
+    };
+    let r = row(&tr("Storage at Omacloud"), &subtitle);
+    let more = button(&label, None);
+    let ui = ui.clone();
+    more.connect_clicked(move |_| act(&ui));
+    r.add_suffix(&more);
+    r
+}
+
+/// Stripe's payment page for 100 GB, in the browser.
+fn upgrade(ui: &Rc<Ui>) {
+    let ui = ui.clone();
+    cli_then(
+        &["omacloud", "subscribe", "--plan", "100gb"],
+        Vec::new(),
+        move |r| match r {
+            Ok(data) => match data["url"].as_str() {
+                Some(url) => {
+                    run_then(&["xdg-open", url], |_| {});
+                    ui.toast(&tr(
+                        "Pay in your browser. Your storage grows to 100 GB within an hour of paying.",
+                    ));
+                }
+                None => ui.toast(&tr("You're subscribed already")),
+            },
+            Err(e) => ui.toast(&e.shown()),
+        },
+    );
+}
+
+/// Stripe's page for the card or ending the subscription, once what ending it
+/// deletes is said.
+fn manage(ui: &Rc<Ui>) {
+    let ui2 = ui.clone();
+    cli_then(&["omacloud", "subscription", "manage"], Vec::new(), move |r| {
+        let url = match r {
+            Ok(data) => text(&data["url"]),
+            Err(e) => return ui2.toast(&e.shown()),
+        };
+        ui2.confirm(
+            || tr("Your Subscription"),
+            || {
+                tr(
+                    "Stripe's page changes the card or ends the subscription. If it ends while your storage holds \
+                     more than the free 1 GB, that storage is deleted when the month you paid for is over. The files \
+                     on your computers stay.",
+                )
+            },
+            &[("open", || tr("Open Stripe"), Appearance::Suggested)],
+            move |_| run_then(&["xdg-open", &url], |_| {}),
+        );
+    });
 }
 
 /// Files deleted in the last 30 days, each with a button that writes its
@@ -2169,7 +2221,9 @@ fn human(bytes: u64) -> String {
     if unit == 0 {
         trn!("{n} bytes", bytes)
     } else {
-        format!("{} {}", i18n::format_number(size, 1), units[unit])
+        // "1 GB", as a plan's size is said, not "1.0 GB"
+        let decimals = usize::from((size * 10.0).round() % 10.0 != 0.0);
+        format!("{} {}", i18n::format_number(size, decimals), units[unit])
     }
 }
 
@@ -3447,6 +3501,8 @@ mod tests {
         assert_eq!(super::human(999), "999 bytes");
         assert_eq!(super::human(482_133), "482.1 KB");
         assert_eq!(super::human(3_204_551_000), "3.2 GB");
+        assert_eq!(super::human(1_000_000_000), "1 GB");
+        assert_eq!(super::human(420_040_000), "420 MB");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

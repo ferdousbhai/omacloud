@@ -288,10 +288,11 @@ and every computer of the account can, Wi-Fi keys included.
   see your computers' names and fingerprints, and when each one pushed or asked
   to join. They can't read file contents, names, settings or keys, or forge
   history unnoticed. They can delete everything: see below.
-- **Omacloud**, unless you subscribe, sees nothing: it runs no service your
-  data or your computers talk to. **With a subscription**
-  (`server/src/paid.ts`) it keeps the hash of a key your computer made and
-  Stripe's ids for it.
+- **Omacloud**, unless you use its storage or subscribe, sees nothing: it
+  runs no service your data or your computers talk to. **With storage at
+  Omacloud or a subscription** (`server/src/paid.ts`) it keeps the hash of a
+  key your computer made, Stripe's ids for a subscription, and, for a day, a
+  keyed hash of the network address that set up free storage.
 - **A removed computer** keeps what it had synced before removal. With a new
   epoch it can't read what comes after; once the bucket's key changes and the
   old one is deleted it can't reach the bucket at all.

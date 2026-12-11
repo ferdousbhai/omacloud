@@ -10,7 +10,7 @@ set -Eeuo pipefail
 # copied in as the scratch desktop's current theme; without one the app shows its fallback.
 #
 #   OMACLOUD_PREVIEW_STEPS   what to do, in order, separated by spaces (default: "state=account open shot=overview"):
-#                              state=new|gone|error|account   what the made-up `omacloud status` answers from now on
+#                              state=new|gone|error|hosted|account   what the made-up `omacloud status` answers from now on
 #                              open or open=<page>            start the app (again), on that page
 #                              key=<name> or key=<name>*<n>   press a key as `wtype -k` names it, with an optional
 #                                                             modifier (key=shift+Tab), n times

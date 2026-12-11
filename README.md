@@ -38,14 +38,16 @@ omacloud init --provider gdrive
 omacloud init --provider dropbox
 ```
 
-Or let Omacloud keep it: click Use Omacloud's Storage, or run this:
+Or let Omacloud keep it, free up to 1 GB: click Use Omacloud's Storage, or
+run this:
 
 ```sh
-omacloud init --provider omacloud              # 100 GB; --plan 500gb for 500 GB
+omacloud init --provider omacloud              # 1 GB free; --plan 100gb or 500gb for more
 ```
 
-It opens Stripe's payment page, and setting up goes on by itself once the
-subscription is paid for ([below](#storage-at-omacloud)).
+More is a subscription ([below](#storage-at-omacloud)): with `--plan`, it
+opens Stripe's payment page, and setting up goes on by itself once it's paid
+for.
 
 Or use a bucket: make a private one and a key that reaches it at your provider
 ([docs/providers.md](docs/providers.md) has the steps), then:
@@ -103,8 +105,9 @@ only ever holds what it can't read. Underneath it's plain restic, so you can
 always restore without Omacloud. [docs/design.md](docs/design.md) explains
 how it protects your data.
 
-Storage is your choice. Omacloud can keep it for you: 100 GB for $3.99 a
-month or 500 GB for $9.99, with nothing to set up ([below](#storage-at-omacloud)).
+Storage is your choice. Omacloud can keep it for you: 1 GB free, then 100 GB
+for $3.99 a month or 500 GB for $9.99, with nothing to set up
+([below](#storage-at-omacloud)).
 Or use your own: your Google Drive (including a Google One subscription), your
 Dropbox, an S3 bucket at Cloudflare R2, Hetzner or any other provider with
 create-only writes, or a folder on a drive or NAS of yours
@@ -163,22 +166,30 @@ new versions until you install the signed repository.
 
 ## Storage at Omacloud
 
-A subscription: 100 GB for $3.99 a month, or 500 GB for $9.99, paid through
-Stripe. Omacloud keeps a bucket for your account at Cloudflare R2, with a key
-that reaches that bucket alone, and your computers read and write it
-directly. Your files are encrypted on your computers first, so Omacloud
-can't read them.
+Free up to 1 GB, with no subscription. More is a subscription: 100 GB for
+$3.99 a month, or 500 GB for $9.99, paid through Stripe. Omacloud keeps a
+bucket for your account at Cloudflare R2, with a key that reaches that bucket
+alone, and your computers read and write it directly. Your files are
+encrypted on your computers first, so Omacloud can't read them.
 
-- `omacloud subscription` shows where it stands; `omacloud subscribe --plan
+- `omacloud subscribe --plan 100gb` (Upgrade in the app's Overview) shows the
+  page to pay at; your computers see the new plan within an hour.
+  `omacloud subscription` shows where it stands; `omacloud subscribe --plan
   500gb` moves to the larger plan, and Stripe charges the difference for the
   rest of the month.
 - When the storage is full, changes made on your computers wait, and changes
-  from your other computers still come in. The bar says so.
+  from your other computers still come in; so does a change too big for the
+  room left. The bar says so, and `omacloud status` and the Overview say how
+  full it is.
+- Free storage is checked once a day: one holding more than 10% over its
+  1 GB loses its key, until a subscription gives it room. One network can
+  set up 3 free accounts a day.
 - Your recovery code alone gets you back in, on a new computer with nothing
   else: `omacloud init --provider omacloud` with the code in
   `OMACLOUD_RECOVERY_CODE`.
-- It renews each month until you end it with `omacloud subscription manage`.
-  **When it ends, the storage is deleted**, with every version in it; the
+- A subscription renews each month until you end it with `omacloud
+  subscription manage`. When it ends, storage holding 1 GB or less stays,
+  free. **Storage holding more is deleted**, with every version in it; the
   files on your computers stay. To keep everything, copy it to storage of
   your own first: `omacloud export --to`.
 

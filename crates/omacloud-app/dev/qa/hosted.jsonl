@@ -1,0 +1,38 @@
+# Storage at Omacloud on a new computer: 1 GB is free, so setting up asks for no payment (a plan to pay for would wait
+# in the browser, and the recovery code would never come), and says once what paying adds. Set up, the Overview says
+# how full the storage is: Upgrade opens the payment page, and once it's paid for, Manage says what ending the
+# subscription deletes before it opens Stripe's page.
+# dev/qa.sh target/debug/omacloud-app dev/qa/hosted.jsonl [directory for the shots]
+# state: new
+
+{"do":"wait","focus":{"role":"button","name":"Set Up With Google Drive"}}
+{"do":"click","role":"button","name":"Use Omacloud's Storage"}
+{"do":"wait","role":"label","name":"1 GB is free. A subscription adds more: 100 GB for $3.99 a month, or 500 GB for $9.99.","visible":true}
+{"do":"wait","role":"combo-box","name":"Plan","visible":false}
+{"do":"shot","path":"hosted-setup.png"}
+{"do":"click","role":"button","name":"Continue"}
+{"do":"wait","dialog":"One Moment"}
+{"do":"wait","dialog":"Your recovery code","timeout_ms":10000}
+{"do":"type","text":"4yzb","role":"text-box","name":"Type its last four characters"}
+{"do":"key","keys":"Return"}
+{"do":"wait","dialog":null}
+
+# How full the free storage is, and Upgrade, which opens the payment page.
+{"do":"wait","role":"label","name":"Storage at Omacloud","visible":true}
+{"do":"wait","role":"label","name":"420 MB of the free 1 GB used","visible":true}
+{"do":"wait","role":"button","name":"Manage","visible":false}
+{"do":"shot","path":"hosted-free.png"}
+{"do":"click","role":"button","name":"Upgrade"}
+{"do":"wait","toasts":["Pay in your browser. Your storage grows to 100 GB within an hour of paying."]}
+
+# Paid for (at once, in the made-up world): the next status shows the plan, and Manage in place of Upgrade. It says
+# what ending the subscription deletes, and Open Stripe goes on to Stripe's page; Cancel would stay here.
+{"do":"click","role":"button","name":"Sync now"}
+{"do":"wait","role":"label","name":"420 MB of 100 GB used","visible":true}
+{"do":"wait","role":"button","name":"Upgrade","visible":false}
+{"do":"click","role":"button","name":"Manage"}
+{"do":"wait","dialog":"Your Subscription"}
+{"do":"shot","path":"hosted-manage.png"}
+{"do":"click","role":"button","name":"Open Stripe"}
+{"do":"wait","dialog":null}
+{"do":"quit"}

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Storage at Omacloud is free up to 1 GB, with no subscription: `omacloud init --provider
+  omacloud`, and Use Omacloud's Storage in the app, set it up with no payment page, and say what
+  paying adds. `omacloud subscribe --plan 100gb` (100 GB for $3.99 a month, or `500gb` for
+  $9.99) is the upgrade, and `init --plan` still subscribes first. The app's Overview shows how
+  full the storage is, with Upgrade, or Manage for a subscriber; `omacloud status` carries it as
+  `storage` (`used`, `quota`, `plan`), as the daemon last heard from the site, which it asks
+  hourly. A storage-full warning names the plan that makes room. A change too big for the room
+  left waits, as one into full storage does, so a computer never pushes the storage past its
+  quota by itself; a delete still goes when it's full.
+- A subscription that ends holding 1 GB or less now stays, as free storage, keys and all; one
+  holding more is deleted as before. omacloud.computer checks free storage once a day and takes
+  back the key of one holding more than 10% over its quota until a subscription gives it room,
+  and lets one network set up 3 free accounts a day, keeping only a keyed hash of the address
+  (an IPv6 address's /64), for a day.
 - `omacloud init` syncs Omarchy settings unless given `--no-settings` (which replaces
   `--settings`), and starts the background sync itself: setting up from a terminal is one
   command, as in the app.
