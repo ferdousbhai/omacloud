@@ -78,6 +78,7 @@ export interface Store {
 	storageOf(account: string): Promise<Storage | null>;
 	endedStorage(): Promise<Storage[]>;
 	putStorage(s: Storage): Promise<void>;
+	/** Forget a subscriber's storage, if it ended: never storage in use. */
 	dropStorage(id: string): Promise<void>;
 }
 
@@ -193,12 +194,16 @@ async function end(p: Paid, id: string): Promise<void> {
 
 // Delete the buckets of ended subscriptions that R2 has emptied by now. Run
 // whenever Stripe says something, which is often enough: an empty bucket
-// costs nothing while it waits.
+// costs nothing while it waits. A subscriber who is back (their checkout is
+// often the very thing Stripe just said) keeps the bucket their computers are
+// handed: each is asked again just before, and only an ended row is dropped.
 async function sweep(p: Paid): Promise<void> {
 	if (!p.buckets) return;
 	const buckets = p.buckets;
 	await Promise.all(
 		(await p.store.endedStorage()).map(async (kept) => {
+			const [now, who] = await Promise.all([p.store.storage(kept.subscriber), p.store.subscriber(kept.subscriber)]);
+			if (!now?.ended || active(who)) return;
 			if (await dropBucket(buckets, p.fetch, kept.bucket)) await p.store.dropStorage(kept.subscriber);
 		}),
 	);
@@ -558,6 +563,6 @@ export function d1Store(db: D1Database): Store {
 				s.account ?? null,
 				s.sealed ?? null,
 			),
-		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ?", id),
+		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ? AND ended > 0", id),
 	};
 }

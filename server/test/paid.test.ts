@@ -21,7 +21,9 @@ function memory(): Store {
 		storageOf: async (a) => [...storage.values()].find((s) => s.account === a) ?? null,
 		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
 		putStorage: async (s) => void storage.set(s.subscriber, s),
-		dropStorage: async (i) => void storage.delete(i),
+		dropStorage: async (i) => {
+			if (storage.get(i)?.ended) storage.delete(i);
+		},
 		subscriber: async (i) => subscribers.get(i) ?? null,
 		bySubscription: async (s) => [...subscribers.values()].find((x) => x.subscription === s) ?? null,
 		putSubscriber: async (s) => void subscribers.set(s.id, s),
@@ -396,4 +398,25 @@ test("stale webhook for an old subscription does not cancel a newer active subsc
 	assert.equal(standing.plan, "100gb");
 	assert.equal((await p.store.storage(id))?.ended, 0);
 	assert.ok(!asked.some((a) => a.url.includes("/tokens/") && a.method === "DELETE"));
+});
+
+test("a subscriber back before their old bucket is swept keeps it", async () => {
+	const { p, asked, emptied } = tier();
+	p.buckets = { token: "r2", account: "acct" };
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	await call(p, "/api/storage", { method: "POST", key });
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
+	assert.ok((await p.store.storage(id))?.ended);
+	// R2 has emptied it by the time they subscribe again: the checkout's own sweep leaves it, and their storage, alone
+	emptied.value = true;
+	const back = asked.length;
+	const deleted = () => asked.slice(back).some((a) => a.url.endsWith(`/r2/buckets/${bucket}`) && a.method === "DELETE");
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_2", metadata: { plan: "100gb" } });
+	assert.ok(!deleted());
+	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).bucket, bucket);
+	// and later sweeps never take the bucket in use, nor its row
+	await fromStripe(p, "customer.subscription.updated", { id: "sub_2", status: "active" });
+	assert.ok(!deleted());
+	assert.equal((await p.store.storage(id))?.ended, 0);
 });
