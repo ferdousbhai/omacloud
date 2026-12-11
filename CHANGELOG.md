@@ -6,9 +6,11 @@
   `omacloud sync`, takes the account's newest key from omacloud.computer, where a computer left
   it signed and sealed so only the account's computers open it, or asks for a new key once a
   subscription gives the storage room. Before, it had no way back in.
-- With storage out of reach, as on Wi-Fi with no internet behind it, a connection to it is given
-  up after ten seconds instead of the system's two minutes, so commands fail and the daemon
-  tries again that much sooner.
+- With storage out of reach, as on Wi-Fi with no internet behind it, a command fails in about 25
+  seconds, not 4 to 6 minutes: a connection is given up after ten seconds instead of the
+  system's two minutes, and once connections have failed for ten seconds the storage counts as
+  out of reach for half a minute, so requests fail at once instead of each being retried. The
+  daemon tries again at its next look.
 - `omacloud --help` lists the commands in the order they're needed, from setting up to the rare
   ones, each said in one line; `omacloud <command> --help` has the rest.
 

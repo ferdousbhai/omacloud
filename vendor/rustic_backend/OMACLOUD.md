@@ -9,9 +9,9 @@ Dropbox skips making the 256 `data/` subfolders, which Dropbox rate-limits
 when made at once and makes anyway when a file is uploaded into them; and
 every request has a deadline (OpenDAL's `TimeoutLayer`, under the retries),
 since its HTTP client has none and a request on a dead connection otherwise
-waits forever; and that client gives up a connection not made in ten seconds
-(`http_transport`, which Omacloud's own OpenDAL operators use too), where the
-system waits two minutes. Omacloud selects S3 and Dropbox through its own OpenDAL
-dependency.
+waits forever; and every operator uses the HTTP client Omacloud gives it
+(`use_http_transport`: `omacloud_core::net`, which gives up a connection not
+made in ten seconds and fails at once for storage out of reach). Omacloud
+selects S3 and Dropbox through its own OpenDAL dependency.
 
 Drop this copy when upstream allows callers to select storage services.

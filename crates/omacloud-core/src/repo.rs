@@ -114,6 +114,7 @@ impl RepoSpec {
         if !self.is_remote() {
             options.retain(|k, _| !LOCAL_OPTIONS.contains(&k.as_str()));
         }
+        rustic_backend::opendal::use_http_transport(crate::net::transport());
         Ok(BackendOptions::default()
             .repository(&self.repository)
             .options(options)

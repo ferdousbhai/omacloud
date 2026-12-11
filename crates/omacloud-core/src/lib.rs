@@ -17,6 +17,7 @@ pub mod head;
 pub mod ignore;
 pub mod inbox;
 pub mod merged;
+pub mod net;
 pub mod repo;
 pub mod secrets;
 pub mod settings;

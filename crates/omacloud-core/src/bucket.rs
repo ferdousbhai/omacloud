@@ -71,6 +71,16 @@ pub(crate) fn nonce() -> Vec<u8> {
     hex::encode(rand::random::<[u8; 16]>()).into_bytes()
 }
 
+/// An OpenDAL operator for `scheme` with `options`, on Omacloud's HTTP
+/// client (`net.rs`) and with a deadline on every request.
+fn operator(scheme: &str, options: BTreeMap<String, String>, what: &str) -> Result<opendal::Operator> {
+    let _guard = runtime().enter();
+    Ok(opendal::Operator::via_iter(scheme, options)
+        .with_context(|| format!("opening the {scheme} location for {what}"))?
+        .with_context(opendal::OperationContext::new().with_http_transport(crate::net::transport()))
+        .layer(deadline()))
+}
+
 /// Open an OpenDAL operator under `dir` beside `repo`.
 fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -> Result<(opendal::Operator, String)> {
     let scheme = repo
@@ -80,11 +90,7 @@ fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -
     let mut options = repo.options.clone();
     let root = repo.under_root(dir);
     _ = options.insert("root".into(), root.clone());
-    let _guard = runtime().enter();
-    let mut op = opendal::Operator::via_iter(scheme, options)
-        .with_context(|| format!("opening the {scheme} location for {dir}"))?
-        .with_context(opendal::OperationContext::new().with_http_transport(rustic_backend::opendal::http_transport()))
-        .layer(deadline());
+    let mut op = operator(scheme, options, dir)?;
     if with_retry {
         op = op.layer(RetryLayer::new().with_jitter());
     }
@@ -361,7 +367,7 @@ pub fn unreachable(err: &anyhow::Error) -> bool {
                 // a request that ran out of time ([`deadline`]), once the
                 // retries gave up on it: OpenDAL gives that no kind of its own
                 || e.to_string().contains("timeout reached")
-        })
+        }) || e.to_string().contains(crate::net::OUT_OF_REACH)
     })
 }
 
@@ -418,10 +424,8 @@ impl BucketCoordinator {
     ///
     /// If the options don't make an operator.
     pub fn new(scheme: &str, options: &BTreeMap<String, String>) -> Result<Self> {
+        let once = operator(scheme, options.clone(), "coordination")?;
         let _guard = runtime().enter();
-        let once = opendal::Operator::via_iter(scheme, options.clone())
-            .with_context(|| format!("opening the {scheme} location for coordination"))?
-            .layer(deadline());
         let op = once.clone().layer(RetryLayer::new().with_jitter());
         Ok(Self {
             op: Operator::new(op)?,
