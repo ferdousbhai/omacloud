@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.43 (2026-12-11)
 
 - Storage at Omacloud is free up to 1 GB, with no subscription: `omacloud init --provider
   omacloud`, and Use Omacloud's Storage in the app, set it up with no payment page, and say what

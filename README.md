@@ -17,8 +17,8 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.41/install.sh &&
-  echo "effc7407cadcd99025e3df4019076ae27e071bdc80ea6c1cb24d04cb5cf20b5b  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.43/install.sh &&
+  echo "d1a8a2103b6bc17539e100e4d7e7c853268987b76a06343294f719204798ae68  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer to a file of its own, checks it is the file this
