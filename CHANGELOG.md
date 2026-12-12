@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.45 (2026-12-12)
+
+- First-run setup leads with **Use Omacloud's Storage (1 GB free)**; on the free 1 GB tier,
+  Omarchy settings start on and folders start off (showing each folder's size beside its switch)
+  so large home folders don't stall day-1 sync.
+- Hosted storage upgrades and feedback: `init --provider omacloud` writes initial storage standing
+  immediately so Overview shows `Storage at Omacloud` right away; Overview shows both 100 GB
+  ($3.99/mo) and 500 GB ($9.99/mo) plans (and lets 100 GB subscribers move up to 500 GB); the
+  daemon checks every 15 seconds right after `omacloud subscribe` so a new plan takes effect within
+  a minute instead of up to an hour, and notifies when storage fills up; `omacloud sync`,
+  `subscribe` and `subscription` refresh storage standing and show the active plan.
+- Faster sync engine: faster sync rescans, folder status, compiled settings manifest patterns, and
+  parallel signature verification for head chains.
+- Smoother app and browser reader: incremental per-tab rebuilds preserving scroll position, chunked
+  Recently Deleted rendering, interned pack IDs and less DOM churn in Omacloud in a browser.
+- Fixed the join-code dialog wording to match `I Already Use Omacloud`, refreshed
+  `docs/overview.png`, and added root `preview.png` for the Omarchy plugin marketplace.
+
 ## 0.0.44 (2026-12-11)
 
 - A computer whose key storage at Omacloud took back gets back in by itself: the daemon, or
