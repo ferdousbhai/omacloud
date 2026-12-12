@@ -468,11 +468,31 @@ const SIZE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct InFlight {
+    status: Cell<bool>,
     sync: Cell<bool>,
     web_link: Cell<bool>,
     join_code: Cell<bool>,
     icloud: Cell<bool>,
     restore: Cell<bool>,
+}
+
+/// The last status slice rendered into each tab, so refreshes only rebuild
+/// pages whose content actually changed.
+#[derive(Default)]
+struct RenderedPages {
+    overview: Option<Value>,
+    devices: Option<Value>,
+    settings: Option<Value>,
+    secrets: Option<Value>,
+}
+
+impl RenderedPages {
+    fn clear(&mut self) {
+        self.overview = None;
+        self.devices = None;
+        self.settings = None;
+        self.secrets = None;
+    }
 }
 
 struct Ui {
@@ -485,6 +505,8 @@ struct Ui {
     devices: gtk::Box,
     settings: gtk::Box,
     secrets: gtk::Box,
+    /// Whether `recall` was found on `$PATH` when the window opened.
+    has_recall: bool,
     /// Whether the overview page holds setup, which may be partway through.
     setting_up: Cell<bool>,
     /// Setup's pages while they are shown, for drawing them again in another language.
@@ -492,6 +514,8 @@ struct Ui {
     /// The last `omacloud status`: the pages are drawn from it, after each
     /// change and again after a switch of language.
     status: RefCell<Option<Result<Value, Failure>>>,
+    /// Per-page rendered keys for incremental redraws.
+    rendered: RefCell<RenderedPages>,
     /// Generation counter for `refresh()`, so older out-of-order responses are ignored.
     refresh_gen: Cell<u64>,
     /// When the status was last asked for.
@@ -501,8 +525,8 @@ struct Ui {
     /// Each folder's size as `du` last measured it (with timestamp), so that a page drawn
     /// again shows it at once without re-running `du` on every redraw.
     sizes: RefCell<HashMap<String, (u64, Instant)>>,
-    /// Paths currently being weighed by a background `du`.
-    sizing: RefCell<HashSet<String>>,
+    /// Rows waiting on a background `du` measurement, keyed by path.
+    sizing: RefCell<HashMap<String, Vec<Row>>>,
 }
 
 /// Makes `child` all that a page of the window holds.
@@ -510,6 +534,66 @@ fn put(page: &gtk::Box, child: &impl IsA<gtk::Widget>) {
     omui::clear(page);
     child.set_hexpand(true);
     page.append(child);
+}
+
+/// Replaces a scrolled page while preserving its vertical scroll offset.
+fn put_keeping_scroll(page: &gtk::Box, child: &gtk::ScrolledWindow) {
+    let scroll = page
+        .first_child()
+        .and_downcast::<gtk::ScrolledWindow>()
+        .map(|s| s.vadjustment().value())
+        .unwrap_or(0.0);
+    put(page, child);
+    if scroll > 0.0 {
+        let weak = child.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(scrolled) = weak.upgrade() {
+                scrolled.vadjustment().set_value(scroll);
+            }
+        });
+    }
+}
+
+fn overview_key(s: &Value) -> Value {
+    let synced_at = s["synced_at"].as_u64();
+    serde_json::json!({
+        "folders": &s["folders"],
+        "daemon": &s["daemon"],
+        "synced_at": synced_at,
+        "synced_when": synced_at.map(synced_when),
+        "fresh": synced_at.is_some_and(|t| secs_since(t) < 3600),
+        "repo": &s["repo"],
+        "role": &s["this_device"]["role"],
+        "daemon_says": &s["daemon_says"],
+        "offline": &s["offline"],
+        "storage": &s["storage"],
+        "account_fingerprint": &s["account_fingerprint"],
+        "account": &s["account"],
+        "synced_head": &s["synced_head"],
+        "epoch": &s["epoch"],
+        "settings_on": &s["settings"]["on"],
+    })
+}
+
+fn devices_key(s: &Value) -> Value {
+    serde_json::json!({
+        "requests": &s["requests"],
+        "this_device": &s["this_device"],
+        "repo_kind": &s["repo"]["kind"],
+        "devices": &s["devices"],
+        "removed": &s["removed"],
+    })
+}
+
+fn settings_key(s: &Value) -> Value {
+    s["settings"].clone()
+}
+
+fn secrets_key(s: &Value) -> Value {
+    serde_json::json!({
+        "settings_on": &s["settings"]["on"],
+        "secrets": &s["secrets"],
+    })
 }
 
 impl Ui {
@@ -525,6 +609,10 @@ impl Ui {
     fn act(self: &Rc<Self>, argv: &[&str], done: &str) {
         let (ui, done) = (self.clone(), done.to_string());
         let then = move |r: Result<(), Failure>| {
+            if r.is_err() {
+                // Force page rebuild so any switch visually snaps back to server state.
+                ui.rendered.borrow_mut().clear();
+            }
             ui.toast(&r.map_or_else(|e| e.shown(), |()| done));
             ui.refresh();
         };
@@ -547,6 +635,9 @@ impl Ui {
     /// What changed while nobody was looking: asked for when the window comes to the front and each minute while
     /// it's there, but not twice in a few seconds, and drawn only when it changed, so an open drop-down stays open.
     fn refresh_quietly(self: &Rc<Self>) {
+        if self.busy.status.get() {
+            return;
+        }
         if self
             .refreshed_at
             .get()
@@ -563,12 +654,17 @@ impl Ui {
         if !self.is_open() {
             return;
         }
+        self.busy.status.set(true);
         self.refreshed_at.set(Some(Instant::now()));
         let seq = self.refresh_gen.get().wrapping_add(1);
         self.refresh_gen.set(seq);
         let ui = self.clone();
         cli_then(&["omacloud", "status"], Vec::new(), move |status| {
-            if ui.refresh_gen.get() != seq || !ui.is_open() {
+            if ui.refresh_gen.get() != seq {
+                return;
+            }
+            ui.busy.status.set(false);
+            if !ui.is_open() {
                 return;
             }
             let same = matches!((&*ui.status.borrow(), &status), (Some(Ok(was)), Ok(now)) if was == now);
@@ -606,6 +702,7 @@ impl Ui {
         match status {
             // no config yet: this computer needs setting up
             Ok(s) if s["set_up"] == Value::Bool(false) => {
+                self.rendered.borrow_mut().clear();
                 self.show_tabs(false);
                 if again && self.setting_up.get() {
                     self.setup_again();
@@ -620,18 +717,58 @@ impl Ui {
                 // setup's pages are another thing: the keyboard has no place to keep there
                 let was_setting_up = self.setting_up.replace(false);
                 self.setup_nav.replace(None);
+                let ov_key = overview_key(&s);
+                let dev_key = devices_key(&s);
+                let set_key = settings_key(&s);
+                let sec_key = secrets_key(&s);
+                let force = again || was_setting_up;
+                let (do_ov, do_dev, do_set, do_sec) = {
+                    let prev = self.rendered.borrow();
+                    (
+                        force || prev.overview.as_ref() != Some(&ov_key),
+                        force || prev.devices.as_ref() != Some(&dev_key),
+                        force || prev.settings.as_ref() != Some(&set_key),
+                        force || prev.secrets.as_ref() != Some(&sec_key),
+                    )
+                };
+                if !(do_ov || do_dev || do_set || do_sec) {
+                    return;
+                }
+                let visible = self.stack.visible_child_name();
+                let visible_rebuilding = match visible.as_deref() {
+                    Some("overview") => do_ov,
+                    Some("devices") => do_dev,
+                    Some("settings") => do_set,
+                    Some("secrets") => do_sec,
+                    _ => true,
+                };
                 let root = self.stack.upcast_ref::<gtk::Widget>();
-                let (focus, places) = if was_setting_up {
+                let (focus, places) = if was_setting_up || !visible_rebuilding {
                     (None, None)
                 } else if again {
                     (None, focus_places(root))
                 } else {
                     (focus_path(root), None)
                 };
-                put(&self.overview, &overview(self, &s, again));
-                put(&self.devices, &devices(self, &s));
-                put(&self.settings, &settings(self, &s));
-                put(&self.secrets, &secrets(self, &s));
+                if do_ov {
+                    put_keeping_scroll(&self.overview, &overview(self, &s, again));
+                }
+                if do_dev {
+                    put_keeping_scroll(&self.devices, &devices(self, &s));
+                }
+                if do_set {
+                    put_keeping_scroll(&self.settings, &settings(self, &s));
+                }
+                if do_sec {
+                    put_keeping_scroll(&self.secrets, &secrets(self, &s));
+                }
+                {
+                    let mut prev = self.rendered.borrow_mut();
+                    prev.overview = Some(ov_key);
+                    prev.devices = Some(dev_key);
+                    prev.settings = Some(set_key);
+                    prev.secrets = Some(sec_key);
+                }
                 if let Some(path) = focus {
                     focus_at(root, &path);
                 }
@@ -640,6 +777,7 @@ impl Ui {
                 }
             }
             Err(e) => {
+                self.rendered.borrow_mut().clear();
                 self.show_tabs(true);
                 self.setting_up.set(false);
                 self.setup_nav.replace(None);
@@ -939,7 +1077,9 @@ fn build(app: &gtk::Application, page: Option<&str>) {
     header.pack_end(&sync);
     // leaving iCloud is optional and rare: in this menu only, and only with
     // the iCloud apps installed
-    let has_menu = on_path("icloud", std::env::var_os("PATH").as_deref());
+    let path_env = std::env::var_os("PATH");
+    let has_menu = on_path("icloud", path_env.as_deref());
+    let has_recall = on_path("recall", path_env.as_deref());
     if has_menu {
         let menu = gio::Menu::new();
         fill_menu(&menu);
@@ -968,9 +1108,11 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         devices,
         settings,
         secrets,
+        has_recall,
         setting_up: Cell::new(false),
         setup_nav: RefCell::new(None),
         status: RefCell::new(None),
+        rendered: RefCell::default(),
         refresh_gen: Cell::new(0),
         refreshed_at: Cell::new(None),
         busy: InFlight::default(),
@@ -1037,13 +1179,23 @@ struct Step {
 
 impl Step {
     fn of(widget: &gtk::Widget) -> Self {
-        let like = |other: &gtk::Widget| other.type_() == widget.type_() && title(other) == title(widget);
-        let before = || std::iter::successors(widget.prev_sibling(), gtk::Widget::prev_sibling);
+        let kind = widget.type_();
+        let label = title(widget);
+        let mut nth = 0usize;
+        let mut place = 0usize;
+        let mut cur = widget.prev_sibling();
+        while let Some(other) = cur {
+            place += 1;
+            if other.type_() == kind && title(&other) == label {
+                nth += 1;
+            }
+            cur = other.prev_sibling();
+        }
         Self {
-            kind: widget.type_(),
-            title: title(widget),
-            nth: before().filter(like).count(),
-            place: before().count(),
+            kind,
+            title: label,
+            nth,
+            place,
         }
     }
 
@@ -1841,7 +1993,7 @@ fn synced_when(t: u64) -> String {
 
 /// Find files by meaning: opens Recall. Only where Recall is installed.
 fn recall_row(ui: &Rc<Ui>) -> Option<Row> {
-    if !on_path("recall", std::env::var_os("PATH").as_deref()) {
+    if !ui.has_recall {
         return None;
     }
     let search = row(
@@ -2062,6 +2214,14 @@ fn manage(ui: &Rc<Ui>) {
 /// Files deleted in the last 30 days, each with a button that writes its
 /// last version back where it was.
 fn show_deleted(ui: &Rc<Ui>) {
+    struct DeletedRow {
+        row: Row,
+        button: gtk::Button,
+        device: String,
+        size: u64,
+    }
+    const CHUNK: usize = 50;
+
     let (page, column) = page();
     let list = Rc::new(Group::new("", ""));
     column.append(&list.widget);
@@ -2073,17 +2233,27 @@ fn show_deleted(ui: &Rc<Ui>) {
     dialog.add_response("close", "");
     dialog.set_response_translated("close", "Close");
     dialog.set_close_response("close");
-    // What the list says above its rows changes as the history is read, and is said again after a switch of
-    // language: owned by the dialog (which owns `list.widget`), so closing the dialog drops both cleanly.
+    // One language listener for the whole dialog and its live rows instead of two per row;
+    // restored rows are pruned so nothing stays referenced after removal.
     let note: Rc<RefCell<Box<dyn Fn() -> String>>> =
         Rc::new(RefCell::new(Box::new(|| tr("Looking through your history…"))));
+    let entries: Rc<RefCell<Vec<DeletedRow>>> = Rc::new(RefCell::new(Vec::new()));
     let say = {
         let (list, note) = (list.clone(), note.clone());
         move || list.set_description(&note.borrow()())
     };
     {
-        let say = say.clone();
-        dialog.bind(move |_| say());
+        let (say, entries) = (say.clone(), entries.clone());
+        dialog.bind(move |_| {
+            say();
+            let put_label = tr("Put Back");
+            let mut entries = entries.borrow_mut();
+            entries.retain(|e| e.row.widget.parent().is_some());
+            for e in entries.iter() {
+                e.row.set_subtitle(&tr!("Deleted on {} · {}", e.device, human(e.size)));
+                e.button.set_label(&put_label);
+            }
+        });
     }
     dialog.present(&ui.window);
     let ui = ui.clone();
@@ -2105,55 +2275,87 @@ fn show_deleted(ui: &Rc<Ui>) {
         };
         *note.borrow_mut() = Box::new(words);
         say();
-        let Some(dialog) = weak_dialog.upgrade() else { return };
-        for f in files {
-            let size = f["size"].as_u64().unwrap_or(0);
-            let rw = row(&text(&f["relative"]), "");
-            {
-                let (rw, device) = (rw.clone(), text(&f["device"]));
-                dialog.bind(move |_| rw.set_subtitle(&tr!("Deleted on {} · {}", device, human(size))));
-            }
-            let put = button("", Some("flat"));
-            i18n::bind_label(&put, "Put Back");
-            // weak ref to the row avoids a list -> row -> button -> list/row cycle
-            let (ui, rw2) = (ui.clone(), rw.widget.downgrade());
-            let (path, version) = (text(&f["path"]), f["version"].to_string());
-            // Not made insensitive while it runs: GTK takes the keyboard from a button that is, and from one that
-            // is removed, to nowhere. So a press while one runs does nothing, and the keyboard is moved on to the
-            // next row before this one goes, where someone at the keyboard goes on.
-            let busy = Rc::new(Cell::new(false));
-            put.connect_clicked(move |_| {
-                if busy.replace(true) {
-                    return;
-                }
-                let (ui, rw, busy) = (ui.clone(), rw2.clone(), busy.clone());
-                cli_then(
-                    &["omacloud", "restore", "--at", &version, "--to", &path, "--", &path],
-                    Vec::new(),
-                    move |r| match r {
-                        Ok(_) => {
-                            if let Some(rw) = rw.upgrade() {
-                                hand_on_focus(&rw);
-                                if let Some(lb) = rw.parent().and_downcast::<gtk::ListBox>() {
-                                    lb.remove(&rw);
-                                    lb.set_visible(lb.first_child().is_some());
+        if weak_dialog.upgrade().is_none() {
+            return;
+        }
+        let remaining = Rc::new(RefCell::new(std::collections::VecDeque::from(files)));
+        let append_chunk = {
+            let (remaining, list, page, ui, entries) = (
+                remaining.clone(),
+                list.clone(),
+                page.clone(),
+                ui.clone(),
+                entries.clone(),
+            );
+            move || -> bool {
+                let put_label = tr("Put Back");
+                let mut rem = remaining.borrow_mut();
+                for _ in 0..CHUNK {
+                    let Some(f) = rem.pop_front() else {
+                        return false;
+                    };
+                    let size = f["size"].as_u64().unwrap_or(0);
+                    let device = text(&f["device"]);
+                    let rw = row(&text(&f["relative"]), &tr!("Deleted on {} · {}", device, human(size)));
+                    let put = button(&put_label, Some("flat"));
+                    // weak ref to the row avoids a list -> row -> button -> list/row cycle
+                    let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries.clone());
+                    let (path, version) = (text(&f["path"]), f["version"].to_string());
+                    // Not made insensitive while it runs: GTK takes the keyboard from a button that is, and from one that
+                    // is removed, to nowhere. So a press while one runs does nothing, and the keyboard is moved on to the
+                    // next row before this one goes, where someone at the keyboard goes on.
+                    let busy = Rc::new(Cell::new(false));
+                    put.connect_clicked(move |_| {
+                        if busy.replace(true) {
+                            return;
+                        }
+                        let (ui, rw, busy, entries) = (ui.clone(), rw2.clone(), busy.clone(), entries2.clone());
+                        cli_then(
+                            &["omacloud", "restore", "--at", &version, "--to", &path, "--", &path],
+                            Vec::new(),
+                            move |r| match r {
+                                Ok(_) => {
+                                    if let Some(rw) = rw.upgrade() {
+                                        hand_on_focus(&rw);
+                                        if let Some(lb) = rw.parent().and_downcast::<gtk::ListBox>() {
+                                            lb.remove(&rw);
+                                            lb.set_visible(lb.first_child().is_some());
+                                        }
+                                        entries.borrow_mut().retain(|e| e.row.widget != rw);
+                                    }
+                                    ui.toast(&tr("Put back"));
                                 }
-                            }
-                            ui.toast(&tr("Put back"));
-                        }
-                        Err(e) => {
-                            busy.set(false);
-                            ui.toast(&e.shown());
-                        }
-                    },
-                );
-            });
-            rw.add_suffix(&put);
-            list.add(&rw.widget);
-            // The dialog gave the keyboard out before the rows were here, to the list itself, where nothing shows it.
-            if page.is_focus() {
-                put.grab_focus();
+                                Err(e) => {
+                                    busy.set(false);
+                                    ui.toast(&e.shown());
+                                }
+                            },
+                        );
+                    });
+                    rw.add_suffix(&put);
+                    list.add(&rw.widget);
+                    entries.borrow_mut().push(DeletedRow {
+                        row: rw,
+                        button: put.clone(),
+                        device,
+                        size,
+                    });
+                    // The dialog gave the keyboard out before the rows were here, to the list itself, where nothing shows it.
+                    if page.is_focus() {
+                        put.grab_focus();
+                    }
+                }
+                !rem.is_empty()
             }
+        };
+        if append_chunk() {
+            glib::idle_add_local(move || {
+                if weak_dialog.upgrade().is_none() || !append_chunk() {
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
         }
     });
 }
@@ -2242,10 +2444,17 @@ fn subtitle_with_size(ui: &Rc<Ui>, row: &Row, path: &str, again: bool) {
     if again || cached.is_some_and(|(_, at)| at.elapsed() < SIZE_TTL) {
         return;
     }
-    if !ui.sizing.borrow_mut().insert(path.to_string()) {
+    let first = {
+        let mut sizing = ui.sizing.borrow_mut();
+        let waiters = sizing.entry(path.to_string()).or_default();
+        let first = waiters.is_empty();
+        waiters.push(row.clone());
+        first
+    };
+    if !first {
         return;
     }
-    let (row, ui, key) = (row.clone(), ui.clone(), path.to_string());
+    let (ui, key) = (ui.clone(), path.to_string());
     let path_owned = path.to_string();
     glib::MainContext::default().spawn_local(async move {
         let bytes = gio::spawn_blocking(move || {
@@ -2272,11 +2481,14 @@ fn subtitle_with_size(ui: &Rc<Ui>, row: &Row, path: &str, again: bool) {
         .await
         .ok()
         .flatten();
-        ui.sizing.borrow_mut().remove(&key);
+        let waiters = ui.sizing.borrow_mut().remove(&key).unwrap_or_default();
         if let Some(bytes) = bytes {
             ui.sizes.borrow_mut().insert(key, (bytes, Instant::now()));
-            if row.widget.root().is_some() {
-                row.set_subtitle(&with_size(bytes));
+            let subtitle = with_size(bytes);
+            for row in waiters {
+                if row.widget.root().is_some() {
+                    row.set_subtitle(&subtitle);
+                }
             }
         }
     });
@@ -2337,6 +2549,8 @@ fn show_web_link(ui: &Rc<Ui>) {
         let Ok(code) = qrcode::QrCode::with_error_correction_level(&link, qrcode::EcLevel::L) else {
             return ui2.toast(&tr("Couldn't draw the link"));
         };
+        let qr_width = code.width();
+        let qr_dark: Vec<bool> = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
         let picture = gtk::DrawingArea::builder()
             .content_width(300)
             .content_height(300)
@@ -2346,7 +2560,7 @@ fn show_web_link(ui: &Rc<Ui>) {
             // Black on white whatever the theme, and square-cornered: that's what a camera reads. The only colours
             // here that are not the theme's.
             const MARGIN: usize = 3;
-            let side = code.width() + 2 * MARGIN;
+            let side = qr_width + 2 * MARGIN;
             let cell = (f64::from(width.min(height)) / side as f64).floor().max(1.0);
             let start = (f64::from(width) - cell * side as f64) / 2.0;
             let top = (f64::from(height) - cell * side as f64) / 2.0;
@@ -2354,9 +2568,9 @@ fn show_web_link(ui: &Rc<Ui>) {
             cr.rectangle(start, top, cell * side as f64, cell * side as f64);
             _ = cr.fill();
             cr.set_source_rgb(0.0, 0.0, 0.0);
-            for (i, color) in code.to_colors().into_iter().enumerate() {
-                if color == qrcode::Color::Dark {
-                    let (x, y) = (i % code.width() + MARGIN, i / code.width() + MARGIN);
+            for (i, &dark) in qr_dark.iter().enumerate() {
+                if dark {
+                    let (x, y) = (i % qr_width + MARGIN, i / qr_width + MARGIN);
                     cr.rectangle(start + cell * x as f64, top + cell * y as f64, cell, cell);
                 }
             }
@@ -2426,17 +2640,28 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
     }
     let order = |n: &str| OMARCHY_FOLDERS.iter().position(|u| *u == n);
     // the usual ones first, in their order, then a person's own by name
-    rows.sort_by_key(|r| (order(&r.0).is_none(), order(&r.0), r.0.clone()));
+    rows.sort_by(|a, b| {
+        let (oa, ob) = (order(&a.0), order(&b.0));
+        oa.is_none()
+            .cmp(&ob.is_none())
+            .then_with(|| oa.cmp(&ob))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let folder_row = |(name, path, state): (String, String, &'static str)| {
-        let (ui2, name2) = (ui.clone(), name.clone());
-        let r = switch_row(&name, state == "synced", move |want| {
+        let (r, switch) = omui::switch_row(&name, "", state == "synced");
+        let resetting = Rc::new(Cell::new(false));
+        let (ui2, name2, resetting2) = (ui.clone(), name.clone(), resetting.clone());
+        switch.connect_state_set(move |sw, want| {
+            if resetting2.get() {
+                return glib::Propagation::Stop;
+            }
             let name = name2.clone();
             if want {
                 let verb = if state == "skipped" { "unskip" } else { "add" };
                 ui2.act(&["omacloud", "folders", verb, "--", &name], &tr("Syncing"));
             } else {
                 let ui3 = ui2.clone();
-                let ui4 = ui2.clone();
+                let (sw_weak, resetting3) = (sw.downgrade(), resetting2.clone());
                 let dialog = Dialog::new(Some(""), Some(""));
                 {
                     let name = name.clone();
@@ -2456,13 +2681,16 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                             &["omacloud", "folders", "skip", "--", &name],
                             &tr("Stopped syncing here"),
                         );
-                    } else {
-                        // reset the switch visually from cached status without a network round-trip
-                        ui4.render(false);
+                    } else if let Some(sw) = sw_weak.upgrade() {
+                        // Snap just this switch back without rebuilding any page.
+                        resetting3.set(true);
+                        sw.set_active(true);
+                        resetting3.set(false);
                     }
                 });
                 dialog.present(&ui2.window);
             }
+            glib::Propagation::Stop
         });
         subtitle_with_size(ui, &r, &path, again);
         r
@@ -3668,5 +3896,40 @@ mod tests {
             super::leave_outcome(&d),
             "Nothing left iCloud. Reminders didn't: the folder is not in step"
         );
+    }
+
+    #[test]
+    fn page_keys_isolate_unrelated_status_changes() {
+        english();
+        let base = serde_json::json!({
+            "daemon": true,
+            "synced_at": 1_700_000_000u64,
+            "synced_head": 10,
+            "epoch": 0,
+            "offline": false,
+            "account": "abc",
+            "account_fingerprint": "1234",
+            "repo": { "kind": "bucket", "bucket": "b", "endpoint": "e" },
+            "this_device": { "role": "member" },
+            "folders": { "synced": [], "skipped": [], "others": [], "more": [], "held": [] },
+            "devices": [{ "name": "laptop", "fingerprint": "aaaa", "this": true }],
+            "removed": [],
+            "requests": [],
+            "settings": { "on": true, "groups": [], "held": [] },
+            "secrets": ["laptop"],
+        });
+        let mut moved = base.clone();
+        moved["synced_head"] = serde_json::json!(11);
+        assert_ne!(super::overview_key(&base), super::overview_key(&moved));
+        assert_eq!(super::devices_key(&base), super::devices_key(&moved));
+        assert_eq!(super::settings_key(&base), super::settings_key(&moved));
+        assert_eq!(super::secrets_key(&base), super::secrets_key(&moved));
+
+        let mut new_device = base.clone();
+        new_device["requests"] = serde_json::json!([{ "name": "desk", "fingerprint": "bbbb" }]);
+        assert_ne!(super::devices_key(&base), super::devices_key(&new_device));
+        assert_eq!(super::overview_key(&base), super::overview_key(&new_device));
+        assert_eq!(super::settings_key(&base), super::settings_key(&new_device));
+        assert_eq!(super::secrets_key(&base), super::secrets_key(&new_device));
     }
 }
