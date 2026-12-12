@@ -1690,8 +1690,8 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         Some(name::CLOUD),
         &tr("Your files, settings, agents and keys, the same on every Omarchy computer"),
         Some(&tr(
-            "They're encrypted here before they leave, so only your computers can read them. Your own Google \
-                  Drive or Dropbox costs nothing more.",
+            "Encrypted on this computer before anything leaves. Start with 1 GB free at Omacloud, or use your own \
+             Google Drive or Dropbox.",
         )),
     );
     welcome.set_child(Some(first.upcast_ref()));
@@ -1727,10 +1727,14 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         b.connect_clicked(move |_| open(tag));
         first.append(&b);
     };
-    // storage most people already have, at no more cost, first; then storage Omacloud runs
-    choice(&tr("Set Up With Google Drive"), Some("suggested-action"), "gdrive");
+    // zero-setup 1 GB free at Omacloud first, then Google Drive and Dropbox
+    choice(
+        &tr("Use Omacloud's Storage (1 GB free)"),
+        Some("suggested-action"),
+        "hosted",
+    );
+    choice(&tr("Set Up With Google Drive"), None, "gdrive");
     choice(&tr("Set Up With Dropbox"), None, "dropbox");
-    choice(&tr("Use Omacloud's Storage"), None, "hosted");
     choice(&tr("I Already Use Omacloud"), None, "join");
     choice(&tr("Use My Own Storage"), Some("flat"), "bucket");
     if let Some(tag) = at {
@@ -1789,7 +1793,7 @@ fn recovery_env(ui: &Rc<Ui>, entry: &gtk::PasswordEntry) -> Option<Vec<(String, 
 
 fn oauth_step(ui: &Rc<Ui>, nav: &Nav, provider: &'static str, wait: fn() -> String) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui);
+    let (what, sync_args) = choose_what_syncs(ui, true);
     column.append(&what.widget);
     let (rescue_group, rescue) = recovery_group();
     column.append(&rescue_group.widget);
@@ -1820,13 +1824,16 @@ fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 
 fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    // the page's title says what it is; it starts free, and the Overview has Upgrade
+    // the page's title says what it is; it starts free with settings on and folders off so large home folders never
+    // stall day-1 sync, and Overview has Upgrade
     let storage = Group::new(
         "",
-        &tr("1 GB is free. A subscription adds more: 100 GB for $3.99 a month, or 500 GB for $9.99."),
+        &tr(
+            "1 GB is free for Omarchy settings, agents and small folders. Add 100 GB ($3.99/month) or 500 GB ($9.99/month) any time from Overview.",
+        ),
     );
     column.append(&storage.widget);
-    let (what, sync_args) = choose_what_syncs(ui);
+    let (what, sync_args) = choose_what_syncs(ui, false);
     column.append(&what.widget);
     let (rescue_group, rescue) = recovery_group();
     column.append(&rescue_group.widget);
@@ -1845,7 +1852,7 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 
 fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui);
+    let (what, sync_args) = choose_what_syncs(ui, true);
     let create = Group::new(
         &tr("Your bucket"),
         &tr("Make a private bucket and a key that reaches it at your provider, then give them here."),
@@ -1940,7 +1947,7 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 
 fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui);
+    let (what, sync_args) = choose_what_syncs(ui, true);
     let join = Group::new(
         &tr("Your code"),
         &tr(
@@ -2837,8 +2844,10 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
 
 /// The setup page's choice of what syncs, as iCloud asks on a new Mac:
 /// switches for the usual folders and Omarchy settings, with their sizes.
+/// With `folders_on` false (the free 1 GB hosted tier), folders start off so
+/// large home directories never stall day-1 sync while Omarchy settings sync immediately.
 /// Returns the group and what to add to `omacloud init`.
-fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
+fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Group, impl Fn() -> Vec<String> + use<>) {
     let g = Group::new(&tr("What to sync"), &tr("You can change these any time."));
     let home = std::env::var("HOME").unwrap_or_default();
     let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
@@ -2863,9 +2872,9 @@ fn choose_what_syncs(ui: &Rc<Ui>) -> (Group, impl Fn() -> Vec<String> + use<>) {
     };
     let mut switches = Vec::new();
     for (name, on) in [
-        ("Desktop", true),
-        ("Documents", true),
-        ("Pictures", true),
+        ("Desktop", folders_on),
+        ("Documents", folders_on),
+        ("Pictures", folders_on),
         ("Music", false),
         ("Videos", false),
         ("Downloads", false),

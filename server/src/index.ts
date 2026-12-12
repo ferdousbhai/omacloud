@@ -154,8 +154,13 @@ export default {
 			return new Response("Not found\n", { status: 404 });
 		}
 		if (req.method === "GET" || req.method === "HEAD") {
-			// the site is what it's for: a person's files, and what that page loads
-			if (url.pathname === "/" || url.pathname.startsWith("/assets/") || url.pathname === "/omacloud_web.wasm") {
+			// the site is what it's for: installing Omacloud, opening a person's files, and what that page loads
+			if (
+				url.pathname === "/" ||
+				url.pathname === "/overview.png" ||
+				url.pathname.startsWith("/assets/") ||
+				url.pathname === "/omacloud_web.wasm"
+			) {
 				return files(req, env, url);
 			}
 			// where the page was: a browser keeps a web link's # across the redirect

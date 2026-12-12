@@ -3,7 +3,7 @@
 # dev/qa.sh target/debug/omacloud-app dev/qa/sign-in.jsonl [directory for the shots]
 # state: new
 
-{"do":"wait","focus":{"role":"button","name":"Set Up With Google Drive"}}
+{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage (1 GB free)"}}
 {"do":"click","role":"button","name":"Set Up With Google Drive"}
 {"do":"click","role":"button","name":"Continue"}
 {"do":"wait","dialog":"One Moment"}

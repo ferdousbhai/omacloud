@@ -22,6 +22,7 @@ async function run(work) {
 		await work();
 	} catch (e) {
 		status(e.message);
+		$("connect").scrollIntoView({ behavior: "smooth", block: "center" });
 	}
 }
 
@@ -74,6 +75,12 @@ $("connect").addEventListener("submit", (event) => {
 const warm = () => void loadBrowser();
 $("connect").addEventListener("pointerdown", warm, { once: true, passive: true });
 $("connect").addEventListener("focusin", warm, { once: true, passive: true });
+$("open-files").addEventListener("pointerdown", warm, { once: true, passive: true });
+$("open-files").addEventListener("click", (event) => {
+	event.preventDefault();
+	$("connect").scrollIntoView({ behavior: "smooth", block: "center" });
+	$("pasted").focus({ preventScroll: true });
+});
 
 
 let copyReset;

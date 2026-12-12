@@ -71,8 +71,8 @@ button {
 	--accent: #d2ff4d;
 	min-height: 100%;
 	display: grid;
-	/* the first screen is that; more on what Omacloud is comes under it */
-	grid-template: auto minmax(calc(100vh - 4.5rem), auto) auto auto / minmax(0, 1fr);
+	/* the first screen is the pitch and app preview; details and web sign-in sit below */
+	grid-template: auto minmax(calc(100vh - 4.5rem), auto) auto auto auto / minmax(0, 1fr);
 	background: var(--side);
 	color: var(--ink);
 }
@@ -85,6 +85,11 @@ button {
 }
 #start-top {
 	justify-content: space-between;
+}
+#start-top nav {
+	display: flex;
+	align-items: center;
+	gap: 1.5rem;
 }
 #start-top strong {
 	font-size: 1.5rem;
@@ -99,6 +104,13 @@ button {
 #start-top a {
 	color: var(--ink);
 	font-weight: 500;
+}
+#start-top #open-files {
+	color: var(--soft);
+	font-weight: 400;
+}
+#start-top #open-files:hover {
+	color: var(--ink);
 }
 /* what Omacloud is, for someone who came without it (and for a search engine) */
 #about {
@@ -153,17 +165,33 @@ button {
 }
 #first {
 	display: grid;
-	grid-template-columns: minmax(0, 34rem);
+	grid-template-columns: minmax(0, 36rem);
 	place-content: center;
 	align-items: center;
-	gap: 3rem;
+	gap: 2.5rem;
 	padding: 1.5rem;
 }
 @media (min-width: 60rem) {
 	#first {
-		grid-template-columns: minmax(0, 34rem) minmax(0, 26rem);
-		gap: 5rem;
+		grid-template-columns: minmax(0, 32rem) minmax(0, 38rem);
+		gap: 3.5rem;
 	}
+}
+#shot {
+	margin: 0;
+}
+#shot img {
+	display: block;
+	width: 100%;
+	height: auto;
+	border: 1px solid #2a2a33;
+	border-radius: 0.75rem;
+	box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+#files-access {
+	justify-self: center;
+	width: min(100%, 40rem);
+	padding: 1rem 1.5rem 2.5rem;
 }
 #hero h1 {
 	margin: 0 0 1rem;

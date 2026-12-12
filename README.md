@@ -30,16 +30,8 @@ Omacloud (Super+Space, then Omacloud) to set it up.
 ## Set up
 
 On the first computer, open Omacloud and pick where the encrypted copy
-lives. Your own Google Drive (with your Google One storage) or Dropbox costs
-nothing more: click Set Up With Google Drive or Set Up With Dropbox, or run one
-of these and allow Omacloud in your browser:
-
-```sh
-omacloud init --provider gdrive
-omacloud init --provider dropbox
-```
-
-Or let Omacloud keep it, free up to 1 GB: click Use Omacloud's Storage, or
+lives. The quickest start is Omacloud's own storage, free up to 1 GB with
+nothing else to set up: click **Use Omacloud's Storage (1 GB free)**, or
 run this:
 
 ```sh
@@ -49,6 +41,15 @@ omacloud init --provider omacloud              # 1 GB free; --plan 100gb or 500g
 More is a subscription ([below](#storage-at-omacloud)): with `--plan`, it
 opens Stripe's payment page, and setting up goes on by itself once it's paid
 for.
+
+Or use your own Google Drive (with your Google One storage) or Dropbox at no
+extra cost: click Set Up With Google Drive or Set Up With Dropbox, or run one
+of these and allow Omacloud in your browser:
+
+```sh
+omacloud init --provider gdrive
+omacloud init --provider dropbox
+```
 
 Or use a bucket: make a private one and a key that reaches it at your provider
 ([docs/providers.md](docs/providers.md) has the steps), then:
@@ -243,7 +244,9 @@ project of their own ([docs/providers.md](docs/providers.md)).
 
 - **Folders:** you choose, as on iCloud: setup shows switches for Desktop,
   Documents, Pictures, Music, Videos and Downloads with their sizes
-  (Desktop, Documents and Pictures start on), and Overview has the same switches
+  (on your own storage, Desktop, Documents and Pictures start on; on the free
+  1 GB tier, Omarchy settings start on and folders start off so big home folders
+  don't fill it immediately), and Overview has the same switches
   later, in one Folders list where your own folders sit beside the usual ones
   and Add a folder from your home has a switch for every other folder in your
   home. Every folder works the same way. Make a new folder in your home and a notification offers to

@@ -91,6 +91,7 @@ await build({
 });
 
 copyFileSync(wasmSrc, path.join(outDir, "omacloud_web.wasm"));
+copyFileSync(path.resolve(serverDir, "../docs/overview.png"), path.join(outDir, "overview.png"));
 
 const htmlPath = path.join(outDir, "index.html");
 let html = readFileSync(htmlPath, "utf8");

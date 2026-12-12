@@ -29,7 +29,7 @@ cargo build --locked --release -q -p omacloud-web --target wasm32-unknown-unknow
   --config 'profile.release.panic="abort"' \
   --config 'profile.release.strip=true'
 mkdir -p "$work/site" "$work/A/Notes" "$work/A/Photos"
-cp web/*.html web/*.css web/*.js "$work/site/"
+cp web/*.html web/*.css web/*.js docs/overview.png "$work/site/"
 cp "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/omacloud_web.wasm" "$work/site/"
 
 echo key-one >"$work/keys"

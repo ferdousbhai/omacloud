@@ -13,13 +13,21 @@
 <meta property="og:title" content="Omacloud: your files, settings, agents and keys, the same on every Omarchy computer">
 <meta property="og:description" content="Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted. A new computer catches up in about 10 minutes. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.">
 <meta property="og:url" content="https://omacloud.computer/">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted. A new computer catches up in about 10 minutes. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
+<meta property="og:image" content="https://omacloud.computer/overview.png">
+<meta property="og:image:width" content="1000">
+<meta property="og:image:height" content="662">
+<meta property="og:image:alt" content="Omacloud app overview showing Storage at Omacloud, folder switches, and Omarchy settings sync">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Omacloud: your files, settings, agents and keys, the same on every Omarchy computer">
+<meta name="twitter:description" content="Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted. A new computer catches up in about 10 minutes. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.">
+<meta name="twitter:image" content="https://omacloud.computer/overview.png">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted. A new computer catches up in about 10 minutes. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
 <main id="signin">
-<header id="start-top"><strong>omacloud</strong><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></header>
+<header id="start-top"><strong>omacloud</strong><nav><a id="open-files" href="#connect">Open your files</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></nav></header>
 <div id="first">
 <section id="hero">
 <h1>Your files, settings, agents and keys, the same on every Omarchy computer.</h1>
@@ -30,23 +38,7 @@
 <span>Then open Omacloud from the app launcher (Super+Space) to set it up.</span>
 </div>
 </section>
-<form id="connect" autocomplete="off">
-<h2>Already use Omacloud? Open your files</h2>
-<label><span>Code from one of your computers</span>
-<textarea id="pasted" rows="2" spellcheck="false" placeholder="omacloud web-code"></textarea></label>
-<details id="byhand">
-<summary>Or enter the values by hand</summary>
-<label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
-<label>Bucket <input name="bucket" required></label>
-<label>Folder in the bucket, if any <input name="root"></label>
-<label>Region <input name="region" value="auto"></label>
-<label>Access key ID <input name="key" required></label>
-<label>Secret access key <input name="secret" type="password" required></label>
-<label>Repository password <input name="password" type="password" required></label>
-</details>
-<button type="submit" class="primary" formnovalidate>Open</button>
-<p id="signin-status" class="note" role="status"></p>
-</form>
+<figure id="shot"><img src="/overview.png" width="1000" height="662" alt="Omacloud app overview showing Storage at Omacloud, folder switches, and Omarchy settings sync" fetchpriority="high"></figure>
 </div>
 <section id="about">
 <h2>Sync for Omarchy computers</h2>
@@ -72,7 +64,26 @@
 <h3>Price</h3>
 <p>With your own storage, Omacloud is free. You pay only your storage provider.</p>
 <p>Storage at Omacloud is free up to 1&nbsp;GB. More is a subscription: 100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. There is nothing to set up. The subscription renews each month until you end it. If it ends while you store more than 1&nbsp;GB, the storage is deleted, so copy your files to your own storage first.</p>
-<p><a href="https://github.com/ferdousbhai/omacloud#readme">Read the documentation</a> <a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">How the encryption works</a></p>
+<p><a href="#install">Install on Omarchy</a> <a href="https://github.com/ferdousbhai/omacloud#readme">Read the documentation</a> <a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">How the encryption works</a></p>
+</section>
+<section id="files-access">
+<form id="connect" autocomplete="off">
+<h2>Already use Omacloud? Open your files</h2>
+<label><span>Code from one of your computers</span>
+<textarea id="pasted" rows="2" spellcheck="false" placeholder="omacloud web-code"></textarea></label>
+<details id="byhand">
+<summary>Or enter the values by hand</summary>
+<label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
+<label>Bucket <input name="bucket" required></label>
+<label>Folder in the bucket, if any <input name="root"></label>
+<label>Region <input name="region" value="auto"></label>
+<label>Access key ID <input name="key" required></label>
+<label>Secret access key <input name="secret" type="password" required></label>
+<label>Repository password <input name="password" type="password" required></label>
+</details>
+<button type="submit" class="primary" formnovalidate>Open</button>
+<p id="signin-status" class="note" role="status"></p>
+</form>
 </section>
 <footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 </main>

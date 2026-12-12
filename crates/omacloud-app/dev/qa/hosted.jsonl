@@ -5,9 +5,11 @@
 # dev/qa.sh target/debug/omacloud-app dev/qa/hosted.jsonl [directory for the shots]
 # state: new
 
-{"do":"wait","focus":{"role":"button","name":"Set Up With Google Drive"}}
-{"do":"click","role":"button","name":"Use Omacloud's Storage"}
-{"do":"wait","role":"label","name":"1 GB is free. A subscription adds more: 100 GB for $3.99 a month, or 500 GB for $9.99.","visible":true}
+{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage (1 GB free)"}}
+{"do":"click","role":"button","name":"Use Omacloud's Storage (1 GB free)"}
+{"do":"wait","role":"label","name":"1 GB is free for Omarchy settings, agents and small folders. Add 100 GB ($3.99/month) or 500 GB ($9.99/month) any time from Overview.","visible":true}
+{"do":"wait","role":"switch","name":"Documents","checked":false}
+{"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
 {"do":"wait","role":"combo-box","name":"Plan","visible":false}
 {"do":"shot","path":"hosted-setup.png"}
 {"do":"click","role":"button","name":"Continue"}
