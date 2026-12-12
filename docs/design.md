@@ -74,7 +74,10 @@ the command that restores from the bucket directly (from Dropbox, through rclone
   it revokes the old one once all have switched. On Google Drive the key is also a
   refresh token: Google revokes the whole grant at once, so cutting off a lost computer
   revokes the old sign-in immediately and then asks to allow Omacloud again; the other
-  computers re-authorize with `omacloud bucket set-key --here-only`.
+  computers re-authorize with `omacloud bucket set-key --here-only`. With storage
+  at Omacloud, each computer also leaves the record of the key in use with
+  omacloud.computer, which keeps it sealed. A computer whose key was taken back takes
+  the newest from there, or asks for a new one once a subscription gives room.
 - **Secrets bundle.** ssh and gpg keys never sync as files. `omacloud secrets
   save` seals them to the root (`secrets.rs`), so only the recovery code
   opens them: no computer, not even a member, can read another computer's
@@ -304,7 +307,8 @@ and every computer of the account can, Wi-Fi keys included.
 - **Omacloud**, unless you use its storage or subscribe, sees nothing: it
   runs no service your data or your computers talk to. **With storage at
   Omacloud or a subscription** (`server/src/paid.ts`) it keeps the hash of a
-  key your computer made, Stripe's ids for a subscription, and, for a day, a
+  key your computer made, the bucket's name, the bucket's key sealed so only
+  your computers open it, Stripe's ids for a subscription, and, for a day, a
   keyed hash of the network address that set up free storage.
 - **A removed computer** keeps what it had synced before removal. With a new
   epoch it can't read what comes after; once the bucket's key changes and the
@@ -361,7 +365,8 @@ These cost requests to the storage, not correctness, and are left as they
 are until there are numbers measured on R2 (the idle figures in
 [providers.md](providers.md) are an estimate):
 
-- Each sync round opens the repository again, two billed listings.
+- Each sync round opens the repository again: one billed listing, of the
+  index (its config is kept since 0.0.44).
 - Each sync reads every epoch record again (`EpochChain::advance`).
 - A computer lists a log only the first time it reads it; after that it
   keeps where each log ended and looks for new entries from there, one HEAD
@@ -374,7 +379,7 @@ are until there are numbers measured on R2 (the idle figures in
 Considered and left alone: one storage layout for `DirCoordinator` and
 `BucketCoordinator` (a larger redesign; they have drifted a little), and one
 constructor for the storage operators that `BucketCoordinator` and the
-vendored `rustic_backend` each build.
+vendored `rustic_backend` each build (they share the HTTP client, `net.rs`).
 
 ## Not yet
 

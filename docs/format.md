@@ -307,6 +307,11 @@ one of:
 {"refresh_token":"…"}
 ```
 
+With storage at Omacloud, a computer also leaves a record of the key in use
+with omacloud.computer, in this form with `seq` 0 (`PUT /api/storage/key`;
+`Engine::seal_bucket_key`). The site keeps it for that key alone, and a
+computer uses it only if it verifies against the members it knows.
+
 ### Synced and key acknowledgments
 
 `synced/<device key>.json`: a bare JSON number, `42`, the head that device
