@@ -28,9 +28,14 @@ const FOLDER =
 	'<svg viewBox="0 0 64 64" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg>';
 const folderTpl = document.createElement("template");
 folderTpl.innerHTML = FOLDER;
-// a file's ending is its name's, so escaped: it is markup here
-const sheet = (kind) =>
-	`<svg viewBox="0 0 64 64" aria-hidden="true"><path class="sheet" d="M16 6h22l12 12v36a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z"/><path class="sheet" d="M38 6v12h12"/><text class="sheet-kind" x="31" y="45">${kind.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)}</text></svg>`;
+const sheetTpl = document.createElement("template");
+sheetTpl.innerHTML =
+	'<svg viewBox="0 0 64 64" aria-hidden="true"><path class="sheet" d="M16 6h22l12 12v36a4 4 0 0 1-4 4H16a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z"/><path class="sheet" d="M38 6v12h12"/><text class="sheet-kind" x="31" y="45"></text></svg>';
+function sheetNode(kind) {
+	const frag = sheetTpl.content.cloneNode(true);
+	frag.querySelector(".sheet-kind").textContent = kind;
+	return frag;
+}
 
 const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true" class="line"><path d="${path}"/></svg>`;
 const CLOCK = icon("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 4v5l3.5 2");
@@ -84,7 +89,9 @@ let place = null;
 let nodes = [];
 let shownNodes = [];
 let selected = null;
+let selectedRow = null;
 const trees = new Map();
+const treeLoads = new Map();
 const thumbs = new Map();
 
 const kept = (name, fallback) => {
@@ -188,9 +195,33 @@ async function readBlob(id) {
 	return reader.blob(id, await bucket.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length));
 }
 
+function prepareNode(node) {
+	node._lower = node.name.toLowerCase();
+	node._ts = ts(node.mtime);
+	node._when = node.mtime ? dateFmt.format(new Date(node._ts)) : "";
+	if (node.type !== "dir") {
+		const end = ending(node.name);
+		node._end = end.slice(0, 4).toUpperCase();
+		node._kind = kindOf(node.name).kind;
+	}
+	return node;
+}
+
 async function readTree(id) {
-	if (!trees.has(id)) trees.set(id, JSON.parse(textDecoder.decode(await readBlob(id))).nodes);
-	return trees.get(id);
+	const cached = trees.get(id);
+	if (cached) return cached;
+	let loading = treeLoads.get(id);
+	if (!loading) {
+		loading = readBlob(id)
+			.then((bytes) => {
+				const list = JSON.parse(textDecoder.decode(bytes)).nodes.map(prepareNode);
+				trees.set(id, list);
+				return list;
+			})
+			.finally(() => treeLoads.delete(id));
+		treeLoads.set(id, loading);
+	}
+	return loading;
 }
 
 // a file's content, in order; `progress` hears how far along it is
@@ -339,7 +370,16 @@ async function send(files, where = folderPath()) {
 			const content = new Uint8Array(await file.arrayBuffer());
 			const sealed = reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, random(16), content);
 			await bucket.put(`${uploader.inbox}/${hex(random(12))}`, sealed);
-			pending.push({ type: "file", name: file.name, where, size: file.size, mtime: new Date(file.lastModified).toISOString(), pending: true });
+			pending.push(
+				prepareNode({
+					type: "file",
+					name: file.name,
+					where,
+					size: file.size,
+					mtime: new Date(file.lastModified).toISOString(),
+					pending: true,
+				}),
+			);
 			sent++;
 		}
 	} finally {
@@ -489,28 +529,31 @@ function human(bytes) {
 	while (bytes >= 1000 && i < sizes.length - 1) (bytes /= 1000), i++;
 	return `${i ? bytes.toFixed(1) : bytes} ${sizes[i]}`;
 }
-const when = (node) => (node.mtime ? dateFmt.format(new Date(node.mtime)) : "");
+const when = (node) => node._when ?? (node.mtime ? dateFmt.format(new Date(node.mtime)) : "");
 
 const orders = {
 	name: (a, b) => nameCollator.compare(a.name, b.name),
-	date: (a, b) => ts(b.mtime) - ts(a.mtime),
+	date: (a, b) => (b._ts ?? ts(b.mtime)) - (a._ts ?? ts(a.mtime)),
 	size: (a, b) => (b.size || 0) - (a.size || 0),
 };
 
 // small pictures show themselves, a few at a time, once they scroll into view
 const waiting = [];
+let waitingHead = 0;
 let drawing = 0;
 async function drawNext() {
-	if (drawing >= 3 || !waiting.length) return;
-	drawing++;
-	const { node, art } = waiting.shift();
-	try {
-		const key = node.content.join();
-		if (!thumbs.has(key)) thumbs.set(key, URL.createObjectURL(await readFile(node)));
-		if (art.isConnected) art.replaceChildren(el("img", { src: thumbs.get(key), alt: "", loading: "lazy", decoding: "async" }));
-	} catch {}
-	drawing--;
-	drawNext();
+	while (drawing < 3 && waitingHead < waiting.length) {
+		const { node, art } = waiting[waitingHead++];
+		if (waitingHead === waiting.length) (waiting.length = 0), (waitingHead = 0);
+		if (!art.isConnected) continue;
+		drawing++;
+		try {
+			const key = node.content.join();
+			if (!thumbs.has(key)) thumbs.set(key, URL.createObjectURL(await readFile(node)));
+			if (art.isConnected) art.replaceChildren(el("img", { src: thumbs.get(key), alt: "", loading: "lazy", decoding: "async" }));
+		} catch {}
+		drawing--;
+	}
 }
 const seen = new IntersectionObserver(
 	(entries) => {
@@ -528,7 +571,7 @@ function show() {
 	const find = $("filter").value.trim().toLowerCase();
 	// what was sent from here into this folder shows at once, as waiting
 	const sent = place ? [] : pending.filter((file) => file.where === folderPath() && !nodes.some((n) => n.name === file.name));
-	const shown = [...nodes, ...sent].filter((n) => !find || n.name.toLowerCase().includes(find));
+	const shown = [...nodes, ...sent].filter((n) => !find || (n._lower ?? n.name.toLowerCase()).includes(find));
 	// uploads go into a folder of the account, never beside them. Only a web
 	// link brings an uploader, and an account in Google Drive has none: its
 	// computers look in no inbox there, so no upload would arrive
@@ -537,7 +580,9 @@ function show() {
 	else shown.sort((a, b) => (b.type === "dir") - (a.type === "dir") || orders[sort](a, b));
 	shownNodes = shown;
 	waiting.length = 0;
+	waitingHead = 0;
 	seen.disconnect();
+	selectedRow = null;
 
 	const items = $("items");
 	// pictures are looked at, not listed
@@ -550,8 +595,8 @@ function show() {
 			const art = el("div", { className: "art" });
 			const folder = node.type === "dir";
 			if (folder) art.append(folderTpl.content.cloneNode(true));
-			else art.innerHTML = sheet(ending(node.name).slice(0, 4).toUpperCase());
-			if (!folder && kindOf(node.name).kind === "image" && (node.size || 0) <= THUMB_LIMIT && node.content?.length) {
+			else art.append(sheetNode(node._end ?? ending(node.name).slice(0, 4).toUpperCase()));
+			if (!folder && (node._kind ?? kindOf(node.name).kind) === "image" && (node.size || 0) <= THUMB_LIMIT && node.content?.length) {
 				art.node = node;
 				seen.observe(art);
 			}
@@ -571,7 +616,9 @@ function show() {
 			} else {
 				row.append(el("div", { className: "detail", textContent: from || detail || date }));
 			}
-			row.setAttribute("aria-selected", node === selected);
+			const isSelected = node === selected;
+			row.setAttribute("aria-selected", isSelected);
+			if (isSelected) selectedRow = row;
 			if (node.pending) row.classList.add("pending");
 			else row.dataset.index = String(index);
 			return row;
@@ -587,7 +634,9 @@ function show() {
 
 function choose(node, row) {
 	selected = node;
-	for (const other of $("items").children) other.setAttribute?.("aria-selected", other === row);
+	if (selectedRow && selectedRow !== row) selectedRow.setAttribute("aria-selected", false);
+	row.setAttribute("aria-selected", true);
+	selectedRow = row;
 	$("download").disabled = node.type !== "file";
 }
 
@@ -618,7 +667,7 @@ async function look(node) {
 	const body = $("look-body");
 	const none = (words) => {
 		const art = el("div", { className: "art" });
-		art.innerHTML = sheet(ending(node.name).slice(0, 4).toUpperCase());
+		art.append(sheetNode(node._end ?? ending(node.name).slice(0, 4).toUpperCase()));
 		body.replaceChildren(el("div", { className: "none" }, art, el("p", { textContent: words })));
 	};
 	if (looking?.url) URL.revokeObjectURL(looking.url);

@@ -7,7 +7,7 @@
 //! An Omacloud repository is a plain restic one (format 2): this reads the
 //! key file, unpacked files (config, snapshots, indexes) and blobs in packs.
 
-use std::{collections::HashMap, io::Read};
+use std::{borrow::Cow, collections::HashMap, io::Read};
 
 use aes256ctr_poly1305aes::{
     Aes256CtrPoly1305Aes,
@@ -33,17 +33,21 @@ fn id(hex_id: &str) -> Result<Id> {
     Ok(id)
 }
 
-/// A repository's key: AES-256 key, then Poly1305-AES's `k` and `r`.
-#[derive(Clone)]
-struct Key([u8; 64]);
+/// A repository's key: pre-expanded AES-256-CTR + Poly1305-AES cipher so each
+/// blob decrypt doesn't redo the AES key schedule.
+struct Key(Aes256CtrPoly1305Aes);
 
 impl Key {
+    fn new(raw: &[u8; 64]) -> Self {
+        Self(Aes256CtrPoly1305Aes::new(raw.into()))
+    }
+
     /// `data` is a nonce, the ciphertext and its MAC.
     fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         if data.len() < 32 {
             return Err("too short to be encrypted data".into());
         }
-        Aes256CtrPoly1305Aes::new((&self.0).into())
+        self.0
             .decrypt(Nonce::<Aes256CtrPoly1305Aes>::from_slice(&data[..16]), &data[16..])
             .map_err(|_| "wrong key, or the data was changed".to_string())
     }
@@ -51,10 +55,14 @@ impl Key {
     /// The other way: `nonce`, then `plain` encrypted, then its MAC. The
     /// nonce must be random and used once; the caller brings it.
     fn encrypt(&self, nonce: [u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
-        let sealed = Aes256CtrPoly1305Aes::new((&self.0).into())
+        let sealed = self
+            .0
             .encrypt(Nonce::<Aes256CtrPoly1305Aes>::from_slice(&nonce), plain)
             .map_err(|_| "encrypting failed".to_string())?;
-        Ok([&nonce[..], &sealed].concat())
+        let mut out = Vec::with_capacity(16 + sealed.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&sealed);
+        Ok(out)
     }
 }
 
@@ -86,8 +94,9 @@ fn base64(s: &str) -> Result<Vec<u8>> {
         .map_err(|_| "a key file field isn't base64".to_string())
 }
 
-fn unzstd(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+fn unzstd(data: &[u8], capacity_hint: usize) -> Result<Vec<u8>> {
+    // Cap pre-allocation so a tampered index header can't OOM the browser/WASM heap.
+    let mut out = Vec::with_capacity(capacity_hint.min(1 << 20));
     ruzstd::decoding::StreamingDecoder::new(data)
         .map_err(|e| format!("not zstd: {e}"))?
         .read_to_end(&mut out)
@@ -96,20 +105,23 @@ fn unzstd(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Deserialize)]
-struct IndexFile {
-    #[serde(default)]
-    packs: Vec<IndexPack>,
+struct IndexFile<'a> {
+    #[serde(default, borrow)]
+    packs: Vec<IndexPack<'a>>,
 }
 
 #[derive(Deserialize)]
-struct IndexPack {
-    id: String,
-    blobs: Vec<IndexBlob>,
+struct IndexPack<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+    #[serde(borrow)]
+    blobs: Vec<IndexBlob<'a>>,
 }
 
 #[derive(Deserialize)]
-struct IndexBlob {
-    id: String,
+struct IndexBlob<'a> {
+    #[serde(borrow)]
+    id: Cow<'a, str>,
     offset: u32,
     length: u32,
     uncompressed_length: Option<u32>,
@@ -125,11 +137,21 @@ pub struct Location {
     compressed: bool,
 }
 
+/// Compact per-blob index entry referencing an interned pack id.
+struct Entry {
+    pack: u32,
+    offset: u32,
+    length: u32,
+    uncompressed_length: Option<u32>,
+}
+
 /// An opened repository: its key, and where each blob is once the indexes
 /// are in.
 pub struct Reader {
     key: Key,
-    blobs: HashMap<Id, Location>,
+    packs: Vec<String>,
+    pack_ids: HashMap<String, u32>,
+    blobs: HashMap<Id, Entry>,
 }
 
 impl Reader {
@@ -150,7 +172,7 @@ impl Reader {
             .ok_or("the key file's settings are damaged")?;
         let mut user = [0; 64];
         scrypt::scrypt(password.as_bytes(), &base64(&file.salt)?, &params, &mut user).map_err(|e| e.to_string())?;
-        let master = Key(user)
+        let master = Key::new(&user)
             .decrypt(&base64(&file.data)?)
             .map_err(|_| "the password doesn't open this repository".to_string())?;
         Self::with_key(&master)
@@ -180,7 +202,9 @@ impl Reader {
             key[at..at + len].copy_from_slice(&part);
         }
         Ok(Self {
-            key: Key(key),
+            key: Key::new(&key),
+            packs: Vec::new(),
+            pack_ids: HashMap::new(),
             blobs: HashMap::new(),
         })
     }
@@ -214,7 +238,7 @@ impl Reader {
         let plain = self.key.decrypt(stored)?;
         match plain.first() {
             Some(b'{' | b'[') => Ok(plain),
-            Some(2) => unzstd(&plain[1..]),
+            Some(2) => unzstd(&plain[1..], plain.len().saturating_mul(2)),
             _ => Err("an unknown file format".into()),
         }
     }
@@ -225,17 +249,30 @@ impl Reader {
     ///
     /// If it doesn't decrypt or isn't an index.
     pub fn add_index(&mut self, stored: &[u8]) -> Result<usize> {
-        let index: IndexFile = serde_json::from_slice(&self.file(stored)?).map_err(|e| format!("not an index: {e}"))?;
+        let plain = self.file(stored)?;
+        let index: IndexFile<'_> = serde_json::from_slice(&plain).map_err(|e| format!("not an index: {e}"))?;
+        let total: usize = index.packs.iter().map(|p| p.blobs.len()).sum();
+        self.blobs.reserve(total);
         let mut n = 0;
         for pack in index.packs {
+            let pack_idx = match self.pack_ids.get(pack.id.as_ref()) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = u32::try_from(self.packs.len()).map_err(|_| "too many packs in index".to_string())?;
+                    let owned = pack.id.into_owned();
+                    self.packs.push(owned.clone());
+                    _ = self.pack_ids.insert(owned, idx);
+                    idx
+                }
+            };
             for blob in pack.blobs {
                 _ = self.blobs.insert(
                     id(&blob.id)?,
-                    Location {
-                        pack: pack.id.clone(),
+                    Entry {
+                        pack: pack_idx,
                         offset: blob.offset,
                         length: blob.length,
-                        compressed: blob.uncompressed_length.is_some(),
+                        uncompressed_length: blob.uncompressed_length,
                     },
                 );
                 n += 1;
@@ -246,8 +283,14 @@ impl Reader {
 
     /// Where the blob is, to fetch that range of its pack.
     #[must_use]
-    pub fn locate(&self, blob: &str) -> Option<&Location> {
-        self.blobs.get(&id(blob).ok()?)
+    pub fn locate(&self, blob: &str) -> Option<Location> {
+        let at = self.blobs.get(&id(blob).ok()?)?;
+        Some(Location {
+            pack: self.packs[at.pack as usize].clone(),
+            offset: at.offset,
+            length: at.length,
+            compressed: at.uncompressed_length.is_some(),
+        })
     }
 
     /// A blob's content from its bytes in the pack: a tree's JSON, or a
@@ -261,8 +304,8 @@ impl Reader {
         let want = id(blob)?;
         let at = self.blobs.get(&want).ok_or("not in the index")?;
         let mut plain = self.key.decrypt(stored)?;
-        if at.compressed {
-            plain = unzstd(&plain)?;
+        if let Some(uncompressed) = at.uncompressed_length {
+            plain = unzstd(&plain, uncompressed as usize)?;
         }
         if Sha256::digest(&plain).as_slice() != want {
             return Err("the blob isn't what its id says".into());

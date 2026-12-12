@@ -123,7 +123,7 @@ pub unsafe extern "C" fn add_index(stored: *const u8, len: usize) -> *mut u8 {
 pub unsafe extern "C" fn locate(blob: *const u8, len: usize) -> *mut u8 {
     answer(with(|r| {
         let at = r.locate(unsafe { text(blob, len) }?).ok_or("not in the index")?;
-        serde_json::to_vec(at).map_err(|e| e.to_string())
+        serde_json::to_vec(&at).map_err(|e| e.to_string())
     }))
 }
 

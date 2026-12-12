@@ -22,7 +22,8 @@ fn key(seed: &[u8]) -> Result<Key> {
     // the label is from before the page's rename, kept so links still open
     hash.update(b"omacloud drive link 1");
     hash.update(seed);
-    Ok(Key(hash.finalize().into()))
+    let raw: [u8; 64] = hash.finalize().into();
+    Ok(Key::new(&raw))
 }
 
 /// Seal `plain` under `seed`. `nonce` must be random and used once: this
