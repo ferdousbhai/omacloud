@@ -5,16 +5,57 @@
 const PRIVACY = "privacy@omacloud.computer";
 const LEGAL = "legal@omacloud.computer";
 const UPDATED = "11 December 2026";
+const DEFAULT_SITE = "https://omacloud.computer";
+const OG_IMAGE_ALT = "Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen";
 
-function layout(title: string, body: string): Response {
+function siteOrigin(env?: Pick<Env, "PUBLIC_URL">): string {
+	return (env?.PUBLIC_URL || DEFAULT_SITE).replace(/\/$/, "");
+}
+
+function escapeAttr(value: string): string {
+	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+interface PageOptions {
+	title: string;
+	description: string;
+	path: string;
+	site: string;
+	body: string;
+	noindex?: boolean;
+}
+
+function layout({ title, description, path, site, body, noindex }: PageOptions): Response {
+	const url = `${site}${path}`;
+	const image = `${site}/og-card.png`;
+	const safeTitle = escapeAttr(title);
+	const safeDesc = escapeAttr(description);
+	const safeAlt = escapeAttr(OG_IMAGE_ALT);
+	const robotsTag = noindex ? '\n<meta name="robots" content="noindex">' : "";
 	return new Response(
 		`<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title>
+<title>${safeTitle}</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
-<meta name="description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.">
+<link rel="canonical" href="${url}">
+<meta name="description" content="${safeDesc}">${robotsTag}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Omacloud">
+<meta property="og:title" content="${safeTitle}">
+<meta property="og:description" content="${safeDesc}">
+<meta property="og:url" content="${url}">
+<meta property="og:image" content="${image}">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${safeAlt}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${safeTitle}">
+<meta name="twitter:description" content="${safeDesc}">
+<meta name="twitter:image" content="${image}">
+<meta name="twitter:image:alt" content="${safeAlt}">
 <style>
 :root { --bg: #fbfaf8; --fg: #1d1c1a; --muted: #6b6760; --line: #e6e2dc; --accent: #2f6f5e; }
 @media (prefers-color-scheme: dark) {
@@ -46,19 +87,26 @@ ${body}
 }
 
 // After paying: the computer that asked goes on setting up by itself.
-export const subscribed = () =>
-	layout(
-		"Subscribed · Omacloud",
-		`<h1>You are subscribed</h1>
+export const subscribed = (env?: Pick<Env, "PUBLIC_URL">) =>
+	layout({
+		title: "Subscribed · Omacloud",
+		description: "Your Omacloud storage subscription is active. Return to your computer to finish setup.",
+		path: "/subscribed",
+		site: siteOrigin(env),
+		noindex: true,
+		body: `<h1>You are subscribed</h1>
 <p class="lead">Go back to your computer. Setting up continues by itself.</p>
 <p>If your computers use storage at Omacloud already, they see the new plan within a minute.</p>
 <p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
-	);
+	});
 
-export const privacy = () =>
-	layout(
-		"Privacy · Omacloud",
-		`<h1>Privacy</h1>
+export const privacy = (env?: Pick<Env, "PUBLIC_URL">) =>
+	layout({
+		title: "Privacy · Omacloud",
+		description: "How Omacloud handles privacy: zero tracking, end-to-end encrypted files, and minimal data kept for hosted storage accounts.",
+		path: "/privacy",
+		site: siteOrigin(env),
+		body: `<h1>Privacy</h1>
 <p class="lead">Updated ${UPDATED}.</p>
 <p>Summary: this site keeps no data about you unless you ask it to. It sets no cookies, keeps no logs and has no
 analytics. Cloudflare delivers the pages, and sees your IP address to do that.</p>
@@ -111,12 +159,15 @@ your browser. A passkey made for this site stays in your device's password manag
 you delete it there. This site keeps no data for any of these.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${PRIVACY}">${PRIVACY}</a></p>`,
-	);
+	});
 
-export const terms = () =>
-	layout(
-		"Terms · Omacloud",
-		`<h1>Terms</h1>
+export const terms = (env?: Pick<Env, "PUBLIC_URL">) =>
+	layout({
+		title: "Terms · Omacloud",
+		description: "Terms for Omacloud software, free 1 GB hosted storage, paid storage plans, and recovery code responsibility.",
+		path: "/terms",
+		site: siteOrigin(env),
+		body: `<h1>Terms</h1>
 <p class="lead">Updated ${UPDATED}.</p>
 <h2>The software</h2>
 <p>Omacloud is free software under the MIT license. It comes as it is, with no warranty. Keep a second copy of all
@@ -148,7 +199,7 @@ everything, copy it to your own storage before the subscription ends: <code>omac
 afford to lose.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${LEGAL}">${LEGAL}</a></p>`,
-	);
+	});
 
 /** /robots.txt: every page may be read, by search engines and agents alike. */
 export const robots = (env: Env) =>

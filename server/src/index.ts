@@ -158,6 +158,7 @@ export default {
 			if (
 				url.pathname === "/" ||
 				url.pathname === "/overview.png" ||
+				url.pathname === "/og-card.png" ||
 				url.pathname.startsWith("/assets/") ||
 				url.pathname === "/omacloud_web.wasm"
 			) {
@@ -165,9 +166,9 @@ export default {
 			}
 			// where the page was: a browser keeps a web link's # across the redirect
 			if (url.pathname === "/files" || url.pathname === "/files/") return Response.redirect(`${url.origin}/${url.search}`, 301);
-			if (url.pathname === "/privacy") return secureDocument(pages.privacy());
-			if (url.pathname === "/terms") return secureDocument(pages.terms());
-			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed());
+			if (url.pathname === "/privacy") return secureDocument(pages.privacy(env));
+			if (url.pathname === "/terms") return secureDocument(pages.terms(env));
+			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(env));
 			if (url.pathname === "/llms.txt") return pages.llms(env);
 			if (url.pathname === "/health") return new Response("ok", { headers: { "cache-control": "no-store" } });
 			// for search engines: everything may be read, and where the pages are

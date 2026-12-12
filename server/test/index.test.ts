@@ -12,6 +12,7 @@ const assets = {
 		const path = new URL(req.url).pathname;
 		if (path === "/") return new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } });
 		if (path === "/overview.png") return new Response("\x89PNG", { headers: { "content-type": "image/png" } });
+		if (path === "/og-card.png") return new Response("\x89PNG", { headers: { "content-type": "image/png" } });
 		if (path === "/assets/app-abc123.js") return new Response("//", { headers: { "content-type": "text/javascript" } });
 		if (path === "/omacloud_web.wasm") return new Response("\0asm", { headers: { "content-type": "application/wasm" } });
 		if (path === "/style-hash.txt") return new Response("sha256-x", { headers: { "content-type": "text/plain" } });
@@ -84,6 +85,9 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const shot = await get("/overview.png");
 	assert.equal(shot.status, 200);
 	assert.equal(shot.headers.get("x-content-type-options"), "nosniff");
+	const ogCard = await get("/og-card.png");
+	assert.equal(ogCard.status, 200);
+	assert.equal(ogCard.headers.get("x-content-type-options"), "nosniff");
 	// style hash pins only valid sha256 values, never 'unsafe-inline'
 	const hashedCsp = filesCsp("sha256-AbCdEf012345+/=");
 	assert.ok(hashedCsp.includes("style-src 'self' 'sha256-AbCdEf012345+/='"));
