@@ -13,6 +13,7 @@ function layout(title: string, body: string): Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
 <meta name="description" content="Omacloud syncs your files and settings between Omarchy computers. It encrypts them on your computer before they go to storage.">
 <style>
 :root { --bg: #fbfaf8; --fg: #1d1c1a; --muted: #6b6760; --line: #e6e2dc; --accent: #2f6f5e; }
@@ -50,7 +51,7 @@ export const subscribed = () =>
 		"Subscribed · Omacloud",
 		`<h1>You are subscribed</h1>
 <p class="lead">Go back to your computer. Setting up continues by itself.</p>
-<p>If your computers use storage at Omacloud already, they see the new plan within an hour.</p>
+<p>If your computers use storage at Omacloud already, they see the new plan within a minute.</p>
 <p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	);
 

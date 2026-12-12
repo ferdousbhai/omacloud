@@ -128,7 +128,7 @@ def change(a, call):
             a['secrets'].insert(0, ME)
         case ['sync']:
             a['synced_at'] = int(time.time())
-        case ['subscribe', '--plan', plan] if 'storage' in a:
+        case ['subscribe', '--plan', plan, *_] if 'storage' in a:
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
 
@@ -219,6 +219,8 @@ match args:
         secret('a web link')
         print('https://omacloud.computer/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
+    case ['subscribe', '--plan', plan, '--yes']:
+        data = {'plan': plan, 'changed': True}
     case ['subscribe', '--plan', plan]:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan}
     case ['subscription', 'manage']:

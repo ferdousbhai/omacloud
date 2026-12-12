@@ -1,7 +1,8 @@
 # Omacloud
 
 Your files, settings, agents and keys, the same on every [Omarchy](https://omarchy.org)
-computer, end to end encrypted.
+computer, end to end encrypted. A new computer catches up in about 10 minutes.
+1 GB free at Omacloud, or free with your own Google Drive, Dropbox, bucket or drive.
 
 The folders you choose (Desktop, Documents, Pictures, Music, any other in
 home) sync in place, as iCloud does. Omarchy settings, your AI agents'
@@ -173,7 +174,7 @@ alone, and your computers read and write it directly. Your files are
 encrypted on your computers first, so Omacloud can't read them.
 
 - `omacloud subscribe --plan 100gb` (Upgrade in the app's Overview) shows the
-  page to pay at; your computers see the new plan within an hour.
+  page to pay at; your computers see the new plan within a minute.
   `omacloud subscription` shows where it stands; `omacloud subscribe --plan
   500gb` moves to the larger plan, and Stripe charges the difference for the
   rest of the month.

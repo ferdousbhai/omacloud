@@ -78,14 +78,21 @@ $("connect").addEventListener("focusin", warm, { once: true, passive: true });
 
 let copyReset;
 $("install-copy").addEventListener("click", async () => {
+	const code = $("install-command");
+	const button = $("install-copy");
 	try {
-		await navigator.clipboard.writeText($("install-command").textContent);
-		$("install-copy").textContent = "Copied";
-		clearTimeout(copyReset);
-		copyReset = setTimeout(() => ($("install-copy").textContent = "Copy"), 2000);
+		await navigator.clipboard.writeText(code.textContent);
+		button.textContent = "Copied";
 	} catch {
-		status("Could not copy the install command.");
+		const range = document.createRange();
+		range.selectNodeContents(code);
+		const selection = getSelection();
+		selection?.removeAllRanges();
+		selection?.addRange(range);
+		button.textContent = "Selected";
 	}
+	clearTimeout(copyReset);
+	copyReset = setTimeout(() => (button.textContent = "Copy"), 2000);
 });
 
 // The link is taken out of the address at once, so it isn't left on show or

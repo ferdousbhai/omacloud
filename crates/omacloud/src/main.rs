@@ -1794,7 +1794,7 @@ fn hosted(
     given: &BucketArgs,
     plan_name: Option<&str>,
     recovery: Option<&str>,
-) -> Result<(BucketArgs, String, plan::Plan)> {
+) -> Result<(BucketArgs, String, plan::Plan, (String, u64))> {
     if given.bucket.is_some()
         || given.access_key_id.is_some()
         || given.endpoint.is_some()
@@ -1871,11 +1871,13 @@ fn hosted(
         ..BucketArgs::default()
     };
     let secret = said("secret_access_key")?;
-    if made["plan"] == json!("free") {
+    let made_plan = made["plan"].as_str().unwrap_or("free").to_string();
+    let made_quota = made["quota"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+    if made_plan == "free" {
         eprintln!(
             "Storage at Omacloud is free up to {}. For more, `omacloud subscribe --plan 100gb` is 100 GB for $3.99 \
              a month.",
-            gigabytes(made["quota"].as_f64().unwrap_or(0.0))
+            gigabytes(made_quota as f64)
         );
     }
     // a key Cloudflare just made is refused for a while: wait until the
@@ -1897,7 +1899,33 @@ fn hosted(
             Err(e) => return Err(given_key_refused(e)),
         }
     }
-    Ok((args, secret, plan))
+    Ok((args, secret, plan, (made_plan, made_quota)))
+}
+
+/// Write how full storage at Omacloud is, for `status` and the app to read without contacting the site.
+fn save_storage_standing(paths: &Paths, used: u64, quota: u64, plan: &str) -> Result<()> {
+    let standing = json!({ "used": used, "quota": quota, "plan": plan });
+    write_private(&paths.storage_standing(), standing.to_string().as_bytes())
+}
+
+/// Ask omacloud.computer how full hosted storage is now and save it for `status` and the app. Best effort.
+fn refresh_storage_standing(paths: &Paths) {
+    if !paths.hosted().exists() {
+        return;
+    }
+    let Some(plan) = plan::Plan::read(&paths.subscription()) else {
+        return;
+    };
+    let Ok(said) = plan.storage_standing() else {
+        return;
+    };
+    let used = said["used"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+    let quota = said["quota"].as_f64().unwrap_or(0.0).max(0.0) as u64;
+    let name = said["plan"].as_str().unwrap_or("free");
+    if name != "free" && fs::read_to_string(paths.subscribing()).ok().as_deref() == Some("upgrading") {
+        _ = fs::write(paths.subscribing(), "");
+    }
+    _ = save_storage_standing(paths, used, quota, name);
 }
 
 /// The kind of storage `repo` is: `dropbox`, `gdrive`, `bucket` or `path`.
@@ -2281,19 +2309,19 @@ fn run(cli: Cli) -> Out {
             // storage at Omacloud: the site makes the bucket and its key
             // (a join code names them already)
             let recovering = recovery_code.is_some();
-            let (bucket, key_secret, hosted_plan) = if bucket.provider == Some(Provider::Omacloud)
-                && join_code.is_none()
-            {
-                if coordinator.is_some() || repo.is_some() {
-                    return Err(fail::usage("storage at Omacloud takes no --coordinator or --repo").into());
-                }
-                let (bucket, secret, plan) = hosted(&paths, &bucket, plan_name.as_deref(), recovery_code.as_deref())?;
-                (bucket, Some(secret), Some(plan))
-            } else if plan_name.is_some() {
-                return Err(fail::usage("--plan goes with --provider omacloud").into());
-            } else {
-                (bucket, None, None)
-            };
+            let (bucket, key_secret, hosted_plan, hosted_initial) =
+                if bucket.provider == Some(Provider::Omacloud) && join_code.is_none() {
+                    if coordinator.is_some() || repo.is_some() {
+                        return Err(fail::usage("storage at Omacloud takes no --coordinator or --repo").into());
+                    }
+                    let (bucket, secret, plan, initial) =
+                        hosted(&paths, &bucket, plan_name.as_deref(), recovery_code.as_deref())?;
+                    (bucket, Some(secret), Some(plan), Some(initial))
+                } else if plan_name.is_some() {
+                    return Err(fail::usage("--plan goes with --provider omacloud").into());
+                } else {
+                    (bucket, None, None, None)
+                };
             let target = init_target(coordinator, repo, &bucket, join_code.as_deref(), recovering, key_secret)?;
             // folders this computer points at home itself don't exist
             let home = home_dir()?;
@@ -2355,6 +2383,15 @@ fn run(cli: Cli) -> Out {
                 }
                 if hosted_plan.is_some() || site_key.is_some() {
                     _ = fs::write(paths.hosted(), "");
+                    if let Some((plan_name, quota)) = &hosted_initial {
+                        if recovering {
+                            refresh_storage_standing(&paths);
+                        } else if *quota > 0 {
+                            _ = save_storage_standing(&paths, 0, *quota, plan_name);
+                        }
+                    } else {
+                        refresh_storage_standing(&paths);
+                    }
                 }
             }
             // a new account in storage at Omacloud: its key there is left
@@ -2405,6 +2442,7 @@ fn run(cli: Cli) -> Out {
             };
             let summary = format!("pushed {}, pulled {}, conflicts {}", st.pushed, st.pulled, st.conflicts);
             _ = follow_bucket_key(&paths, &mut e)?;
+            refresh_storage_standing(&paths);
             let data = json!({
                 "pushed": st.pushed,
                 "pulled": st.pulled,
@@ -2441,6 +2479,7 @@ fn run(cli: Cli) -> Out {
                     ),
                 )?;
                 let said = plan.change(name)?;
+                refresh_storage_standing(&paths);
                 return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
                     "Your subscription is now {size} of storage at {price} a month."
                 )));
@@ -2449,19 +2488,27 @@ fn run(cli: Cli) -> Out {
                 return Ok(Response::new(json!({ "active": true }), "already subscribed")
                     .human("You're subscribed already. `omacloud subscription` shows where it stands."));
             }
+            if paths.hosted().exists() {
+                _ = fs::write(paths.subscribing(), "upgrading");
+            }
             let url = plan.subscribe_url_for(name);
             // free storage at Omacloud grows to the plan by itself
             let then = if paths.hosted().exists() {
-                "Your computers see the new plan within an hour of paying."
+                "Your computers see the new plan within a minute of paying."
             } else {
                 "Then `omacloud init --provider omacloud` sets a computer up on it."
+            };
+            let other = if name == "500gb" {
+                "`--plan 100gb` is 100 GB for $3.99."
+            } else {
+                "`--plan 500gb` is 500 GB for $9.99."
             };
             Ok(
                 Response::new(json!({ "url": url, "plan": name }), "open the address to subscribe").human(format!(
                     "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month \
                      until you end it (`omacloud subscription manage`). If it ends while the storage holds more \
                      than the free 1 GB, that storage is deleted: `omacloud export --to` copies it to storage of \
-                     your own first.\n\n     {url}\n\n{then} `--plan 500gb` is 500 GB for $9.99."
+                     your own first.\n\n     {url}\n\n{then} {other}"
                 )),
             )
         }
@@ -2513,8 +2560,12 @@ fn run(cli: Cli) -> Out {
                         }
                     }
                     let said = plan.status()?;
+                    refresh_storage_standing(&paths);
                     let human = if said["active"] == json!(true) {
-                        "Subscribed.".to_string()
+                        match said["plan"].as_str().and_then(|p| storage_plan(Some(p)).ok()) {
+                            Some((_, size, price)) => format!("Subscribed ({size} plan, {price}/month)."),
+                            None => "Subscribed.".to_string(),
+                        }
                     } else if said["status"] == json!("none") && paths.hosted().exists() {
                         "No subscription: storage at Omacloud is free up to 1 GB. `omacloud subscribe --plan 100gb` \
                          gets 100 GB for $3.99 a month."

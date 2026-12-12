@@ -17,19 +17,30 @@
 {"do":"key","keys":"Return"}
 {"do":"wait","dialog":null}
 
-# How full the free storage is, and Upgrade, which opens the payment page.
+# How full the free storage is, and Upgrade, which offers 100 GB or 500 GB before opening the payment page.
 {"do":"wait","role":"label","name":"Storage at Omacloud","visible":true}
 {"do":"wait","role":"label","name":"420 MB of the free 1 GB used","visible":true}
 {"do":"wait","role":"button","name":"Manage","visible":false}
 {"do":"shot","path":"hosted-free.png"}
 {"do":"click","role":"button","name":"Upgrade"}
-{"do":"wait","toasts":["Pay in your browser. Your storage grows to 100 GB within an hour of paying."]}
+{"do":"wait","dialog":"Upgrade storage"}
+{"do":"click","role":"button","name":"100 GB ($3.99/mo)"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Pay in your browser. Your storage grows within a minute of paying."]}
 
-# Paid for (at once, in the made-up world): the next status shows the plan, and Manage in place of Upgrade. It says
-# what ending the subscription deletes, and Open Stripe goes on to Stripe's page; Cancel would stay here.
+# Paid for (at once, in the made-up world): the next status shows the 100 GB plan, with 500 GB… and Manage.
+# Upgrading to 500 GB asks first and switches the plan; Manage says what ending the subscription deletes before
+# opening Stripe's page.
 {"do":"click","role":"button","name":"Sync now"}
 {"do":"wait","role":"label","name":"420 MB of 100 GB used","visible":true}
 {"do":"wait","role":"button","name":"Upgrade","visible":false}
+{"do":"click","role":"button","name":"500 GB…"}
+{"do":"wait","dialog":"Move to 500 GB?"}
+{"do":"click","role":"button","name":"Upgrade"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Upgraded to 500 GB"]}
+{"do":"wait","role":"label","name":"420 MB of 500 GB used","visible":true}
+{"do":"wait","role":"button","name":"500 GB…","visible":false}
 {"do":"click","role":"button","name":"Manage"}
 {"do":"wait","dialog":"Your Subscription"}
 {"do":"shot","path":"hosted-manage.png"}

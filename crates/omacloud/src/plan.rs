@@ -213,9 +213,12 @@ impl Plan {
             .map_or_else(|| format!("omacloud.computer answered {status}"), str::to_string);
         // in the site's words: it knows whether one ended or never was
         Err(if status == reqwest::StatusCode::PAYMENT_REQUIRED {
-            fail::setup("not_subscribed", message)
-                .hint("`omacloud subscribe` starts one")
-                .into()
+            let err = fail::setup("not_subscribed", message.clone());
+            if message.contains("omacloud subscribe") {
+                err.into()
+            } else {
+                err.hint("`omacloud subscribe` starts one").into()
+            }
         } else if status.is_client_error() {
             fail::usage(message).into()
         } else {

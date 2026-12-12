@@ -79,6 +79,7 @@ pub struct Alerts {
     requests_at: Option<Instant>,
     key_refused: bool,
     clock_wrong: bool,
+    storage_full: bool,
     folders_at: Option<Instant>,
 }
 
@@ -136,6 +137,7 @@ impl Alerts {
             requests_at: None,
             key_refused: false,
             clock_wrong: false,
+            storage_full: false,
             folders_at: None,
         }
     }
@@ -213,6 +215,19 @@ impl Alerts {
                 "overview",
             );
         }
+    }
+
+    /// Storage at Omacloud has no room left for changes here: said once, until
+    /// space returns, with a click straight to Omacloud's Overview.
+    pub fn storage_full(&mut self, plan: &str) {
+        if !std::mem::replace(&mut self.storage_full, true) {
+            self.show("Omacloud storage is full", storage_full_words(plan), "overview");
+        }
+    }
+
+    /// Storage at Omacloud has room again, so a later full state may alert again.
+    pub fn storage_has_room(&mut self) {
+        self.storage_full = false;
     }
 
     /// Syncing worked: what went wrong before is over, and may be said
@@ -459,6 +474,15 @@ fn which(name: &str) -> Option<PathBuf> {
     })
 }
 
+/// What to tell the person when storage at Omacloud is full or short of room.
+fn storage_full_words(plan: &str) -> &'static str {
+    match plan {
+        "free" => "Changes here wait until you make room or upgrade (100 GB for $3.99/month). Click to open Omacloud.",
+        "100gb" => "Changes here wait until you make room or upgrade to 500 GB ($9.99/month). Click to open Omacloud.",
+        _ => "Changes here wait until you free space or turn off a folder. Click to open Omacloud.",
+    }
+}
+
 /// What to do about a refused key, in the words for where the account is: Dropbox and Google Drive are
 /// allowed again in a browser, a bucket is given its new key, and storage at Omacloud had its key taken back.
 fn refused_words(kind: &str) -> &'static str {
@@ -592,6 +616,13 @@ mod tests {
         assert!(!seen.contains("New Folder"));
         let now = names(&["Documents", "Works"]);
         assert_eq!(new_in_home(Some(&seen), &now, |_| true).1, names(&["Works"]));
+    }
+
+    #[test]
+    fn storage_full_words_match_the_plan() {
+        assert!(storage_full_words("free").contains("100 GB"));
+        assert!(storage_full_words("100gb").contains("500 GB"));
+        assert!(!storage_full_words("500gb").contains("upgrade"));
     }
 
     /// Storage at Omacloud has no key of its own to set: its notice says how to get storage back instead.

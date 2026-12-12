@@ -227,8 +227,7 @@ storage; optional BYO OAuth via `OMACLOUD_GDRIVE_CLIENT_ID` and
 `OMACLOUD_GDRIVE_CLIENT_SECRET`, or a token in `OMACLOUD_GDRIVE_REFRESH_TOKEN`) and
 `init --provider dropbox` (or `OMACLOUD_DROPBOX_REFRESH_TOKEN`) each need someone at
 a browser to allow once. Each person uses their own account; `bucket set-key`
-needs no key id there. Omacloud in a browser doesn't open
-Google Drive accounts yet.
+needs no key id there.
 
 Settings: `settings resolve PATH --keep local|remote|each`. What syncs per computer:
 `choose` shows every computer's; `choose WHAT sync|backup|off` changes this

@@ -166,7 +166,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     pace.load(&pace_file);
     // storage at Omacloud that's full, on the plan it's on: asked hourly, and
     // pushes wait for room
-    let (mut over, mut plan_name, mut short) = (false, String::from("free"), false);
+    let (mut over, mut plan_name, mut short, mut last_quota) = (false, String::from("free"), false, 0u64);
     let (mut quota_at, mut adding): (Option<Instant>, bool) = (None, false);
     // none until the daemon finds one: what was noted before is over
     let mut last_noisy: Vec<omacloud_core::Noisy> = Vec::new();
@@ -310,11 +310,20 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             _ = record_choices(paths, config, &mut engine, None);
             packages_at = Some(Instant::now());
         }
-        // how full storage at Omacloud is: asked hourly, and every ten
-        // minutes while this computer is adding to it, so a long upload
-        // stops near the plan's size and not an hour past it
-        let quota_due =
-            quota_at.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(if adding { 600 } else { 3600 }));
+        // how full storage at Omacloud is: asked hourly, every ten minutes while
+        // adding, every five minutes while full, and every fifteen seconds right
+        // after `omacloud subscribe` so a new subscription takes effect right away
+        let expecting_upgrade = expecting_upgrade(paths);
+        let quota_every = if expecting_upgrade {
+            Duration::from_secs(15)
+        } else if over || short {
+            Duration::from_secs(300)
+        } else if adding {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_secs(3600)
+        };
+        let quota_due = quota_at.is_none_or(|t: Instant| t.elapsed() >= quota_every);
         if quota_due {
             quota_at = Some(Instant::now());
             adding = false;
@@ -329,14 +338,25 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                         said["used"].as_f64().unwrap_or(0.0),
                         said["quota"].as_f64().unwrap_or(0.0),
                     );
-                    plan_name = said["plan"].as_str().unwrap_or("free").to_string();
+                    let quota_u64 = quota.max(0.0) as u64;
+                    let new_plan = said["plan"].as_str().unwrap_or("free").to_string();
+                    let grew = last_quota > 0 && quota_u64 > last_quota;
+                    if expecting_upgrade && (new_plan != "free" || grew) {
+                        _ = fs::write(paths.subscribing(), "");
+                    }
+                    plan_name = new_plan;
+                    last_quota = quota_u64;
                     // for `status`, which asks the site nothing
-                    let standing = json!({ "used": used as u64, "quota": quota as u64, "plan": plan_name });
-                    if let Err(e) = write_private(&paths.storage_standing(), standing.to_string().as_bytes()) {
+                    if let Err(e) = save_storage_standing(paths, used.max(0.0) as u64, quota_u64, &plan_name) {
                         debug!("noting how full the storage is: {e:#}");
                     }
                     // what this computer adds stops short of the quota
                     engine.set_room((quota > 0.0).then(|| (quota - used).max(0.0) as u64));
+                    if grew {
+                        short = false;
+                        rescan_at = None;
+                        full_at = None;
+                    }
                     // the key, for a computer whose key is taken back, if no computer left it
                     if said["record"].is_null()
                         && let Some(key) = bucket_key_of(config)
@@ -355,9 +375,17 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                                 gigabytes(quota),
                                 more_room(&plan_name)
                             );
+                            if let Some(a) = alerts.as_mut() {
+                                a.storage_full(&plan_name);
+                            }
                         } else {
                             info!("the storage at Omacloud has room again");
+                            if let Some(a) = alerts.as_mut() {
+                                a.storage_has_room();
+                            }
                         }
+                    } else if grew && let Some(a) = alerts.as_mut() {
+                        a.storage_has_room();
                     }
                 }
                 Err(e) => debug!("asking how full the storage is: {e:#}"),
@@ -487,6 +515,14 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                          others' changes still come in. {}",
                         more_room(&plan_name)
                     );
+                    if let Some(a) = alerts.as_mut() {
+                        a.storage_full(&plan_name);
+                    }
+                } else if !short
+                    && !over
+                    && let Some(a) = alerts.as_mut()
+                {
+                    a.storage_has_room();
                 }
             }
             let has_held = !engine.held_settings().is_empty();
@@ -596,6 +632,11 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // wake at least once a bar beat, for the beat itself and the rest the loop looks at
         // (uploads, new folders, config and ignore reloads, the battery, an upgrade)
         let until = until.min(bar::AGAIN);
+        let until = if expecting_upgrade {
+            until.min(Duration::from_secs(15))
+        } else {
+            until
+        };
         // what `status` shows of them, when it changed
         let now_noisy = engine.noisy();
         if now_noisy != last_noisy {
@@ -641,6 +682,21 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// True for 15 minutes after `omacloud subscribe` wrote `"upgrading"` for a
+/// hosted account, so the daemon picks up the Stripe checkout right away.
+fn expecting_upgrade(paths: &Paths) -> bool {
+    if !paths.hosted().exists() {
+        return false;
+    }
+    let path = paths.subscribing();
+    fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(900))
+        && fs::read_to_string(&path).ok().as_deref() == Some("upgrading")
 }
 
 /// Keep glibc's allocator from holding on to what a sync frees. Left to

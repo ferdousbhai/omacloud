@@ -78,6 +78,10 @@ grep -q "in bucket hosted" "$work/init" || fail "the account wasn't made in the 
 code=$(sed -n 's/^recovery code: //p' "$work/init")
 [ -n "$code" ] || fail "no recovery code was shown"
 [ "$(stat -c %a "$work/a/config.toml")" = 600 ] || fail "the config with the bucket's key is readable by others"
+at_home a "$OMACLOUD" --config "$work/a/config.toml" --json status | python3 -c '
+import json, sys
+storage = json.load(sys.stdin)["data"]["storage"]
+assert storage == {"used": 0, "quota": 1000000000, "plan": "free"}, storage' || fail "init didn't note initial free storage"
 oc a subscription | grep -q "free up to 1 GB" || fail "no subscription isn't said to be free storage: $(oc a subscription)"
 
 # its key at the site is left there sealed, for the recovery code
@@ -149,9 +153,12 @@ oc a sync >/dev/null
 # more is a subscription: the address to pay at, and the computers move to it by themselves
 oc a subscribe --plan 100gb >"$work/sub"
 grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=100gb$" "$work/sub" || fail "no address to subscribe at: $(cat "$work/sub")"
-grep -q "see the new plan within an hour" "$work/sub" || fail "a computer on free storage is sent to set up again: $(cat "$work/sub")"
+grep -q "see the new plan within a minute" "$work/sub" || fail "a computer on free storage is sent to set up again: $(cat "$work/sub")"
+oc a subscribe --plan 500gb >"$work/sub500"
+grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=500gb$" "$work/sub500" || fail "no address for 500gb: $(cat "$work/sub500")"
+if grep -q -- '--plan 500gb' "$work/sub500"; then fail "500gb checkout still suggested --plan 500gb: $(cat "$work/sub500")"; fi
 touch "$work/site/paid"
-oc a subscription | grep -q "^Subscribed" || fail "the subscription isn't seen: $(oc a subscription)"
+oc a subscription | grep -q "^Subscribed (100 GB plan" || fail "the subscription plan isn't shown: $(oc a subscription)"
 
 # ending the subscription is said to delete storage holding more than the free 1 GB, before the page that ends it
 oc a subscription manage | grep -q "more than the free 1 GB, that storage is deleted" || fail "ending a subscription with storage doesn't say what goes: $(oc a subscription manage)"

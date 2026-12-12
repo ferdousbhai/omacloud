@@ -2071,6 +2071,11 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     } else {
         (tr("Syncing…"), None)
     };
+    let status_place = if s["storage"].is_object() {
+        tr("Storage at Omacloud")
+    } else {
+        place.trim().to_string()
+    };
     let status = row(
         &state,
         &if removed {
@@ -2078,7 +2083,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         } else if s["offline"] == Value::Bool(true) {
             tr("Your storage can't be reached: this is how things stood when it last could")
         } else if daemon {
-            tr!("{} · in {}", synced, place.trim())
+            tr!("{} · in {}", synced, status_place)
         } else {
             tr("Nothing syncs until background sync starts")
         },
@@ -2146,43 +2151,89 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
 }
 
 /// Storage at Omacloud: how full it is, as the daemon last heard, and more of
-/// it: Upgrade on the free 1 GB, Manage on a subscription.
+/// it: Upgrade on the free 1 GB, 500 GB + Manage on 100 GB, Manage on 500 GB.
 fn storage_row(ui: &Rc<Ui>, storage: &Value) -> Row {
     let (used, quota) = (
         human(storage["used"].as_u64().unwrap_or(0)),
         human(storage["quota"].as_u64().unwrap_or(0)),
     );
-    let free = storage["plan"].as_str().is_none_or(|plan| plan == "free");
-    let (subtitle, label, act): (String, String, fn(&Rc<Ui>)) = if free {
-        (tr!("{} of the free {} used", used, quota), tr("Upgrade"), upgrade)
+    let plan = storage["plan"].as_str().unwrap_or("free");
+    let free = plan == "free";
+    let subtitle = if free {
+        tr!("{} of the free {} used", used, quota)
     } else {
-        (tr!("{} of {} used", used, quota), tr("Manage"), manage)
+        tr!("{} of {} used", used, quota)
     };
     let r = row(&tr("Storage at Omacloud"), &subtitle);
-    let more = button(&label, None);
-    let ui = ui.clone();
-    more.connect_clicked(move |_| act(&ui));
-    r.add_suffix(&more);
+    if free {
+        let more = button(&tr("Upgrade"), None);
+        let ui = ui.clone();
+        more.connect_clicked(move |_| upgrade(&ui));
+        r.add_suffix(&more);
+    } else {
+        if plan == "100gb" {
+            let bigger = button(&tr("500 GB…"), Some("flat"));
+            let ui = ui.clone();
+            bigger.connect_clicked(move |_| upgrade_to_500gb(&ui));
+            r.add_suffix(&bigger);
+        }
+        let more = button(&tr("Manage"), None);
+        let ui = ui.clone();
+        more.connect_clicked(move |_| manage(&ui));
+        r.add_suffix(&more);
+    }
     r
 }
 
-/// Stripe's payment page for 100 GB, in the browser.
+/// Choose a hosted plan (100 GB or 500 GB) and open Stripe's payment page in the browser.
 fn upgrade(ui: &Rc<Ui>) {
-    let ui = ui.clone();
-    cli_then(
-        &["omacloud", "subscribe", "--plan", "100gb"],
-        Vec::new(),
-        move |r| match r {
-            Ok(data) => match data["url"].as_str() {
-                Some(url) => {
-                    run_then(&["xdg-open", url], |_| {});
-                    ui.toast(&tr(
-                        "Pay in your browser. Your storage grows to 100 GB within an hour of paying.",
-                    ));
-                }
-                None => ui.toast(&tr("You're subscribed already")),
-            },
-            Err(e) => ui.toast(&e.shown()),
+    let ui2 = ui.clone();
+    ui.confirm(
+        || tr("Upgrade storage"),
+        || {
+            tr(
+                "100 GB for $3.99 a month, or 500 GB for $9.99 a month. Renews monthly until you end it; storage \
+                 holding more than 1 GB is deleted if the subscription ends.",
+            )
+        },
+        &[
+            ("100gb", || tr("100 GB ($3.99/mo)"), Appearance::Suggested),
+            ("500gb", || tr("500 GB ($9.99/mo)"), Appearance::Default),
+        ],
+        move |plan| {
+            let ui = ui2.clone();
+            cli_then(
+                &["omacloud", "subscribe", "--plan", plan],
+                Vec::new(),
+                move |r| match r {
+                    Ok(data) => match data["url"].as_str() {
+                        Some(url) => {
+                            run_then(&["xdg-open", url], |_| {});
+                            ui.toast(&tr(
+                                "Pay in your browser. Your storage grows within a minute of paying.",
+                            ));
+                        }
+                        None => ui.toast(&tr("You're subscribed already")),
+                    },
+                    Err(e) => ui.toast(&e.shown()),
+                },
+            );
+        },
+    );
+}
+
+/// Move an active 100 GB subscription up to 500 GB, with Stripe prorating the rest of the month.
+fn upgrade_to_500gb(ui: &Rc<Ui>) {
+    let ui2 = ui.clone();
+    ui.confirm(
+        || tr("Move to 500 GB?"),
+        || tr("500 GB for $9.99 a month. Stripe charges the difference for the rest of this month."),
+        &[("upgrade", || tr("Upgrade"), Appearance::Suggested)],
+        move |_| {
+            ui2.act(
+                &["omacloud", "subscribe", "--plan", "500gb", "--yes"],
+                &tr("Upgraded to 500 GB"),
+            );
         },
     );
 }
@@ -3026,9 +3077,9 @@ fn show_join_code(ui: &Rc<Ui>) {
                     || tr("Join code"),
                     || {
                         tr(
-                            "On the new computer, install Omacloud, open it, and paste this under Add this computer to your \
-                             account. Then approve it here. Pass the code only to your own computers, and not through chat \
-                             or email.",
+                            "On the new computer, install Omacloud, open it, and paste this under I Already Use \
+                             Omacloud. Then approve it here. Pass the code only to your own computers, and not \
+                             through chat or email.",
                         )
                     },
                     code,
