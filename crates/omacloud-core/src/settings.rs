@@ -19,7 +19,7 @@
 //! are symlinks or another dotfile manager is in use: those users already
 //! have their own sync, and writing through their links would fight it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
@@ -51,12 +51,39 @@ pub enum Tier {
     Machine,
 }
 
+/// One parsed manifest entry: components split once so scans and matches
+/// needn't re-split or allocate per call.
+#[derive(Debug, Clone)]
+struct Pattern {
+    tier: Tier,
+    parts: Vec<String>,
+    /// Pattern ended with `/**`; `parts` holds the prefix before `**`.
+    deep: bool,
+}
+
+impl Pattern {
+    fn new(tier: Tier, path: &str) -> Self {
+        let (base, deep) = match path.strip_suffix("/**") {
+            Some(prefix) => (prefix, true),
+            None => (path, false),
+        };
+        let parts = base.split('/').map(str::to_string).collect();
+        Self { tier, parts, deep }
+    }
+}
+
 /// Parsed manifest: `tier path` per line, `#` comments. A `*` matches
 /// within one path component, never across `/`; a last component `**`
 /// matches every file below, as [`DEEP`] allows.
 #[derive(Debug, Clone)]
 pub struct Manifest {
-    entries: Vec<(Tier, String)>,
+    entries: Vec<Pattern>,
+    /// Indices into `entries` bucketed by literal first component (for non-`.config`),
+    /// by literal second component under `.config`, and any wildcard fallbacks.
+    by_first: HashMap<String, Vec<usize>>,
+    by_config: HashMap<String, Vec<usize>>,
+    any_first: Vec<usize>,
+    any_config: Vec<usize>,
     /// How many entries are Omarchy's own: the rest are Omacloud's
     /// additions (after [`ADDITIONS`]).
     omarchy: usize,
@@ -119,11 +146,30 @@ impl Manifest {
                 );
                 _ = own.insert(PathBuf::from(path));
             }
-            entries.push((tier, path.to_string()));
+            entries.push(Pattern::new(tier, path));
         }
         let omarchy = omarchy.unwrap_or(entries.len());
+        let mut by_first: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_config: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut any_first = Vec::new();
+        let mut any_config = Vec::new();
+        for (idx, pat) in entries.iter().enumerate() {
+            match pat.parts.first().map(String::as_str) {
+                None => any_first.push(idx),
+                Some(first) if first.contains('*') => any_first.push(idx),
+                Some(".config") => match pat.parts.get(1).map(String::as_str) {
+                    Some(second) if !second.contains('*') => by_config.entry(second.to_string()).or_default().push(idx),
+                    _ => any_config.push(idx),
+                },
+                Some(first) => by_first.entry(first.to_string()).or_default().push(idx),
+            }
+        }
         Ok(Self {
             entries,
+            by_first,
+            by_config,
+            any_first,
+            any_config,
             omarchy,
             skip: BTreeSet::new(),
             keep: BTreeSet::new(),
@@ -210,42 +256,127 @@ impl Manifest {
         self.own.contains(rel)
     }
 
+    /// Whether this computer chose to keep `rel` as its own (without
+    /// re-checking whether the manifest shares it).
+    fn is_kept_choice(&self, rel: &Path) -> bool {
+        self.keep.contains(rel) || (self.own.contains(rel) && !self.share.contains(rel))
+    }
+
     /// Whether this computer keeps `rel`, which could be shared, as its own.
     fn kept(&self, rel: &Path) -> bool {
-        self.can_keep(rel) && (self.keep.contains(rel) || (self.own.contains(rel) && !self.share.contains(rel)))
+        self.is_kept_choice(rel) && self.can_keep(rel)
+    }
+
+    /// Call `f` for each entry index that could possibly match `rel` (already
+    /// verified normal), short-circuiting if `f` returns `true`.
+    fn for_candidates(&self, rel: &Path, mut f: impl FnMut(usize) -> bool) -> bool {
+        let mut comps = rel.components();
+        let Some(Component::Normal(first_os)) = comps.next() else {
+            return false;
+        };
+        let first = first_os.to_string_lossy();
+        if first == ".config" {
+            if let Some(Component::Normal(second_os)) = comps.next() {
+                let second = second_os.to_string_lossy();
+                if let Some(list) = self.by_config.get(&*second) {
+                    for &idx in list {
+                        if f(idx) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            for &idx in &self.any_config {
+                if f(idx) {
+                    return true;
+                }
+            }
+        } else if let Some(list) = self.by_first.get(&*first) {
+            for &idx in list {
+                if f(idx) {
+                    return true;
+                }
+            }
+        }
+        for &idx in &self.any_first {
+            if f(idx) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `rel` is a settings file the manifest names, shared or a
     /// computer's own, so one a computer can choose about.
     #[must_use]
     pub fn lists(&self, rel: &Path) -> bool {
-        self.can_keep(rel) || (self.matching(Tier::Machine, rel) && !secret_name(rel))
+        if secret_name(rel) || !is_normal_rel(rel) {
+            return false;
+        }
+        let mut shared = false;
+        let mut local = false;
+        let machine = self.for_candidates(rel, |idx| {
+            let pat = &self.entries[idx];
+            if !matches_normal(pat, rel) {
+                return false;
+            }
+            match pat.tier {
+                Tier::Machine => true,
+                Tier::Local => {
+                    local = true;
+                    false
+                }
+                Tier::Shared => {
+                    shared = true;
+                    false
+                }
+            }
+        });
+        machine || (shared && !local)
     }
 
     fn matching(&self, tier: Tier, rel: &Path) -> bool {
-        self.entries
-            .iter()
-            .any(|(t, pattern)| *t == tier && matches(pattern, rel))
+        if !is_normal_rel(rel) {
+            return false;
+        }
+        self.for_candidates(rel, |idx| {
+            let pat = &self.entries[idx];
+            pat.tier == tier && matches_normal(pat, rel)
+        })
     }
 
     /// Whether `rel` is one computer's own: a `machine` entry, or a shared
     /// file this computer keeps. Sign-ins and tokens never are.
     #[must_use]
     pub fn is_machine(&self, rel: &Path) -> bool {
-        (self.matching(Tier::Machine, rel) || self.kept(rel))
-            && !self.off.contains(rel)
-            && !secret_name(rel)
-            && !self.skip.contains(group_of(rel))
+        if self.off.contains(rel) || secret_name(rel) || self.skip.contains(group_of(rel)) {
+            return false;
+        }
+        self.matching(Tier::Machine, rel) || self.kept(rel)
     }
 
     /// Whether `rel` could be kept as this computer's own: a file the
     /// manifest shares, read as it is (not one an app's group merges).
     #[must_use]
     pub fn can_keep(&self, rel: &Path) -> bool {
-        self.matching(Tier::Shared, rel)
-            && !self.matching(Tier::Local, rel)
-            && !self.matching(Tier::Machine, rel)
-            && !secret_name(rel)
+        if secret_name(rel) || !is_normal_rel(rel) {
+            return false;
+        }
+        let mut shared = false;
+        let blocked = self.for_candidates(rel, |idx| {
+            let pat = &self.entries[idx];
+            if !matches_normal(pat, rel) {
+                return false;
+            }
+            match pat.tier {
+                Tier::Local | Tier::Machine => true,
+                Tier::Shared => {
+                    shared = true;
+                    false
+                }
+            }
+        });
+        shared && !blocked
     }
 
     /// This computer's own settings files present under `home`, relative to
@@ -253,9 +384,9 @@ impl Manifest {
     #[must_use]
     pub fn machine_files(&self, home: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for (tier, pattern) in &self.entries {
-            if *tier == Tier::Machine {
-                expand(home, Path::new(""), &components(pattern), &mut out);
+        for pat in &self.entries {
+            if pat.tier == Tier::Machine {
+                expand(home, Path::new(""), &pat.parts, pat.deep, &mut out);
             }
         }
         out.extend(self.keep.iter().chain(&self.own).cloned());
@@ -272,14 +403,15 @@ impl Manifest {
     /// Sign-ins and tokens never are, whatever matches (see [`secret_name`]).
     #[must_use]
     pub fn is_shared(&self, rel: &Path) -> bool {
-        self.can_keep(rel) && !self.kept(rel) && !self.off.contains(rel) && !self.skip.contains(group_of(rel))
+        !self.off.contains(rel) && !self.is_kept_choice(rel) && !self.skip.contains(group_of(rel)) && self.can_keep(rel)
     }
 
     /// Whether `rel` is shared only by Omacloud's additions.
     fn addition(&self, rel: &Path) -> bool {
-        !self.entries[..self.omarchy]
-            .iter()
-            .any(|(t, p)| *t == Tier::Shared && matches(p, rel))
+        !is_normal_rel(rel)
+            || !self.for_candidates(rel, |idx| {
+                idx < self.omarchy && self.entries[idx].tier == Tier::Shared && matches_normal(&self.entries[idx], rel)
+            })
     }
 
     /// Links among what Omacloud's additions would share or keep for one
@@ -288,15 +420,11 @@ impl Manifest {
     #[must_use]
     pub fn linked(&self, home: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for (tier, pattern) in &self.entries[self.omarchy..] {
-            if *tier == Tier::Local {
+        for pat in &self.entries[self.omarchy..] {
+            if pat.tier == Tier::Local {
                 continue;
             }
-            let mut parts = components(pattern);
-            if parts.last().is_some_and(|p| p == "**") {
-                _ = parts.pop();
-            }
-            expand_any(home, Path::new(""), &parts, &mut out);
+            expand_any(home, Path::new(""), &pat.parts, false, false, &mut out);
         }
         out.sort();
         out.dedup();
@@ -306,10 +434,11 @@ impl Manifest {
     /// Whether `rel` is shared only through a `**` entry, and so must pass
     /// [`DEEP`]'s checks.
     fn deep(&self, rel: &Path) -> bool {
-        !self
-            .entries
-            .iter()
-            .any(|(t, p)| *t == Tier::Shared && !p.ends_with("/**") && matches(p, rel))
+        !is_normal_rel(rel)
+            || !self.for_candidates(rel, |idx| {
+                let pat = &self.entries[idx];
+                pat.tier == Tier::Shared && !pat.deep && matches_normal(pat, rel)
+            })
     }
 
     /// Whether a shared file at `full` (`rel` under home) can sync: one
@@ -370,11 +499,11 @@ impl Manifest {
     #[must_use]
     pub fn shared_files(&self, home: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        for (tier, pattern) in &self.entries {
-            if *tier != Tier::Shared {
+        for pat in &self.entries {
+            if pat.tier != Tier::Shared {
                 continue;
             }
-            expand(home, Path::new(""), &components(pattern), &mut out);
+            expand(home, Path::new(""), &pat.parts, pat.deep, &mut out);
         }
         let has_icons = out.iter().any(|p| p.parent() == Some(Path::new(ICONS)));
         let icons = has_icons.then(|| web_app_icons(home));
@@ -405,19 +534,22 @@ impl Manifest {
             .iter()
             .filter_map(|p| p.parent().map(|d| (home.join(d), false)))
             .collect();
-        for (tier, pattern) in &self.entries {
-            if *tier == Tier::Local {
+        for pat in &self.entries {
+            if pat.tier == Tier::Local {
                 continue;
             }
-            let mut parts = components(pattern);
-            let deep = parts.pop().as_deref() == Some("**");
-            let mut found = Vec::new();
-            if parts.iter().any(|p| p.contains('*')) {
-                expand_dirs(home, Path::new(""), &parts, &mut found);
+            let dir_parts = if pat.deep {
+                pat.parts.as_slice()
             } else {
-                found.push(home.join(parts.join("/")));
+                &pat.parts[..pat.parts.len().saturating_sub(1)]
+            };
+            let mut found = Vec::new();
+            if dir_parts.iter().any(|p| p.contains('*')) {
+                expand_dirs(home, Path::new(""), dir_parts, &mut found);
+            } else {
+                found.push(home.join(dir_parts.join("/")));
             }
-            dirs.extend(found.into_iter().map(|d| (d, deep)));
+            dirs.extend(found.into_iter().map(|d| (d, pat.deep)));
         }
         dirs.sort();
         dirs.dedup_by(|a, b| {
@@ -435,9 +567,9 @@ impl Manifest {
     pub fn dormant(&self, home: &Path) -> Option<String> {
         // only Omarchy's own entries: Omacloud's additions skip links
         // instead (see `through_link`)
-        for (_, pattern) in &self.entries[..self.omarchy] {
-            let mut found = Vec::new();
-            expand_any(home, Path::new(""), &components(pattern), &mut found);
+        let mut found = Vec::new();
+        for pat in &self.entries[..self.omarchy] {
+            expand_any(home, Path::new(""), &pat.parts, pat.deep, true, &mut found);
             if let Some(p) = found.first() {
                 return Some(format!("{} is a symlink (a dotfile manager?)", p.display()));
             }
@@ -578,19 +710,36 @@ fn plain_unmanaged_text(rel: &Path, full: &Path, marked_dirs: &mut std::collecti
             return false;
         }
     }
-    let mut head = Vec::new();
-    if fs::File::open(full)
-        .and_then(|f| f.take(8192).read_to_end(&mut head))
-        .is_err()
-        || head.contains(&0)
-    {
+    let Ok(mut f) = fs::File::open(full) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    let head = &buf[..n];
+    if head.contains(&0) {
         return false;
     }
-    let text = String::from_utf8_lossy(&head);
-    !text
-        .lines()
-        .take(5)
-        .any(|line| line.to_lowercase().contains("managed by "))
+    let text = String::from_utf8_lossy(head);
+    !text.lines().take(5).any(contains_managed_by)
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn contains_managed_by(line: &str) -> bool {
+    if !line.is_ascii() {
+        return line.to_lowercase().contains("managed by ");
+    }
+    contains_ascii_ci(line.as_bytes(), b"managed by ")
 }
 
 /// A file name that holds a sign-in, a token or a key: never synced as a
@@ -598,10 +747,35 @@ fn plain_unmanaged_text(rel: &Path, full: &Path, marked_dirs: &mut std::collecti
 /// bundle, or stay.
 #[must_use]
 pub fn secret_name(rel: &Path) -> bool {
-    let name = rel
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let Some(os) = rel.file_name() else {
+        return false;
+    };
+    let raw = os.to_string_lossy();
+    if raw.is_ascii() {
+        let b = raw.as_bytes();
+        return [
+            b"credential".as_slice(),
+            b"token",
+            b"oauth",
+            b"secret",
+            b"password",
+            b"cookie",
+        ]
+        .iter()
+        .any(|w| contains_ascii_ci(b, w))
+            || raw.eq_ignore_ascii_case("auth.json")
+            || (b.len() >= 5
+                && b[..5].eq_ignore_ascii_case(b"auth.")
+                && b[b.len() - 5..].eq_ignore_ascii_case(b".lock"))
+            || raw.eq_ignore_ascii_case(".env")
+            || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b".env."))
+            || [b".pem".as_slice(), b".key", b".p12", b".pfx"]
+                .iter()
+                .any(|e| b.len() >= e.len() && b[b.len() - e.len()..].eq_ignore_ascii_case(e))
+            || (b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"id_rsa"))
+            || (b.len() >= 10 && b[..10].eq_ignore_ascii_case(b"id_ed25519"));
+    }
+    let name = raw.to_lowercase();
     ["credential", "token", "oauth", "secret", "password", "cookie"]
         .iter()
         .any(|w| name.contains(w))
@@ -614,29 +788,39 @@ pub fn secret_name(rel: &Path) -> bool {
         || name.starts_with("id_ed25519")
 }
 
-fn components(pattern: &str) -> Vec<String> {
-    pattern.split('/').map(str::to_string).collect()
+/// A `..` or `.` component would reach a file other than the one matched.
+fn is_normal_rel(rel: &Path) -> bool {
+    rel.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-/// Whether `rel` matches `pattern` component by component; a last `**`
-/// takes any path below, but not through [`DEEP`]'s directories.
-fn matches(pattern: &str, rel: &Path) -> bool {
-    // a `..` or `.` would reach a file other than the one matched
-    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-        return false;
+/// Whether `rel` (already checked by [`is_normal_rel`]) matches `pat` component
+/// by component; a `deep` pattern takes any path below, outside [`DEEP`]'s
+/// directories.
+fn matches_normal(pat: &Pattern, rel: &Path) -> bool {
+    let mut comps = rel.components();
+    for p in &pat.parts {
+        let Some(Component::Normal(os)) = comps.next() else {
+            return false;
+        };
+        if !glob(p, &os.to_string_lossy()) {
+            return false;
+        }
     }
-    let pat = components(pattern);
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if pat.last().is_some_and(|p| p == "**") {
-        let base = &pat[..pat.len() - 1];
-        return parts.len() > base.len()
-            && base.iter().zip(&parts).all(|(p, s)| glob(p, s))
-            && !parts[base.len()..].iter().any(|s| DEEP.1.contains(&s.as_str()));
+    if pat.deep {
+        let mut any = false;
+        for c in comps {
+            any = true;
+            let Component::Normal(os) = c else {
+                return false;
+            };
+            if DEEP.1.contains(&&*os.to_string_lossy()) {
+                return false;
+            }
+        }
+        any
+    } else {
+        comps.next().is_none()
     }
-    pat.len() == parts.len() && pat.iter().zip(&parts).all(|(p, s)| glob(p, s))
 }
 
 /// `*` matches any run of characters within one component.
@@ -654,41 +838,71 @@ fn glob(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Regular files under `home` matching the pattern components.
-fn expand(home: &Path, rel: &Path, pattern: &[String], out: &mut Vec<PathBuf>) {
-    let Some((first, rest)) = pattern.split_first() else {
-        return;
-    };
+/// Every regular file below `home.join(rel)`, skipping links and [`DEEP`] dirs.
+fn expand_deep(home: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(home.join(rel)) else {
         return;
     };
-    if first == "**" {
-        // every file below, links neither taken nor followed
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = rel.join(&name);
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && !DEEP.1.contains(&name.as_str()) {
-                expand(home, &path, pattern, out);
+    for e in entries.flatten() {
+        let file_name = e.file_name();
+        let Ok(ft) = e.file_type() else { continue };
+        let path = rel.join(&file_name);
+        if ft.is_dir() && !DEEP.1.contains(&&*file_name.to_string_lossy()) {
+            expand_deep(home, &path, out);
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Regular files under `home` matching the pattern components.
+fn expand(home: &Path, rel: &Path, pattern: &[String], deep: bool, out: &mut Vec<PathBuf>) {
+    let Some((first, rest)) = pattern.split_first() else {
+        if deep {
+            expand_deep(home, rel, out);
+        }
+        return;
+    };
+    // literal component: one lstat instead of reading the whole directory
+    if !first.contains('*') {
+        let path = rel.join(first);
+        let Ok(meta) = fs::symlink_metadata(home.join(&path)) else {
+            return;
+        };
+        let ft = meta.file_type();
+        if rest.is_empty() {
+            if deep {
+                if ft.is_dir() {
+                    expand_deep(home, &path, out);
+                }
             } else if ft.is_file() {
                 out.push(path);
             }
+        } else if ft.is_dir() {
+            expand(home, &path, rest, deep, out);
         }
         return;
     }
+    let Ok(entries) = fs::read_dir(home.join(rel)) else {
+        return;
+    };
     for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !glob(first, &name) {
+        let file_name = e.file_name();
+        if !glob(first, &file_name.to_string_lossy()) {
             continue;
         }
-        let path = rel.join(&name);
         let Ok(ft) = e.file_type() else { continue };
+        let path = rel.join(&file_name);
         if rest.is_empty() {
-            if ft.is_file() {
+            if deep {
+                if ft.is_dir() {
+                    expand_deep(home, &path, out);
+                }
+            } else if ft.is_file() {
                 out.push(path);
             }
         } else if ft.is_dir() {
-            expand(home, &path, rest, out);
+            expand(home, &path, rest, deep, out);
         }
     }
 }
@@ -699,36 +913,80 @@ fn expand_dirs(home: &Path, rel: &Path, pattern: &[String], out: &mut Vec<PathBu
         out.push(home.join(rel));
         return;
     };
+    if !first.contains('*') {
+        let path = rel.join(first);
+        if fs::symlink_metadata(home.join(&path)).is_ok_and(|m| m.file_type().is_dir()) {
+            expand_dirs(home, &path, rest, out);
+        }
+        return;
+    }
     let Ok(entries) = fs::read_dir(home.join(rel)) else {
         return;
     };
     for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if glob(first, &name) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            expand_dirs(home, &rel.join(&name), rest, out);
+        let file_name = e.file_name();
+        if glob(first, &file_name.to_string_lossy()) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            expand_dirs(home, &rel.join(&file_name), rest, out);
         }
     }
 }
 
-/// Symlinks anywhere along the pattern's matches.
-fn expand_any(home: &Path, rel: &Path, pattern: &[String], out: &mut Vec<PathBuf>) {
+/// Symlinks anywhere along the pattern's matches. When `deep_children` is set,
+/// direct entries of a matched directory are checked too (matching a trailing `**`).
+fn expand_any(
+    home: &Path,
+    rel: &Path,
+    pattern: &[String],
+    deep_children: bool,
+    first_only: bool,
+    out: &mut Vec<PathBuf>,
+) {
     let Some((first, rest)) = pattern.split_first() else {
+        if deep_children && let Ok(entries) = fs::read_dir(home.join(rel)) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                    out.push(rel.join(e.file_name()));
+                    if first_only {
+                        return;
+                    }
+                }
+            }
+        }
         return;
     };
+    if !first.contains('*') {
+        let path = rel.join(first);
+        let Ok(meta) = fs::symlink_metadata(home.join(&path)) else {
+            return;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            out.push(path);
+        } else if ft.is_dir() && (!rest.is_empty() || deep_children) {
+            expand_any(home, &path, rest, deep_children, first_only, out);
+        }
+        return;
+    }
     let Ok(entries) = fs::read_dir(home.join(rel)) else {
         return;
     };
     for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !glob(first, &name) {
+        let file_name = e.file_name();
+        if !glob(first, &file_name.to_string_lossy()) {
             continue;
         }
-        let path = rel.join(&name);
         let Ok(ft) = e.file_type() else { continue };
+        let path = rel.join(&file_name);
         if ft.is_symlink() {
             out.push(path);
-        } else if ft.is_dir() && !rest.is_empty() {
-            expand_any(home, &path, rest, out);
+            if first_only {
+                return;
+            }
+        } else if ft.is_dir() && (!rest.is_empty() || deep_children) {
+            expand_any(home, &path, rest, deep_children, first_only, out);
+            if first_only && !out.is_empty() {
+                return;
+            }
         }
     }
 }

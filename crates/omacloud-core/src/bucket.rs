@@ -795,6 +795,12 @@ impl Coordinator for BucketCoordinator {
     fn epochs(&self) -> Result<Vec<EpochRecord>> {
         self.after("epochs", 0)
     }
+    fn epoch_head(&self) -> Result<Option<EpochRecord>> {
+        self.latest("epochs")
+    }
+    fn epochs_since(&self, from: u64) -> Result<Vec<EpochRecord>> {
+        self.after("epochs", from)
+    }
     fn append_epoch(&self, record: &EpochRecord) -> Result<bool> {
         // stored at epoch + 1, as the logs count from 1
         self.append_seq("epochs", record.epoch + 1, record)

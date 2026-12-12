@@ -178,17 +178,19 @@ impl DeviceEntry {
     }
 }
 
+pub(crate) fn parse_verifying_key(key_hex: &str) -> Option<VerifyingKey> {
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(key_hex, &mut key).ok()?;
+    VerifyingKey::from_bytes(&key).ok()
+}
+
+pub(crate) fn verify_with_key(key: &VerifyingKey, sig_hex: &str, msg: &[u8]) -> bool {
+    let mut sig = [0u8; 64];
+    hex::decode_to_slice(sig_hex, &mut sig).is_ok() && key.verify(msg, &Signature::from_bytes(&sig)).is_ok()
+}
+
 pub(crate) fn verify_sig(key_hex: &str, sig_hex: &str, msg: &[u8]) -> bool {
-    let (Ok(key), Ok(sig)) = (hex::decode(key_hex), hex::decode(sig_hex)) else {
-        return false;
-    };
-    let (Ok(key), Ok(sig)) = (<[u8; 32]>::try_from(key), <[u8; 64]>::try_from(sig)) else {
-        return false;
-    };
-    let Ok(key) = VerifyingKey::from_bytes(&key) else {
-        return false;
-    };
-    key.verify(msg, &Signature::from_bytes(&sig)).is_ok()
+    parse_verifying_key(key_hex).is_some_and(|key| verify_with_key(&key, sig_hex, msg))
 }
 
 /// What a device refuses in a device chain.
@@ -288,7 +290,15 @@ impl DeviceChain {
     /// Whether `key` could sign at chain position `seq`.
     #[must_use]
     pub fn is_valid_at(&self, key: &str, seq: u64) -> bool {
-        self.members_at(seq).valid.contains_key(key)
+        let mut valid = false;
+        for e in self.entries.iter().take(usize::try_from(seq).unwrap_or(usize::MAX)) {
+            match &e.action {
+                Action::Add { device, .. } if device == key => valid = true,
+                Action::Revoke { device } if device == key => valid = false,
+                _ => {}
+            }
+        }
+        valid
     }
 
     /// Verify `entry` as the next one and append it.

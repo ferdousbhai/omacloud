@@ -4356,7 +4356,7 @@ fn status(paths: &Paths) -> Out {
     let chain = e.state().devices.clone();
     let members = chain.members();
     let me = e.device_key();
-    if !offline {
+    if !offline || e.has_cached_folders() {
         _ = e.load_folders();
     }
     let st = e.state();
@@ -4370,18 +4370,30 @@ fn status(paths: &Paths) -> Out {
     } else {
         "waiting"
     };
-    let requests = request_list(&if offline {
-        Vec::new()
-    } else {
-        e.requests().unwrap_or_default()
+    let (requests_raw, settings, daemon) = std::thread::scope(|s| {
+        let reqs = s.spawn(|| {
+            if offline {
+                Vec::new()
+            } else {
+                e.requests().unwrap_or_default()
+            }
+        });
+        let daemon = s.spawn(|| {
+            std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "omacloud"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        let settings = e.settings_status();
+        (
+            reqs.join().unwrap_or_default(),
+            settings,
+            daemon.join().unwrap_or(false),
+        )
     });
-    let settings = e.settings_status();
-    let daemon = std::process::Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", "omacloud"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let requests = request_list(&requests_raw);
     let synced = e.folder_list();
 
     let mut out = String::new();

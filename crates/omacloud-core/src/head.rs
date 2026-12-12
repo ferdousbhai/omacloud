@@ -8,21 +8,23 @@
 //! if its signer was a valid device at that position (see [`crate::devices`]).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    devices::{Anchor, DeviceChain, DeviceEntry, JoinRequest, public_hex, verify_sig},
+    devices::{
+        Anchor, DeviceChain, DeviceEntry, JoinRequest, parse_verifying_key, public_hex, verify_sig, verify_with_key,
+    },
     epoch::{EpochRecord, Grant},
 };
 
@@ -78,9 +80,13 @@ impl Head {
     /// Hash of the whole signed entry; the next head's `prev`.
     #[must_use]
     pub fn hash(&self) -> String {
+        Self::hash_signed(&self.bytes(), &self.sig)
+    }
+
+    fn hash_signed(bytes: &[u8], sig: &str) -> String {
         let mut h = Sha256::new();
-        h.update(self.bytes());
-        h.update(self.sig.as_bytes());
+        h.update(bytes);
+        h.update(sig.as_bytes());
         hex::encode(h.finalize())
     }
 
@@ -171,6 +177,14 @@ pub trait Coordinator: Send + Sync {
 
     /// All epoch records, from epoch 0.
     fn epochs(&self) -> Result<Vec<EpochRecord>>;
+    /// The latest epoch record, if any.
+    fn epoch_head(&self) -> Result<Option<EpochRecord>> {
+        Ok(self.epochs()?.pop())
+    }
+    /// All epoch records with `epoch >= from`, in order.
+    fn epochs_since(&self, from: u64) -> Result<Vec<EpochRecord>> {
+        Ok(self.epochs()?.into_iter().filter(|r| r.epoch >= from).collect())
+    }
     /// Append an epoch record if it is exactly the next one.
     fn append_epoch(&self, record: &EpochRecord) -> Result<bool>;
     /// Grants sealed to `device`.
@@ -371,6 +385,12 @@ impl Coordinator for DirCoordinator {
     fn epochs(&self) -> Result<Vec<EpochRecord>> {
         self.after("epochs", 0)
     }
+    fn epoch_head(&self) -> Result<Option<EpochRecord>> {
+        self.last("epochs")
+    }
+    fn epochs_since(&self, from: u64) -> Result<Vec<EpochRecord>> {
+        self.after("epochs", from)
+    }
     fn append_epoch(&self, record: &EpochRecord) -> Result<bool> {
         // stored at epoch + 1, as the files count from 1
         self.append_seq("epochs", record.epoch + 1, record)
@@ -496,13 +516,9 @@ impl HeadTracker {
         }
         // after a head it knows, a device takes every one, linked; joining,
         // those tidying kept, each checked against the one before
-        let check = if self.known.is_some() { check } else { check_kept };
         let fetched = coord.since(known_seq)?;
-        let mut last = self.known.as_ref();
-        for head in &fetched {
-            check(last, head, devices)?;
-            last = Some(head);
-        }
+        check_chain(self.known.as_ref(), &fetched, devices, self.known.is_some())?;
+        let last = fetched.last().or(self.known.as_ref());
         // `since` may run ahead of `head` (a push landed in between), never behind
         if last.map_or(0, |l| l.seq) < served.as_ref().map_or(0, |s| s.seq) {
             return Err(HeadError::Fork {
@@ -579,6 +595,137 @@ pub fn check_kept(prev: Option<&Head>, head: &Head, devices: &DeviceChain) -> Re
             device: head.device.clone(),
             devices: head.devices,
         });
+    }
+    Ok(())
+}
+
+/// Verify a whole sequence of heads after `start`, reusing decoded device keys
+/// and verifying signatures in parallel for longer histories. Produces the same
+/// error as calling [`check`] (when `contiguous`) or [`check_kept`] on each
+/// head in order.
+///
+/// # Errors
+///
+/// The first [`HeadError`] in sequence order.
+pub fn check_chain(
+    start: Option<&Head>,
+    heads: &[Head],
+    devices: &DeviceChain,
+    contiguous: bool,
+) -> Result<(), HeadError> {
+    if heads.is_empty() {
+        return Ok(());
+    }
+    if heads.len() == 1 {
+        return if contiguous {
+            check(start, &heads[0], devices)
+        } else {
+            check_kept(start, &heads[0], devices)
+        };
+    }
+
+    // Decode each distinct signer's Ed25519 key once.
+    let mut keys: HashMap<&str, Option<VerifyingKey>> = HashMap::new();
+    for h in heads {
+        _ = keys
+            .entry(h.device.as_str())
+            .or_insert_with(|| parse_verifying_key(&h.device));
+    }
+
+    let verify_one = |h: &Head, need_hash: bool| -> (bool, Option<String>) {
+        let bytes = h.bytes();
+        let sig_ok = keys
+            .get(h.device.as_str())
+            .and_then(Option::as_ref)
+            .is_some_and(|k| verify_with_key(k, &h.sig, &bytes));
+        let hash = need_hash.then(|| Head::hash_signed(&bytes, &h.sig));
+        (sig_ok, hash)
+    };
+
+    let threads = if heads.len() >= 16 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1)
+    } else {
+        1
+    };
+
+    let results: Vec<(bool, Option<String>)> = if threads <= 1 {
+        heads
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let need_hash = heads.get(i + 1).is_some_and(|next| next.seq == h.seq + 1);
+                verify_one(h, need_hash)
+            })
+            .collect()
+    } else {
+        let chunk = heads.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..heads.len())
+                .step_by(chunk)
+                .map(|from| {
+                    let to = (from + chunk).min(heads.len());
+                    scope.spawn(move || {
+                        (from..to)
+                            .map(|i| {
+                                let h = &heads[i];
+                                let need_hash = heads.get(i + 1).is_some_and(|next| next.seq == h.seq + 1);
+                                verify_one(h, need_hash)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(heads.len());
+            for w in workers {
+                all.extend(w.join().expect("head verifier"));
+            }
+            all
+        })
+    };
+
+    let start_hash = start.filter(|p| heads[0].seq == p.seq + 1).map(Head::hash);
+
+    let mut prev: Option<&Head> = start;
+    for (i, head) in heads.iter().enumerate() {
+        let seq = head.seq;
+        let after = prev.map_or(0, |p| p.seq);
+        if contiguous && seq != after + 1 {
+            return Err(HeadError::Broken { seq, after });
+        }
+        let linked = seq == after + 1;
+        let expected_prev = if i == 0 {
+            start_hash.as_deref().unwrap_or("")
+        } else {
+            results[i - 1].1.as_deref().unwrap_or("")
+        };
+        if seq <= after || (linked && head.prev != expected_prev) {
+            return Err(HeadError::Broken { seq, after });
+        }
+        if !results[i].0 {
+            return Err(HeadError::BadSignature { seq });
+        }
+        if head.devices > devices.len() {
+            return Err(HeadError::UnknownDevices {
+                seq,
+                devices: head.devices,
+            });
+        }
+        if prev.is_some_and(|p| head.devices < p.devices) {
+            return Err(HeadError::StaleDevices { seq });
+        }
+        if prev.is_some_and(|p| head.epoch < p.epoch) {
+            return Err(HeadError::StaleEpoch { seq });
+        }
+        if !devices.is_valid_at(&head.device, head.devices) {
+            return Err(HeadError::UntrustedDevice {
+                seq,
+                device: head.device.clone(),
+                devices: head.devices,
+            });
+        }
+        prev = Some(head);
     }
     Ok(())
 }
@@ -900,6 +1047,42 @@ mod tests {
         assert_eq!(
             err(HeadTracker::default().advance(&evil, &devices)),
             HeadError::StaleDevices { seq: 5 }
+        );
+    }
+
+    #[test]
+    fn check_chain_matches_sequential_checks_across_parallel_batches() {
+        let (a, b) = (key(), key());
+        let devices = chain(&a, &b);
+        let mut heads = Vec::new();
+        for i in 0..24 {
+            let signer = if i % 2 == 0 { &a } else { &b };
+            heads.push(Head::next(signer, heads.last(), &format!("s{i}"), devices.len()));
+        }
+        assert_eq!(check_chain(None, &heads, &devices, true), Ok(()));
+        // Gapped chain (as after tidying) passes with contiguous = false, fails with contiguous = true.
+        let mut gapped = heads.clone();
+        _ = gapped.remove(10);
+        assert_eq!(check_chain(None, &gapped, &devices, false), Ok(()));
+        assert_eq!(
+            check_chain(None, &gapped, &devices, true),
+            Err(HeadError::Broken { seq: 12, after: 10 })
+        );
+        // Earliest error wins even when a later head is also bad.
+        let mut bad = heads.clone();
+        bad[5].sig = "00".repeat(64);
+        bad[18].prev = "ff".repeat(32);
+        assert_eq!(
+            check_chain(None, &bad, &devices, false),
+            Err(HeadError::BadSignature { seq: 6 })
+        );
+        // Checking a suffix after a known start verifies link against start.
+        assert_eq!(check_chain(Some(&heads[3]), &heads[4..], &devices, true), Ok(()));
+        let mut broken_start = heads[4..].to_vec();
+        broken_start[0].prev = "00".repeat(32);
+        assert_eq!(
+            check_chain(Some(&heads[3]), &broken_start, &devices, true),
+            Err(HeadError::Broken { seq: 5, after: 4 })
         );
     }
 }

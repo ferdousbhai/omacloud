@@ -20,7 +20,8 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -283,6 +284,11 @@ pub struct State {
     /// reading the config file again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_config: Option<(String, ConfigFile)>,
+    /// The top-level account folders in `base.tree` (`(tree_hex, names)`),
+    /// cached so `load_folders` doesn't open the repository and index just to
+    /// list them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_folders: Option<(String, BTreeSet<String>)>,
     /// Settings changed on both sides that didn't merge: tree path to the
     /// parked remote version. Held back from pushing until resolved.
     #[serde(default)]
@@ -478,8 +484,14 @@ pub struct Engine {
     /// request per head each time `versions` ran or the daemon tidied. Kept
     /// beside the state, so a restart needs it no more than a sync does.
     history: Vec<Head>,
+    /// `(known.seq, known.sig, devices.len())` that `self.history` was last
+    /// verified against in memory, so repeated history queries don't re-verify
+    /// every Ed25519 signature when nothing moved.
+    history_verified: Option<(u64, String, u64)>,
     ignore_rules: Vec<String>,
     ignores: Ignores,
+    /// Stamp of `.omacloudignore` when `ignores` was last built (`None` means not yet loaded with stamp).
+    ignores_stamp: Option<Option<(SystemTime, u64, u64)>>,
     /// Conflict copy names claimed during the current pull.
     reserved: BTreeSet<PathBuf>,
     settings: Option<SettingsSetup>,
@@ -598,6 +610,7 @@ impl Engine {
             room_said: None,
             short: false,
             history: Vec::new(),
+            history_verified: None,
             pushed: HashMap::new(),
             noisy: BTreeMap::new(),
             newly_noisy: Vec::new(),
@@ -605,6 +618,7 @@ impl Engine {
             noisy_calm: NOISY_CALM,
             ignore_rules: Vec::new(),
             ignores: Ignores::defaults(),
+            ignores_stamp: None,
             reserved: BTreeSet::new(),
             settings,
             dormant: None,
@@ -786,6 +800,19 @@ impl Engine {
         &self.held
     }
 
+    /// Whether `load_folders` can answer from cached state without opening the
+    /// repository.
+    #[must_use]
+    pub fn has_cached_folders(&self) -> bool {
+        self.folders.is_none()
+            || self.state.base.as_ref().is_none_or(|base| {
+                self.state
+                    .account_folders
+                    .as_ref()
+                    .is_some_and(|(tree, _)| *tree == base.tree)
+            })
+    }
+
     /// Read the account's folders from the last synced version, without
     /// syncing; [`Engine::synced_folders`] then lists them all.
     ///
@@ -796,12 +823,22 @@ impl Engine {
         if self.folders.is_none() {
             return Ok(());
         }
-        if self.state.base.is_some() {
-            let repo = self.open_repo()?;
-            let base = self.base_tree()?;
-            self.refresh_synced(&repo, base)?;
-            let known = self.state.heads.known.as_ref().map(|h| h.seq);
-            self.opened = Some((self.secret()?.0, known, repo));
+        if let Some(base_tree_hex) = self.state.base.as_ref().map(|b| b.tree.clone()) {
+            if let Some((tree, folders)) = &self.state.account_folders
+                && *tree == base_tree_hex
+            {
+                let folders = folders.clone();
+                self.apply_synced(&folders);
+            } else {
+                let repo = self.open_repo()?;
+                let base_id = self.base_tree()?;
+                let trees = Trees::new(&repo);
+                let folders = account_folders_in(&trees, base_id)?;
+                self.state.account_folders = Some((base_tree_hex, folders.clone()));
+                self.apply_synced(&folders);
+                let known = self.state.heads.known.as_ref().map(|h| h.seq);
+                self.opened = Some((self.secret()?.0, known, repo));
+            }
         }
         self.held = self.find_held();
         Ok(())
@@ -815,10 +852,10 @@ impl Engine {
 
     /// What `base` has that's left out here: folders and subfolders this
     /// computer doesn't sync, and settings, when any are left out.
-    fn left_out(&self, repo: &Repo) -> Result<BTreeSet<String>> {
+    fn left_out(&self, trees: &Trees<'_>) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         if let Some(f) = &self.folders {
-            let folders = account_folders(repo, self.base_tree()?)?;
+            let folders = account_folders_in(trees, self.base_tree()?)?;
             out.extend(folders.difference(&self.synced).cloned());
             out.extend(f.exclude.iter().cloned());
         }
@@ -838,18 +875,17 @@ impl Engine {
         Ok(out)
     }
 
-    fn note_away(&mut self, repo: &Repo) -> Result<()> {
-        self.state.away = self.left_out(repo)?;
+    fn note_away(&mut self, trees: &Trees<'_>) -> Result<()> {
+        self.state.away = self.left_out(trees)?;
         Ok(())
     }
 
     /// What's back that `base` has: `base` moved on without it while it was
     /// away, so it says nothing about what's on disk. Look at everything, to
     /// find what differs.
-    fn find_rejoining(&mut self, repo: &Repo) -> Result<BTreeSet<String>> {
-        let now = self.left_out(repo)?;
+    fn find_rejoining(&mut self, trees: &Trees<'_>) -> Result<BTreeSet<String>> {
+        let now = self.left_out(trees)?;
         let base = self.base_tree()?;
-        let trees = Trees::new(repo);
         let mut back = BTreeSet::new();
         // what's back is looked for on disk too, in the cloud or not: a
         // folder another sync kept here may never have gone up
@@ -863,7 +899,7 @@ impl Engine {
                 vec![name.as_str()]
             };
             for name in names {
-                if trees.lookup(base, Path::new(name))?.is_some() {
+                if trees.with_lookup(base, Path::new(name), |n| n.is_some())? {
                     info!("{name} is back: taking in what changed while it was away");
                     _ = back.insert(name.to_string());
                 }
@@ -910,7 +946,8 @@ impl Engine {
                 return Ok(None);
             }
             let n = gone.len();
-            if self.push(&repo, gone)?.is_some() {
+            let trees = Trees::new(&repo);
+            if self.push(&repo, &trees, gone)?.is_some() {
                 self.save_state()?;
                 return Ok(Some(n));
             }
@@ -938,12 +975,25 @@ impl Engine {
 
     /// Every folder in the account (in `tree`) and added here, less the
     /// skipped ones.
-    fn refresh_synced(&mut self, repo: &Repo, tree: Option<TreeId>) -> Result<()> {
-        let Some(f) = &self.folders else {
+    fn refresh_synced(&mut self, trees: &Trees<'_>, tree: Option<TreeId>) -> Result<()> {
+        if self.folders.is_none() {
             return Ok(());
+        }
+        let folders = account_folders_in(trees, tree)?;
+        if let Some(id) = tree
+            && self.state.base.as_ref().is_some_and(|b| b.tree == hex(&id))
+        {
+            self.state.account_folders = Some((hex(&id), folders.clone()));
+        }
+        self.apply_synced(&folders);
+        Ok(())
+    }
+
+    fn apply_synced(&mut self, folders: &BTreeSet<String>) {
+        let Some(f) = &self.folders else {
+            return;
         };
-        let folders = account_folders(repo, tree)?;
-        let mut names: BTreeSet<String> = f.add.union(&folders).cloned().collect();
+        let mut names: BTreeSet<String> = f.add.union(folders).cloned().collect();
         for name in &f.skip {
             _ = names.remove(name);
         }
@@ -960,7 +1010,6 @@ impl Engine {
             }
             self.synced = names;
         }
-        Ok(())
     }
 
     /// The folders holding a [`HELD_MARKER`]: a synced folder of home (or,
@@ -1102,6 +1151,7 @@ impl Engine {
     /// folder's `.omacloudignore`.
     pub fn set_ignore_rules(&mut self, rules: Vec<String>) {
         self.ignore_rules = rules;
+        self.ignores_stamp = None;
     }
 
     /// This device's public key (hex).
@@ -1667,96 +1717,98 @@ impl Engine {
     /// Where a tree path lives on disk: settings under home, everything else
     /// in the folder. `None` for settings while settings sync is off.
     fn local(&self, path: &Path) -> Option<PathBuf> {
-        if let Ok(name) = path.strip_prefix(PACKAGES) {
-            return self.settings.as_ref().map(|s| s.packages.join(name));
+        if path.components().next() == Some(Component::Normal(OsStr::new(".omacloud"))) {
+            if let Ok(name) = path.strip_prefix(PACKAGES) {
+                return self.settings.as_ref().map(|s| s.packages.join(name));
+            }
+            if let Ok(name) = path.strip_prefix(SECRETS) {
+                return self.settings.as_ref().map(|s| s.secrets.join(name));
+            }
+            if let Ok(name) = path.strip_prefix(CHOICES) {
+                return self.choices.as_ref().map(|d| d.join(name));
+            }
+            if let Ok(rest) = path.strip_prefix(MERGED) {
+                return self.settings_on().map(|s| s.merged.join("synced").join(rest));
+            }
+            // this computer's own settings are in home; others' stay in the cloud
+            if path.starts_with(MACHINES) {
+                let rest = path.strip_prefix(self.own_machine()).ok()?;
+                return self.settings_on().map(|s| s.home.join(rest));
+            }
+            if let Ok(rest) = path.strip_prefix(SETTINGS) {
+                return self.settings_on().map(|s| s.home.join(rest));
+            }
         }
-        if let Ok(name) = path.strip_prefix(SECRETS) {
-            return self.settings.as_ref().map(|s| s.secrets.join(name));
-        }
-        if let Ok(name) = path.strip_prefix(CHOICES) {
-            return self.choices.as_ref().map(|d| d.join(name));
-        }
-        if let Ok(rest) = path.strip_prefix(MERGED) {
-            return self.settings_on().map(|s| s.merged.join("synced").join(rest));
-        }
-        // this computer's own settings are in home; others' stay in the cloud
-        if path.starts_with(MACHINES) {
-            let rest = path.strip_prefix(self.own_machine()).ok()?;
-            return self.settings_on().map(|s| s.home.join(rest));
-        }
-        match path.strip_prefix(SETTINGS) {
-            Ok(rest) => self.settings_on().map(|s| s.home.join(rest)),
-            Err(_) => Some(self.on_disk(path)),
-        }
+        Some(self.on_disk(path))
     }
 
     /// Whether a tree path is out of sync's reach: ignored in the folder,
     /// reserved, or a setting outside the manifest's shared tier.
     fn excluded(&self, path: &Path, is_dir: bool) -> bool {
-        if !is_plain_rel(path) {
+        let mut comps = path.components();
+        let Some(Component::Normal(first)) = comps.next() else {
+            return true;
+        };
+        if !comps.all(|c| matches!(c, Component::Normal(_))) {
             return true;
         }
-        // package lists: one file per device, whatever the dotfiles do
-        if let Ok(name) = path.strip_prefix(PACKAGES) {
-            return self.settings.is_none()
-                || is_dir
-                || name.components().count() != 1
-                || name.extension().is_none_or(|e| e != "txt");
-        }
-        // what each computer chose to sync, likewise
-        if let Ok(name) = path.strip_prefix(CHOICES) {
-            return self.choices.is_none()
-                || is_dir
-                || name.components().count() != 1
-                || name.extension().is_none_or(|e| e != "json");
-        }
-        // sealed secrets bundles, likewise
-        if let Ok(name) = path.strip_prefix(SECRETS) {
-            return self.settings.is_none()
-                || is_dir
-                || name.components().count() != 1
-                || name.extension().is_none_or(|e| e != "sealed");
-        }
-        // merged documents: `<group>/.../<doc>.json`
-        if let Ok(rest) = path.strip_prefix(MERGED) {
-            return self.settings_on().is_none()
-                || is_dir
-                || rest.components().count() < 2
-                || rest.extension().is_none_or(|e| e != "json");
-        }
-        // each computer's own settings: only this one's, as the manifest
-        // names them; another computer's are kept for it, never written here
-        if let Ok(rest) = path.strip_prefix(MACHINES) {
-            return self.settings_on().is_none_or(|s| {
-                is_dir
-                    || rest
-                        .strip_prefix(self.device_key())
-                        .ok()
-                        .filter(|r| !r.as_os_str().is_empty())
-                        .is_none_or(|r| !s.manifest.is_machine(r) || settings::via_link(&s.home, r))
-            });
-        }
-        match path.strip_prefix(SETTINGS) {
-            // settings are files the manifest shares; directories under
-            // home are never managed
-            Ok(rest) => self
-                .settings_on()
-                .is_none_or(|s| is_dir || !s.manifest.is_shared(rest) || s.manifest.through_link(&s.home, rest)),
-            Err(_) => {
-                path.starts_with(".omacloud")
-                    || (self.folders.is_some()
-                        && path
-                            .components()
-                            .next()
-                            .is_none_or(|c| !self.synced.contains(&*c.as_os_str().to_string_lossy())))
-                    || self
-                        .folders
-                        .as_ref()
-                        .is_some_and(|f| f.exclude.iter().any(|x| path.starts_with(x)))
-                    || self.held.iter().any(|x| path.starts_with(x))
-                    || self.ignores.is_ignored(path, is_dir)
+        if first == OsStr::new(".omacloud") {
+            // package lists: one file per device, whatever the dotfiles do
+            if let Ok(name) = path.strip_prefix(PACKAGES) {
+                return self.settings.is_none()
+                    || is_dir
+                    || name.components().count() != 1
+                    || name.extension().is_none_or(|e| e != "txt");
             }
+            // what each computer chose to sync, likewise
+            if let Ok(name) = path.strip_prefix(CHOICES) {
+                return self.choices.is_none()
+                    || is_dir
+                    || name.components().count() != 1
+                    || name.extension().is_none_or(|e| e != "json");
+            }
+            // sealed secrets bundles, likewise
+            if let Ok(name) = path.strip_prefix(SECRETS) {
+                return self.settings.is_none()
+                    || is_dir
+                    || name.components().count() != 1
+                    || name.extension().is_none_or(|e| e != "sealed");
+            }
+            // merged documents: `<group>/.../<doc>.json`
+            if let Ok(rest) = path.strip_prefix(MERGED) {
+                return self.settings_on().is_none()
+                    || is_dir
+                    || rest.components().count() < 2
+                    || rest.extension().is_none_or(|e| e != "json");
+            }
+            // each computer's own settings: only this one's, as the manifest
+            // names them; another computer's are kept for it, never written here
+            if let Ok(rest) = path.strip_prefix(MACHINES) {
+                return self.settings_on().is_none_or(|s| {
+                    is_dir
+                        || rest
+                            .strip_prefix(self.device_key())
+                            .ok()
+                            .filter(|r| !r.as_os_str().is_empty())
+                            .is_none_or(|r| !s.manifest.is_machine(r) || settings::via_link(&s.home, r))
+                });
+            }
+            if let Ok(rest) = path.strip_prefix(SETTINGS) {
+                // settings are files the manifest shares; directories under
+                // home are never managed
+                return self
+                    .settings_on()
+                    .is_none_or(|s| is_dir || !s.manifest.is_shared(rest) || s.manifest.through_link(&s.home, rest));
+            }
+            return true;
         }
+        (self.folders.is_some() && !self.synced.contains(&*first.to_string_lossy()))
+            || self
+                .folders
+                .as_ref()
+                .is_some_and(|f| f.exclude.iter().any(|x| path.starts_with(x)))
+            || self.held.iter().any(|x| path.starts_with(x))
+            || self.ignores.is_ignored(path, is_dir)
     }
 
     /// Record this device's package list (see `omacloud packages`), if it
@@ -2678,8 +2730,12 @@ impl Engine {
     fn sync_rounds(&mut self) -> Result<Stats> {
         let mut stats = Stats::default();
         for _ in 0..MAX_ROUNDS {
-            // the folder's rules file syncs too, so reread it every cycle
-            self.ignores = Ignores::load(&self.folder, &self.ignore_rules)?;
+            // the folder's rules file syncs too, so reread it when it changed
+            let ig_stamp = file_stamp(&self.folder.join(crate::ignore::FOLDER_FILE));
+            if self.ignores_stamp != Some(ig_stamp) {
+                self.ignores = Ignores::load(&self.folder, &self.ignore_rules)?;
+                self.ignores_stamp = Some(ig_stamp);
+            }
             self.refresh_dormant();
             self.state.logs = self.coord.look_ahead(&self.state.logs)?;
             let head = self.read_account();
@@ -2692,31 +2748,43 @@ impl Engine {
                 bail!(EpochError::Pending { epoch: h.epoch });
             }
             let repo = self.latest_repo()?;
+            let trees = Trees::new(&repo);
             let base = self.base_tree()?;
-            self.refresh_synced(&repo, base)?;
+            self.refresh_synced(&trees, base)?;
             self.held = self.find_held();
-            let rejoining = self.find_rejoining(&repo)?;
+            let rejoining = self.find_rejoining(&trees)?;
             if std::mem::take(&mut self.rescan) {
-                self.queue_rescan(&repo)?;
+                self.queue_rescan(&trees, &rejoining)?;
             }
             // a held noisy file is a local change all the same: a pull must
             // see it, or another computer's change would write over it
             for (path, _) in self.noisy.iter().filter(|(_, n)| n.waiting) {
                 _ = self.pending.insert(path.clone());
             }
-            let mut local = self.local_changes(&repo, &rejoining)?;
+            let mut local = self.local_changes(&repo, &trees, &rejoining)?;
 
             if head.as_ref().map(|h| h.seq) != self.state.base.as_ref().map(|b| b.seq) || !rejoining.is_empty() {
                 let head = head.ok_or_else(|| anyhow!("base without a head"))?;
-                self.pull(&repo, &head, &mut local, &rejoining, &mut stats)?;
-                self.note_away(&repo)?;
+                // Only paths still local after the pull or newly queued by it
+                // need re-checking against the new base (not the whole rescan).
+                let old_pending = std::mem::take(&mut self.pending);
+                if let Err(e) = self.pull(&repo, &trees, &head, &mut local, &rejoining, &mut stats) {
+                    self.pending.extend(old_pending);
+                    return Err(e);
+                }
+                self.pending.extend(local.into_keys());
+                self.note_away(&trees)?;
                 self.save_state()?;
                 // now, not only when the sync ends well: the version this
                 // computer stands on must be kept even if the rest fails
                 self.tell_synced();
-                local = self.local_changes(&repo, &BTreeSet::new())?;
+                local = if self.pending.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    self.local_changes(&repo, &trees, &BTreeSet::new())?
+                };
             } else {
-                self.note_away(&repo)?;
+                self.note_away(&trees)?;
             }
             // only now: a pull must see every local change, a noisy file's
             // too, or it would write over it
@@ -2746,7 +2814,7 @@ impl Engine {
                 return Ok(stats);
             }
             let going: Vec<PathBuf> = local.keys().cloned().collect();
-            match self.push(&repo, local)? {
+            match self.push(&repo, &trees, local)? {
                 Some((pushed, moved)) => {
                     stats.pushed += pushed;
                     self.room = self.room.map(|room| room.saturating_sub(adding));
@@ -2963,24 +3031,29 @@ impl Engine {
         let mut out: Vec<Version> = Vec::new();
         let mut last: Option<Node> = None;
         for (head, snap) in self.kept_history(&repo, &heads)? {
-            let head = &head;
-            let node = trees.lookup(Some(snap.tree), path)?.filter(is_leaf);
-            let changed = match (&last, &node) {
-                (None, None) => false,
-                (Some(a), Some(b)) => {
-                    a.content != b.content || a.node_type != b.node_type || a.meta.mode != b.meta.mode
+            let mut next_last: Option<Option<Node>> = None;
+            trees.with_lookup(Some(snap.tree), path, |found| {
+                let node = found.filter(|n| is_leaf(n));
+                let changed = match (&last, node) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => {
+                        a.content != b.content || a.node_type != b.node_type || a.meta.mode != b.meta.mode
+                    }
+                    _ => true,
+                };
+                if changed {
+                    out.push(Version {
+                        seq: head.seq,
+                        time: snap.time.timestamp(),
+                        device: snap.hostname.clone(),
+                        size: node.map(|n| n.meta.size),
+                    });
+                    next_last = Some(node.cloned());
                 }
-                _ => true,
-            };
-            if changed {
-                out.push(Version {
-                    seq: head.seq,
-                    time: snap.time.timestamp(),
-                    device: snap.hostname.clone(),
-                    size: node.as_ref().map(|n| n.meta.size),
-                });
+            })?;
+            if let Some(updated) = next_last {
+                last = updated;
             }
-            last = node;
         }
         Ok(out)
     }
@@ -3001,35 +3074,36 @@ impl Engine {
             .map(|(h, snap)| (h.seq, snap))
             .collect();
         let trees = Trees::new(&repo);
-        let read = |id: Option<TreeId>| id.map_or_else(|| Ok(BTreeMap::new()), |id| Ok((*trees.nodes(id)?).clone()));
+        let read = |id: Option<TreeId>| trees.nodes_opt(id);
         let mut gone: BTreeMap<PathBuf, Deleted> = BTreeMap::new();
         for pair in history.windows(2) {
             let ((last, before), (seq, after)) = (&pair[0], &pair[1]);
             if after.time.timestamp() < since {
                 continue;
             }
-            let mut changes = BTreeMap::new();
-            diff_trees(&read, Some(before.tree), Some(after.tree), Path::new(""), &mut changes)?;
-            for (path, node) in changes {
-                if path.starts_with(".omacloud") {
-                    continue;
-                }
-                if node.is_some() {
-                    _ = gone.remove(&path);
-                } else if let Some(old) = trees.lookup(Some(before.tree), &path)?.filter(is_leaf) {
-                    _ = gone.insert(
-                        path.clone(),
-                        Deleted {
-                            path,
-                            seq: *seq,
-                            time: after.time.timestamp(),
-                            device: after.hostname.clone(),
-                            last: *last,
-                            size: old.meta.size,
-                        },
-                    );
-                }
-            }
+            let after_time = after.time.timestamp();
+            diff_deleted(
+                &read,
+                Some(before.tree),
+                Some(after.tree),
+                Path::new(""),
+                &mut |path, removed_size| match removed_size {
+                    None => _ = gone.remove(&path),
+                    Some(size) => {
+                        _ = gone.insert(
+                            path.clone(),
+                            Deleted {
+                                path,
+                                seq: *seq,
+                                time: after_time,
+                                device: after.hostname.clone(),
+                                last: *last,
+                                size,
+                            },
+                        );
+                    }
+                },
+            )?;
         }
         let mut out: Vec<Deleted> = gone.into_values().collect();
         out.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| a.path.cmp(&b.path)));
@@ -3052,10 +3126,23 @@ impl Engine {
             bail!("no head {seq}");
         };
         let repo = self.latest_repo()?;
-        let (_, snap) = self
-            .kept_history(&repo, std::slice::from_ref(head))?
-            .pop()
-            .ok_or_else(|| anyhow!("version {seq} is older than versions are kept"))?;
+        // Fetch just this head's snapshot directly instead of listing and
+        // decrypting every snapshot in the repository; fall back to
+        // `kept_history` only on error so missing vs I/O errors stay exact.
+        let snap = match self.snapshot_now(head).and_then(|id| {
+            repo.get_snapshots(&[id.as_str()])
+                .ok()?
+                .pop()
+                .filter(|s| snapshot_hex(&s.id) == id)
+        }) {
+            Some(snap) => snap,
+            None => {
+                self.kept_history(&repo, std::slice::from_ref(head))?
+                    .pop()
+                    .ok_or_else(|| anyhow!("version {seq} is older than versions are kept"))?
+                    .1
+            }
+        };
         let node = Trees::new(&repo)
             .lookup(Some(snap.tree), path)?
             .filter(|n| n.is_file())
@@ -3128,30 +3215,36 @@ impl Engine {
             self.history = self.read_history();
         }
         let mut heads = std::mem::take(&mut self.history);
+        let was_verified = self.history_verified.take();
         // what's past it comes through the tracker
         heads.retain(|h| h.seq <= known.seq);
         let from = heads.last().map_or(0, |h| h.seq);
         let mut fetched = from < known.seq;
-        let new = if fetched {
-            self.coord.since(from)
-        } else {
-            Ok(Vec::new())
-        };
-        let checked = new.and_then(|new| {
-            heads.extend(new.into_iter().filter(|h| h.seq <= known.seq));
-            self.check_history(&heads, &known)
-        });
-        // what was kept here isn't this chain (another account at this
-        // path, or a file gone wrong): read it whole, as before
-        if checked.is_err() && from > 0 {
-            heads = self.coord.since(0)?;
-            heads.retain(|h| h.seq <= known.seq);
-            self.check_history(&heads, &known)?;
-            fetched = true;
-        } else {
-            checked?;
+        let stamp = (known.seq, known.sig.clone(), self.state.devices.len());
+        let already_ok = !fetched && was_verified.as_ref() == Some(&stamp) && heads.last() == Some(&known);
+        if !already_ok {
+            let new = if fetched {
+                self.coord.since(from)
+            } else {
+                Ok(Vec::new())
+            };
+            let checked = new.and_then(|new| {
+                heads.extend(new.into_iter().filter(|h| h.seq <= known.seq));
+                self.check_history(&heads, &known)
+            });
+            // what was kept here isn't this chain (another account at this
+            // path, or a file gone wrong): read it whole, as before
+            if checked.is_err() && from > 0 {
+                heads = self.coord.since(0)?;
+                heads.retain(|h| h.seq <= known.seq);
+                self.check_history(&heads, &known)?;
+                fetched = true;
+            } else {
+                checked?;
+            }
         }
         self.history = heads;
+        self.history_verified = Some(stamp);
         if fetched {
             self.write_history();
         }
@@ -3180,12 +3273,8 @@ impl Engine {
     /// follows the one before ([`crate::head::check_kept`]: tidying deletes
     /// heads), ending on the head this computer verified as the latest.
     fn check_history(&self, heads: &[Head], known: &Head) -> Result<()> {
-        let mut prev: Option<&Head> = None;
-        for h in heads {
-            crate::head::check_kept(prev, h, &self.state.devices)?;
-            prev = Some(h);
-        }
-        anyhow::ensure!(prev == Some(known), "the history isn't this account's chain");
+        crate::head::check_chain(None, heads, &self.state.devices, false)?;
+        anyhow::ensure!(heads.last() == Some(known), "the history isn't this account's chain");
         Ok(())
     }
 
@@ -3199,6 +3288,7 @@ impl Engine {
         }
         if before.is_none() {
             self.history = new.to_vec();
+            self.history_verified = None;
             self.write_history();
             return;
         }
@@ -3207,6 +3297,7 @@ impl Engine {
         }
         if self.history.last() == before {
             self.history.extend_from_slice(new);
+            self.history_verified = None;
             self.append_history(new);
         }
     }
@@ -3279,26 +3370,49 @@ impl Engine {
             .transpose()
     }
 
-    fn queue_rescan(&mut self, repo: &Repo) -> Result<()> {
+    fn queue_rescan(&mut self, trees: &Trees<'_>, rejoining: &BTreeSet<String>) -> Result<()> {
+        let base_tree = self.base_tree()?;
+        let base_root = trees.nodes_opt(base_tree)?;
         let mut paths = BTreeSet::new();
-        let skip = |p: &Path, d: bool| self.excluded(p, d);
         if self.folders.is_some() {
-            // each synced folder, under its name here
-            for name in &self.synced {
-                let dir = self.on_disk(Path::new(name));
+            // Each synced folder, walked in lockstep with its base subtree so
+            // provably unchanged regular files aren't queued or re-stated.
+            let synced: Vec<String> = self.synced.iter().cloned().collect();
+            for name in synced {
+                let dir = self.on_disk(Path::new(&name));
+                let base_entry = base_root.get(&name);
                 if !dir.is_dir() {
+                    if let Some(node) = base_entry {
+                        self.queue_base_node(trees, Path::new(&name), node, &mut paths)?;
+                    }
                     continue;
                 }
-                let mut found = BTreeSet::new();
-                let skip_in = |p: &Path, d: bool| self.excluded(&Path::new(name).join(p), d);
-                walk_local(&dir, Path::new(""), &skip_in, &mut found)?;
-                paths.extend(found.into_iter().map(|p| Path::new(name).join(p)));
-                _ = paths.insert(PathBuf::from(name));
+                let mut rel = PathBuf::from(&name);
+                if self.excluded(&rel, true) {
+                    continue;
+                }
+                let base_dir = match base_entry {
+                    Some(n) if n.is_dir() => Some(n.subtree),
+                    Some(_) => {
+                        _ = paths.insert(rel.clone());
+                        None
+                    }
+                    None => None,
+                };
+                self.queue_rescan_dir(trees, &dir, &mut rel, base_dir, rejoining, &mut paths)?;
+            }
+            if let Some(node) = base_root.get(".omacloud") {
+                self.queue_base_node(trees, Path::new(".omacloud"), node, &mut paths)?;
             }
         } else {
-            walk_local(&self.folder, Path::new(""), &skip, &mut paths)?;
+            let folder = self.folder.clone();
+            let mut rel = PathBuf::new();
+            let base_dir = base_tree.map(Some);
+            self.queue_rescan_dir(trees, &folder, &mut rel, base_dir, rejoining, &mut paths)?;
+            if let Some(node) = base_root.get(".omacloud") {
+                self.queue_base_node(trees, Path::new(".omacloud"), node, &mut paths)?;
+            }
         }
-        walk_tree(repo, self.base_tree()?, Path::new(""), &skip, &mut paths)?;
         if let Some(s) = self.settings_on() {
             paths.extend(
                 s.manifest
@@ -3319,19 +3433,150 @@ impl Engine {
         Ok(())
     }
 
+    fn queue_base_node(&self, trees: &Trees<'_>, path: &Path, node: &Node, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+        let skip = |p: &Path, d: bool| self.excluded(p, d);
+        let settings_dir = node.is_dir()
+            && [SETTINGS, PACKAGES, SECRETS, MERGED, MACHINES, CHOICES]
+                .iter()
+                .any(|p| Path::new(p).starts_with(path) || path.starts_with(p));
+        if !settings_dir && skip(path, node.is_dir()) {
+            return Ok(());
+        }
+        if node.is_dir() {
+            let read = |id: Option<TreeId>| trees.nodes_opt(id);
+            if walk_tree_nodes(&read, node.subtree, path, &skip, out)? {
+                _ = out.insert(path.to_path_buf());
+            }
+        } else {
+            _ = out.insert(path.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Walk `disk_dir` in lockstep with `base_dir`, queueing only entries that
+    /// changed, are special/racy/rejoining, or went missing from `base_dir`.
+    fn queue_rescan_dir(
+        &self,
+        trees: &Trees<'_>,
+        disk_dir: &Path,
+        rel: &mut PathBuf,
+        base_dir: Option<Option<TreeId>>,
+        rejoining: &BTreeSet<String>,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let base_nodes = match base_dir {
+            Some(sub) => Some(trees.nodes_opt(sub)?),
+            None => None,
+        };
+        let mut disk_children = 0usize;
+        let mut matched_in_base = 0usize;
+        let has_exclude = self.folders.as_ref().is_some_and(|f| !f.exclude.is_empty());
+        let has_held = !self.held.is_empty();
+        let at_root = rel.as_os_str().is_empty();
+        for e in fs::read_dir(disk_dir)? {
+            let e = e?;
+            let file_name = e.file_name();
+            let ft = e.file_type()?;
+            let is_dir = ft.is_dir();
+            if at_root && file_name == OsStr::new(".omacloud") {
+                continue;
+            }
+            rel.push(&file_name);
+            let ignored = (has_exclude
+                && self
+                    .folders
+                    .as_ref()
+                    .is_some_and(|f| f.exclude.iter().any(|x| rel.starts_with(x))))
+                || (has_held && self.held.iter().any(|x| rel.starts_with(x)))
+                || self.ignores.is_entry_ignored(rel, &file_name, is_dir);
+            if ignored {
+                rel.pop();
+                continue;
+            }
+            disk_children += 1;
+            let (base_node, exact_utf8) = match (&base_nodes, file_name.to_str()) {
+                (Some(bn), Some(s)) => (bn.get(s), true),
+                (Some(bn), None) => (bn.get(&*file_name.to_string_lossy()), false),
+                (None, _) => (None, true),
+            };
+            if base_node.is_some() && exact_utf8 {
+                matched_in_base += 1;
+            }
+            if is_dir {
+                let child_base = match base_node {
+                    Some(b) if b.is_dir() => Some(b.subtree),
+                    Some(_) => {
+                        // a directory replacing a file/symlink
+                        _ = out.insert(rel.clone());
+                        None
+                    }
+                    None => None,
+                };
+                self.queue_rescan_dir(trees, &disk_dir.join(&file_name), rel, child_base, rejoining, out)?;
+            } else if ft.is_file() {
+                let unchanged = if let Some(b) = base_node
+                    && b.is_file()
+                    && exact_utf8
+                    && !self.state.racy.contains(rel.as_path())
+                    && !self.state.held.contains_key(rel.as_path())
+                    && (rejoining.is_empty() || !rejoining.iter().any(|n| rel.starts_with(n)))
+                {
+                    e.metadata().ok().is_some_and(|m| {
+                        m.is_file()
+                            && b.meta.size == m.len()
+                            && m.modified().ok().and_then(|t| Timestamp::try_from(t).ok()) == b.meta.mtime
+                    })
+                } else {
+                    false
+                };
+                if !unchanged {
+                    _ = out.insert(rel.clone());
+                }
+            } else {
+                _ = out.insert(rel.clone());
+            }
+            rel.pop();
+        }
+        if disk_children == 0 && !rel.as_os_str().is_empty() {
+            let base_empty = base_nodes.as_ref().is_some_and(|bn| bn.is_empty());
+            if !base_empty {
+                _ = out.insert(rel.clone());
+            }
+        }
+        if let Some(bn) = &base_nodes
+            && matched_in_base < bn.len()
+        {
+            for (name, bnode) in bn.iter() {
+                if rel.as_os_str().is_empty() && name == ".omacloud" {
+                    continue;
+                }
+                if fs::symlink_metadata(disk_dir.join(name)).is_err() {
+                    rel.push(name);
+                    self.queue_base_node(trees, rel, bnode, out)?;
+                    rel.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What changed here since the base. Files in `rejoining` (folders and
     /// groups back from being left out) that look unchanged are compared by
     /// content, as racy ones are: their base came from another computer, and
     /// a size and mtime that happen to match it say nothing.
-    fn local_changes(&mut self, repo: &Repo, rejoining: &BTreeSet<String>) -> Result<BTreeMap<PathBuf, Local>> {
+    fn local_changes(
+        &mut self,
+        repo: &Repo,
+        trees: &Trees<'_>,
+        rejoining: &BTreeSet<String>,
+    ) -> Result<BTreeMap<PathBuf, Local>> {
         let base_tree = self.base_tree()?;
-        let trees = Trees::new(repo);
         let mut out = BTreeMap::new();
         // files that look unchanged but may not be, compared by content
         // after the walk
         let mut unsure = Vec::new();
         let mut queue: Vec<PathBuf> = self.pending.iter().cloned().collect();
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::with_capacity(queue.len());
         while let Some(path) = queue.pop() {
             if !seen.insert(path.clone()) {
                 continue;
@@ -3343,36 +3588,38 @@ impl Engine {
             let Some(full) = self.local(&path) else {
                 continue;
             };
-            let base = trees.lookup(base_tree, &path)?;
             let meta = match fs::symlink_metadata(&full) {
                 Ok(m) => Some(m),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => None,
                 Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
             };
-            let is_dir = meta
-                .as_ref()
-                .map_or(base.as_ref().is_some_and(Node::is_dir), fs::Metadata::is_dir);
+            let Some(meta) = meta else {
+                let base_is_dir = trees.with_lookup(base_tree, &path, |b| b.map(Node::is_dir))?;
+                let Some(is_dir) = base_is_dir else {
+                    continue;
+                };
+                if self.excluded(&path, is_dir) || self.is_folder_root(&path) {
+                    continue;
+                }
+                // the folder it was in may now be empty, and stays
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    queue.push(parent.to_path_buf());
+                }
+                _ = out.insert(path, Local::Delete);
+                continue;
+            };
+            let is_dir = meta.is_dir();
             if self.excluded(&path, is_dir) {
                 continue;
             }
-            let Some(meta) = meta else {
-                // a synced folder missing here (a new machine, or not made
-                // yet) is not a delete of everything in it
-                if self.is_folder_root(&path) {
-                    continue;
-                }
-                if base.is_some() {
-                    // the folder it was in may now be empty, and stays
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        queue.push(parent.to_path_buf());
-                    }
-                    _ = out.insert(path, Local::Delete);
-                }
-                continue;
-            };
-            if meta.is_dir() {
+            if is_dir {
+                let (was_non_dir, base_subtree) = trees.with_lookup(base_tree, &path, |b| match b {
+                    None => (false, None),
+                    Some(n) if !n.is_dir() => (true, None),
+                    Some(n) => (false, Some(n.subtree)),
+                })?;
                 // a directory in place of a file or link replaces it
-                if base.as_ref().is_some_and(|b| !b.is_dir()) {
+                if was_non_dir {
                     _ = out.insert(path.clone(), Local::Delete);
                 }
                 let mut children = 0;
@@ -3386,8 +3633,8 @@ impl Engine {
                 }
                 // an empty directory syncs as one, unless the base already
                 // has it empty
-                let base_empty = match base.as_ref().filter(|b| b.is_dir()) {
-                    Some(b) => trees.is_empty(b.subtree)?,
+                let base_empty = match base_subtree {
+                    Some(sub) => trees.is_empty(sub)?,
                     None => false,
                 };
                 if children == 0 && !base_empty {
@@ -3410,9 +3657,11 @@ impl Engine {
             let mtime = Timestamp::try_from(meta.modified()?)?;
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&full)?;
-                let same = base.as_ref().is_some_and(|b| {
-                    matches!(b.node_type, NodeType::Symlink { .. }) && b.node_type.to_link() == target
-                });
+                let same = trees.with_lookup(base_tree, &path, |base| {
+                    base.is_some_and(|b| {
+                        matches!(b.node_type, NodeType::Symlink { .. }) && b.node_type.to_link() == target
+                    })
+                })?;
                 if !same {
                     let node = Node::new_node(name, NodeType::from_link(&target), node_meta(&meta, mtime));
                     _ = out.insert(
@@ -3430,14 +3679,22 @@ impl Engine {
                 {
                     continue;
                 }
-                let same = base.filter(|b| b.is_file() && b.meta.size == meta.len() && b.meta.mtime == Some(mtime));
-                let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
-                match same {
-                    Some(b) if self.state.racy.contains(&path) || rejoining.iter().any(|n| path.starts_with(n)) => {
+                let matched_base = trees.with_lookup(base_tree, &path, |base| {
+                    base.filter(|b| b.is_file() && b.meta.size == meta.len() && b.meta.mtime == Some(mtime))
+                        .map(|b| {
+                            let need_check = self.state.racy.contains(&path)
+                                || (!rejoining.is_empty() && rejoining.iter().any(|n| path.starts_with(n)));
+                            need_check.then(|| b.clone())
+                        })
+                })?;
+                match matched_base {
+                    Some(Some(b)) => {
+                        let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
                         unsure.push((path, full, node, b, meta.modified()?));
                     }
-                    Some(_) => {}
+                    Some(None) => {}
                     None => {
+                        let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
                         _ = out.insert(
                             path,
                             Local::Put {
@@ -3474,6 +3731,7 @@ impl Engine {
     fn pull(
         &mut self,
         repo: &Repo,
+        trees: &Trees<'_>,
         head: &Head,
         local: &mut BTreeMap<PathBuf, Local>,
         rejoining: &BTreeSet<String>,
@@ -3492,10 +3750,11 @@ impl Engine {
         }
         // a folder gone from the account altogether was removed from the
         // cloud, which is no delete of what's here
+        let mut new_folders: Option<BTreeSet<String>> = None;
         if self.folders.is_some() {
             let (was, is) = (
-                account_folders(repo, self.base_tree()?)?,
-                account_folders(repo, Some(snap.tree))?,
+                account_folders_in(trees, self.base_tree()?)?,
+                account_folders_in(trees, Some(snap.tree))?,
             );
             for name in was.difference(&is) {
                 info!("{name} was removed from the cloud: it stays here, and stops syncing");
@@ -3506,16 +3765,17 @@ impl Engine {
                     .next()
                     .is_some_and(|c| self.state.dropped.contains(&*c.as_os_str().to_string_lossy()))
             });
+            // a folder another device added syncs here too (unless `.nosync` holds it here)
+            self.apply_synced(&is);
+            new_folders = Some(is);
         }
-        // a folder another device added syncs here too (unless `.nosync` holds it here)
-        self.refresh_synced(repo, Some(snap.tree))?;
         self.held = self.find_held();
         let mut remote = BTreeMap::new();
-        diff(repo, self.base_tree()?, Some(snap.tree), Path::new(""), &mut remote)?;
+        let read = |id: Option<TreeId>| trees.nodes_opt(id);
+        diff_trees(&read, self.base_tree()?, Some(snap.tree), Path::new(""), &mut remote)?;
         // a folder coming back meets the account as a new computer does: what
         // differs from the head is no edit made here, so it goes through the
         // same rules as one changed on both sides, and nothing is overwritten
-        let trees = Trees::new(repo);
         for path in local.keys().filter(|p| is_rejoining(p)) {
             if !remote.contains_key(path)
                 && let Some(node) = trees.lookup(Some(snap.tree), path)?
@@ -3564,7 +3824,18 @@ impl Engine {
             if is_setting(&path) || path.starts_with(MERGED) {
                 // back after being left out: what differs has no shared past
                 let base = if is_rejoining(&path) { None } else { base_tree };
-                self.pull_setting(repo, base, path, rnode, local, &same, &mut writes, &mut deletes, stats)?;
+                self.pull_setting(
+                    repo,
+                    trees,
+                    base,
+                    path,
+                    rnode,
+                    local,
+                    &same,
+                    &mut writes,
+                    &mut deletes,
+                    stats,
+                )?;
                 continue;
             }
             let mine = local.get(&path);
@@ -3624,9 +3895,9 @@ impl Engine {
         // deepest first, so directories empty out before they're removed and
         // a directory replaced by a file is gone before the file is written
         for path in deletes.iter().rev() {
-            self.remove(path, trees.lookup(base_tree, path)?.as_ref())?;
+            trees.with_lookup(base_tree, path, |base| self.remove(path, base))??;
         }
-        stats.conflicts += self.write_all(repo, &writes)?;
+        stats.conflicts += self.write_all(repo, trees, &writes)?;
         self.reserved.clear(); // the copies exist on disk now
         // what a person would call new files: not internal `.omacloud/` files, not folders
         let files = writes
@@ -3655,10 +3926,12 @@ impl Engine {
                 }
             }
         }
+        let tree_hex = hex(&snap.tree);
+        self.state.account_folders = new_folders.map(|f| (tree_hex.clone(), f));
         self.state.base = Some(Base {
             seq: head.seq,
             snapshot: id,
-            tree: hex(&snap.tree),
+            tree: tree_hex,
         });
         Ok(())
     }
@@ -3675,6 +3948,7 @@ impl Engine {
     fn pull_setting(
         &mut self,
         repo: &Repo,
+        trees: &Trees<'_>,
         base_tree: Option<TreeId>,
         path: PathBuf,
         rnode: Option<Node>,
@@ -3715,7 +3989,7 @@ impl Engine {
                     return Ok(());
                 }
                 let dest = self.local(&path).ok_or_else(|| anyhow!("settings sync is off"))?;
-                let base = Trees::new(repo).lookup(base_tree, &path)?.filter(Node::is_file);
+                let base = trees.lookup(base_tree, &path)?.filter(Node::is_file);
                 let ancestor = match &base {
                     Some(b) => dump(b)?,
                     None => self.omarchy_default(&path).unwrap_or_default(),
@@ -3815,7 +4089,12 @@ impl Engine {
 
     /// Returns the number of paths pushed and the files that changed while
     /// uploading, or `None` if another device took the next head first.
-    fn push(&mut self, repo: &Repo, local: BTreeMap<PathBuf, Local>) -> Result<Option<(usize, BTreeSet<PathBuf>)>> {
+    fn push(
+        &mut self,
+        repo: &Repo,
+        trees: &Trees<'_>,
+        local: BTreeMap<PathBuf, Local>,
+    ) -> Result<Option<(usize, BTreeSet<PathBuf>)>> {
         let count = local.len();
         for (path, change) in &local {
             let what = match change {
@@ -3832,8 +4111,31 @@ impl Engine {
         // a folder emptied stays in the account: only `remove_from_cloud`
         // takes one out, which is how other computers tell the two apart
         let mut kept = Vec::new();
+        let mut next_folders: Option<BTreeSet<String>> = None;
         if self.folders.is_some() {
-            let trees = Trees::new(repo);
+            let mut folders = account_folders_in(trees, self.base_tree()?)?;
+            for (path, change) in &local {
+                let mut comps = path.components();
+                let Some(Component::Normal(first)) = comps.next() else {
+                    continue;
+                };
+                let top = first.to_string_lossy();
+                if top.starts_with('.') {
+                    continue;
+                }
+                let has_child = comps.next().is_some();
+                match change {
+                    Local::Put { node, .. } if has_child || node.is_dir() => {
+                        _ = folders.insert(top.into_owned());
+                    }
+                    Local::Delete if !has_child => {
+                        _ = folders.remove(&*top);
+                    }
+                    _ => {}
+                }
+            }
+            next_folders = Some(folders);
+
             let emptying: BTreeSet<PathBuf> = local
                 .iter()
                 .filter(|(p, change)| matches!(change, Local::Delete) && p.components().count() > 1)
@@ -3892,10 +4194,12 @@ impl Engine {
             return Ok(None);
         }
         self.accept_own_head(&head)?;
+        let tree_hex = hex(&tree);
+        self.state.account_folders = next_folders.map(|f| (tree_hex.clone(), f));
         self.state.base = Some(Base {
             seq: head.seq,
             snapshot: id,
-            tree: hex(&tree),
+            tree: tree_hex,
         });
         info!("pushed head {}: {count} changes", head.seq);
 
@@ -3992,17 +4296,25 @@ impl Engine {
 
     /// Make room for `path`: anything in the way that isn't a directory
     /// moves aside as a conflict copy, and the parent directories exist.
-    fn prepare_write(&mut self, path: &Path, node: &Node) -> Result<()> {
+    fn prepare_write(&mut self, path: &Path, node: &Node, created_dirs: &mut HashSet<PathBuf>) -> Result<()> {
         let dest = self.local(path).ok_or_else(|| anyhow!("settings sync is off"))?;
+        let parent = dest.parent().ok_or_else(|| anyhow!("bad path"))?;
         if is_setting(path) || path.starts_with(MERGED) {
             self.back_up(path)?;
-            fs::create_dir_all(dest.parent().ok_or_else(|| anyhow!("bad path"))?)?;
+            if !created_dirs.contains(parent) {
+                fs::create_dir_all(parent)?;
+                _ = created_dirs.insert(parent.to_path_buf());
+            }
             return Ok(());
         }
-        let mut prefix = PathBuf::new();
-        for c in path.parent().into_iter().flat_map(Path::components) {
-            prefix.push(c);
-            self.move_aside_unless_dir(&prefix)?;
+        if !created_dirs.contains(parent) {
+            let mut prefix = PathBuf::new();
+            for c in path.parent().into_iter().flat_map(Path::components) {
+                prefix.push(c);
+                self.move_aside_unless_dir(&prefix)?;
+            }
+            fs::create_dir_all(parent)?;
+            _ = created_dirs.insert(parent.to_path_buf());
         }
         let in_the_way =
             fs::symlink_metadata(&dest).is_ok_and(|m| if node.is_dir() { !m.is_dir() } else { m.is_dir() });
@@ -4012,8 +4324,6 @@ impl Engine {
             fs::rename(&dest, self.on_disk(&copy))?;
             _ = self.pending.insert(copy);
         }
-        let parent = dest.parent().ok_or_else(|| anyhow!("bad path"))?;
-        fs::create_dir_all(parent)?;
         Ok(())
     }
 
@@ -4021,15 +4331,16 @@ impl Engine {
     /// least one request to the repository, and in sequence a pull of many
     /// small files over a slow link would take minutes. Returns how many
     /// paths were saved here meanwhile and kept (see [`changed_since`]).
-    fn write_all(&mut self, repo: &Repo, writes: &[(PathBuf, Node)]) -> Result<usize> {
+    fn write_all(&mut self, repo: &Repo, trees: &Trees<'_>, writes: &[(PathBuf, Node)]) -> Result<usize> {
+        let mut created_dirs = HashSet::new();
         for (path, node) in writes {
-            self.prepare_write(path, node)?;
+            self.prepare_write(path, node, &mut created_dirs)?;
         }
         // what a person reaches for first arrives first: small files before
         // large, documents before pictures, newest first. A new machine is
         // usable while its photos still stream in.
-        let (base_tree, trees) = (self.base_tree()?, Trees::new(repo));
-        let mut dests = Vec::new();
+        let base_tree = self.base_tree()?;
+        let mut dests = Vec::with_capacity(writes.len());
         for (path, node) in writes {
             let Some(dest) = self.local(path) else {
                 continue;
@@ -4053,11 +4364,12 @@ impl Engine {
         let done_bytes = std::sync::atomic::AtomicU64::new(0);
         let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let kept: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
-        let last_report = Mutex::new(Instant::now());
+        let started = Instant::now();
+        let last_report_ms = std::sync::atomic::AtomicU64::new(0);
         std::thread::scope(|scope| {
             for t in 0..PULL_THREADS.min(dests.len()) {
-                let (dests, next, next_big, done_bytes, failed, kept, last_report) =
-                    (&dests, &next, &next_big, &done_bytes, &failed, &kept, &last_report);
+                let (dests, next, next_big, done_bytes, failed, kept, last_report_ms) =
+                    (&dests, &next, &next_big, &done_bytes, &failed, &kept, &last_report_ms);
                 scope.spawn(move || {
                     use std::sync::atomic::Ordering::Relaxed;
                     loop {
@@ -4081,9 +4393,13 @@ impl Engine {
                             }
                         }
                         let done = done_bytes.fetch_add(node.meta.size, Relaxed) + node.meta.size;
-                        let mut last = last_report.lock().unwrap();
-                        if last.elapsed() >= Duration::from_secs(5) {
-                            *last = Instant::now();
+                        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let prev_ms = last_report_ms.load(Relaxed);
+                        if now_ms.saturating_sub(prev_ms) >= 5_000
+                            && last_report_ms
+                                .compare_exchange(prev_ms, now_ms, Relaxed, Relaxed)
+                                .is_ok()
+                        {
                             info!(
                                 "pulling: {} of {} files, {} of {} MB",
                                 (i + 1).min(dests.len()),
@@ -4539,21 +4855,25 @@ fn is_single_name(name: &str) -> bool {
         && comps.next().is_none()
 }
 
+type TreeNodes = HashMap<String, Node>;
+
 /// The account's folders in `tree`: its directories, less Omacloud's own.
-fn account_folders(repo: &Repo, tree: Option<TreeId>) -> Result<BTreeSet<String>> {
-    Ok(nodes(repo, tree)?
-        .into_iter()
+fn account_folders_in(trees: &Trees<'_>, tree: Option<TreeId>) -> Result<BTreeSet<String>> {
+    Ok(trees
+        .nodes_opt(tree)?
+        .iter()
         .filter(|(name, node)| node.is_dir() && !name.starts_with('.'))
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.clone())
         .collect())
 }
 
-fn nodes(repo: &Repo, id: Option<TreeId>) -> Result<BTreeMap<String, Node>> {
+fn nodes(repo: &Repo, id: Option<TreeId>) -> Result<TreeNodes> {
     let Some(id) = id else {
-        return Ok(BTreeMap::new());
+        return Ok(TreeNodes::new());
     };
-    let mut out = BTreeMap::new();
-    for n in repo.get_tree(&id)?.nodes {
+    let tree = repo.get_tree(&id)?;
+    let mut out = TreeNodes::with_capacity(tree.nodes.len());
+    for n in tree.nodes {
         let name = n.name().to_string_lossy().into_owned();
         anyhow::ensure!(is_single_name(&name), "unsafe node name `{name}` in snapshot tree");
         _ = out.insert(name, n);
@@ -4566,7 +4886,8 @@ fn nodes(repo: &Repo, id: Option<TreeId>) -> Result<BTreeMap<String, Node>> {
 /// tree for every file in it.
 struct Trees<'r> {
     repo: &'r Repo,
-    cache: RefCell<HashMap<TreeId, Rc<BTreeMap<String, Node>>>>,
+    cache: RefCell<HashMap<TreeId, Rc<TreeNodes>>>,
+    empty: Rc<TreeNodes>,
 }
 
 impl<'r> Trees<'r> {
@@ -4574,16 +4895,24 @@ impl<'r> Trees<'r> {
         Self {
             repo,
             cache: RefCell::new(HashMap::new()),
+            empty: Rc::new(TreeNodes::new()),
         }
     }
 
-    fn nodes(&self, id: TreeId) -> Result<Rc<BTreeMap<String, Node>>> {
+    fn nodes(&self, id: TreeId) -> Result<Rc<TreeNodes>> {
         if let Some(n) = self.cache.borrow().get(&id) {
             return Ok(n.clone());
         }
         let n = Rc::new(nodes(self.repo, Some(id))?);
         _ = self.cache.borrow_mut().insert(id, n.clone());
         Ok(n)
+    }
+
+    fn nodes_opt(&self, id: Option<TreeId>) -> Result<Rc<TreeNodes>> {
+        match id {
+            Some(id) => self.nodes(id),
+            None => Ok(self.empty.clone()),
+        }
     }
 
     fn is_empty(&self, tree: Option<TreeId>) -> Result<bool> {
@@ -4593,20 +4922,40 @@ impl<'r> Trees<'r> {
         })
     }
 
-    fn lookup(&self, root: Option<TreeId>, path: &Path) -> Result<Option<Node>> {
+    /// Borrow the node at `path` under `root` without cloning intermediate
+    /// directory nodes or the target node itself.
+    fn with_lookup<R>(&self, root: Option<TreeId>, path: &Path, f: impl FnOnce(Option<&Node>) -> R) -> Result<R> {
+        let mut comps = path.components().peekable();
+        let Some(first) = comps.next() else {
+            return Ok(f(None));
+        };
         let mut tree = root;
-        let mut node = None;
-        for c in path.components() {
+        let mut current = first;
+        loop {
             let Some(id) = tree else {
-                return Ok(None);
+                return Ok(f(None));
             };
-            let Some(n) = self.nodes(id)?.get(&*c.as_os_str().to_string_lossy()).cloned() else {
-                return Ok(None);
+            let dir = self.nodes(id)?;
+            let name = current.as_os_str();
+            let node = match name.to_str() {
+                Some(s) => dir.get(s),
+                None => dir.get(&*name.to_string_lossy()),
             };
-            tree = n.subtree;
-            node = Some(n);
+            let Some(n) = node else {
+                return Ok(f(None));
+            };
+            match comps.next() {
+                None => return Ok(f(Some(n))),
+                Some(next) => {
+                    tree = n.subtree;
+                    current = next;
+                }
+            }
         }
-        Ok(node)
+    }
+
+    fn lookup(&self, root: Option<TreeId>, path: &Path) -> Result<Option<Node>> {
+        self.with_lookup(root, path, |n| n.cloned())
     }
 }
 
@@ -4614,22 +4963,9 @@ fn is_leaf(n: &Node) -> bool {
     n.is_file() || matches!(n.node_type, NodeType::Symlink { .. })
 }
 
-/// Changed leaves (files, symlinks) between two trees: path to new node, or
-/// `None` if removed. Subtrees with equal ids are skipped.
-fn diff(
-    repo: &Repo,
-    a: Option<TreeId>,
-    b: Option<TreeId>,
-    prefix: &Path,
-    out: &mut BTreeMap<PathBuf, Option<Node>>,
-) -> Result<()> {
-    diff_trees(&|id| nodes(repo, id), a, b, prefix, out)?;
-    Ok(())
-}
-
 /// Return emptiness while the trees are already decoded; equal IDs need no reads.
 fn diff_trees(
-    read: &impl Fn(Option<TreeId>) -> Result<BTreeMap<String, Node>>,
+    read: &impl Fn(Option<TreeId>) -> Result<Rc<TreeNodes>>,
     a: Option<TreeId>,
     b: Option<TreeId>,
     prefix: &Path,
@@ -4639,10 +4975,8 @@ fn diff_trees(
         return Ok(None);
     }
     let (an, bn) = (read(a)?, read(b)?);
-    let names: BTreeSet<&String> = an.keys().chain(bn.keys()).collect();
-    for name in names {
+    let mut visit = |name: &str, x: Option<&Node>, y: Option<&Node>| -> Result<()> {
         let path = prefix.join(name);
-        let (x, y) = (an.get(name), bn.get(name));
         let x_dir = x.filter(|n| n.is_dir()).and_then(|n| n.subtree);
         let y_dir = y.filter(|n| n.is_dir()).and_then(|n| n.subtree);
         let empty = if x_dir.is_some() || y_dir.is_some() {
@@ -4671,6 +5005,73 @@ fn diff_trees(
             }
             _ => {}
         }
+        Ok(())
+    };
+    for (name, x) in an.iter() {
+        visit(name, Some(x), bn.get(name))?;
+    }
+    for (name, y) in bn.iter() {
+        if !an.contains_key(name) {
+            visit(name, None, Some(y))?;
+        }
+    }
+    Ok(Some((an.is_empty(), bn.is_empty())))
+}
+
+/// Diff two trees for [`Engine::deleted`]: skips `.omacloud` at the root
+/// without decoding it, clones no nodes, and reports either a created/changed
+/// path (`None`) or a deleted leaf's size (`Some(size)`).
+fn diff_deleted(
+    read: &impl Fn(Option<TreeId>) -> Result<Rc<TreeNodes>>,
+    a: Option<TreeId>,
+    b: Option<TreeId>,
+    prefix: &Path,
+    on_event: &mut impl FnMut(PathBuf, Option<u64>),
+) -> Result<Option<(bool, bool)>> {
+    if a == b {
+        return Ok(None);
+    }
+    let (an, bn) = (read(a)?, read(b)?);
+    let at_root = prefix.as_os_str().is_empty();
+    let mut visit = |name: &str, x: Option<&Node>, y: Option<&Node>| -> Result<()> {
+        if at_root && name == ".omacloud" {
+            return Ok(());
+        }
+        let path = prefix.join(name);
+        let x_dir = x.filter(|n| n.is_dir()).and_then(|n| n.subtree);
+        let y_dir = y.filter(|n| n.is_dir()).and_then(|n| n.subtree);
+        let empty = if x_dir.is_some() || y_dir.is_some() {
+            diff_deleted(read, x_dir, y_dir, &path, on_event)?
+        } else {
+            None
+        };
+        let (x_is_dir, y_is_dir) = (x.is_some_and(Node::is_dir), y.is_some_and(Node::is_dir));
+        let y_empty_dir =
+            y_is_dir && (!x_is_dir || x_dir != y_dir) && empty.map_or(y_dir.is_none(), |(_, empty)| empty);
+        match (x.filter(|n| is_leaf(n)), y.filter(|n| is_leaf(n))) {
+            (Some(x), None) => on_event(path, Some(x.meta.size)),
+            (x, Some(y))
+                if x.is_none_or(|x| {
+                    x.node_type != y.node_type
+                        || x.content != y.content
+                        || x.meta.mtime != y.meta.mtime
+                        || x.meta.mode != y.meta.mode
+                }) =>
+            {
+                on_event(path, None);
+            }
+            _ if y_empty_dir => on_event(path, None),
+            _ => {}
+        }
+        Ok(())
+    };
+    for (name, x) in an.iter() {
+        visit(name, Some(x), bn.get(name))?;
+    }
+    for (name, y) in bn.iter() {
+        if !an.contains_key(name) {
+            visit(name, None, Some(y))?;
+        }
     }
     Ok(Some((an.is_empty(), bn.is_empty())))
 }
@@ -4697,20 +5098,9 @@ fn walk_local(root: &Path, rel: &Path, skip: &dyn Fn(&Path, bool) -> bool, out: 
     Ok(())
 }
 
-fn walk_tree(
-    repo: &Repo,
-    tree: Option<TreeId>,
-    rel: &Path,
-    skip: &dyn Fn(&Path, bool) -> bool,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    walk_tree_nodes(&|id| nodes(repo, id), tree, rel, skip, out)?;
-    Ok(())
-}
-
 /// Return whether the decoded tree is empty instead of reopening every child.
 fn walk_tree_nodes(
-    read: &impl Fn(Option<TreeId>) -> Result<BTreeMap<String, Node>>,
+    read: &impl Fn(Option<TreeId>) -> Result<Rc<TreeNodes>>,
     tree: Option<TreeId>,
     rel: &Path,
     skip: &dyn Fn(&Path, bool) -> bool,
@@ -4718,7 +5108,7 @@ fn walk_tree_nodes(
 ) -> Result<bool> {
     let children = read(tree)?;
     let empty = children.is_empty();
-    for (name, node) in children {
+    for (name, node) in children.iter() {
         let path = rel.join(name);
         // settings directories are walked for the files in them
         let settings_dir = node.is_dir()
@@ -4741,15 +5131,18 @@ fn walk_tree_nodes(
 
 /// A delete of `path` if `tree` has it.
 fn present(repo: &Repo, tree: Option<TreeId>, path: &Path) -> Result<BTreeMap<PathBuf, Local>> {
-    let there = Trees::new(repo).lookup(tree, path)?.is_some();
+    let there = Trees::new(repo).with_lookup(tree, path, |n| n.is_some())?;
     Ok(there.then(|| (path.to_path_buf(), Local::Delete)).into_iter().collect())
 }
 
 /// The files below `dir` in `tree`, relative to it: none if it isn't there.
 fn files_under(repo: &Repo, tree: Option<TreeId>, dir: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
-    if let Some(node) = Trees::new(repo).lookup(tree, dir)?.filter(Node::is_dir) {
-        walk_tree(repo, node.subtree, Path::new(""), &|_: &Path, _| false, &mut files)?;
+    let trees = Trees::new(repo);
+    let sub = trees.with_lookup(tree, dir, |n| n.filter(|n| n.is_dir()).and_then(|n| n.subtree))?;
+    if sub.is_some() {
+        let read = |id: Option<TreeId>| trees.nodes_opt(id);
+        _ = walk_tree_nodes(&read, sub, Path::new(""), &|_: &Path, _| false, &mut files)?;
     }
     Ok(files)
 }
@@ -4877,15 +5270,22 @@ mod tests {
         let trees = BTreeMap::from([
             (
                 root,
-                BTreeMap::from([("empty".into(), directory), ("full".into(), populated)]),
+                Rc::new(TreeNodes::from([
+                    ("empty".into(), directory),
+                    ("full".into(), populated),
+                ])),
             ),
-            (empty, BTreeMap::new()),
-            (full, BTreeMap::from([("file".into(), node("file", NodeType::File))])),
+            (empty, Rc::new(TreeNodes::new())),
+            (
+                full,
+                Rc::new(TreeNodes::from([("file".into(), node("file", NodeType::File))])),
+            ),
         ]);
+        let empty_tree = Rc::new(TreeNodes::new());
         let reads = RefCell::new(BTreeMap::<TreeId, usize>::new());
-        let read = |id| -> Result<BTreeMap<String, Node>> {
+        let read = |id| -> Result<Rc<TreeNodes>> {
             match id {
-                None => Ok(BTreeMap::new()),
+                None => Ok(empty_tree.clone()),
                 Some(id) => {
                     *reads.borrow_mut().entry(id).or_default() += 1;
                     Ok(trees[&id].clone())
@@ -4988,6 +5388,76 @@ mod tests {
         assert_eq!(fs::read_to_string(&real)?, "new");
         assert_eq!(fs::metadata(&real)?.permissions().mode() & 0o777, 0o640);
         assert_eq!(fs::read_dir(tmp.path())?.count(), 2); // no temp file left
+        Ok(())
+    }
+
+    #[test]
+    fn diff_deleted_skips_omacloud_subtree_and_reports_deleted_leaf_sizes() -> Result<()> {
+        let id = |byte: u8| -> TreeId { TreeId::from(format!("{byte:02x}").repeat(32).parse::<Id>().unwrap()) };
+        let root_a = id(1);
+        let root_b = id(2);
+        let oma_a = id(3);
+        let oma_b = id(4);
+        let docs_a = id(5);
+        let docs_b = id(6);
+        let file = |name: &str, size: u64| {
+            let m = Metadata {
+                size,
+                ..Metadata::default()
+            };
+            Node::new_node(OsStr::new(name), NodeType::File, m)
+        };
+        let dir = |name: &str, sub: TreeId| {
+            let mut n = Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default());
+            n.subtree = Some(sub);
+            n
+        };
+        let trees = BTreeMap::from([
+            (
+                root_a,
+                Rc::new(TreeNodes::from([
+                    (".omacloud".into(), dir(".omacloud", oma_a)),
+                    ("Documents".into(), dir("Documents", docs_a)),
+                ])),
+            ),
+            (
+                root_b,
+                Rc::new(TreeNodes::from([
+                    (".omacloud".into(), dir(".omacloud", oma_b)),
+                    ("Documents".into(), dir("Documents", docs_b)),
+                ])),
+            ),
+            (oma_a, Rc::new(TreeNodes::from([("s".into(), file("s", 10))]))),
+            (oma_b, Rc::new(TreeNodes::new())),
+            (
+                docs_a,
+                Rc::new(TreeNodes::from([("gone.txt".into(), file("gone.txt", 42))])),
+            ),
+            (
+                docs_b,
+                Rc::new(TreeNodes::from([("added.txt".into(), file("added.txt", 7))])),
+            ),
+        ]);
+        let empty = Rc::new(TreeNodes::new());
+        let reads = RefCell::new(BTreeSet::<TreeId>::new());
+        let read = |tid: Option<TreeId>| -> Result<Rc<TreeNodes>> {
+            match tid {
+                None => Ok(empty.clone()),
+                Some(tid) => {
+                    _ = reads.borrow_mut().insert(tid);
+                    Ok(trees[&tid].clone())
+                }
+            }
+        };
+        let mut events = BTreeMap::new();
+        _ = diff_deleted(&read, Some(root_a), Some(root_b), Path::new(""), &mut |p, ev| {
+            _ = events.insert(p, ev);
+        })?;
+        // `.omacloud` subtrees were never read
+        assert!(!reads.borrow().contains(&oma_a));
+        assert!(!reads.borrow().contains(&oma_b));
+        assert_eq!(events.get(Path::new("Documents/gone.txt")), Some(&Some(42)));
+        assert_eq!(events.get(Path::new("Documents/added.txt")), Some(&None));
         Ok(())
     }
 }

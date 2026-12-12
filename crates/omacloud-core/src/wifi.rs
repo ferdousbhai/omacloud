@@ -425,15 +425,18 @@ impl Group for Wifi {
                         .collect();
                     let refused = waiting.iter().find_map(|(_, w)| w.strip_prefix("refused: "));
                     // a network forgotten elsewhere and in use here
-                    let doc = merged::read(&mirror.join("networks.json"));
-                    let active = self.nm.active();
-                    let in_use = !waiting.is_empty()
-                        && saved.iter().any(|s| {
+                    let in_use = if waiting.is_empty() {
+                        false
+                    } else {
+                        let doc = merged::read(&mirror.join("networks.json"));
+                        let active = self.nm.active();
+                        saved.iter().any(|s| {
                             active.contains(&s.uuid)
                                 && s.network
                                     .as_ref()
                                     .is_ok_and(|n| doc.as_ref().is_some_and(|d| d.get(n.key()).is_none()))
-                        });
+                        })
+                    };
                     let state = match (waiting.is_empty(), refused) {
                         (true, _) => "synced",
                         (false, Some(_)) => "refused",
@@ -682,14 +685,13 @@ impl Manager for Nmcli {
 
     fn saved(&self) -> Result<Vec<Saved>> {
         let list = Self::run(&["-t", "-e", "yes", "-f", "TYPE,UUID", "connection", "show"], None)?;
-        let mut out = Vec::new();
-        for line in list.lines() {
-            let Some((kind, uuid)) = line.split_once(':') else {
-                continue;
-            };
-            if kind != "802-11-wireless" {
-                continue;
-            }
+        let uuids: Vec<&str> = list
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(kind, _)| *kind == "802-11-wireless")
+            .map(|(_, uuid)| uuid)
+            .collect();
+        let show = |uuid: &str| -> Result<Saved> {
             let text = Self::run(
                 &[
                     "-s",
@@ -707,9 +709,24 @@ impl Manager for Nmcli {
                 ],
                 None,
             )?;
-            out.push(parse(uuid, &text));
+            Ok(parse(uuid, &text))
+        };
+        if uuids.len() <= 1 {
+            return uuids.into_iter().map(show).collect();
         }
-        Ok(out)
+        // Querying many saved networks sequentially spends tens of milliseconds per nmcli call.
+        let chunk = uuids.len().div_ceil(8.min(uuids.len()));
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = uuids
+                .chunks(chunk)
+                .map(|part| scope.spawn(move || part.iter().map(|u| show(u)).collect::<Result<Vec<_>>>()))
+                .collect();
+            let mut out = Vec::with_capacity(uuids.len());
+            for w in workers {
+                out.extend(w.join().expect("nmcli saved worker")?);
+            }
+            Ok(out)
+        })
     }
 
     fn active(&self) -> Vec<String> {

@@ -15,7 +15,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 pub const TEMP_PREFIX: &str = ".~omacloud-";
 
 /// Rules file at the root of a synced folder.
-const FOLDER_FILE: &str = ".omacloudignore";
+pub(crate) const FOLDER_FILE: &str = ".omacloudignore";
 
 /// Always ignored: our temp files, editor swap files, desktop junk, and, as
 /// in iCloud, anything named `*.nosync`: a file or folder that stays on this
@@ -87,6 +87,16 @@ impl Ignores {
             return true;
         }
         self.rules.matched_path_or_any_parents(rel, is_dir).is_ignore()
+    }
+
+    /// Like [`Self::is_ignored`], when every ancestor directory of `rel` has
+    /// already been verified not to be ignored (during a top-down tree walk).
+    #[must_use]
+    pub(crate) fn is_entry_ignored(&self, rel: &Path, file_name: &std::ffi::OsStr, is_dir: bool) -> bool {
+        if file_name.to_string_lossy().starts_with(TEMP_PREFIX) {
+            return true;
+        }
+        self.rules.matched(rel, is_dir).is_ignore()
     }
 }
 

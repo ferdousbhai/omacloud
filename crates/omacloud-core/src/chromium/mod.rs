@@ -159,10 +159,22 @@ fn stamp(path: &Path) -> Stamp {
         .and_then(|m| Some((m.len(), m.modified().ok()?)))
 }
 
+/// Extracted views of a profile's `Preferences` file, cached while its stamp
+/// stays unchanged so `preferences.json`, `extensions.json` and `missing` don't
+/// reparse the multi-megabyte JSON file repeatedly.
+#[derive(Debug, Clone)]
+struct PrefsInfo {
+    preferences: Value,
+    extensions: Value,
+    installed_ext_ids: BTreeSet<String>,
+    removed_ext_ids: BTreeSet<String>,
+}
+
 #[derive(Debug, Default)]
 struct Cache {
     profiles: Option<(Stamp, Vec<(String, String)>)>,
     docs: BTreeMap<String, (Vec<Stamp>, Option<Value>)>,
+    prefs: BTreeMap<PathBuf, (Stamp, Option<PrefsInfo>)>,
 }
 
 impl Chromium {
@@ -261,6 +273,62 @@ impl Chromium {
         Some((self.data.join(&dir), dir, kind))
     }
 
+    /// Extracted preferences and extension info for `profile`, cached by file stamp.
+    fn prefs_info(&self, profile: &Path) -> Result<Option<PrefsInfo>> {
+        let path = profile.join("Preferences");
+        let now = stamp(&path);
+        if let Some((_, info)) = self
+            .cache
+            .lock()
+            .expect("not poisoned")
+            .prefs
+            .get(profile)
+            .filter(|(s, _)| *s == now)
+        {
+            return Ok(info.clone());
+        }
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                _ = self
+                    .cache
+                    .lock()
+                    .expect("not poisoned")
+                    .prefs
+                    .insert(profile.to_path_buf(), (now, None));
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+            // mid-write or damaged: don't cache so the next look tries again
+            return Ok(None);
+        };
+        let installed_ext_ids = parsed
+            .pointer("/extensions/settings")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let removed_ext_ids = parsed
+            .pointer("/extensions/external_uninstalls")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let info = PrefsInfo {
+            preferences: capture_preferences(&parsed),
+            extensions: capture_extensions(&parsed),
+            installed_ext_ids,
+            removed_ext_ids,
+        };
+        _ = self
+            .cache
+            .lock()
+            .expect("not poisoned")
+            .prefs
+            .insert(profile.to_path_buf(), (now, Some(info.clone())));
+        Ok(Some(info))
+    }
+
     /// A document from the profile's files.
     fn read_doc(&self, profile: &Path, dir: &str, kind: &str) -> Result<Option<Value>> {
         let json = |file: &str| -> Result<Option<Value>> {
@@ -276,8 +344,8 @@ impl Chromium {
                 .map(|f| serde_json::to_value(bookmarks::capture(&f)))
                 .transpose()?,
             "search-engines.json" => search::capture(&profile.join("Web Data"), &self.scratch.join(dir))?,
-            "preferences.json" => json("Preferences")?.map(|p| capture_preferences(&p)),
-            _ => json("Preferences")?.map(|p| capture_extensions(&p)),
+            "preferences.json" => self.prefs_info(profile)?.map(|i| i.preferences),
+            _ => self.prefs_info(profile)?.map(|i| i.extensions),
         })
     }
 
@@ -295,22 +363,15 @@ impl Chromium {
     /// Extensions in `mirror` this profile doesn't have, wasn't given to
     /// install, and wasn't told to forget (uninstalled here).
     fn missing(&self, profile: &Path, mirror: &Value) -> Vec<String> {
-        let prefs = Self::preferences(profile);
-        let here: BTreeSet<String> = prefs
-            .as_ref()
-            .and_then(|p| p.pointer("/extensions/settings"))
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        let removed: BTreeSet<String> = prefs
-            .as_ref()
-            .and_then(|p| p.pointer("/extensions/external_uninstalls"))
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
+        let info = self.prefs_info(profile).ok().flatten();
         Self::ids(Some(mirror))
             .into_iter()
-            .filter(|id| valid_id(id) && !here.contains(id) && !removed.contains(id))
+            .filter(|id| {
+                valid_id(id)
+                    && info
+                        .as_ref()
+                        .is_none_or(|i| !i.installed_ext_ids.contains(id) && !i.removed_ext_ids.contains(id))
+            })
             .collect()
     }
 

@@ -266,21 +266,35 @@ impl EpochChain {
     ///
     /// An [`EpochError`], or an I/O error.
     pub fn advance(&mut self, coord: &dyn Coordinator, devices: &DeviceChain) -> Result<()> {
-        let served = coord.epochs()?;
+        let served = coord.epoch_head()?;
         let known = self.records.len() as u64;
-        if (served.len() as u64) < known {
-            return Err(EpochError::Rollback {
-                known,
-                served: served.len() as u64,
+        match (self.records.last(), &served) {
+            (Some(_), None) => {
+                return Err(EpochError::Rollback { known, served: 0 }.into());
             }
-            .into());
+            (Some(k), Some(s)) if s.epoch < k.epoch => {
+                return Err(EpochError::Rollback {
+                    known,
+                    served: s.epoch + 1,
+                }
+                .into());
+            }
+            (Some(k), Some(s)) if s.epoch == k.epoch => {
+                if s != k {
+                    return Err(EpochError::Broken { epoch: s.epoch }.into());
+                }
+                return Ok(());
+            }
+            (None, None) => return Ok(()),
+            _ => {}
         }
-        for (i, rec) in served.into_iter().enumerate() {
-            match self.records.get(i) {
-                Some(mine) if *mine == rec => {}
-                Some(_) => return Err(EpochError::Broken { epoch: rec.epoch }.into()),
-                None => self.push(rec, devices)?,
-            }
+        for rec in coord.epochs_since(known)? {
+            self.push(rec, devices)?;
+        }
+        if let Some(s) = served
+            && self.current().is_none_or(|c| c < s.epoch)
+        {
+            return Err(EpochError::Broken { epoch: s.epoch }.into());
         }
         Ok(())
     }
@@ -421,6 +435,36 @@ mod tests {
             chain.clone().push(stale, &devices),
             Err(EpochError::UntrustedSigner { epoch: 2 })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn advance_reads_head_alone_when_current_and_only_new_epochs_when_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let coord = crate::DirCoordinator::new(dir.path())?;
+        let (root, a) = (key(), key());
+        let mut devices = DeviceChain::new(&public_hex(&root));
+        devices.push(genesis(&root, &a, "a")).unwrap();
+        let s = |p: &str| EpochSecret {
+            password: p.into(),
+            key: MasterKey::new(),
+        };
+        let r0 = EpochRecord::next(&a, None, 0, &devices, &s("zero"), BTreeMap::new())?;
+        assert!(coord.append_epoch(&r0)?);
+
+        let mut chain = EpochChain::default();
+        chain.advance(&coord, &devices)?;
+        assert_eq!(chain.current(), Some(0));
+        // Already up to date: stays at 0.
+        chain.advance(&coord, &devices)?;
+        assert_eq!(chain.current(), Some(0));
+
+        // Append epoch 1 and advance incrementally.
+        let r1 = EpochRecord::next(&a, Some(&r0), 2, &devices, &s("one"), BTreeMap::new())?;
+        assert!(coord.append_epoch(&r1)?);
+        chain.advance(&coord, &devices)?;
+        assert_eq!(chain.current(), Some(1));
+        assert_eq!(chain.records.len(), 2);
         Ok(())
     }
 }

@@ -14,7 +14,7 @@
 //! ID without waiting on `files.list` indexing.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -1224,6 +1224,8 @@ pub struct GdriveCoordinator {
     client: GdriveClient,
     account: Mutex<Option<AccountIds>>,
     logs: Mutex<HashMap<&'static str, LogState>>,
+    /// Logs just synced by `look_ahead`, reused by the first read of each.
+    fresh: Mutex<HashSet<&'static str>>,
     touched: Mutex<Option<String>>,
 }
 
@@ -1244,6 +1246,7 @@ impl GdriveCoordinator {
             client,
             account: Mutex::new(None),
             logs: Mutex::new(HashMap::new()),
+            fresh: Mutex::new(HashSet::new()),
             touched: Mutex::new(None),
         })
     }
@@ -1317,7 +1320,13 @@ impl GdriveCoordinator {
     }
 
     fn sync_log(&self, kind: &'static str) -> Result<Option<LogState>> {
-        let mut state = match self.logs.lock().unwrap().get(kind).cloned() {
+        let existing = self.logs.lock().unwrap().get(kind).cloned();
+        if let Some(state) = existing.as_ref()
+            && self.fresh.lock().unwrap().remove(kind)
+        {
+            return Ok(Some(state.clone()));
+        }
+        let mut state = match existing {
             Some(existing) => existing,
             None => {
                 let Some(acc) = self.load_account_ids()? else {
@@ -1597,6 +1606,36 @@ impl Coordinator for GdriveCoordinator {
         Ok(())
     }
 
+    fn look_ahead(&self, _ends: &BTreeMap<String, u64>) -> Result<BTreeMap<String, u64>> {
+        const LOGS: [&str; 4] = ["devices", "epochs", "keys", "heads"];
+        self.look_again();
+        // Resolve account.json once up front so the 4 log syncs don't race to do it.
+        if self.load_account_ids()?.is_none() {
+            return Ok(BTreeMap::new());
+        }
+        let found = std::thread::scope(|scope| {
+            let lookers: Vec<_> = LOGS
+                .map(|kind| {
+                    scope.spawn(move || {
+                        self.sync_log(kind)
+                            .map(|state| (kind, state.map_or(0, |s| s.last_seq())))
+                    })
+                })
+                .into_iter()
+                .collect();
+            lookers
+                .into_iter()
+                .map(|l| l.join().expect("gdrive look_ahead"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        self.fresh.lock().unwrap().extend(LOGS);
+        Ok(found.into_iter().map(|(kind, seq)| (kind.to_string(), seq)).collect())
+    }
+
+    fn look_again(&self) {
+        self.fresh.lock().unwrap().clear();
+    }
+
     fn head(&self) -> Result<Option<Head>> {
         self.latest("heads")
     }
@@ -1701,6 +1740,14 @@ impl Coordinator for GdriveCoordinator {
 
     fn epochs(&self) -> Result<Vec<EpochRecord>> {
         self.after("epochs", 0)
+    }
+
+    fn epoch_head(&self) -> Result<Option<EpochRecord>> {
+        self.latest("epochs")
+    }
+
+    fn epochs_since(&self, from: u64) -> Result<Vec<EpochRecord>> {
+        self.after("epochs", from)
     }
 
     fn append_epoch(&self, record: &EpochRecord) -> Result<bool> {
