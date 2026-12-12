@@ -1,230 +1,73 @@
 # Contributing
 
-The layout is in [AGENTS.md](AGENTS.md#layout), the design in [docs/design.md](docs/design.md),
-and the work ahead in the issues.
+See [AGENTS.md](AGENTS.md#layout) for repo layout and [docs/design.md](docs/design.md) for architecture.
 
-## Before a commit
+## Local checks
 
-`bin/check` runs everything below and the end to end and packaging
-checks. The pre-push hook (`git config core.hooksPath .githooks` once per
-clone) runs `bin/check --changed`: the groups of checks that the files changed
-since what the remote has can reach, named first as `run` or `skip` with the
-reason. The rules are a table in `bin/check-changed`; a path it has no rule
-for, a base it can't find, or `CHECK_ALL=1` runs everything.
-`bin/check --changed --list [BASE]` only says what would run.
+Enable the pre-push hook once per clone: `git config core.hooksPath .githooks` (runs `bin/check --changed` against remote base; `NO_CHECK=1` skips; `CHECK_ALL=1` forces all groups; `bin/check --changed --list [BASE]` previews). Rules live in `bin/check-changed`; unmapped paths trigger a full run.
 
 ```sh
-cargo fmt --all                                        # CI checks it
+bin/check                                                    # full suite
+cargo fmt --all                                              # CI checks formatting
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+cd server && npm ci && npm run check                         # Worker types + tests (deploy: server/deploy.sh)
 ```
 
-The GTK app needs `gtk4` (CI installs `libgtk-4-dev`); cargo fetches
-[omui](https://github.com/ferdousbhai/omui), its look and widgets, at the
-revision pinned in `crates/omacloud-app/Cargo.toml`. After changing `server/`, run `npm run check` there
-(types and unit tests). Deploy with `server/deploy.sh`.
+- `omacloud-app` requires `gtk4` (`libgtk-4-dev`) and fetches `omui` at the revision pinned in `crates/omacloud-app/Cargo.toml`.
+- If `/tmp` is small, set `CARGO_TARGET_DIR` under `~/.cache`.
+- OpenDAL builds include S3 and patched Dropbox only (omits REST, rclone, and other backends; see `vendor/rustic_backend/OMACLOUD.md` and `vendor/opendal-service-dropbox/OMACLOUD.md`). Local paths need no remote backend.
 
-## Storage backend features
+## End-to-end and provider tests
 
-Builds include two OpenDAL services, S3 for buckets and Dropbox (patched, see
-`vendor/opendal-service-dropbox/OMACLOUD.md`). Local repository paths (development and tests) need none. Other OpenDAL
-providers, REST and rclone are left out, to keep their protocol stacks out
-of the build; the manifest-only patch that allows it is documented in
-`vendor/rustic_backend/OMACLOUD.md`.
+- `scripts/s3-sync.sh [omacloud-bin]`: full bucket lifecycle on `scripts/fake-s3.py` (convergence, rotation, `--coordination-bucket`, key rotation). `fake-s3.py` enforces create-only writes and retired keys without checking signatures; verify a real S3 provider with 3 empty buckets:
+  ```sh
+  S3_ENDPOINT=... S3_KEY=... S3_SECRET=... S3_KEY2=... S3_SECRET2=... \
+  S3_BUCKET=... S3_BUCKET2=... S3_BUCKET3=... scripts/s3-sync.sh
+  ```
+- `scripts/restic-compat.sh`: restores via upstream `restic` (set `RESTIC` to a wrapper if needed). `bin/check` requires `restic` unless `NO_RESTIC=1`.
+- `scripts/s3-choices.sh`, `scripts/gdrive-sync.sh` (`fake-gdrive.py`), `scripts/hosted-storage.sh` (`scripts/hosted/fake-site.py`): daemon/provider E2E checks in `bin/check`.
+- `scripts/dropbox-sync.sh`: manual real-Dropbox test (requires browser OAuth; not in `bin/check`).
+- `scripts/web-files.sh`: builds WASM (`rustup target add wasm32-unknown-unknown` once), runs `fake-s3.py` with CORS and a daemon, and tests full read/upload round-trip. For real Dropbox, test with `init --provider dropbox --root /some-test-folder`.
+- `scripts/bar-widget.sh`: runs `qmllint` and headless Quickshell against `scripts/bar-widget/` stand-ins. Test locally on your bar with `OMACLOUD_BAR_PLUGIN=$PWD/contrib/omarchy-plugin target/debug/omacloud bar on`, write test lines to `$XDG_RUNTIME_DIR/omacloud/bar.json` (`{"state":"syncing","text":"x","at":<unix>}`), then `omacloud bar off` and remove `bar-decided` from the data dir.
 
-## Dropbox in development
+## App QA and previews
 
-`scripts/dropbox-sync.sh` runs an account on a real Dropbox, in a test folder of the
-app's. It needs someone at a browser to allow Omacloud, so it's not in `bin/check`.
+- **Scripted QA:** `crates/omacloud-app/dev/qa.sh <app> <script> [dir]` drives a `--features qa` build through `dev/qa/*.jsonl` on a private `gtk4-broadwayd` display against `dev/fake-omacloud` (no windows opened; any GLib warning fails). Release builds omit `qa`. `docs/overview.png` comes from `dev/qa/account.jsonl`'s `overview.png`.
+- **Visual previews:** `crates/omacloud-app/dev/preview.sh <dir> [theme-dir]` runs in nested Hyprland with private `HOME`/DBus against `dev/fake-omacloud` (controlled via `OMACLOUD_PREVIEW_STEPS`; logs CLI calls to `<dir>/calls.log`).
+- **Manual run:** set `OMACLOUD_CONFIG`, `OMACLOUD_BIN`, and optionally `OMACLOUD_APP`, then run `target/debug/omacloud open [page]`. Turn off the setup wizard's settings switch before Continue on real test storage so host Wi-Fi keys are not uploaded.
 
-## Buckets in development
+## Packaging and link checks
 
-`scripts/s3-sync.sh [path/to/omacloud]`, which `bin/check` runs, takes accounts
-through everything in a bucket: two computers converging, a rotation, a second
-bucket for records, and a lost computer cut off by a key change. It runs
-on `scripts/fake-s3.py`, a stand-in that needs nothing installed and enforces
-create-only writes and retired keys, but checks no signatures: it proves how
-Omacloud uses S3, not that a provider accepts it. To prove a provider, give it one:
+`bin/check` runs all `scripts/tests/*.py` suites: `installer.py` (arch selection, repo migration, `[omarchy]` deferral), `verify-release.py`, `omarchy-recipe.py` (parity between `pkgbuild/PKGBUILD` and `packaging/omarchy-pkgs/omacloud/PKGBUILD`), `omarchy-pkgs.py`, `check-links.py`, `install-command.py`, and `release-ci.py`.
 
-```sh
-S3_ENDPOINT=... S3_KEY=... S3_SECRET=... S3_KEY2=... S3_SECRET2=... \
-S3_BUCKET=... S3_BUCKET2=... S3_BUCKET3=... scripts/s3-sync.sh
-```
-
-The buckets must be empty. `crates/omacloud-core/tests/bucket.rs` runs the
-coordinator against an in-process S3 stand-in.
-
-## End to end scripts
-
-- `scripts/s3-sync.sh [path/to/omacloud]` (above) needs only a built CLI and
-  python3; with restic on PATH it also restores from the bucket with plain
-  restic, using what `export` prints.
-- `scripts/restic-compat.sh` needs restic on PATH; a wrapper around the
-  `restic/restic` image with paths mounted 1:1 works (name it in `RESTIC`).
-  `bin/check` fails without restic, so that a run that passes has restored;
-  `NO_RESTIC=1 bin/check` leaves the restore out on a machine that has none.
-- `scripts/s3-choices.sh` runs daemons on the same stand-in bucket, following
-  files and choices as they change.
-- `scripts/bar-widget.sh` lints the bar widget (`contrib/omarchy-plugin`) and
-  runs it in a Quickshell of its own with no display, on stand-ins for the
-  Omarchy shell's types (`scripts/bar-widget/`), handing it lines as the daemon
-  writes them. It needs quickshell and Qt 6's qmllint.
-- Where `/tmp` is small, put `CARGO_TARGET_DIR` under `~/.cache`.
-
-## The app without touching your desktop
-
-`crates/omacloud-app/dev/preview.sh <directory> [theme-dir]` runs the app in a
-nested Hyprland with a private home and session bus, on the made-up account
-`dev/fake-omacloud` answers with, and writes pictures of it: no real account,
-storage or setting is read. `OMACLOUD_PREVIEW_STEPS` says what to open, which
-keys to press and when to take a picture (the script's head lists the steps);
-`<directory>/calls.log` then lists every `omacloud` the app ran.
-`crates/omacloud-app/dev/qa.sh <app> <script> [directory]` drives an app built
-with `--features qa` through one of `dev/qa/*.jsonl` (omui's scripted QA: widgets
-found by role and name, clicks, keys, waits and shots) on the same made-up
-account, on a broadway display of its own: no window opens. `bin/check` runs
-every script; any GLib warning fails one. Release builds leave the feature off.
-The README's picture is `overview.png` as `dev/qa/account.jsonl` shoots it, of
-the made-up account, copied to `docs/overview.png`.
-Pictures of themes and of the real compositor stay `preview.sh`'s. To run the app
-by hand instead, `OMACLOUD_CONFIG` and `OMACLOUD_BIN` point it at a test account
-and a local build, and `target/debug/omacloud open devices` opens a page directly
-(it runs `target/debug/omacloud-app`, beside it; `OMACLOUD_APP` names another). The setup
-wizard's settings switch starts on, and even with a scratch `HOME` it would
-upload this computer's Wi-Fi passwords: turn it off before Continue when testing
-on real storage.
-
-## Secrets
-
-Secrets never go on a command line, where other processes can read them:
-they come from the environment or a prompt that doesn't echo.
-[AGENTS.md](AGENTS.md#conventions) lists the variables.
-
-## Shell hygiene
-
-- Kill test processes by exact name (`pkill -x`) or PID; a `pkill -f`
-  pattern can match the shell running it.
-- Guard `rm -rf` paths built from variables: `"${dir:?}"/...`.
-
-## The browser and the bar
-
-`scripts/web-files.sh` runs the browser page on a throwaway account: it
-builds the reader for WebAssembly (`rustup target add wasm32-unknown-unknown`
-once), starts the stand-in S3 with a rule for the page, runs a daemon for the
-account, and prints a web code and a web link to open. Uploading there
-exercises the whole way round: the page, the inbox, the daemon, the next sync,
-and the page again. Dropbox has no stand-in: an account made with
-`init --provider dropbox --root /some-test-folder` and the same page proves it,
-with someone to allow Omacloud in a browser.
-
-The bar widget is `contrib/omarchy-plugin`. `OMACLOUD_BAR_PLUGIN=$PWD/contrib/omarchy-plugin
-target/debug/omacloud bar on` puts the checkout's copy in your own bar; it reads
-`$XDG_RUNTIME_DIR/omacloud/bar.json`, which only the daemon of the default account
-writes, so write a line there by hand to see each state
-(`{"state":"syncing","text":"x","at":<now>}`). `omacloud bar off` takes it out again;
-then delete `bar-decided` from the data directory, so the packaged daemon shows its own.
-
-## Packaging checks
-
-`python3 scripts/tests/installer.py` checks architecture selection,
-repository migration, deferring to Omarchy's `[omarchy]` repository when it
-carries omacloud, and repeated installation with isolated files and
-commands. `python3 scripts/tests/verify-release.py` exercises the container verification
-commands, including wrong runtime/package architectures and embedded builder
-paths. `python3 scripts/tests/omarchy-recipe.py` checks that the Omarchy
-recipe builds the same package as `pkgbuild/PKGBUILD`, and
-`python3 scripts/tests/omarchy-pkgs.py` how a release reaches omarchy-pkgs
-(below). `python3 scripts/tests/check-links.py` checks `scripts/check-links.sh`, which both recipes run on
-the two programs the package installs and `bin/check` on the debug builds: the
-package is built once against the newest libraries and installed where they
-are older, so a program may link only the libraries that script names and need
-no glibc above 2.39. `bin/check` runs these checks locally before every push, and GitHub CI
-runs it in an Arch container: for a push to master the checks its changes reach
-(the run's summary says which were left out), and everything each night and
-when the workflow is started by hand. A release starts CI itself, so what it
-publishes has passed everything; then CI also tests on a native ARM runner and
-builds the packages.
+`scripts/check-links.sh 2.39` runs in both PKGBUILDs and on debug binaries in `bin/check`: binaries may link only allowlisted libraries and must not require glibc > 2.39. Adding a linked library is an explicit decision there.
 
 ## Releases
 
-First commit the version to master as "Release X.Y.Z": `version` in
-Cargo.toml, `cargo update --workspace` for Cargo.lock, and the changelog's
-`## Unreleased` renamed `## X.Y.Z (date)`. The script checks master has them,
-and master must not change again until it has published.
+1. Commit `Release X.Y.Z` to `master`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, and rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`.
+2. If `install.sh` changed, update its pinned version and SHA-256 across all pages (`README.md`, `plugin/skills/omacloud/SKILL.md`, `web/index.html`, `server/src/pages.ts`). `bin/check-install-command` verifies tagged pins against that tag's `install.sh` and untagged pins against the working tree, and forbids piping downloads into a shell anywhere outside `vendor/`.
+3. With the local GPG signing key imported (never leaves the host), run:
+   ```sh
+   scripts/release-ci.sh <version> [successful-ci-run-id]
+   ```
+   Requires `gh`, `curl`, `unzip`, `gpg`, `repo-add`, `bsdtar`, `python3`. Dispatches full `workflow_dispatch` CI on `master`, downloads native `x86_64`/`aarch64` packages, verifies provenance, signs packages and repo DBs, publishes the GitHub release, triggers `.github/workflows/release-verification.yml` (confirmed post-install defects delete the release/tag; infra/installer failures keep them), and runs `scripts/omarchy-pkgs.sh <version>` (updates `omacom/omarchy-pkgs#778` while open, or opens a PR only when the recipe changes beyond `pkgver`/`sha256sums`; supports `--dry-run`). Do not push to `master` while releasing.
 
-From a regular terminal with the existing signing key imported, publish
-packages built by a CI run that the script starts on master's commit:
+### Local package build and verification
 
-```sh
-scripts/release-ci.sh 0.0.14
-```
+- `scripts/build-package.sh <arch> <version> [out-dir]` matches CI's container build (needs Docker; ARM needs `ARM_VERIFY_IMAGE`).
+- `scripts/verify-release.sh` needs an Arch Linux ARM Docker image with `pacman` and `archlinuxarm-keyring`:
+  ```sh
+  curl -fL https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/omacloud-arch-arm.tar.gz
+  docker import --platform linux/arm64 /tmp/omacloud-arch-arm.tar.gz omacloud-arch-arm
+  ```
+- **Reproducibility** (from 0.0.4): binaries are byte-identical across builders (cargo path remapped to `/cargo`; only `.BUILDINFO`/`.MTREE` vary with build dir). Check with `makerepropkg` or:
+  ```sh
+  git clone --branch v<version> https://github.com/ferdousbhai/omacloud && cd omacloud/pkgbuild
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) makepkg --nocheck
+  ```
 
-This path needs gh, curl, unzip, GPG, repo-add, bsdtar, and Python; it does not need local
-Docker access or a Rust rebuild. It downloads both native packages, checks
-their source manifests and metadata, signs and verifies their signatures,
-and publishes the repository databases and installer at the tested commit.
-The signing key remains local. The Release verification workflow installs
-the signed release on native x86_64 and ARM runners; a confirmed defect after installation removes the release and tag.
-Infrastructure and installer failures retain them for investigation. Assets remain under dist for inspection.
-An existing successful CI run of master's commit can be named with a second argument.
-`python3 scripts/tests/release-ci.py` checks provenance, signing failures,
-and master changing while the release is being prepared.
+## Hygiene
 
-The install command in the README, the skill, the site's pages and each release's notes downloads a
-release's `install.sh` by its version and runs it only if its SHA-256 is the one written beside it;
-nothing pipes a download into a shell (`bin/check-install-command`, in every check). When pages pin
-an already-tagged release, `bin/check-install-command` verifies the SHA-256 against that tag's
-`install.sh` so unreleased edits to `install.sh` never break live install commands; when cutting a
-release whose `install.sh` changed, move the pin on every page to the version about to be released
-(which `bin/check-install-command` checks against this tree's `install.sh`, and `scripts/release-ci.sh`
-refuses a README that still names an earlier installer).
-
-Omarchy's `[omarchy]` repository builds Omacloud from the recipe in
-`packaging/omarchy-pkgs/omacloud`, which downloads the tag's source tarball;
-change it together with `pkgbuild/PKGBUILD`. After publishing,
-`scripts/release-ci.sh` runs `scripts/omarchy-pkgs.sh <version>`, which
-renders the recipe for the tag (pkgver, sha256 of the tarball) and, while
-omacom/omarchy-pkgs#778 is open, pushes it to that pull request's branch
-(`omacloud` on ferdousbhai/omarchy-pkgs). Once #778 is merged, Omarchy's
-sync-upstream bot bumps pkgver and sha256sums for each tag itself, so the
-script opens a pull request only when the recipe changed otherwise. It
-prints the next step; a failure only warns, and it can be rerun (with
-`--dry-run` to see what it would do).
-
-### Build or verify a package locally
-
-`scripts/build-package.sh <architecture> <version> [output-directory]` runs
-the same container build as CI's `packages` jobs; it needs Docker and
-`ARM_VERIFY_IMAGE` for an ARM build. The candidate tag is created inside the
-container and does not alter the checkout's tags.
-
-Publishing starts the Release verification workflow: it installs
-each architecture's package in a clean container, checks its package
-architecture and runs the CLI. To run `scripts/verify-release.sh` yourself,
-set `ARM_VERIFY_IMAGE` to an Arch Linux ARM image with pacman and
-archlinuxarm-keyring installed. For example, import the official [generic AArch64 root filesystem](https://archlinuxarm.org/platforms/armv8/generic):
-
-```sh
-curl -fL https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/omacloud-arch-arm.tar.gz
-docker import --platform linux/arm64 /tmp/omacloud-arch-arm.tar.gz omacloud-arch-arm
-```
-
-Then use `ARM_VERIFY_IMAGE=omacloud-arch-arm`. Docker needs native execution
-or configured emulation for both platforms. Verification pins the installer and repository assets to the release tag.
-Only a confirmed defect after installation removes the release and tag;
-infrastructure and installer failures retain them for investigation.
-
-## Checking a release
-
-From 0.0.4, builds are reproducible: two builds of the same tag give
-byte-identical binaries, wherever they run (the PKGBUILD maps the builder's
-cargo directory to `/cargo`). Only the package's `.BUILDINFO`, which records the build
-directory, and `.MTREE`, which hashes it, differ when the directory does.
-Arch's `makerepropkg` rebuilds a package in a clean chroot from its
-`.BUILDINFO` and compares; by hand:
-
-```sh
-git clone --branch v<version> https://github.com/ferdousbhai/omacloud && cd omacloud/pkgbuild
-SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) makepkg --nocheck
-# then compare usr/bin/* with the released package's
-```
+- Secrets come from env vars ([AGENTS.md](AGENTS.md#conventions)) or no-echo prompts, never CLI args.
+- Kill test processes with `pkill -x` or PID (never `pkill -f`); guard `rm -rf "${dir:?}"/...`.
