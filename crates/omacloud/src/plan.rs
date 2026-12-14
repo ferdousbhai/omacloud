@@ -97,9 +97,13 @@ impl Plan {
         )
     }
 
-    /// The same for a plan with storage, `100gb` or `500gb`.
-    pub fn subscribe_url_for(&self, plan: &str) -> String {
-        format!("{}?plan={plan}", self.subscribe_url())
+    /// The same for a plan with storage, `100gb` or `500gb` (monthly by default, or yearly).
+    pub fn subscribe_url_for(&self, plan: &str, yearly: bool) -> String {
+        if yearly {
+            format!("{}?plan={plan}&interval=year", self.subscribe_url())
+        } else {
+            format!("{}?plan={plan}", self.subscribe_url())
+        }
     }
 
     /// How much storage the plan paid for holds at the site, in bytes: 0 with
@@ -130,8 +134,12 @@ impl Plan {
     ///
     /// If there's no subscription or no such plan, the storage holds more
     /// than the plan's, or the site can't be reached.
-    pub fn change(&self, plan: &str) -> Result<Value> {
-        let body = serde_json::json!({ "plan": plan }).to_string();
+    pub fn change(&self, plan: &str, yearly: bool) -> Result<Value> {
+        let body = if yearly {
+            serde_json::json!({ "plan": plan, "interval": "year" }).to_string()
+        } else {
+            serde_json::json!({ "plan": plan }).to_string()
+        };
         self.call(reqwest::Method::POST, "/api/plan", Some(body))
     }
 

@@ -2192,41 +2192,75 @@ fn storage_row(ui: &Rc<Ui>, storage: &Value) -> Row {
     r
 }
 
-/// Choose a hosted plan (100 GB or 500 GB) and open Stripe's payment page in the browser.
+/// Choose a hosted plan (100 GB or 500 GB, yearly or monthly) and open Stripe's payment page in the browser.
 fn upgrade(ui: &Rc<Ui>) {
+    let dialog = Dialog::new(Some(""), Some(""));
+    dialog.add_response("cancel", "");
+    dialog.set_response_translated("cancel", "Cancel");
+    dialog.add_response("100gb", "");
+    dialog.set_response_appearance("100gb", Appearance::Suggested);
+    dialog.add_response("500gb", "");
+    dialog.set_close_response("cancel");
+
+    let (row, yearly_sw) = omui::switch_row(&tr("Pay yearly (save 18%)"), "", true);
+    let group = Group::new("", "");
+    group.add(&row.widget);
+    dialog.set_extra_child(Some(group.widget.upcast_ref()));
+
+    let set_labels = |dialog: &Dialog, yearly: bool| {
+        dialog.set_response_label(
+            "100gb",
+            &if yearly {
+                tr("100 GB ($39/yr)")
+            } else {
+                tr("100 GB ($3.99/mo)")
+            },
+        );
+        dialog.set_response_label(
+            "500gb",
+            &if yearly {
+                tr("500 GB ($99/yr)")
+            } else {
+                tr("500 GB ($9.99/mo)")
+            },
+        );
+    };
+    let sw_for_bind = yearly_sw.clone();
+    dialog.bind(move |dialog| {
+        dialog.set_heading(&tr("Upgrade storage"));
+        dialog.set_body(&tr(
+            "100 GB for $39 a year ($3.99/mo), or 500 GB for $99 a year ($9.99/mo). Renews until you end it; storage \
+             holding more than 1 GB is deleted if the subscription ends.",
+        ));
+        set_labels(dialog, sw_for_bind.is_active());
+    });
+    let dialog_for_sw = dialog.clone();
+    yearly_sw.connect_active_notify(move |sw| set_labels(&dialog_for_sw, sw.is_active()));
+
     let ui2 = ui.clone();
-    ui.confirm(
-        || tr("Upgrade storage"),
-        || {
-            tr(
-                "100 GB for $3.99 a month, or 500 GB for $9.99 a month. Renews monthly until you end it; storage \
-                 holding more than 1 GB is deleted if the subscription ends.",
-            )
-        },
-        &[
-            ("100gb", || tr("100 GB ($3.99/mo)"), Appearance::Suggested),
-            ("500gb", || tr("500 GB ($9.99/mo)"), Appearance::Default),
-        ],
-        move |plan| {
-            let ui = ui2.clone();
-            cli_then(
-                &["omacloud", "subscribe", "--plan", plan],
-                Vec::new(),
-                move |r| match r {
-                    Ok(data) => match data["url"].as_str() {
-                        Some(url) => {
-                            run_then(&["xdg-open", url], |_| {});
-                            ui.toast(&tr(
-                                "Pay in your browser. Your storage grows within a minute of paying.",
-                            ));
-                        }
-                        None => ui.toast(&tr("You're subscribed already")),
-                    },
-                    Err(e) => ui.toast(&e.shown()),
-                },
-            );
-        },
-    );
+    dialog.connect_response(move |_, plan| {
+        if plan != "100gb" && plan != "500gb" {
+            return;
+        }
+        let ui = ui2.clone();
+        let mut args = vec!["omacloud", "subscribe", "--plan", plan];
+        if yearly_sw.is_active() {
+            args.push("--yearly");
+        }
+        cli_then(&args, Vec::new(), move |r| match r {
+            Ok(data) => match data["url"].as_str() {
+                Some(url) => {
+                    run_then(&["xdg-open", url], |_| {});
+                    ui.toast(&tr(
+                        "Pay in your browser. Your storage grows within a minute of paying.",
+                    ));
+                }
+                None => ui.toast(&tr("You're subscribed already")),
+            },
+            Err(e) => ui.toast(&e.shown()),
+        });
+    });
+    dialog.present(&ui.window);
 }
 
 /// Move an active 100 GB subscription up to 500 GB, with Stripe prorating the rest of the month.

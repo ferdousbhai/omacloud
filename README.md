@@ -52,7 +52,7 @@ With no existing computer at hand, pass `--provider ...` and set `OMACLOUD_RECOV
 
 ## Storage at Omacloud
 
-1 GB free (no card). Paid plans: 100 GB for $3.99/mo or 500 GB for $9.99/mo via Stripe. Each account gets a dedicated Cloudflare R2 bucket and bucket-scoped key; computers talk to R2 directly with client-side encryption.
+1 GB free (no card). Paid plans: 100 GB for $3.99/mo ($39/yr) or 500 GB for $9.99/mo ($99/yr) via Stripe. Each account gets a dedicated Cloudflare R2 bucket and bucket-scoped key; computers talk to R2 directly with client-side encryption.
 
 - `omacloud subscribe --plan 100gb|500gb` opens Stripe checkout (prorated on upgrade); `omacloud subscription` shows status; `omacloud subscription manage` opens billing/cancellation.
 - When full (or when a change exceeds remaining space), local uploads wait while remote pulls continue. Free storage is checked daily: accounts holding over 3x their 1 GB quota lose their key until upgraded. Limit: 3 free accounts/day per network.

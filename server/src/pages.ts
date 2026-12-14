@@ -185,12 +185,12 @@ no subscription. One network can set up 3 free accounts a day. Once a day, Omacl
 account stores: if one stores more than three times its plan's space, its key is cancelled, and it gets no new one
 until a plan gives it room.</p>
 <h2>The subscription</h2>
-<p>SummonGhost, Inc. sells the subscription. It is more storage at Omacloud: 100&nbsp;GB for $3.99 a month, or
-500&nbsp;GB for $9.99 a month. Omacloud no longer runs a connector for agents with it. Stripe charges you each
-month until you end the subscription. You can change the plan with
-<code>omacloud subscribe --plan</code>; Stripe then adjusts the price for the rest of the month.
+<p>SummonGhost, Inc. sells the subscription. It is more storage at Omacloud: 100&nbsp;GB for $3.99 a month ($39 a
+year), or 500&nbsp;GB for $9.99 a month ($99 a year). Omacloud no longer runs a connector for agents with it. Stripe
+charges you each month or year until you end the subscription. You can change the plan with
+<code>omacloud subscribe --plan</code>; Stripe then adjusts the price for the rest of the period.
 You can end the subscription at any time with <code>omacloud subscription manage</code>. It then continues to the
-end of the month that you paid for. Payments are not refunded.</p>
+end of the period that you paid for. Payments are not refunded.</p>
 <p>When the storage is full, your computers stop sending changes until there is space again.</p>
 <h2>When the subscription ends</h2>
 <p>If the storage holds 1&nbsp;GB or less, it stays, as free storage. <strong>If it holds more, the storage is
@@ -230,7 +230,7 @@ export const llms = (env: Env) => {
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys sync too.
 > Earlier versions and deleted files stay for 30 days (every version from the last day, then one an hour for a
 > week, then one a day). Storage is either Omacloud's (1 GB free, then a subscription: 100 GB
-> for $3.99 a month, 500 GB for $9.99; nothing to set up) or the person's own: Google Drive (including Google One), Dropbox, an S3 bucket
+> for $3.99 a month or $39 a year, 500 GB for $9.99 a month or $99 a year; nothing to set up) or the person's own: Google Drive (including Google One), Dropbox, an S3 bucket
 > (Cloudflare R2, Hetzner or a different provider), or a drive or NAS, with no Omacloud account.
 > The storage format is plain restic, so restic or rustic can restore all data without Omacloud.
 

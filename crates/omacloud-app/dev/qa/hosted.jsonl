@@ -26,7 +26,7 @@
 {"do":"shot","path":"hosted-free.png"}
 {"do":"click","role":"button","name":"Upgrade"}
 {"do":"wait","dialog":"Upgrade storage"}
-{"do":"click","role":"button","name":"100 GB ($3.99/mo)"}
+{"do":"click","role":"button","name":"100 GB ($39/yr)"}
 {"do":"wait","dialog":null}
 {"do":"wait","toasts":["Pay in your browser. Your storage grows within a minute of paying."]}
 

@@ -193,11 +193,22 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const { p, asked, emptied, storedBytes } = tier();
 	p.buckets = { token: "r2", account: "acct" };
 	assert.equal((await call(p, `/subscribe/${id}?plan=2tb`)).status, 404);
+	assert.equal((await call(p, `/subscribe/${id}?plan=100gb&interval=week`)).status, 404);
 	assert.equal((await call(p, `/subscribe/${id}?plan=100gb`)).status, 303);
 	const checkout = asked[0].body as URLSearchParams;
 	assert.equal(checkout.get("success_url"), `${site}/subscribed?plan=100gb`);
 	assert.equal((await call(p, `/subscribe/${id}?plan=500gb`)).status, 303);
 	assert.equal((asked[1].body as URLSearchParams).get("line_items[0][price_data][unit_amount]"), "999");
+	// annual billing: $39/yr for 100 GB, $99/yr for 500 GB
+	assert.equal((await call(p, `/subscribe/${id}?plan=100gb&interval=year`)).status, 303);
+	const yearly100 = asked[2].body as URLSearchParams;
+	assert.equal(yearly100.get("line_items[0][price_data][unit_amount]"), "3900");
+	assert.equal(yearly100.get("line_items[0][price_data][recurring][interval]"), "year");
+	assert.equal(yearly100.get("subscription_data[metadata][interval]"), "year");
+	assert.equal((await call(p, `/subscribe/${id}?plan=500gb&interval=year`)).status, 303);
+	const yearly500 = asked[3].body as URLSearchParams;
+	assert.equal(yearly500.get("line_items[0][price_data][unit_amount]"), "9900");
+	assert.equal(yearly500.get("line_items[0][price_data][recurring][interval]"), "year");
 
 	// a subscription from before storage was sold names no plan, and has no storage
 	await subscribe(p);
@@ -243,14 +254,22 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await call(p, `/api/recovery/${"d".repeat(64)}`)).status, 404);
 
 	// a bigger plan, on the same subscription: Stripe is told the new price for its one item
-	const change = (plan: string) => call(p, "/api/plan", { method: "POST", key, body: JSON.stringify({ plan }) });
+	const change = (plan: string, interval?: string) => call(p, "/api/plan", { method: "POST", key, body: JSON.stringify(interval ? { plan, interval } : { plan }) });
 	assert.equal((await change("2tb")).status, 404);
+	assert.equal((await change("100gb", "week")).status, 404);
 	assert.deepEqual(await said(await change("100gb")), { plan: "100gb", changed: false });
-	assert.deepEqual(await said(await change("500gb")), { plan: "500gb", changed: true, cents: 999, storage: 500e9 });
+	assert.deepEqual(await said(await change("500gb")), { plan: "500gb", interval: "month", changed: true, cents: 999, storage: 500e9 });
 	const told = asked.filter((a) => a.url.endsWith("/v1/subscriptions/sub_1") && a.method === "POST").at(-1)?.body as URLSearchParams;
 	assert.equal(told.get("items[0][id]"), "si_1");
 	assert.equal(told.get("items[0][price_data][unit_amount]"), "999");
+	assert.equal(told.get("items[0][price_data][recurring][interval]"), "month");
 	assert.equal(told.get("metadata[plan]"), "500gb");
+	// switching to yearly billing on the same plan
+	assert.deepEqual(await said(await change("500gb", "year")), { plan: "500gb", interval: "year", changed: true, cents: 9900, storage: 500e9 });
+	const toldYearly = asked.filter((a) => a.url.endsWith("/v1/subscriptions/sub_1") && a.method === "POST").at(-1)?.body as URLSearchParams;
+	assert.equal(toldYearly.get("items[0][price_data][unit_amount]"), "9900");
+	assert.equal(toldYearly.get("items[0][price_data][recurring][interval]"), "year");
+	assert.equal(toldYearly.get("metadata[interval]"), "year");
 	assert.equal((await said(await call(p, "/api/subscription", { key }))).storage, 500e9);
 	// what Stripe then says about the subscription leaves the plan as it is
 	await fromStripe(p, "customer.subscription.updated", { id: "sub_1", status: "active", items: { data: [{ current_period_end: 1_802_000_000 }] } });

@@ -56,7 +56,7 @@ Show the restored copy first; overwrite live path only after owner confirmation 
 
 Agree on device name, folders, and settings sync first (`init` enables settings sync unless `--no-settings`). See [docs/providers.md](https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md).
 
-- **Hosted at Omacloud (1 GB free; 100 GB $3.99/mo, 500 GB $9.99/mo):** owner runs `omacloud init --provider omacloud` (or `--plan 100gb|500gb`; upgrade later with `omacloud subscribe --plan ...`). Warn before subscribing that accounts > 1 GB are deleted on cancellation.
+- **Hosted at Omacloud (1 GB free; 100 GB $3.99/mo or $39/yr, 500 GB $9.99/mo or $99/yr):** owner runs `omacloud init --provider omacloud` (or `--plan 100gb|500gb` with optional `--yearly`; upgrade later with `omacloud subscribe --plan ... [--yearly]`). Warn before subscribing that accounts > 1 GB are deleted on cancellation.
 - **Google Drive / Dropbox:** owner runs `omacloud init --provider gdrive` or `--provider dropbox` and authorizes in browser. Env overrides: `OMACLOUD_GDRIVE_CLIENT_ID`, `OMACLOUD_GDRIVE_CLIENT_SECRET`, `OMACLOUD_GDRIVE_REFRESH_TOKEN`, `OMACLOUD_DROPBOX_REFRESH_TOKEN`.
 - **S3 bucket:** owner creates private bucket/key, runs `omacloud init --provider r2 --account <id> --bucket <name> --access-key-id <id>` (or `hetzner --location fsn1`, or `s3 --endpoint <url>`).
 - **Local drive / NAS folder:** `omacloud init --provider folder --path <dir>` (requires hard links: ext4, btrfs, NFS; `no_hard_links` otherwise; `unavailable` when unmounted; no web access or `bucket` commands).

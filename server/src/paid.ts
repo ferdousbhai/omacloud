@@ -84,13 +84,15 @@ export interface Paid {
 	now: () => number;
 }
 
-// What's sold, a month: storage, `bytes` of it, priced to cover R2's with
-// room over.
-const PLANS: Record<string, { cents: number; bytes: number }> = {
-	"100gb": { cents: 399, bytes: 100e9 },
-	"500gb": { cents: 999, bytes: 500e9 },
+// What's sold: storage, `bytes` of it, billed monthly or yearly (two months off
+// yearly), priced to cover R2's with room over.
+type Interval = "month" | "year";
+const PLANS: Record<string, { month: number; year: number; bytes: number }> = {
+	"100gb": { month: 399, year: 3900, bytes: 100e9 },
+	"500gb": { month: 999, year: 9900, bytes: 500e9 },
 };
 const sold = (plan: unknown): plan is string => typeof plan === "string" && Object.hasOwn(PLANS, plan);
+const billingInterval = (value: unknown): Interval | null => (value === "month" || value === "year" ? value : null);
 // how much storage a subscriber's plan holds: none on one from before storage was sold
 const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].bytes : 0);
 // Storage for anyone who asks, with no subscription.
@@ -276,20 +278,23 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		const id = subscribing[1];
 		if (active(await p.store.subscriber(id))) return Response.redirect(`${p.site}/subscribed`, 303);
 		const plan = url.searchParams.get("plan") ?? "100gb";
+		const interval = billingInterval(url.searchParams.get("interval") ?? "month");
 		// storage is sold only where there are the means to give it
-		if (!sold(plan) || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
+		if (!sold(plan) || !interval || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
 		const session = await stripe(p, "checkout/sessions", {
 			mode: "subscription",
 			// the price is said here, not kept at Stripe: one place to change it
 			"line_items[0][price_data][product]": p.stripeProduct,
 			"line_items[0][price_data][currency]": "usd",
-			"line_items[0][price_data][unit_amount]": String(PLANS[plan].cents),
-			"line_items[0][price_data][recurring][interval]": "month",
+			"line_items[0][price_data][unit_amount]": String(PLANS[plan][interval]),
+			"line_items[0][price_data][recurring][interval]": interval,
 			"line_items[0][quantity]": "1",
 			client_reference_id: id,
 			"subscription_data[metadata][subscriber]": id,
 			"subscription_data[metadata][plan]": plan,
+			"subscription_data[metadata][interval]": interval,
 			"metadata[plan]": plan,
+			"metadata[interval]": interval,
 			success_url: `${p.site}/subscribed?plan=${plan}`,
 			cancel_url: `${p.site}/`,
 			"custom_text[submit][message]": WITH_STORAGE,
@@ -336,8 +341,9 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 		]);
 		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
 		const plan = sold(asked.plan) ? asked.plan : null;
-		if (!plan || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
-		if (plan === subscriber.plan) return json({ plan, changed: false });
+		const wantedInterval = asked.interval === undefined ? undefined : billingInterval(asked.interval);
+		if (!plan || wantedInterval === null || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
+		if (plan === subscriber.plan && wantedInterval === undefined) return json({ plan, changed: false });
 		if (kept && !kept.ended) {
 			const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
 			if (held.bytes > PLANS[plan].bytes) {
@@ -345,19 +351,24 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			}
 		}
 		const now = await stripe(p, `subscriptions/${subscriber.subscription}`);
-		const item = now.items?.data?.[0]?.id;
+		const itemObj = now.items?.data?.[0];
+		const item = itemObj?.id;
 		if (typeof item !== "string") throw new Error("Stripe named no item on the subscription");
+		const currentInterval = billingInterval(itemObj?.price?.recurring?.interval) ?? "month";
+		const interval: Interval = wantedInterval ?? currentInterval;
+		if (plan === subscriber.plan && interval === currentInterval) return json({ plan, interval, changed: false });
 		await stripe(p, `subscriptions/${subscriber.subscription}`, {
 			"items[0][id]": item,
 			"items[0][price_data][product]": p.stripeProduct,
 			"items[0][price_data][currency]": "usd",
-			"items[0][price_data][unit_amount]": String(PLANS[plan].cents),
-			"items[0][price_data][recurring][interval]": "month",
+			"items[0][price_data][unit_amount]": String(PLANS[plan][interval]),
+			"items[0][price_data][recurring][interval]": interval,
 			"metadata[subscriber]": id,
 			"metadata[plan]": plan,
+			"metadata[interval]": interval,
 		});
 		await p.store.putSubscriber({ ...subscriber, plan });
-		return json({ plan, changed: true, cents: PLANS[plan].cents, storage: PLANS[plan].bytes });
+		return json({ plan, interval, changed: true, cents: PLANS[plan][interval], storage: PLANS[plan].bytes });
 	}
 	if (path === "/api/portal" && req.method === "POST") {
 		const subscriber = await p.store.subscriber(id);

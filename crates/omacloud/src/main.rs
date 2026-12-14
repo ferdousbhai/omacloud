@@ -122,10 +122,13 @@ enum Cmd {
         #[command(flatten)]
         bucket: BucketArgs,
         /// With `--provider omacloud`: subscribe for more storage than the
-        /// free 1 GB, `100gb` ($3.99 a month) or `500gb` ($9.99), paid before
-        /// setting up goes on [default: free]
+        /// free 1 GB, `100gb` ($3.99/mo or $39/yr) or `500gb` ($9.99/mo or
+        /// $99/yr), paid before setting up goes on [default: free]
         #[arg(long)]
         plan: Option<String>,
+        /// With `--plan`: bill yearly ($39/yr for 100 GB, $99/yr for 500 GB)
+        #[arg(long)]
+        yearly: bool,
         /// For development, without a bucket: where the files live, a path
         /// (with --coordinator)
         #[arg(long)]
@@ -255,14 +258,17 @@ enum Cmd {
     ///
     /// It holds the key to your storage and the key to your files
     WebCode,
-    /// More storage at Omacloud: 100 GB for $3.99 a month, 500 GB for $9.99
+    /// More storage at Omacloud: 100 GB for $3.99/mo ($39/yr), 500 GB for $9.99/mo ($99/yr)
     ///
     /// Storage at Omacloud is free up to 1 GB. This shows the address where you pay; no account, no
     /// email kept here. With a subscription already, `--plan` moves it to another plan
     Subscribe {
-        /// `100gb` ($3.99 a month) or `500gb` ($9.99) [default: 100gb]
+        /// `100gb` ($3.99/mo or $39/yr) or `500gb` ($9.99/mo or $99/yr) [default: 100gb]
         #[arg(long)]
         plan: Option<String>,
+        /// Bill yearly ($39/yr for 100 GB, $99/yr for 500 GB)
+        #[arg(long)]
+        yearly: bool,
         /// Move to the plan without asking
         #[arg(long)]
         yes: bool,
@@ -1757,8 +1763,9 @@ fn init_target(
 }
 
 /// The plans with storage at Omacloud, and what the site's payment page
-/// charges for each.
-const STORAGE_PLANS: [(&str, &str, &str); 2] = [("100gb", "100 GB", "$3.99"), ("500gb", "500 GB", "$9.99")];
+/// charges for each (monthly, yearly).
+const STORAGE_PLANS: [(&str, &str, &str, &str); 2] =
+    [("100gb", "100 GB", "$3.99", "$39"), ("500gb", "500 GB", "$9.99", "$99")];
 
 /// "1 GB", "1.2 GB": a size the way the site's plans say theirs.
 fn gigabytes(bytes: f64) -> String {
@@ -1768,18 +1775,28 @@ fn gigabytes(bytes: f64) -> String {
 /// What makes room in full storage at Omacloud on `plan`, as the site names it.
 fn more_room(plan: &str) -> &'static str {
     match plan {
-        "free" => "`omacloud subscribe --plan 100gb` makes room: 100 GB for $3.99 a month",
-        "100gb" => "`omacloud subscribe --plan 500gb` makes room: 500 GB for $9.99 a month",
+        "free" => "`omacloud subscribe --plan 100gb` makes room: 100 GB for $3.99 a month ($39 a year with `--yearly`)",
+        "100gb" => {
+            "`omacloud subscribe --plan 500gb` makes room: 500 GB for $9.99 a month ($99 a year with `--yearly`)"
+        }
         _ => "deleting files makes room once their versions are 30 days old",
     }
 }
 
-fn storage_plan(name: Option<&str>) -> Result<(&'static str, &'static str, &'static str), CliError> {
+fn storage_plan(name: Option<&str>) -> Result<(&'static str, &'static str, &'static str, &'static str), CliError> {
     let name = name.unwrap_or(STORAGE_PLANS[0].0);
     STORAGE_PLANS
         .into_iter()
         .find(|(plan, ..)| *plan == name)
         .ok_or_else(|| fail::usage(format!("no plan is called {name}")).hint("`--plan 100gb` or `--plan 500gb`"))
+}
+
+fn plan_terms(monthly: &'static str, yearly_price: &'static str, yearly: bool) -> (&'static str, &'static str) {
+    if yearly {
+        (yearly_price, "year")
+    } else {
+        (monthly, "month")
+    }
 }
 
 /// Storage Omacloud runs (`--provider omacloud`): the site makes a bucket
@@ -1793,6 +1810,7 @@ fn hosted(
     paths: &Paths,
     given: &BucketArgs,
     plan_name: Option<&str>,
+    yearly: bool,
     recovery: Option<&str>,
 ) -> Result<(BucketArgs, String, plan::Plan, (String, u64))> {
     if given.bucket.is_some()
@@ -1827,7 +1845,7 @@ fn hosted(
         None => plan::Plan::make(&paths.subscription())?,
     };
     fs::write(paths.subscribing(), "")?;
-    if let Some((name, size, price)) = paying
+    if let Some((name, size, monthly, yearly_price)) = paying
         && plan.storage_paid() == 0
     {
         if recovery.is_some() {
@@ -1837,16 +1855,17 @@ fn hosted(
                     .into(),
             );
         }
+        let (price, period) = plan_terms(monthly, yearly_price, yearly);
+        let url = plan.subscribe_url_for(name, yearly);
         eprintln!(
-            "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month until \
+            "Storage at Omacloud: {size} for {price} a {period}, paid through Stripe. It renews each {period} until \
              you end it. If it ends while the storage holds more than the free 1 GB, what is stored there is \
              deleted: `omacloud export --to` copies it to storage of your own first.\n\nOpen this to subscribe, \
-             and setting up goes on by itself:\n\n     {}\n",
-            plan.subscribe_url_for(name)
+             and setting up goes on by itself:\n\n     {url}\n"
         );
         // the window runs this too, with nobody reading the terminal
         if loopback::on_desktop() {
-            loopback::open_browser(&plan.subscribe_url_for(name));
+            loopback::open_browser(&url);
         }
         let asked = Instant::now();
         while plan.storage_paid() == 0 {
@@ -2274,6 +2293,7 @@ fn run(cli: Cli) -> Out {
         Cmd::Init {
             bucket,
             plan: plan_name,
+            yearly,
             repo,
             coordinator,
             folders: chosen,
@@ -2315,9 +2335,9 @@ fn run(cli: Cli) -> Out {
                         return Err(fail::usage("storage at Omacloud takes no --coordinator or --repo").into());
                     }
                     let (bucket, secret, plan, initial) =
-                        hosted(&paths, &bucket, plan_name.as_deref(), recovery_code.as_deref())?;
+                        hosted(&paths, &bucket, plan_name.as_deref(), yearly, recovery_code.as_deref())?;
                     (bucket, Some(secret), Some(plan), Some(initial))
-                } else if plan_name.is_some() {
+                } else if plan_name.is_some() || yearly {
                     return Err(fail::usage("--plan goes with --provider omacloud").into());
                 } else {
                     (bucket, None, None, None)
@@ -2454,17 +2474,22 @@ fn run(cli: Cli) -> Out {
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
         Cmd::Status => status(&paths),
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
-        Cmd::Subscribe { plan: plan_name, yes } => {
-            // only a plan named moves a subscription there is
-            let named = plan_name.is_some();
-            let (name, size, price) = storage_plan(plan_name.as_deref())?;
+        Cmd::Subscribe {
+            plan: plan_name,
+            yearly,
+            yes,
+        } => {
+            // only a plan named or --yearly moves a subscription there is
+            let named = plan_name.is_some() || yearly;
+            let (name, size, monthly, yearly_price) = storage_plan(plan_name.as_deref())?;
+            let (price, period) = plan_terms(monthly, yearly_price, yearly);
             let plan = plan::Plan::make(&paths.subscription())?;
             fs::write(paths.subscribing(), "")?;
             let standing = plan.status().ok();
             let is_active = standing.as_ref().is_some_and(|s| s["active"] == json!(true));
-            // subscribed already, and another plan named: move to it
+            // subscribed already, and another plan or yearly interval named: move to it
             if named && is_active {
-                if standing.as_ref().is_some_and(|s| s["plan"] == json!(name)) {
+                if !yearly && standing.as_ref().is_some_and(|s| s["plan"] == json!(name)) {
                     return Ok(
                         Response::new(json!({ "plan": name, "changed": false }), "already on that plan")
                             .human(format!("You're on the {size} plan already.")),
@@ -2474,14 +2499,14 @@ fn run(cli: Cli) -> Out {
                     yes,
                     "changing the plan",
                     &format!(
-                        "Move your subscription to {size} of storage at {price} a month? Stripe charges or credits \
-                         the difference for the rest of this month."
+                        "Move your subscription to {size} of storage at {price} a {period}? Stripe charges or credits \
+                         the difference for the rest of this period."
                     ),
                 )?;
-                let said = plan.change(name)?;
+                let said = plan.change(name, yearly)?;
                 refresh_storage_standing(&paths);
                 return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
-                    "Your subscription is now {size} of storage at {price} a month."
+                    "Your subscription is now {size} of storage at {price} a {period}."
                 )));
             }
             if is_active {
@@ -2491,7 +2516,7 @@ fn run(cli: Cli) -> Out {
             if paths.hosted().exists() {
                 _ = fs::write(paths.subscribing(), "upgrading");
             }
-            let url = plan.subscribe_url_for(name);
+            let url = plan.subscribe_url_for(name, yearly);
             // free storage at Omacloud grows to the plan by itself
             let then = if paths.hosted().exists() {
                 "Your computers see the new plan within a minute of paying."
@@ -2499,18 +2524,20 @@ fn run(cli: Cli) -> Out {
                 "Then `omacloud init --provider omacloud` sets a computer up on it."
             };
             let other = if name == "500gb" {
-                "`--plan 100gb` is 100 GB for $3.99."
+                "`--plan 100gb` is 100 GB for $3.99/mo ($39/yr with `--yearly`)."
             } else {
-                "`--plan 500gb` is 500 GB for $9.99."
+                "`--plan 500gb` is 500 GB for $9.99/mo ($99/yr with `--yearly`)."
             };
-            Ok(
-                Response::new(json!({ "url": url, "plan": name }), "open the address to subscribe").human(format!(
-                    "Storage at Omacloud: {size} for {price} a month, paid through Stripe. It renews each month \
-                     until you end it (`omacloud subscription manage`). If it ends while the storage holds more \
-                     than the free 1 GB, that storage is deleted: `omacloud export --to` copies it to storage of \
-                     your own first.\n\n     {url}\n\n{then} {other}"
-                )),
+            Ok(Response::new(
+                json!({ "url": url, "plan": name, "interval": if yearly { "year" } else { "month" } }),
+                "open the address to subscribe",
             )
+            .human(format!(
+                "Storage at Omacloud: {size} for {price} a {period}, paid through Stripe. It renews each {period} \
+                 until you end it (`omacloud subscription manage`). If it ends while the storage holds more \
+                 than the free 1 GB, that storage is deleted: `omacloud export --to` copies it to storage of \
+                 your own first.\n\n     {url}\n\n{then} {other}"
+            )))
         }
         Cmd::Subscription { action } => {
             // nobody who never ran `subscribe` has one, and the site isn't asked
@@ -2563,7 +2590,7 @@ fn run(cli: Cli) -> Out {
                     refresh_storage_standing(&paths);
                     let human = if said["active"] == json!(true) {
                         match said["plan"].as_str().and_then(|p| storage_plan(Some(p)).ok()) {
-                            Some((_, size, price)) => format!("Subscribed ({size} plan, {price}/month)."),
+                            Some((_, size, price, _)) => format!("Subscribed ({size} plan, {price}/month)."),
                             None => "Subscribed.".to_string(),
                         }
                     } else if said["status"] == json!("none") && paths.hosted().exists() {
@@ -4486,7 +4513,7 @@ fn status(paths: &Paths) -> Out {
                 Some("free") | None => "free: `omacloud subscribe --plan 100gb` for 100 GB".to_string(),
                 Some(plan) => format!(
                     "the {} plan",
-                    storage_plan(Some(plan)).map_or(plan, |(_, size, _)| size)
+                    storage_plan(Some(plan)).map_or(plan, |(_, size, _, _)| size)
                 ),
             }
         );
