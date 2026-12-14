@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.47 (2026-12-14)
+
+- Elevated tonal UI in the GTK app on upgraded `omui`: polarity-aware tonal surfaces, flush 1px hairlines, and calmer active states.
+- Annual billing ($39/yr for 100 GB, $99/yr for 500 GB) across the Worker, CLI, GTK app, and web app.
+- Abuse protections: daily 3x quota cap on paid buckets, global free-bucket cap, and R2 request-flood revocation.
+- Obsidian web app redesign with refreshed vault views and share card.
+
 ## 0.0.46 (2026-12-14)
 
 - Hardened Google Drive range downloads: `gdrive.rs` now validates `206 Partial Content`, exact
