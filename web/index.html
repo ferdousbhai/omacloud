@@ -33,11 +33,11 @@
 <main id="signin">
 <header id="start-top"><div class="brand"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg><strong>omacloud</strong></div><nav><a id="open-files" href="#connect">Open your files</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></nav></header>
 <section id="hero">
-<p class="eyebrow">end-to-end encrypted · plain restic · omarchy</p>
+<p class="eyebrow">encrypted · plain restic · omarchy</p>
 <h1>Your Omarchy,<br>on every machine.</h1>
 <p class="lede">Files, settings, AI agents, and keys. 1 GB free at Omacloud, or free with Google Drive, Dropbox, or S3.</p>
 <div id="install">
-<div><code id="install-command" title="Copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
+<div><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
 <span>Open Omacloud from your launcher (Super+Space).</span>
 </div>
 </section>
@@ -45,16 +45,16 @@
 <section id="about">
 <h2>Sync for Omarchy computers</h2>
 <dl id="spec" class="ruled">
-<div><dt>Syncs</dt><dd>The folders you choose. Omarchy settings, Chromium, Wi-Fi, package lists. SSH and GPG keys.</dd></div>
-<div><dt>Encryption</dt><dd>End to end, on your computer. The storage cannot read your files or their names.</dd></div>
-<div><dt>Versions</dt><dd>Versions and deleted files stay 30 days. Plain restic: restore without Omacloud.</dd></div>
-<div><dt>AI agents</dt><dd>Claude Code, Codex, pi, opencode, Antigravity. Agents run the <code>omacloud</code> command.</dd></div>
+<div><dt>Syncs</dt><dd>Chosen folders, Omarchy settings, Chromium, Wi-Fi, packages, SSH and GPG keys.</dd></div>
+<div><dt>Encryption</dt><dd>Encrypted on your machine. Storage providers never see files or names.</dd></div>
+<div><dt>Versions</dt><dd>30 days of history and deleted files. Plain restic, restorable without Omacloud.</dd></div>
+<div><dt>AI agents</dt><dd>Claude Code, Codex, Antigravity, pi, opencode via the <code>omacloud</code> CLI.</dd></div>
 </dl>
 <h2>Price</h2>
 <div id="plans" class="ruled">
 <div><h3>Your storage</h3><p class="price">$0</p><p>Google Drive, Dropbox, S3, or a drive or NAS.</p></div>
 <div><h3>Omacloud Free</h3><p class="price">$0</p><p>1&nbsp;GB. Nothing to set up.</p></div>
-<div><h3>Omacloud Storage</h3><p class="price">$3.99 <span>a month</span></p><p>100&nbsp;GB · $9.99 for 500&nbsp;GB.</p></div>
+<div><h3>Omacloud Storage</h3><p class="price">$3.99 <span>/ mo</span></p><p>100&nbsp;GB · $9.99 for 500&nbsp;GB.</p></div>
 </div>
 <p class="fine">Canceling with more than 1&nbsp;GB stored deletes the storage. Export first: <code>omacloud export --to</code>.</p>
 <p class="links"><a href="#install">Install</a><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">Security design</a></p>
@@ -62,8 +62,8 @@
 <section id="files-access">
 <form id="connect" autocomplete="off">
 <h2>Open your files</h2>
-<label><span>Paste output of <code>omacloud web-code</code></span>
-<textarea id="pasted" rows="3" spellcheck="false" placeholder="omacloud-web-…"></textarea></label>
+<label><span><code>omacloud web-code</code></span>
+<textarea id="pasted" rows="3" spellcheck="false" placeholder="Paste a web code anywhere on this page"></textarea></label>
 <details id="byhand">
 <summary>Or enter S3 credentials manually</summary>
 <label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>

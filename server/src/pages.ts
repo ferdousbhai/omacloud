@@ -37,6 +37,7 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#08090c">
 <title>${safeTitle}</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
@@ -60,13 +61,13 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <style>
 :root { color-scheme: dark; --ground: #08090c; --side: #0e1017; --line: rgba(255, 255, 255, 0.08); --line-strong: rgba(255, 255, 255, 0.14); --ink: #f3f4f6; --soft: #8f95a3; --accent: #7aa2f7; --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace; }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.65 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; background: radial-gradient(68% 32rem at 50% 0, rgba(122, 162, 247, 0.06), transparent 72%), var(--ground); color: var(--ink); font: 16px/1.65 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
 header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .625rem 1.5rem; background: rgba(8, 9, 12, 0.72); border-bottom: 1px solid var(--line); -webkit-backdrop-filter: saturate(140%) blur(16px); backdrop-filter: saturate(140%) blur(16px); font-size: .875rem; }
 header a, footer a { color: var(--soft); text-decoration: none; transition: color .15s; }
 header a:hover, footer a:hover { color: var(--ink); }
 header .brand { display: flex; align-items: center; gap: .5rem; color: var(--ink); font-size: 1rem; font-weight: 500; letter-spacing: -0.02em; }
 header svg { fill: var(--ink); }
-main { max-width: 40rem; margin: 0 auto; padding: clamp(3rem, 10vh, 5.5rem) 1.5rem 4rem; }
+main { flex: 1; width: 100%; max-width: 40rem; margin: 0 auto; padding: clamp(3rem, 10vh, 5.5rem) 1.5rem 4rem; }
 h1 { margin: 0 0 .75rem; font-size: clamp(2rem, 7vw, 3rem); line-height: 1.05; font-weight: 500; letter-spacing: -0.04em; }
 h2 { margin: 2.5rem 0 .5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: 1rem; font-weight: 500; }
 p { margin: 0 0 1rem; color: var(--soft); }

@@ -42,8 +42,7 @@ const fill = (form, found) => {
 	for (const [name, value] of Object.entries(found)) if (form.elements[name]) form.elements[name].value = value || "";
 };
 
-$("pasted").addEventListener("input", (event) => {
-	const text = event.target.value.trim();
+function handleCode(text) {
 	const found = pasted(text);
 	const form = $("connect");
 	if (!found) {
@@ -61,6 +60,18 @@ $("pasted").addEventListener("input", (event) => {
 	}
 	if (found.endpoint && found.bucket && found.key && found.secret && unlocks) return openAccount(found);
 	status(`Found ${found.bucket}, but its key or the password is missing. Paste the full code.`);
+}
+
+$("pasted").addEventListener("input", (event) => handleCode(event.target.value.trim()));
+
+// Pasting a web code anywhere on the landing page opens the vault directly.
+document.addEventListener("paste", (event) => {
+	if ($("signin").hidden || event.target.closest("input, textarea")) return;
+	const text = event.clipboardData?.getData("text")?.trim();
+	if (!text || !pasted(text)) return;
+	event.preventDefault();
+	$("pasted").value = text;
+	handleCode(text);
 });
 
 // a field left empty while they're folded away: show them

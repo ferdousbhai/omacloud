@@ -71,6 +71,7 @@ code {
 	min-height: 100%;
 	display: flex;
 	flex-direction: column;
+	background: radial-gradient(68% 36rem at 50% 0, rgba(122, 162, 247, 0.08), transparent 72%), var(--ground);
 }
 #start-top {
 	position: sticky;
@@ -129,8 +130,8 @@ code {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
 	justify-items: center;
-	gap: 1.25rem;
-	padding: clamp(3.5rem, 10vh, 6.5rem) 1.5rem 0;
+	gap: 1.125rem;
+	padding: clamp(2.5rem, 7vh, 4.75rem) 1.5rem 0;
 	text-align: center;
 }
 .eyebrow,
@@ -221,12 +222,14 @@ code {
 
 #shot {
 	width: min(100% - 3rem, 62rem);
-	margin: clamp(3rem, 8vh, 5rem) auto 0;
+	margin: clamp(2rem, 5vh, 3.5rem) auto 0;
 	padding: 0.5rem;
-	background: var(--side);
+	background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.01)), var(--side);
 	border: 1px solid var(--line);
 	border-radius: 1rem;
-	box-shadow: 0 40px 120px -24px rgba(0, 0, 0, 0.85);
+	box-shadow:
+		inset 0 1px 0 rgba(255, 255, 255, 0.09),
+		0 40px 120px -24px rgba(0, 0, 0, 0.85);
 }
 #shot img {
 	display: block;
@@ -352,7 +355,7 @@ code {
 	border: 1px solid var(--line);
 	border-radius: 0.625rem;
 	color: var(--ink);
-	resize: vertical;
+	resize: none;
 	transition: border-color 0.15s;
 }
 #connect input:hover,

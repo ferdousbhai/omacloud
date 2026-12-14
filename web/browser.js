@@ -585,8 +585,12 @@ function show() {
 	selectedRow = null;
 
 	const items = $("items");
-	// pictures are looked at, not listed
-	items.className = place === "photos" ? "grid photos" : view;
+	const photos = place === "photos";
+	// pictures are looked at, not listed; hide list toggle and toolbar download there
+	items.className = photos ? "grid photos" : view;
+	const toggle = $("as-grid").parentElement;
+	if (toggle) toggle.hidden = photos;
+	$("download").hidden = photos;
 	$("as-grid").setAttribute("aria-pressed", view === "grid");
 	$("as-list").setAttribute("aria-pressed", view === "list");
 	$("sort").value = place ? placeSort : sort;
@@ -817,4 +821,15 @@ $("download").addEventListener("click", () => selected && act(() => download(sel
 $("items").addEventListener("keydown", (event) => {
 	if (event.key === "Enter" && selected) act(() => activate(selected));
 	if (event.key === "Backspace" && trail.length > 1) (trail.pop(), act(open));
+});
+// "/" focuses search inside the browser; Escape clears and leaves it
+document.addEventListener("keydown", (event) => {
+	if ($("browser").hidden || $("look").open || event.altKey || event.ctrlKey || event.metaKey) return;
+	if (event.key === "/" && !event.target.closest("input, textarea, select")) {
+		event.preventDefault();
+		$("filter").focus();
+	} else if (event.key === "Escape" && event.target === $("filter")) {
+		if ($("filter").value) ($("filter").value = "", show());
+		$("filter").blur();
+	}
 });
