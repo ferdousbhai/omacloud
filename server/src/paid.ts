@@ -186,30 +186,33 @@ async function sweep(p: Paid): Promise<void> {
 	);
 }
 
-// Once a day (index.ts's `scheduled`). Free storage that holds well over its quota, which a computer keeping to the
-// quota never puts there, has its keys taken back, and its row says so: no new key is handed out while it stays
-// over. Paid storage isn't looked at. What it does is logged (`say`). The free buckets each network was given are
-// forgotten after a day, and the emptied buckets of ended subscriptions are deleted.
+// Once a day (index.ts's `scheduled`). Any hosted storage that holds well over its plan's quota, which a computer
+// keeping to the quota never puts there, has its keys taken back, and its row says so: no new key is handed out
+// while it stays over. What it does is logged (`say`). The free buckets each network was given are forgotten after
+// a day, and the emptied buckets of ended subscriptions are deleted.
 export async function daily(p: Paid, say: (line: string) => void = console.log): Promise<void> {
 	await p.store.forgetFree(p.now() - DAY);
 	if (!p.buckets) return;
 	const buckets = p.buckets;
-	const free = (await p.store.inUse()).filter((kept) => standing(kept).plan === "free");
+	const activeBuckets = await p.store.inUse();
 	let taken = 0;
 	// one at a time: Cloudflare's analytics take only so many questions at once
-	for (const { status: _, plan: __, ...kept } of free) {
+	for (const row of activeBuckets) {
+		const { status: _, plan: __, ...kept } = row;
+		const { plan, quota } = standing(row);
 		try {
 			const held = await usage(buckets, p.fetch, kept.bucket, p.now());
-			if (!wellOver(held.bytes, FREE_BYTES)) continue;
+			if (!wellOver(held.bytes, quota)) continue;
 			await Promise.all([dropKey(buckets, p.fetch, kept.key), kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined]);
 			await p.store.putStorage({ ...kept, previous: null, overdrawn: p.now(), record: null });
 			taken++;
-			say(`took back the keys of ${kept.bucket}: it holds ${gb(held.bytes)}, over the free ${gb(FREE_BYTES)}`);
+			const label = plan === "free" ? `the free ${gb(quota)}` : `its ${gb(quota)} plan`;
+			say(`took back the keys of ${kept.bucket}: it holds ${gb(held.bytes)}, over ${label}`);
 		} catch (e) {
 			say(`couldn't check ${kept.bucket}: ${(e as Error).message}`);
 		}
 	}
-	say(`daily check: ${free.length} free buckets measured, the keys of ${taken} taken back`);
+	say(`daily check: ${activeBuckets.length} buckets measured, the keys of ${taken} taken back`);
 	await sweep(p);
 }
 
@@ -285,6 +288,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			"line_items[0][quantity]": "1",
 			client_reference_id: id,
 			"subscription_data[metadata][subscriber]": id,
+			"subscription_data[metadata][plan]": plan,
 			"metadata[plan]": plan,
 			success_url: `${p.site}/subscribed?plan=${plan}`,
 			cancel_url: `${p.site}/`,

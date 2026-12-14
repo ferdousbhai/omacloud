@@ -135,6 +135,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.equal(checkout.get("line_items[0][price_data][currency]"), "usd");
 	assert.equal(checkout.get("line_items[0][price_data][recurring][interval]"), "month");
 	assert.equal(checkout.get("subscription_data[metadata][subscriber]"), id);
+	assert.equal(checkout.get("subscription_data[metadata][plan]"), "100gb");
 	// the payment page itself says what ends with the subscription
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /holds more than the free 1 GB, it is deleted/);
 	// the connector alone, once sold, is no plan now
@@ -450,44 +451,53 @@ test("an IPv6 address counts as its /64", () => {
 	assert.equal(network("fe80::"), "fe80:0:0:0::/64");
 });
 
-test("the daily check takes back the keys of free storage well over 1 GB, and leaves paid storage alone", async () => {
+test("the daily check takes back the keys of storage well over its plan's quota, free or paid", async () => {
 	const { p, asked, held, clock } = freeTier();
 	const bucketOf = (i: string) => `omacloud-${i.slice(0, 32)}`;
 	// over three times the quota: a client that ignored it; asked twice, so it has a key before the last too.
-	// Two honest computers that each filled the room they last heard of stay
-	const [greedy, near, payer] = [keyOf(1), keyOf(2), keyOf(3)];
-	const [greedyId, nearId, payerId] = await Promise.all([greedy, near, payer].map(idOf));
+	// Honest computers within 3x of their plan's space stay
+	const [greedy, near, payer, abusivePayer] = [keyOf(1), keyOf(2), keyOf(3), keyOf(4)];
+	const [greedyId, nearId, payerId, abusivePayerId] = await Promise.all([greedy, near, payer, abusivePayer].map(idOf));
 	await ask(p, greedy);
 	await ask(p, greedy);
 	await ask(p, near);
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: payerId, customer: "cus_3", subscription: "sub_3", metadata: { plan: "100gb" } });
 	await ask(p, payer);
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: abusivePayerId, customer: "cus_4", subscription: "sub_4", metadata: { plan: "100gb" } });
+	await ask(p, abusivePayer);
 	held.set(bucketOf(greedyId), 3.2e9);
 	held.set(bucketOf(nearId), 2e9);
 	held.set(bucketOf(payerId), 150e9);
+	held.set(bucketOf(abusivePayerId), 350e9);
 	const lines: string[] = [];
 	const before = asked.length;
 	await daily(p, (line) => lines.push(line));
 	const since = asked.slice(before);
-	for (const k of ["key-1", "key-2"]) assert.ok(since.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
-	assert.equal(since.filter((a) => a.url.includes("/tokens/") && a.method === "DELETE").length, 2);
+	for (const k of ["key-1", "key-2", "key-5"]) assert.ok(since.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
+	assert.equal(since.filter((a) => a.url.includes("/tokens/") && a.method === "DELETE").length, 3);
 	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now, record: null });
 	assert.equal((await p.store.storage(nearId))?.overdrawn, 0);
-	// paid storage isn't even measured
+	assert.equal((await p.store.storage(payerId))?.overdrawn, 0);
+	assert.equal((await p.store.storage(abusivePayerId))?.overdrawn, clock.now);
 	const measured = since.filter((a) => a.url.endsWith("/graphql")).map((a) => JSON.parse(String(a.body)).variables.bucket);
-	assert.deepEqual(measured.sort(), [bucketOf(greedyId), bucketOf(nearId)].sort());
+	assert.deepEqual(measured.sort(), [bucketOf(greedyId), bucketOf(nearId), bucketOf(payerId), bucketOf(abusivePayerId)].sort());
 	assert.ok(lines.some((l) => l.includes(bucketOf(greedyId)) && l.includes("3.2 GB")), lines.join("\n"));
-	assert.ok(lines.some((l) => /2 free buckets measured, the keys of 1 taken back/.test(l)), lines.join("\n"));
+	assert.ok(lines.some((l) => l.includes(bucketOf(abusivePayerId)) && l.includes("350 GB")), lines.join("\n"));
+	assert.ok(lines.some((l) => /4 buckets measured, the keys of 2 taken back/.test(l)), lines.join("\n"));
 	// no new key while it stays over
 	const refused = await ask(p, greedy);
 	assert.equal(refused.status, 402);
 	const why = (await said(refused)).error;
 	assert.equal(why.code, "over_quota");
 	assert.match(why.message, /omacloud subscribe --plan 100gb/);
+	const paidRefused = await ask(p, abusivePayer);
+	assert.equal(paidRefused.status, 402);
+	assert.equal((await said(paidRefused)).error.code, "over_quota");
 	// once it doesn't come in again, the next day's check measures it no more
 	const later = asked.length;
 	await daily(p, () => {});
 	assert.ok(!asked.slice(later).some((a) => a.url.endsWith("/graphql") && String(a.body).includes(bucketOf(greedyId))));
+	assert.ok(!asked.slice(later).some((a) => a.url.endsWith("/graphql") && String(a.body).includes(bucketOf(abusivePayerId))));
 	// subscribed, it fits its plan: a key again, and the mark goes
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: greedyId, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
 	const back = await said(await ask(p, greedy));
