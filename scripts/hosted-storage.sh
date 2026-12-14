@@ -41,8 +41,9 @@ export OMACLOUD_SITE
 SITE2=http://127.0.0.1:$(cat "$work/site2-port")
 # nothing here may fall back on a key in the environment: the site gives it
 unset OMACLOUD_SECRET_ACCESS_KEY OMACLOUD_RECOVERY_CODE OMACLOUD_JOIN_CODE
-# and no browser is opened on the stand-in's payment page
-unset WAYLAND_DISPLAY DISPLAY
+# and no browser or desktop notification is opened on the stand-in's payment or quota tests
+export OMACLOUD_NO_NOTIFY=1
+unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
 
 # each computer's home is a directory of the test's, its Documents the folder that syncs
 at_home() {

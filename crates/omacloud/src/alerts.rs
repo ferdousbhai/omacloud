@@ -183,6 +183,9 @@ impl Alerts {
     /// Say that this device was removed. Waits for `notify-send` to hand
     /// it over, since the daemon exits right after.
     pub fn removed(&self) {
+        if notifications_muted() {
+            return;
+        }
         _ = Command::new("notify-send")
             .args([
                 "--app-name=Omacloud",
@@ -274,6 +277,9 @@ impl Alerts {
     /// Clicking the notification is its `default` action: the only one
     /// Omarchy's shell runs, as it shows no buttons.
     fn offer_folder(&self, home: &Path, name: &str) {
+        if notifications_muted() {
+            return;
+        }
         let (name, path) = (name.to_string(), home.join(name));
         let config = self.config.clone();
         std::thread::spawn(move || {
@@ -318,6 +324,9 @@ impl Alerts {
     /// person syncing their own computers wants to see. One notification a
     /// sync however many files; a click opens the folder they're in.
     pub fn arrived(&self, folder: &Path, arrived: &omacloud_core::Arrived) {
+        if notifications_muted() {
+            return;
+        }
         let (summary, body) = arrival_words(arrived);
         let open = folder.join(shared_folder(&arrived.files));
         std::thread::spawn(move || {
@@ -352,6 +361,9 @@ impl Alerts {
     /// hand it to the agent (as Omarchy hands it a crash): to find what
     /// writes the file, and ask the person whether to stop syncing it.
     pub fn noisy(&self, noisy: &omacloud_core::Noisy) {
+        if notifications_muted() {
+            return;
+        }
         let shown = noisy.on_disk.as_deref().map_or_else(
             || noisy.path.display().to_string(),
             |p| match std::env::var_os("HOME").map(PathBuf::from) {
@@ -397,6 +409,9 @@ impl Alerts {
     }
 
     fn show(&self, summary: &str, body: &str, page: &str) {
+        if notifications_muted() {
+            return;
+        }
         let (summary, body, page) = (summary.to_string(), body.to_string(), page.to_string());
         let config = self.config.clone();
         // `--action` waits for the notification to close; don't hold up sync
@@ -427,6 +442,11 @@ impl Alerts {
             }
         });
     }
+}
+
+/// Tests set `OMACLOUD_NO_NOTIFY=1` so simulated daemons never send alerts to the user's desktop.
+fn notifications_muted() -> bool {
+    std::env::var_os("OMACLOUD_NO_NOTIFY").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// What the person is told about a noisy file. The name is theirs to see,

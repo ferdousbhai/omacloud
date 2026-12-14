@@ -21,6 +21,7 @@ function memory(given: { address: string; at: number }[] = []): Store {
 				.filter((s) => !s.ended && !s.overdrawn)
 				.map((s) => ({ ...s, status: subscribers.get(s.subscriber)?.status ?? null, plan: subscribers.get(s.subscriber)?.plan ?? null })),
 		freeGiven: async (address, since) => given.filter((g) => g.address === address && g.at > since).length,
+		freeGivenTotal: async (since) => given.filter((g) => g.at > since).length,
 		noteFree: async (address, at) => void given.push({ address, at }),
 		forgetFree: async (before) => {
 			given.splice(0, given.length, ...given.filter((g) => g.at > before));
@@ -48,6 +49,7 @@ function tier() {
 	const emptied = { value: false };
 	const storedBytes = { payload: 41e9, metadata: 1e9 };
 	const held = new Map<string, number>();
+	const reqCounts = new Map<string, number>();
 	const given: { address: string; at: number }[] = [];
 	const clock = { now: 1_800_000_000 };
 	const net = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -59,8 +61,16 @@ function tier() {
 		// R2 and its keys, as storage.ts asks for them
 		if (url.endsWith("/graphql")) {
 			const bucket = JSON.parse(String(init?.body)).variables.bucket;
-			if (held.has(bucket)) {
-				return Response.json({ data: { viewer: { accounts: [{ stored: [{ max: { payloadSize: held.get(bucket), metadataSize: 0 } }], asked: [] }] } } });
+			if (held.has(bucket) || reqCounts.has(bucket)) {
+				const bytes = held.get(bucket) ?? 0;
+				const reqs = reqCounts.get(bucket) ?? 0;
+				return Response.json({
+					data: {
+						viewer: {
+							accounts: [{ stored: [{ max: { payloadSize: bytes, metadataSize: 0 } }], asked: reqs ? [{ sum: { requests: reqs } }] : [] }],
+						},
+					},
+				});
 			}
 			return Response.json({
 				data: {
@@ -92,7 +102,7 @@ function tier() {
 		fetch: net,
 		now: () => clock.now,
 	};
-	return { p, asked, emptied, storedBytes, held, given, clock };
+	return { p, asked, emptied, storedBytes, held, reqCounts, given, clock };
 }
 
 // The same, selling storage and giving 1 GB of it free.
@@ -460,6 +470,38 @@ test("a network gets 3 new free accounts a day, and the site keeps only a keyed 
 	await daily(p, () => {});
 	assert.equal(given.length, 0);
 	assert.equal((await ask(p, keyOf(4))).status, 200);
+});
+
+test("global daily free-bucket cap stops distributed abuse across distinct networks", async () => {
+	const { p, given, clock } = freeTier();
+	for (let n = 1; n <= 50; n++) {
+		given.push({ address: `net-${n}`, at: clock.now - 60 });
+	}
+	const blocked = await ask(p, keyOf(99), "198.51.100.99");
+	assert.equal(blocked.status, 429);
+	assert.equal((await said(blocked)).error.code, "free_paused");
+	// resets once old entries expire after 24h
+	clock.now += 24 * 3600;
+	await daily(p, () => {});
+	assert.equal((await ask(p, keyOf(99), "198.51.100.99")).status, 200);
+});
+
+test("daily check revokes keys for buckets hammering excessive R2 requests", async () => {
+	const { p, asked, reqCounts, clock } = freeTier();
+	const bucketOf = (i: string) => `omacloud-${i.slice(0, 32)}`;
+	const noisy = keyOf(10);
+	const noisyId = await idOf(noisy);
+	await ask(p, noisy);
+	reqCounts.set(bucketOf(noisyId), 300_000);
+	const lines: string[] = [];
+	const before = asked.length;
+	await daily(p, (l) => lines.push(l));
+	assert.ok(asked.slice(before).some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	assert.equal((await p.store.storage(noisyId))?.overdrawn, clock.now);
+	assert.ok(lines.some((l) => l.includes("300000 requests")));
+	const refused = await ask(p, noisy);
+	assert.equal(refused.status, 429);
+	assert.equal((await said(refused)).error.code, "too_many_requests");
 });
 
 test("an IPv6 address counts as its /64", () => {

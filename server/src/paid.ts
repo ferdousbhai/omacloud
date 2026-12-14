@@ -64,6 +64,8 @@ export interface Store {
 	inUse(): Promise<InUse[]>;
 	/** How many free buckets the network `address` (its keyed hash) was given since `since`. */
 	freeGiven(address: string, since: number): Promise<number>;
+	/** How many free buckets were given across all networks since `since` (global R2 cap safeguard). */
+	freeGivenTotal?(since: number): Promise<number>;
 	noteFree(address: string, at: number): Promise<void>;
 	/** Forget the free buckets given before `before`. */
 	forgetFree(before: number): Promise<void>;
@@ -97,8 +99,15 @@ const billingInterval = (value: unknown): Interval | null => (value === "month" 
 const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].bytes : 0);
 // Storage for anyone who asks, with no subscription.
 const FREE_BYTES = 1e9;
-// new free buckets a network may ask for in a day
+// new free buckets a network may ask for in a day, and across all networks combined
 const FREE_A_DAY = 3;
+const FREE_GLOBAL_A_DAY = 50;
+// 30-day R2 request ceilings per plan to cap runaway/abusive Class A/B operation costs
+const MAX_REQUESTS: Record<string, number> = {
+	free: 250_000,
+	"100gb": 2_000_000,
+	"500gb": 5_000_000,
+};
 const DAY = 24 * 3600;
 // The plan an account's storage is on and what it holds: a subscription's while one with storage runs, else free.
 const standing = (s: { status: string | null; plan?: string | null } | null) =>
@@ -107,6 +116,7 @@ const standing = (s: { status: string | null; plan?: string | null } | null) =>
 // three times the quota: past what honest computers reach (each stops at the room it last heard of, so a
 // few adding at once can go over together), and still little for one that ignores the quota
 const wellOver = (bytes: number, quota: number) => bytes > quota * 3;
+const tooManyRequests = (requests: number, plan: string) => requests > (MAX_REQUESTS[plan] ?? MAX_REQUESTS.free);
 const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
 const UPGRADE = "`omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month";
 // said where the paying is done: what ends with the subscription
@@ -204,12 +214,15 @@ export async function daily(p: Paid, say: (line: string) => void = console.log):
 		const { plan, quota } = standing(row);
 		try {
 			const held = await usage(buckets, p.fetch, kept.bucket, p.now());
-			if (!wellOver(held.bytes, quota)) continue;
+			const overBytes = wellOver(held.bytes, quota);
+			const overReqs = tooManyRequests(held.requests, plan);
+			if (!overBytes && !overReqs) continue;
 			await Promise.all([dropKey(buckets, p.fetch, kept.key), kept.previous ? dropKey(buckets, p.fetch, kept.previous) : undefined]);
 			await p.store.putStorage({ ...kept, previous: null, overdrawn: p.now(), record: null });
 			taken++;
 			const label = plan === "free" ? `the free ${gb(quota)}` : `its ${gb(quota)} plan`;
-			say(`took back the keys of ${kept.bucket}: it holds ${gb(held.bytes)}, over ${label}`);
+			const why = overBytes ? `it holds ${gb(held.bytes)}, over ${label}` : `it made ${held.requests} requests in 30 days, over ${label}`;
+			say(`took back the keys of ${kept.bucket}: ${why}`);
 		} catch (e) {
 			say(`couldn't check ${kept.bucket}: ${(e as Error).message}`);
 		}
@@ -408,11 +421,17 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 					const most = plan === "free" ? `the free ${gb(quota)}: ${UPGRADE}` : `the plan's ${gb(quota)}`;
 					return refuse(402, "over_quota", `the storage holds ${gb(held.bytes)}, more than ${most}`);
 				}
+				if (tooManyRequests(held.requests, plan)) {
+					return refuse(429, "too_many_requests", `this storage made ${held.requests} requests in 30 days, over its plan's limit`);
+				}
 			}
-			// a network's new free storage is counted, under its keyed hash
+			// a network's new free storage is counted, under its keyed hash, alongside a global daily circuit breaker
 			const address = plan === "free" && !kept ? await hmac(p.addressKey as string, network(req.headers.get("cf-connecting-ip") ?? "")) : null;
 			if (address && (await p.store.freeGiven(address, p.now() - DAY)) >= FREE_A_DAY) {
 				return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
+			}
+			if (address && p.store.freeGivenTotal && (await p.store.freeGivenTotal(p.now() - DAY)) >= FREE_GLOBAL_A_DAY) {
+				return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
 			}
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
 			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
@@ -540,6 +559,7 @@ export function d1Store(db: D1Database): Store {
 				"SELECT storage.*, subscribers.status, subscribers.plan FROM storage LEFT JOIN subscribers ON subscribers.id = storage.subscriber WHERE storage.ended = 0 AND storage.overdrawn = 0",
 			),
 		freeGiven: async (address, since) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE address = ? AND at > ?", address, since))?.n ?? 0,
+		freeGivenTotal: async (since) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE at > ?", since))?.n ?? 0,
 		noteFree: (address, at) => run("INSERT INTO free_given (address, at) VALUES (?, ?)", address, at),
 		forgetFree: (before) => run("DELETE FROM free_given WHERE at <= ?", before),
 	};

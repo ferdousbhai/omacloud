@@ -13,6 +13,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+# Keep simulated daemons during tests off the developer's desktop notification bus.
+export OMACLOUD_NO_NOTIFY=1
+unset DBUS_SESSION_BUS_ADDRESS
 target=${CARGO_TARGET_DIR:-target}
 
 changed=0 list=0 base=()
