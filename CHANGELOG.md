@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.46 (2026-12-14)
+
+- Hardened Google Drive range downloads: `gdrive.rs` now validates `206 Partial Content`, exact
+  `Content-Range` bounds, and `Content-Length` before reading, and enforces a streaming byte cap
+  during body reads.
+- Hardened `install.sh`: initial key fetch and package installation now use the pinned release tag
+  (`v0.0.46`) before switching `/etc/pacman.d/omacloud*.conf` to signed latest releases for ongoing
+  `omarchy update` (pass `--pin-release` to stay on this release), and coding-agent skill
+  registration is now opt-in (`--with-skill` or `omacloud skill install`).
+
 ## 0.0.45 (2026-12-12)
 
 - First-run setup leads with **Use Omacloud's Storage (1 GB free)**; on the free 1 GB tier,

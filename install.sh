@@ -7,11 +7,12 @@
 #
 # Every step is idempotent, so re-running is safe. When Omarchy's own
 # [omarchy] repository carries omacloud, it installs from there and adds
-# nothing. Otherwise it trusts the package-signing key (checked against the
-# fingerprint pinned below), adds the [omacloud] repository, installs an
-# Omarchy hook that restores it after `omarchy refresh pacman` rewrites
-# /etc/pacman.conf, and installs omacloud. Either way `omarchy update` brings
-# new versions from then on.
+# nothing. Otherwise it trusts the package-signing key from this release
+# (checked against the fingerprint pinned below), installs omacloud from this
+# release's signed repository, adds an Omarchy refresh hook, and then points
+# the repository at signed latest releases so `omarchy update` brings future
+# versions (pass `--pin-release` to stay on this release). Coding-agent skill
+# registration is opt-in (`--with-skill`, or run `omacloud skill install`).
 set -euo pipefail
 
 TMPFILES=()
@@ -27,7 +28,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 REPO=omacloud
-RELEASES=https://github.com/ferdousbhai/omacloud/releases/latest/download
+RELEASE_TAG=v0.0.46
+PINNED_RELEASES=https://github.com/ferdousbhai/omacloud/releases/download/$RELEASE_TAG
+UPDATES_RELEASES=https://github.com/ferdousbhai/omacloud/releases/latest/download
+RELEASES=${OMACLOUD_RELEASES:-$PINNED_RELEASES}
 SIGNING_KEY_FINGERPRINT=52130299581DAD685226900CA89CA1A6A1E74251
 
 # --- add_signed_repo (shared) ---
@@ -38,10 +42,21 @@ SIGNING_KEY_FINGERPRINT=52130299581DAD685226900CA89CA1A6A1E74251
 # Works as root (`sudo bash`) or as a desktop user (sudo inside). Other
 # installers carry copies, each pinned by its repository's test; a copy
 # is only as safe as its last port, so carry a change to every one.
+write_signed_repo_conf() {
+  local name="$1" release="$2"
+  local conf="/etc/pacman.d/$name.conf" sudo='' conf_tmp
+  (( EUID == 0 )) || sudo=sudo
+  conf_tmp="$($sudo mktemp "$conf.XXXXXX")"
+  TMPFILES+=("$conf_tmp")
+  printf '[%s]\nSigLevel = Required DatabaseRequired\nServer = %s\n' "$name" "$release" | $sudo tee "$conf_tmp" >/dev/null
+  $sudo chmod 644 "$conf_tmp"
+  $sudo mv -f "$conf_tmp" "$conf"
+}
+
 add_signed_repo() {
   local name="$1" release="$2" fingerprint="$3"
-  local conf="/etc/pacman.d/$name.conf" include="Include = /etc/pacman.d/$name.conf"
-  local sudo='' key conf_tmp user home uid='' hook_dir
+  local include="Include = /etc/pacman.d/$name.conf"
+  local sudo='' key user home uid='' hook_dir
   local -a as_user=()
   (( EUID == 0 )) || sudo=sudo
   key="$(mktemp)"
@@ -66,11 +81,7 @@ add_signed_repo() {
   $sudo pacman-key --add "$key"
   $sudo pacman-key --lsign-key "$fingerprint"
   rm -f "$key"
-  conf_tmp="$($sudo mktemp "$conf.XXXXXX")"
-  TMPFILES+=("$conf_tmp")
-  printf '[%s]\nSigLevel = Required DatabaseRequired\nServer = %s\n' "$name" "$release" | $sudo tee "$conf_tmp" >/dev/null
-  $sudo chmod 644 "$conf_tmp"
-  $sudo mv -f "$conf_tmp" "$conf"
+  write_signed_repo_conf "$name" "$release"
   # ARM updates replace [omarchy] and everything below its header up to
   # the next section. Keep our Include before repository sections so it
   # cannot be mistaken for part of [omarchy], even on an existing install.
@@ -135,6 +146,19 @@ add_signed_repo() {
   $sudo pacman -Sy
 }
 # --- end add_signed_repo ---
+
+with_skill=0
+pin_release=0
+for arg in "$@"; do
+  case $arg in
+    --with-skill) with_skill=1 ;;
+    --pin-release) pin_release=1 ;;
+    *)
+      echo "Unknown option '$arg'. Usage: install.sh [--with-skill] [--pin-release]" >&2
+      exit 1
+      ;;
+  esac
+done
 
 if ! command -v pacman >/dev/null; then
   echo "pacman not found: this installer is for Omarchy." >&2
@@ -259,6 +283,7 @@ omarchy_provides_omacloud() {
   pacman -Sl omarchy 2>/dev/null | awk '$2 == "omacloud" { found = 1 } END { exit !found }'
 }
 
+used_own_repo=0
 if omarchy_provides_omacloud; then
   echo "Omarchy's [omarchy] repository provides omacloud; installing from it"
   for name in omacloud omacloud-aarch64; do
@@ -272,6 +297,7 @@ else
   # The shared helper downloads a key named after its repository, so releases
   # publish the same pinned key under both repository names.
   add_signed_repo "$REPO" "$RELEASES" "$SIGNING_KEY_FINGERPRINT"
+  used_own_repo=1
 fi
 
 echo "Installing omacloud"
@@ -290,10 +316,33 @@ else
   fi
 fi
 
+# Initial installation used this release's pinned repository; now point future
+# `omarchy update` runs at signed latest releases unless `--pin-release` was asked.
+if (( used_own_repo && ! pin_release )) && [[ -z ${OMACLOUD_RELEASES:-} && $RELEASES == "$PINNED_RELEASES" ]]; then
+  write_signed_repo_conf "$REPO" "$UPDATES_RELEASES"
+fi
+
+skill_note='Optional coding-agent skill: omacloud skill install'
+if (( with_skill )); then
+  user="${SUDO_USER:-${USER:-$(id -un)}}"
+  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
+  as_user=()
+  if (( EUID == 0 )) && [[ -n $home ]]; then
+    uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
+    [[ -z $uid || $uid == 0 ]] || as_user=(runuser -u "$user" --)
+  fi
+  if [[ -n $home ]] && "${as_user[@]}" env HOME="$home" PATH="$PATH:/usr/bin" omacloud skill install >/dev/null 2>&1; then
+    skill_note='Coding agents have the omacloud skill (take it out with: omacloud skill remove)'
+  else
+    skill_note='The agent skill was not installed. To see why: omacloud skill install'
+  fi
+fi
+
 cat <<EOT
 
 Done. Open Omacloud from the app launcher (Super+Space) to set it up. Your
 own Google Drive or Dropbox costs nothing more; in a terminal that's:
 omacloud init --provider gdrive
+$skill_note
 Updates arrive with the rest of the system through omarchy update.
 EOT

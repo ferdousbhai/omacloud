@@ -12,11 +12,11 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.43/install.sh &&
-  echo "d1a8a2103b6bc17539e100e4d7e7c853268987b76a06343294f719204798ae68  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &&
+  echo "a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f" | sha256sum -c && bash "$f"'
 ```
 
-Root downloads the installer into its own temp file, verifies its SHA-256, and executes that same file. Then open Omacloud (`Super+Space`, type Omacloud) or use the CLI.
+Root downloads the installer into its own temp file, verifies its SHA-256, and executes that same file. Pass `--with-skill` (or run `omacloud skill install` later) to register the coding-agent skill. Then open Omacloud (`Super+Space`, type Omacloud) or use the CLI.
 
 - **Package source:** installs from `[omarchy]` when available (same as `omarchy pkg add omacloud` or Install > Service > Omacloud). Otherwise adds Omacloud's signed repo (`[omacloud]` on x86_64, `[omacloud-aarch64]` on aarch64; GPG fingerprint `5213 0299 581D AD68 5226 900C A89C A1A6 A1E7 4251`). Re-running the installer migrates to `[omarchy]` if it later carries Omacloud, and `omarchy update` keeps it current.
 - **Build from source:** `git clone https://github.com/ferdousbhai/omacloud.git && cd omacloud/pkgbuild && makepkg -si` (requires Rust/Cargo and `base-devel`).

@@ -51,6 +51,7 @@ def make_env(root, architecture='x86_64', omarchy_repo=False, omarchy_has_omaclo
                   '  -Q) exit 1 ;;\n'
                   'esac',
         'omarchy-pkg-add': 'echo "install $*" >> "$TEST_LOG"',
+        'omacloud': 'echo "omacloud $* HOME=$HOME" >> "$TEST_LOG"',
         'getent': f'echo "tester:x:{uid}:{gid}::${{TEST_HOME}}:/bin/bash"',
         'id': 'case "$1" in -gn) echo "$(/usr/bin/id -gn)" ;; -un) echo "$(/usr/bin/id -un)" ;; -u) echo "$(/usr/bin/id -u)" ;; esac',
     }
@@ -115,9 +116,12 @@ def check(architecture, omarchy_repo=False, omarchy_has_omacloud=False, earlier_
             repo_conf = etc / f'pacman.d/{database}.conf'
             assert f'Adding the [{database}] repository' in result.stdout, result.stdout
             assert f'[{database}]' in repo_conf.read_text()
+            assert 'Server = https://github.com/ferdousbhai/omacloud/releases/latest/download\n' in repo_conf.read_text()
             assert conf.read_text().count(f'Include = {repo_conf}') == 1
-            assert f'{database}-signing-key.asc' in log.read_text()
+            assert f'releases/download/v0.0.46/{database}-signing-key.asc' in log.read_text()
             assert 'install omacloud' in log.read_text()
+            assert 'omacloud skill install' not in log.read_text()
+            assert 'Optional coding-agent skill: omacloud skill install' in result.stdout
             assert (hooks / database).exists()
             if omarchy_repo:
                 assert '[omarchy]' in conf.read_text()
@@ -364,6 +368,55 @@ def test_trap_cleans_up_temp_files_on_error():
     print('trap cleanup on error and signal: passed')
 
 
+def test_release_pin_and_opt_in_skill():
+    """Initial install uses the pinned release, then switches unless --pin-release; skill is opt-in."""
+    # --pin-release keeps the pinned release URL in pacman.d/omacloud.conf.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        etc, _, _, _, _, log, tmp, script, env = make_env(root, earlier_repo=None)
+        result = subprocess.run(['bash', str(script), '--pin-release'], env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        repo_conf = (etc / 'pacman.d/omacloud.conf').read_text()
+        assert 'Server = https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46\n' in repo_conf
+        assert 'omacloud skill install' not in log.read_text()
+        assert 'Optional coding-agent skill: omacloud skill install' in result.stdout
+        assert list(tmp.iterdir()) == []
+
+    # --with-skill installs the coding-agent skill for the user.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, _, _, home, _, log, tmp, script, env = make_env(root, earlier_repo=None)
+        result = subprocess.run(['bash', str(script), '--with-skill'], env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert f'omacloud skill install HOME={home}\n' in log.read_text()
+        assert 'Coding agents have the omacloud skill (take it out with: omacloud skill remove)' in result.stdout
+        assert list(tmp.iterdir()) == []
+
+    # --with-skill reports a refused skill without failing the install.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, _, _, _, _, log, tmp, script, env = make_env(
+            root, earlier_repo=None,
+            overrides={'omacloud': 'echo "omacloud $*" >> "$TEST_LOG"; exit 1'})
+        result = subprocess.run(['bash', str(script), '--with-skill'], env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert 'omacloud skill install' in log.read_text()
+        assert 'The agent skill was not installed. To see why: omacloud skill install' in result.stdout
+        assert list(tmp.iterdir()) == []
+
+    # Unknown flags fail cleanly before changing anything.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, conf, original, _, _, log, _, script, env = make_env(root, earlier_repo=None)
+        result = subprocess.run(['bash', str(script), '--bogus'], env=env, capture_output=True, text=True)
+        assert result.returncode == 1
+        assert "Unknown option '--bogus'" in result.stderr
+        assert conf.read_text() == original
+        assert not log.exists()
+
+    print('release pin and opt-in skill: passed')
+
+
 for machine in ('x86_64', 'aarch64', 'riscv64'):
     check(machine)
 for machine in ('x86_64', 'aarch64'):
@@ -380,3 +433,4 @@ test_remove_repo_getent_failure()
 test_remove_repo_symlink_and_ownership_safety()
 test_atomic_pacman_conf_preserves_permissions()
 test_trap_cleans_up_temp_files_on_error()
+test_release_pin_and_opt_in_skill()
