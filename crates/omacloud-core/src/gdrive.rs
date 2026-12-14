@@ -526,6 +526,86 @@ impl GdriveClient {
         }
     }
 
+    /// Execute an authenticated range request, validating `206 Partial Content` and
+    /// an exact matching `Content-Range` before streaming at most `length` bytes.
+    fn send_range_bytes(
+        &self,
+        offset: u64,
+        length: u64,
+        end: u64,
+        mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Bytes, GdriveError> {
+        use std::io::Read;
+
+        let expected = usize::try_from(length).map_err(|_| GdriveError::Api {
+            status: 416,
+            body: format!("requested range length {length} exceeds addressable memory"),
+        })?;
+        let read_limit = length.checked_add(1).ok_or_else(|| GdriveError::Api {
+            status: 416,
+            body: format!("requested range length {length} overflows read bound"),
+        })?;
+        let mut pause = Duration::from_millis(200);
+        let mut attempt = 0usize;
+        loop {
+            let resp = self.send(true, &mut build)?;
+            let status = resp.status().as_u16();
+            if status != 206 {
+                return Err(GdriveError::Api {
+                    status,
+                    body: format!("expected 206 Partial Content for range bytes={offset}-{end}, got {status}"),
+                });
+            }
+            validate_content_range(resp.headers().get(reqwest::header::CONTENT_RANGE), offset, end)?;
+            if let Some(cl) = resp.headers().get(reqwest::header::CONTENT_LENGTH) {
+                let cl_str = cl.to_str().map_err(|_| GdriveError::Api {
+                    status,
+                    body: "invalid Content-Length header on 206 response".into(),
+                })?;
+                let cl_val = parse_strict_u64(cl_str.trim()).ok_or_else(|| GdriveError::Api {
+                    status,
+                    body: format!("invalid Content-Length header on 206 response: {cl_str:?}"),
+                })?;
+                if cl_val != length {
+                    return Err(GdriveError::Api {
+                        status,
+                        body: format!(
+                            "206 response Content-Length {cl_val} does not match requested length {length} for bytes={offset}-{end}"
+                        ),
+                    });
+                }
+            }
+            let mut buf = Vec::with_capacity(expected.min(64 * 1024));
+            let mut limited = resp.take(read_limit);
+            match limited.read_to_end(&mut buf) {
+                Ok(_) => {
+                    if buf.len() > expected {
+                        return Err(GdriveError::Api {
+                            status,
+                            body: format!("partial read for bytes={offset}-{end} exceeded requested {length} bytes"),
+                        });
+                    }
+                    if buf.len() < expected {
+                        return Err(GdriveError::Api {
+                            status,
+                            body: format!(
+                                "partial read for bytes={offset}-{end} returned {} bytes (expected {length})",
+                                buf.len()
+                            ),
+                        });
+                    }
+                    return Ok(Bytes::from(buf));
+                }
+                Err(_) if attempt < self.retries => {
+                    attempt += 1;
+                    std::thread::sleep(jitter(pause));
+                    pause = (pause * 2).min(Duration::from_secs(30));
+                }
+                Err(e) => return Err(GdriveError::Unreachable(e.to_string())),
+            }
+        }
+    }
+
     fn full_segments(&self, rel: &[&str]) -> Vec<String> {
         let mut out = self.root_segments.clone();
         for seg in rel {
@@ -743,22 +823,33 @@ impl GdriveClient {
     }
 
     pub(crate) fn download(&self, file_id: &str, range: Option<(u64, u64)>) -> Result<Bytes, GdriveError> {
-        if let Some((_, 0)) = range {
-            return Ok(Bytes::new());
-        }
         let url = url_with_params(
             &format!("{}/drive/v3/files/{file_id}", self.api_url),
             &[("alt", "media")],
         )?;
-        let range_header = range.map(|(offset, length)| format!("bytes={offset}-{}", offset + length - 1));
-        let (_, bytes) = self.send_bytes(true, |tok| {
-            let mut req = self.http.get(url.clone()).timeout(IO_TIMEOUT).bearer_auth(tok);
-            if let Some(r) = &range_header {
-                req = req.header("range", r.as_str());
+        match range {
+            None => {
+                let (_, bytes) = self.send_bytes(true, |tok| {
+                    self.http.get(url.clone()).timeout(IO_TIMEOUT).bearer_auth(tok)
+                })?;
+                Ok(bytes)
             }
-            req
-        })?;
-        Ok(bytes)
+            Some((_, 0)) => Ok(Bytes::new()),
+            Some((offset, length)) => {
+                let end = offset.checked_add(length - 1).ok_or_else(|| GdriveError::Api {
+                    status: 416,
+                    body: format!("invalid byte range: offset {offset}, length {length}"),
+                })?;
+                let range_header = format!("bytes={offset}-{end}");
+                self.send_range_bytes(offset, length, end, |tok| {
+                    self.http
+                        .get(url.clone())
+                        .timeout(IO_TIMEOUT)
+                        .bearer_auth(tok)
+                        .header("range", range_header.as_str())
+                })
+            }
+        }
     }
 
     pub(crate) fn generate_ids(&self, count: usize) -> Result<Vec<String>, GdriveError> {
@@ -1871,6 +1962,60 @@ impl Coordinator for GdriveCoordinator {
     }
 }
 
+fn parse_strict_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn validate_content_range(
+    header: Option<&reqwest::header::HeaderValue>,
+    expected_start: u64,
+    expected_end: u64,
+) -> Result<(), GdriveError> {
+    let raw = header
+        .ok_or_else(|| GdriveError::Api {
+            status: 206,
+            body: format!("missing Content-Range header for range bytes={expected_start}-{expected_end}"),
+        })?
+        .to_str()
+        .map_err(|_| GdriveError::Api {
+            status: 206,
+            body: "non-UTF-8 Content-Range header on 206 response".into(),
+        })?
+        .trim();
+    let rest = raw.strip_prefix("bytes ").ok_or_else(|| GdriveError::Api {
+        status: 206,
+        body: format!("unexpected Content-Range header: {raw:?}"),
+    })?;
+    let (range_part, total_part) = rest.split_once('/').ok_or_else(|| GdriveError::Api {
+        status: 206,
+        body: format!("unexpected Content-Range header: {raw:?}"),
+    })?;
+    let (start_part, end_part) = range_part.split_once('-').ok_or_else(|| GdriveError::Api {
+        status: 206,
+        body: format!("unexpected Content-Range header: {raw:?}"),
+    })?;
+    let (Some(start), Some(end), Some(total)) = (
+        parse_strict_u64(start_part),
+        parse_strict_u64(end_part),
+        parse_strict_u64(total_part),
+    ) else {
+        return Err(GdriveError::Api {
+            status: 206,
+            body: format!("malformed Content-Range header: {raw:?}"),
+        });
+    };
+    if start != expected_start || end != expected_end || total <= end {
+        return Err(GdriveError::Api {
+            status: 206,
+            body: format!("Content-Range {raw:?} does not match requested range bytes={expected_start}-{expected_end}"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1920,5 +2065,138 @@ mod tests {
         let down = anyhow::Error::new(GdriveError::Unreachable("timeout".into())).context("listing");
         assert!(crate::bucket::unreachable(&down));
         assert!(!crate::bucket::key_refused(&down));
+    }
+
+    #[test]
+    fn content_range_validation_requires_exact_byte_range() {
+        let hv = |s: &str| reqwest::header::HeaderValue::from_str(s).unwrap();
+        assert!(validate_content_range(Some(&hv("bytes 10-19/100")), 10, 19).is_ok());
+        assert!(validate_content_range(Some(&hv("bytes 0-0/1")), 0, 0).is_ok());
+        assert!(validate_content_range(None, 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes 0-19/100")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes 10-18/100")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes 10-20/100")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes 10-19/19")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes 10-19/*")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes */100")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("items 10-19/100")), 10, 19).is_err());
+        assert!(validate_content_range(Some(&hv("bytes +10-19/100")), 10, 19).is_err());
+    }
+
+    fn spawn_once_http(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn test_client(api_url: &str) -> GdriveClient {
+        let mut opts = BTreeMap::new();
+        opts.insert("client_id".into(), "cid".into());
+        opts.insert("refresh_token".into(), "rt".into());
+        opts.insert("api_url".into(), api_url.into());
+        opts.insert("token_url".into(), format!("{api_url}/token"));
+        opts.insert("retry".into(), "off".into());
+        let client = GdriveClient::from_options(&opts, Some("/root")).unwrap();
+        *token_slot(&client.token_key()).lock().unwrap() = Some(CachedToken {
+            access: "tok".into(),
+            until: Instant::now() + Duration::from_secs(300),
+        });
+        client
+    }
+
+    #[test]
+    fn partial_download_accepts_valid_206_and_exact_content_range() {
+        let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-14/50\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec();
+        let (url, h) = spawn_once_http(resp);
+        let client = test_client(&url);
+        let got = client.download("f1", Some((5, 10))).unwrap();
+        assert_eq!(&got[..], b"0123456789");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn partial_download_rejects_200_without_buffering_full_body() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_srv = Arc::clone(&drained);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let _ = stream.flush();
+            // Stream megabytes of chunks; if the client dropped the response on status != 206,
+            // writing will fail with BrokenPipe / ConnectionReset before completing.
+            let chunk = format!("{:x}\r\n{}\r\n", 64 * 1024, "x".repeat(64 * 1024));
+            let mut completed = true;
+            for _ in 0..128 {
+                if stream.write_all(chunk.as_bytes()).is_err() {
+                    completed = false;
+                    break;
+                }
+            }
+            if completed && stream.write_all(b"0\r\n\r\n").is_ok() {
+                drained_srv.store(true, Ordering::SeqCst);
+            }
+        });
+        let client = test_client(&format!("http://{addr}"));
+        let err = client.download("f1", Some((0, 10))).unwrap_err();
+        assert!(
+            matches!(err, GdriveError::Api { status: 200, .. }),
+            "unexpected err: {err}"
+        );
+        handle.join().unwrap();
+        assert!(!drained.load(Ordering::SeqCst), "200 body should not be drained");
+    }
+
+    #[test]
+    fn partial_download_rejects_mismatched_content_range() {
+        let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/50\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec();
+        let (url, h) = spawn_once_http(resp);
+        let client = test_client(&url);
+        let err = client.download("f1", Some((5, 10))).unwrap_err();
+        assert!(
+            matches!(err, GdriveError::Api { status: 206, .. }),
+            "unexpected err: {err}"
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn partial_download_enforces_byte_limit_while_streaming_chunked() {
+        // Matching 206 + Content-Range for 5 bytes, but chunked body sends 20 bytes.
+        let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/50\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n0123456789abcdefghij\r\n0\r\n\r\n".to_vec();
+        let (url, h) = spawn_once_http(resp);
+        let client = test_client(&url);
+        let err = client.download("f1", Some((0, 5))).unwrap_err();
+        assert!(
+            matches!(err, GdriveError::Api { status: 206, ref body } if body.contains("exceeded")),
+            "unexpected err: {err}"
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn partial_download_rejects_short_chunked_body() {
+        let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/50\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n0123\r\n0\r\n\r\n".to_vec();
+        let (url, h) = spawn_once_http(resp);
+        let client = test_client(&url);
+        let err = client.download("f1", Some((0, 10))).unwrap_err();
+        assert!(
+            matches!(err, GdriveError::Api { status: 206, ref body } if body.contains("returned 4 bytes")),
+            "unexpected err: {err}"
+        );
+        h.join().unwrap();
     }
 }
