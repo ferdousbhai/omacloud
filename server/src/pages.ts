@@ -38,7 +38,7 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#08090c">
+<meta name="theme-color" content="#050609">
 <title>${safeTitle}</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="canonical" href="${url}">
@@ -59,30 +59,30 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <meta name="twitter:image" content="${image}">
 <meta name="twitter:image:alt" content="${safeAlt}">
 <style>
-:root { color-scheme: dark; --ground: #08090c; --side: #0e1017; --line: rgba(255, 255, 255, 0.08); --line-strong: rgba(255, 255, 255, 0.14); --ink: #f3f4f6; --soft: #8f95a3; --accent: #7aa2f7; --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace; }
+:root { color-scheme: dark; --ground: #050609; --line: rgba(255, 255, 255, 0.075); --ink: #eef0f5; --soft: #8d93a3; --accent: #7aa2f7; --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace; }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; background: radial-gradient(68% 32rem at 50% 0, rgba(122, 162, 247, 0.06), transparent 72%), var(--ground); color: var(--ink); font: 16px/1.65 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
-header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .625rem 1.5rem; background: rgba(8, 9, 12, 0.72); border-bottom: 1px solid var(--line); -webkit-backdrop-filter: saturate(140%) blur(16px); backdrop-filter: saturate(140%) blur(16px); font-size: .875rem; }
-header a, footer a { color: var(--soft); text-decoration: none; transition: color .15s; }
-header a:hover, footer a:hover { color: var(--ink); }
-header .brand { display: flex; align-items: center; gap: .5rem; color: var(--ink); font-size: 1rem; font-weight: 500; letter-spacing: -0.02em; }
+body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; background: var(--ground); color: var(--ink); font: 16px/1.65 Inter, "Adwaita Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+header { position: sticky; top: 0; display: flex; padding: .75rem 1.5rem; background: rgba(5, 6, 9, 0.66); border-bottom: 1px solid var(--line); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
+footer a { color: var(--soft); text-decoration: none; transition: color .15s; }
+footer a:hover { color: var(--ink); }
+header a { display: flex; align-items: center; gap: .5rem; height: 2rem; color: var(--ink); font-size: 1rem; font-weight: 500; letter-spacing: -0.02em; text-decoration: none; }
 header svg { fill: var(--ink); }
 main { flex: 1; width: 100%; max-width: 40rem; margin: 0 auto; padding: clamp(3rem, 10vh, 5.5rem) 1.5rem 4rem; }
-h1 { margin: 0 0 .75rem; font-size: clamp(2rem, 7vw, 3rem); line-height: 1.05; font-weight: 500; letter-spacing: -0.04em; }
+h1 { margin: 0 0 .75rem; font-size: clamp(2.375rem, 7.4vw, 3.5rem); line-height: 1.02; font-weight: 300; letter-spacing: -0.045em; }
 h2 { margin: 2.5rem 0 .5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: 1rem; font-weight: 500; }
 p { margin: 0 0 1rem; color: var(--soft); }
 strong { color: var(--ink); font-weight: 500; }
-.lead { font: .75rem var(--mono); letter-spacing: .04em; }
+.lead { font: .75rem var(--mono); letter-spacing: .02em; }
 a { color: var(--accent); }
 code { font: .875em var(--mono); color: var(--ink); }
-footer { display: flex; justify-content: center; gap: 1.5rem; padding: 1.5rem; border-top: 1px solid var(--line); font-size: .8125rem; }
+footer { display: flex; justify-content: center; gap: 1.75rem; padding: 1.5rem; border-top: 1px solid var(--line); font-size: .8125rem; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
-<header><a class="brand" href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></header>
+<header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a></header>
 <main>
 ${body}
 </main>
-<footer><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
+<footer><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 </html>`,
 		{ headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" } },
 	);

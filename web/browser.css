@@ -1,5 +1,6 @@
 /* The vault after it opens: the same obsidian ground as the first screen
-   (style.css holds the palette), with slate for folders and what's chosen. */
+   (style.css holds the palette and the type), with slate for folders and
+   what's chosen. */
 :root {
 	--chosen: rgba(122, 162, 247, 0.14);
 	--chosen-line: rgba(122, 162, 247, 0.4);
@@ -8,25 +9,17 @@
 	--folder-tab: #303a52;
 }
 
-svg.line {
-	fill: none;
-	stroke: currentColor;
-	stroke-width: 1.5;
-	stroke-linecap: round;
-	stroke-linejoin: round;
-}
-
 /* the bar on top, the same on home and in a folder */
 #browser > header,
 #home > header {
 	display: flex;
 	align-items: center;
 	gap: 0.5rem;
-	padding: 0.625rem 1rem 0.625rem 1.5rem;
+	padding: 0.75rem 1.5rem;
 	background: var(--glass);
 	border-bottom: 1px solid var(--line);
-	-webkit-backdrop-filter: saturate(140%) blur(16px);
-	backdrop-filter: saturate(140%) blur(16px);
+	-webkit-backdrop-filter: blur(16px);
+	backdrop-filter: blur(16px);
 }
 #browser > header strong,
 #home > header strong {
@@ -47,7 +40,7 @@ svg.line {
 #look header button {
 	height: 2rem;
 	padding: 0 0.875rem;
-	border: 1px solid var(--line);
+	border: 1px solid var(--line-strong);
 	border-radius: 999px;
 	font-size: 0.8125rem;
 	color: var(--soft);
@@ -86,7 +79,7 @@ svg.line {
 	min-height: 100%;
 	display: flex;
 	flex-direction: column;
-	background: radial-gradient(60% 30rem at 50% 0, rgba(122, 162, 247, 0.06), transparent 72%), var(--ground);
+	background: radial-gradient(60% 30rem at 50% 0, rgba(122, 162, 247, 0.05), transparent 72%), var(--ground);
 }
 #home-status {
 	margin: 0;
@@ -502,7 +495,7 @@ svg.line {
 	display: flex;
 	align-items: center;
 	gap: 0.5rem;
-	padding: 0.625rem 1rem 0.625rem 1.5rem;
+	padding: 0.75rem 1.5rem;
 	border-bottom: 1px solid var(--line);
 }
 #look-name {
@@ -568,8 +561,8 @@ svg.line {
 	width: 2.75rem;
 	height: 2.75rem;
 	margin-top: -1.375rem;
-	background: rgba(14, 16, 23, 0.6);
-	border: 1px solid var(--line);
+	background: var(--glass);
+	border: 1px solid var(--line-strong);
 	border-radius: 50%;
 	color: var(--soft);
 	-webkit-backdrop-filter: blur(12px);

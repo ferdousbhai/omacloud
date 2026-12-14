@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#08090c">
+<meta name="theme-color" content="#050609">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: your files, settings, agents and keys, the same on every Omarchy computer</title>
 <meta name="description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
@@ -31,41 +31,27 @@
 <body>
 
 <main id="signin">
-<header id="start-top"><div class="brand"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg><strong>omacloud</strong></div><nav><a id="open-files" href="#connect">Open your files</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></nav></header>
+<canvas id="ambient" aria-hidden="true"></canvas>
+<header id="start-top"><div class="brand"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg><strong>omacloud</strong></div><button id="open-files" type="button">Open files</button></header>
 <section id="hero">
-<p class="eyebrow">encrypted · plain restic · omarchy</p>
 <h1>Your Omarchy,<br>on every machine.</h1>
-<p class="lede">Files, settings, AI agents, and keys. 1 GB free at Omacloud, or free with Google Drive, Dropbox, or S3.</p>
-<div id="install">
-<div><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
-<span>Open Omacloud from your launcher (Super+Space).</span>
-</div>
+<p class="lede">Files, settings, agents and keys. <span>End-to-end encrypted.</span></p>
+<div id="install"><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
 </section>
 <figure id="shot"><img src="/overview.png" width="1000" height="662" alt="Omacloud app overview showing Storage at Omacloud, folder switches, and Omarchy settings sync" fetchpriority="high"></figure>
-<section id="about">
-<h2>Sync for Omarchy computers</h2>
-<dl id="spec" class="ruled">
-<div><dt>Syncs</dt><dd>Chosen folders, Omarchy settings, Chromium, Wi-Fi, packages, SSH and GPG keys.</dd></div>
-<div><dt>Encryption</dt><dd>Encrypted on your machine. Storage providers never see files or names.</dd></div>
-<div><dt>Versions</dt><dd>30 days of history and deleted files. Plain restic, restorable without Omacloud.</dd></div>
-<div><dt>AI agents</dt><dd>Claude Code, Codex, Antigravity, pi, opencode via the <code>omacloud</code> CLI.</dd></div>
+<dl id="plans">
+<div><dt>1&nbsp;GB</dt><dd>Free</dd></div>
+<div><dt>100&nbsp;GB</dt><dd>$3.99/mo</dd></div>
+<div><dt>500&nbsp;GB</dt><dd>$9.99/mo</dd></div>
+<div><dt>Your Google Drive, Dropbox or S3</dt><dd>Free</dd></div>
 </dl>
-<h2>Price</h2>
-<div id="plans" class="ruled">
-<div><h3>Your storage</h3><p class="price">$0</p><p>Google Drive, Dropbox, S3, or a drive or NAS.</p></div>
-<div><h3>Omacloud Free</h3><p class="price">$0</p><p>1&nbsp;GB. Nothing to set up.</p></div>
-<div><h3>Omacloud Storage</h3><p class="price">$3.99 <span>/ mo</span></p><p>100&nbsp;GB ($39/yr) · 500&nbsp;GB for $9.99/mo ($99/yr).</p></div>
-</div>
-<p class="fine">Canceling with more than 1&nbsp;GB stored deletes the storage. Export first: <code>omacloud export --to</code>.</p>
-<p class="links"><a href="#install">Install</a><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">Security design</a></p>
-</section>
-<section id="files-access">
+<footer id="start-links"><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
+<dialog id="unlock" aria-labelledby="unlock-title">
 <form id="connect" autocomplete="off">
-<h2>Open your files</h2>
-<label><span><code>omacloud web-code</code></span>
-<textarea id="pasted" rows="3" spellcheck="false" placeholder="Paste a web code anywhere on this page"></textarea></label>
+<header><h2 id="unlock-title">Open your files</h2><button id="unlock-close" type="button" aria-label="Close"><svg class="line" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+<textarea id="pasted" rows="3" spellcheck="false" aria-label="Web code" placeholder="Paste the code from omacloud web&#8209;code"></textarea>
 <details id="byhand">
-<summary>Or enter S3 credentials manually</summary>
+<summary>S3 credentials</summary>
 <label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
 <label>Bucket <input name="bucket" required></label>
 <label>Folder in the bucket, if any <input name="root"></label>
@@ -74,11 +60,9 @@
 <label>Secret access key <input name="secret" type="password" required></label>
 <label>Repository password <input name="password" type="password" required></label>
 </details>
-<button type="submit" class="primary" formnovalidate>Open</button>
-<p id="signin-status" class="note" role="status"></p>
+<footer><p id="signin-status" class="note" role="status"></p><button type="submit" class="primary" formnovalidate>Open</button></footer>
 </form>
-</section>
-<footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
+</dialog>
 </main>
 
 <main id="home" hidden>

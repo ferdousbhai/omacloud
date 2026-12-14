@@ -4,7 +4,8 @@ Static client served at `omacloud.computer` (`server/build-files.sh`). Fetches e
 
 ## Files
 
-- `index.html`, `style.css`, `app.js`, `paste.js`: landing page, sign-in form, and code parsing.
+- `index.html`, `style.css`, `app.js`, `paste.js`: landing page, the **Open files** sheet (`<dialog id="unlock">`, which also comes up by itself with any status or error), and code parsing.
+- `ambient.js`: the landing page's cloud, a halftone of glyphs on a canvas. Redraws only the marks that change, stands still under `prefers-reduced-motion`, and stops when the vault opens.
 - `browser.js`, `browser.css`: lazy-loaded post-unlock UI (Files, Photos, Recents, search/sort, inline preview/download). Opens on the newest snapshot index first while remaining indexes load in the background.
 - `s3.js`, `dropbox.js`, `gdrive.js`: direct storage clients (`dropbox.js` and `gdrive.js` load on demand).
 - `reader.js`, `wasm.js`: preloads and drives `omacloud_web.wasm` built from `crates/omacloud-web`.

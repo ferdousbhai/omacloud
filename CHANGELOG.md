@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Minimal `omacloud.computer`: the first page is the headline, the install command, the app and the
+  prices over a slow halftone cloud drawn in glyphs (`web/ambient.js`); **Open files** brings up a
+  sheet instead of a form on the page, and whatever is said about opening shows in it at once.
+
 ## 0.0.47 (2026-12-14)
 
 - Elevated tonal UI in the GTK app on upgraded `omui`: polarity-aware tonal surfaces, flush 1px hairlines, and calmer active states.

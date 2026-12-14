@@ -1,11 +1,20 @@
 // Omacloud in a browser: lightweight sign-in entry. The file browser,
 // storage clients, and WebAssembly reader load only when opening an account.
 
+import { ambient } from "./ambient.js";
 import { linked, pasted } from "./paste.js";
 import { prefetch } from "./wasm.js";
 
 const $ = (id) => document.getElementById(id);
 const status = (words) => ($("signin-status").textContent = words);
+const sheet = $("unlock");
+const stopAmbient = ambient($("ambient"));
+
+// Whatever is said about opening is seen, whoever says it (browser.js too):
+// the sheet comes up with it.
+new MutationObserver(() => $("signin-status").textContent && !$("signin").hidden && !sheet.open && sheet.showModal()).observe($("signin-status"), {
+	childList: true,
+});
 
 // the file browser, and the WebAssembly it decrypts with, side by side
 let browserMod;
@@ -17,12 +26,17 @@ const loadBrowser = () => {
 	}));
 };
 
-async function run(work) {
+// `words` are said at once: the file browser may take a moment to come in
+// and say more.
+async function run(words, work) {
+	status(words);
 	try {
 		await work();
+		// the vault is open: the first screen's sheet and weather are done
+		sheet.close();
+		stopAmbient();
 	} catch (e) {
 		status(e.message);
-		$("connect").scrollIntoView({ behavior: "smooth", block: "center" });
 	}
 }
 
@@ -32,7 +46,7 @@ async function openAccount(found) {
 	if (opening) return;
 	opening = true;
 	try {
-		await run(async () => (await loadBrowser()).connectAccount(found));
+		await run("Opening…", async () => (await loadBrowser()).connectAccount(found));
 	} finally {
 		opening = false;
 	}
@@ -95,10 +109,14 @@ const warm = () => void loadBrowser();
 $("connect").addEventListener("pointerdown", warm, { once: true, passive: true });
 $("connect").addEventListener("focusin", warm, { once: true, passive: true });
 $("open-files").addEventListener("pointerdown", warm, { once: true, passive: true });
-$("open-files").addEventListener("click", (event) => {
-	event.preventDefault();
-	$("connect").scrollIntoView({ behavior: "smooth", block: "center" });
-	$("pasted").focus({ preventScroll: true });
+// asked for, the sheet is ready to be pasted into; come up by itself (a link
+// on a phone), it brings up no keyboard
+$("open-files").addEventListener("click", () => (sheet.showModal(), $("pasted").focus()));
+$("unlock-close").addEventListener("click", () => sheet.close());
+// a press beside the sheet closes it
+sheet.addEventListener("pointerdown", ({ clientX: x, clientY: y }) => {
+	const box = sheet.getBoundingClientRect();
+	if (x < box.left || x > box.right || y < box.top || y > box.bottom) sheet.close();
 });
 
 let copyReset;
@@ -127,7 +145,7 @@ $("install-command").addEventListener("click", () => String(getSelection()) || c
 // kept as this page's address in the tab's history.
 const link = linked(location.hash);
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-if (link) run(async () => (await loadBrowser()).follow(link));
+if (link) run("Opening your link…", async () => (await loadBrowser()).follow(link));
 // what Stay Signed In kept in this browser, before it was taken out: nothing
 // reads it now, so it goes
 globalThis.indexedDB?.deleteDatabase("omacloud");
