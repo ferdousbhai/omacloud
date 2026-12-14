@@ -26,6 +26,18 @@ async function run(work) {
 	}
 }
 
+// one opening at a time: a paste fires more than one input event
+let opening = false;
+async function openAccount(found) {
+	if (opening) return;
+	opening = true;
+	try {
+		await run(async () => (await loadBrowser()).connectAccount(found));
+	} finally {
+		opening = false;
+	}
+}
+
 const fill = (form, found) => {
 	for (const [name, value] of Object.entries(found)) if (form.elements[name]) form.elements[name].value = value || "";
 };
@@ -35,23 +47,20 @@ $("pasted").addEventListener("input", (event) => {
 	const found = pasted(text);
 	const form = $("connect");
 	if (!found) {
-		status(text ? "This is not a web code. Paste all the text that omacloud web-code prints, or enter the values by hand." : "");
+		status(text ? "This is not a web code. Paste all the text that omacloud web-code prints." : "");
 		return;
 	}
 	fill(form, found);
 	loadBrowser();
-	// a Dropbox or a Google Drive has nothing more to enter: open it
+	// a full code has nothing more to enter: open it
+	const unlocks = found.master || found.password;
 	if (found.dropbox || found.gdrive) {
-		return found.master || found.password
-			? run(async () => (await loadBrowser()).connectAccount(found))
+		return unlocks
+			? openAccount(found)
 			: status(`Found your ${found.dropbox ? "Dropbox" : "Google Drive"}, but the password is missing. Paste the full code.`);
 	}
-	const missing = !found.key || !found.secret || !(found.master || found.password);
-	status(
-		missing
-			? `Found ${found.bucket}, but its key or the password is missing. Paste the full code.`
-			: `Found ${found.bucket} at ${new URL(found.endpoint).host}. Press Open.`,
-	);
+	if (found.endpoint && found.bucket && found.key && found.secret && unlocks) return openAccount(found);
+	status(`Found ${found.bucket}, but its key or the password is missing. Paste the full code.`);
 });
 
 // a field left empty while they're folded away: show them
@@ -67,8 +76,7 @@ $("connect").addEventListener("submit", (event) => {
 	const typed = [...new FormData(event.target)]
 		.map(([name, value]) => [name, name === "password" ? value : value.trim()])
 		.filter(([, value]) => value);
-	const found = { ...code, ...Object.fromEntries(typed) };
-	run(async () => (await loadBrowser()).connectAccount(found));
+	openAccount({ ...code, ...Object.fromEntries(typed) });
 });
 
 // Warm the browser module on first sign-in interaction so a click is instant.
@@ -82,9 +90,8 @@ $("open-files").addEventListener("click", (event) => {
 	$("pasted").focus({ preventScroll: true });
 });
 
-
 let copyReset;
-$("install-copy").addEventListener("click", async () => {
+async function copyInstall() {
 	const code = $("install-command");
 	const button = $("install-copy");
 	try {
@@ -100,7 +107,10 @@ $("install-copy").addEventListener("click", async () => {
 	}
 	clearTimeout(copyReset);
 	copyReset = setTimeout(() => (button.textContent = "Copy"), 2000);
-});
+}
+$("install-copy").addEventListener("click", copyInstall);
+// the command itself copies too, unless part of it is being selected
+$("install-command").addEventListener("click", () => String(getSelection()) || copyInstall());
 
 // The link is taken out of the address at once, so it isn't left on show or
 // kept as this page's address in the tab's history.

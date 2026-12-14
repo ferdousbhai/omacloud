@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#08090c">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: your files, settings, agents and keys, the same on every Omarchy computer</title>
 <meta name="description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
@@ -29,52 +31,41 @@
 <body>
 
 <main id="signin">
-<header id="start-top"><strong>omacloud</strong><nav><a id="open-files" href="#connect">Open your files</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></nav></header>
-<div id="first">
+<header id="start-top"><div class="brand"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg><strong>omacloud</strong></div><nav><a id="open-files" href="#connect">Open your files</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></nav></header>
 <section id="hero">
-<h1>Your files, settings, agents and keys, the same on every Omarchy computer.</h1>
-<p>A new computer catches up in about 10 minutes. End to end encrypted. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.</p>
+<p class="eyebrow">end-to-end encrypted · plain restic · omarchy</p>
+<h1>Your Omarchy,<br>on every machine.</h1>
+<p class="lede">Files, settings, AI agents, and keys. 1 GB free at Omacloud, or free with Google Drive, Dropbox, or S3.</p>
 <div id="install">
-<span>Install on Omarchy</span>
-<div><code id="install-command">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
-<span>Then open Omacloud from the app launcher (Super+Space) to set it up.</span>
+<div><code id="install-command" title="Copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &amp;&amp; echo &quot;a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
+<span>Open Omacloud from your launcher (Super+Space).</span>
 </div>
 </section>
 <figure id="shot"><img src="/overview.png" width="1000" height="662" alt="Omacloud app overview showing Storage at Omacloud, folder switches, and Omarchy settings sync" fetchpriority="high"></figure>
-</div>
 <section id="about">
 <h2>Sync for Omarchy computers</h2>
-<p>Omacloud keeps your files and your setup the same on each of your Omarchy computers. Your computer encrypts all data before it sends the data, so the storage cannot read it.</p>
-<h3>What it syncs</h3>
-<ul>
-<li>The folders that you choose in your home folder, such as Documents and Pictures.</li>
-<li>Omarchy settings, Chromium bookmarks and extensions, Wi-Fi networks and package lists.</li>
-<li>SSH and GPG keys.</li>
-<li>The instructions, skills and settings of your AI agents: Claude Code, Codex, pi, opencode and Antigravity.</li>
-</ul>
-<h3>How it works</h3>
-<ul>
-<li>Encryption is end to end. The storage provider cannot read your files or their names.</li>
-<li>Omacloud can keep your storage, or you use your own: Google Drive (including Google One), Dropbox, an S3 bucket (Cloudflare R2, Hetzner or a different provider), or a drive or NAS.</li>
-<li>Earlier versions and deleted files stay for 30 days: every version from the last day, then one an hour for a week, then one a day.</li>
-<li>The storage format is plain restic. You can restore all your data without Omacloud.</li>
-<li>To add a computer, install Omacloud and enter a join code from one of your other computers.</li>
-<li>Omacloud is open source under the MIT license. It has no analytics.</li>
-</ul>
-<h3>Made for AI agents</h3>
-<p>Tell your coding agent what you want, for example &ldquo;restore the draft that I deleted last week&rdquo;. The agent does the work with the <code>omacloud</code> command.</p>
-<h3>Price</h3>
-<p>With your own storage, Omacloud is free. You pay only your storage provider.</p>
-<p>Storage at Omacloud is free up to 1&nbsp;GB. More is a subscription: 100&nbsp;GB for $3.99 a month, or 500&nbsp;GB for $9.99 a month. There is nothing to set up. The subscription renews each month until you end it. If it ends while you store more than 1&nbsp;GB, the storage is deleted, so copy your files to your own storage first.</p>
-<p><a href="#install">Install on Omarchy</a> <a href="https://github.com/ferdousbhai/omacloud#readme">Read the documentation</a> <a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">How the encryption works</a></p>
+<dl id="spec" class="ruled">
+<div><dt>Syncs</dt><dd>The folders you choose. Omarchy settings, Chromium, Wi-Fi, package lists. SSH and GPG keys.</dd></div>
+<div><dt>Encryption</dt><dd>End to end, on your computer. The storage cannot read your files or their names.</dd></div>
+<div><dt>Versions</dt><dd>Versions and deleted files stay 30 days. Plain restic: restore without Omacloud.</dd></div>
+<div><dt>AI agents</dt><dd>Claude Code, Codex, pi, opencode, Antigravity. Agents run the <code>omacloud</code> command.</dd></div>
+</dl>
+<h2>Price</h2>
+<div id="plans" class="ruled">
+<div><h3>Your storage</h3><p class="price">$0</p><p>Google Drive, Dropbox, S3, or a drive or NAS.</p></div>
+<div><h3>Omacloud Free</h3><p class="price">$0</p><p>1&nbsp;GB. Nothing to set up.</p></div>
+<div><h3>Omacloud Storage</h3><p class="price">$3.99 <span>a month</span></p><p>100&nbsp;GB · $9.99 for 500&nbsp;GB.</p></div>
+</div>
+<p class="fine">Canceling with more than 1&nbsp;GB stored deletes the storage. Export first: <code>omacloud export --to</code>.</p>
+<p class="links"><a href="#install">Install</a><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud/blob/master/docs/design.md">Security design</a></p>
 </section>
 <section id="files-access">
 <form id="connect" autocomplete="off">
-<h2>Already use Omacloud? Open your files</h2>
-<label><span>Code from one of your computers</span>
-<textarea id="pasted" rows="2" spellcheck="false" placeholder="omacloud web-code"></textarea></label>
+<h2>Open your files</h2>
+<label><span>Paste output of <code>omacloud web-code</code></span>
+<textarea id="pasted" rows="3" spellcheck="false" placeholder="omacloud-web-…"></textarea></label>
 <details id="byhand">
-<summary>Or enter the values by hand</summary>
+<summary>Or enter S3 credentials manually</summary>
 <label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
 <label>Bucket <input name="bucket" required></label>
 <label>Folder in the bucket, if any <input name="root"></label>
@@ -87,28 +78,28 @@
 <p id="signin-status" class="note" role="status"></p>
 </form>
 </section>
-<footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
+<footer id="start-links"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
 </main>
 
 <main id="home" hidden>
 <header>
-<svg class="mark" viewBox="0 0 64 44" width="28" height="19" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
-<strong>Omacloud</strong>
+<svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
+<strong>omacloud</strong>
 <span class="grow"></span>
 <button id="home-lock" type="button" title="Close your files">Lock</button>
 </header>
 <p id="home-status" class="note" role="status"></p>
 <div id="tiles">
-<button id="home-files" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><path class="folder-back" d="M6 14a4 4 0 0 1 4-4h14l6 6h24a4 4 0 0 1 4 4v6H6z"/><path class="folder-front" d="M6 22h52v26a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4z"/></svg><strong>Files</strong><span>All the folders that you sync</span></button>
-<button id="home-photos" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><rect class="tile-photo" x="8" y="12" width="48" height="40" rx="5"/><circle class="tile-sun" cx="23" cy="26" r="5"/><path class="tile-hill" d="M8 46l14-13 10 9 9-8 15 13v0a5 5 0 0 1-5 5H13a5 5 0 0 1-5-5z"/></svg><strong>Photos</strong><span>The pictures in your folders</span></button>
-<button id="home-recents" type="button" class="tile"><svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><circle class="tile-face" cx="32" cy="32" r="23"/><path class="tile-hands" d="M32 18v15l10 6"/></svg><strong>Recents</strong><span>The latest changes</span></button>
+<button id="home-files" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 9.7v7.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg><strong>Files</strong><span>Your synced folders</span></button>
+<button id="home-photos" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1 1 0 1 0 0-.01"/></svg><strong>Photos</strong><span>Every picture</span></button>
+<button id="home-recents" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 4v5l3.5 2"/></svg><strong>Recents</strong><span>Latest changes</span></button>
 </div>
 </main>
 
 <div id="browser" hidden>
 <header>
-<button id="go-home" type="button" title="Home"><svg class="mark" viewBox="0 0 64 44" width="28" height="19" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
-<strong>Omacloud</strong></button>
+<button id="go-home" type="button" title="Home"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
+<strong>omacloud</strong></button>
 <span class="grow"></span>
 <button id="lock" type="button" title="Close your files">Lock</button>
 </header>
@@ -139,11 +130,14 @@
 <dialog id="look">
 <header>
 <strong id="look-name"></strong>
+<span id="look-count"></span>
 <span class="grow"></span>
 <button id="look-download" type="button">Download</button>
 <button id="look-close" type="button" aria-label="Close">Done</button>
 </header>
 <div id="look-body"></div>
+<button id="look-prev" type="button" class="look-nav" title="Previous" aria-label="Previous" hidden><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+<button id="look-next" type="button" class="look-nav" title="Next" aria-label="Next" hidden><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
 </dialog>
 
 <script type="module" src="app.js"></script>

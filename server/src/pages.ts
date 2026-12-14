@@ -37,6 +37,7 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#08090c">
 <title>${safeTitle}</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="canonical" href="${url}">
@@ -57,30 +58,30 @@ function layout({ title, description, path, site, body, noindex }: PageOptions):
 <meta name="twitter:image" content="${image}">
 <meta name="twitter:image:alt" content="${safeAlt}">
 <style>
-:root { --bg: #fbfaf8; --fg: #1d1c1a; --muted: #6b6760; --line: #e6e2dc; --accent: #2f6f5e; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #151514; --fg: #ecebe8; --muted: #a29e96; --line: #2c2b29; --accent: #7cc4ad; }
-}
+:root { color-scheme: dark; --ground: #08090c; --side: #0e1017; --line: rgba(255, 255, 255, 0.08); --line-strong: rgba(255, 255, 255, 0.14); --ink: #f3f4f6; --soft: #8f95a3; --accent: #7aa2f7; --mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace; }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg);
-  font: 17px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
-main { max-width: 40rem; margin: 0 auto; padding: 4rem 1rem 3rem; }
-h1 { font-size: 2.2rem; line-height: 1.2; margin: 0 0 .5rem; letter-spacing: -0.02em; }
-h2 { font-size: 1.15rem; margin: 2.2rem 0 .4rem; }
-p, li { color: var(--fg); }
-.lead { font-size: 1.2rem; color: var(--muted); margin-top: 0; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.65 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .625rem 1.5rem; background: rgba(8, 9, 12, 0.72); border-bottom: 1px solid var(--line); -webkit-backdrop-filter: saturate(140%) blur(16px); backdrop-filter: saturate(140%) blur(16px); font-size: .875rem; }
+header a, footer a { color: var(--soft); text-decoration: none; transition: color .15s; }
+header a:hover, footer a:hover { color: var(--ink); }
+header .brand { display: flex; align-items: center; gap: .5rem; color: var(--ink); font-size: 1rem; font-weight: 500; letter-spacing: -0.02em; }
+header svg { fill: var(--ink); }
+main { max-width: 40rem; margin: 0 auto; padding: clamp(3rem, 10vh, 5.5rem) 1.5rem 4rem; }
+h1 { margin: 0 0 .75rem; font-size: clamp(2rem, 7vw, 3rem); line-height: 1.05; font-weight: 500; letter-spacing: -0.04em; }
+h2 { margin: 2.5rem 0 .5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: 1rem; font-weight: 500; }
+p { margin: 0 0 1rem; color: var(--soft); }
+strong { color: var(--ink); font-weight: 500; }
+.lead { font: .75rem var(--mono); letter-spacing: .04em; }
 a { color: var(--accent); }
-code, pre { font: 14px/1.5 ui-monospace, "JetBrains Mono", monospace; }
-pre { background: color-mix(in srgb, var(--fg) 6%, transparent); border: 1px solid var(--line);
-  border-radius: 8px; padding: .8rem 1rem; overflow-x: auto; }
-footer { border-top: 1px solid var(--line); margin-top: 3rem; padding-top: 1rem;
-  color: var(--muted); font-size: .9rem; }
-footer a { color: var(--muted); margin-right: 1rem; }
+code { font: .875em var(--mono); color: var(--ink); }
+footer { display: flex; justify-content: center; gap: 1.5rem; padding: 1.5rem; border-top: 1px solid var(--line); font-size: .8125rem; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
+<header><a class="brand" href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></header>
 <main>
 ${body}
-<footer><a href="/">Omacloud</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">Source</a></footer>
 </main>
+<footer><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
 </html>`,
 		{ headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" } },
 	);
@@ -95,7 +96,7 @@ export const subscribed = (env?: Pick<Env, "PUBLIC_URL">) =>
 		site: siteOrigin(env),
 		noindex: true,
 		body: `<h1>You are subscribed</h1>
-<p class="lead">Go back to your computer. Setting up continues by itself.</p>
+<p>Go back to your computer. Setting up continues by itself.</p>
 <p>If your computers use storage at Omacloud already, they see the new plan within a minute.</p>
 <p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	});

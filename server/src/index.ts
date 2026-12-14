@@ -21,7 +21,7 @@ async function files(req: Request, env: Env, url: URL): Promise<Response> {
 }
 
 // Omacloud's mark (contrib/omacloud.svg), for where another site shows it.
-const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><path fill="#0071e3" d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>';
+const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><path fill="#7aa2f7" d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>';
 
 // What paid.ts runs on (subscriptions), once it's all there: a deploy without Stripe's keys or the database serves the
 // pages and nothing else.

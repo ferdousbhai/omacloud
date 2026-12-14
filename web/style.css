@@ -1,25 +1,19 @@
-/* Laid out as iCloud Drive is on the web: a bar on top, places on the left,
-   the folder's contents as icons or a list, and a look at a file over it. */
+/* One obsidian palette for every surface: the first screen, the vault, the
+   file browser and the look at a file. No light variant, so nothing flashes
+   white between signing in and seeing files. */
 :root {
-	color-scheme: light dark;
-	--ink: #1d1d1f;
-	--soft: #6e6e73;
-	--line: #e3e3e8;
-	--ground: #ffffff;
-	--side: #f5f5f7;
-	--raised: #ffffff;
-	--accent: #0071e3;
-}
-@media (prefers-color-scheme: dark) {
-	:root {
-		--ink: #f5f5f7;
-		--soft: #a1a1a6;
-		--line: #38383d;
-		--ground: #1d1d1f;
-		--side: #161617;
-		--raised: #2a2a2d;
-		--accent: #2997ff;
-	}
+	color-scheme: dark;
+	--ground: #08090c;
+	--side: #0e1017;
+	--raised: #141720;
+	--line: rgba(255, 255, 255, 0.08);
+	--line-strong: rgba(255, 255, 255, 0.14);
+	--ink: #f3f4f6;
+	--soft: #8f95a3;
+	--faint: #5d6370;
+	--accent: #7aa2f7;
+	--glass: rgba(8, 9, 12, 0.72);
+	--mono: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace;
 }
 [hidden] {
 	display: none !important;
@@ -31,11 +25,15 @@ html,
 body {
 	height: 100%;
 }
+html {
+	scroll-behavior: smooth;
+}
 body {
 	margin: 0;
 	background: var(--ground);
 	color: var(--ink);
-	font: 15px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+	font: 15px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+	-webkit-font-smoothing: antialiased;
 }
 button,
 input,
@@ -50,6 +48,10 @@ button {
 	padding: 0;
 	cursor: pointer;
 }
+code {
+	font-family: var(--mono);
+	font-size: 0.875em;
+}
 .grow {
 	flex: 1;
 }
@@ -57,243 +59,352 @@ button {
 	color: var(--soft);
 }
 .mark {
-	fill: var(--accent);
-}
-
-/* the site's first screen: what Omacloud is and how to install it, and beside or under it, opening your files */
-#signin {
-	--ink: #f5f5f0;
-	--soft: #a3a3ad;
-	--line: #3a3a45;
-	--ground: #0b0b0f;
-	--side: #0b0b0f;
-	--raised: #17171d;
-	--accent: #d2ff4d;
-	min-height: 100%;
-	display: grid;
-	/* the first screen is the pitch and app preview; details and web sign-in sit below */
-	grid-template: auto minmax(calc(100vh - 4.5rem), auto) auto auto auto / minmax(0, 1fr);
-	background: var(--side);
-	color: var(--ink);
-}
-#start-top,
-#start-links {
-	display: flex;
-	align-items: center;
-	gap: 1.5rem;
-	padding: 0.75rem 1.5rem;
-}
-#start-top {
-	justify-content: space-between;
-}
-#start-top nav {
-	display: flex;
-	align-items: center;
-	gap: 1.5rem;
-}
-#start-top strong {
-	font-size: 1.5rem;
-	letter-spacing: -0.03em;
-}
-#start-top a,
-#start-links a {
-	padding: 0.75rem 0;
-	color: var(--soft);
-	text-decoration: none;
-}
-#start-top a {
-	color: var(--ink);
-	font-weight: 500;
-}
-#start-top #open-files {
-	color: var(--soft);
-	font-weight: 400;
-}
-#start-top #open-files:hover {
-	color: var(--ink);
-}
-/* what Omacloud is, for someone who came without it (and for a search engine) */
-#about {
-	justify-self: center;
-	width: min(100%, 40rem);
-	padding: 3rem 1.5rem 2rem;
-	border-top: 1px solid #2a2a33;
-	color: var(--soft);
-	font-size: 1rem;
-	line-height: 1.6;
-	content-visibility: auto;
-	contain-intrinsic-size: auto 600px;
-}
-#about h2 {
-	margin: 0 0 0.75rem;
-	font-size: 2rem;
-	line-height: 1.1;
-	letter-spacing: -0.03em;
-	color: var(--ink);
-}
-#about h3 {
-	margin: 2rem 0 0.5rem;
-	font-size: 1rem;
-	color: var(--ink);
-}
-#about p {
-	margin: 0 0 0.75rem;
-}
-#about ul {
-	margin: 0;
-	padding-left: 1.2rem;
-}
-#about li {
-	margin: 0.3rem 0;
-}
-#about a {
-	display: inline-block;
-	margin-right: 1.5rem;
-	padding: 0.75rem 0;
-	color: var(--accent);
-}
-#about code {
-	font: 0.875rem ui-monospace, monospace;
-	color: var(--ink);
-}
-/* the form and the groups of its rows, laid out alike */
-#connect,
-#install {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr);
-	gap: 0.875rem;
-}
-#first {
-	display: grid;
-	grid-template-columns: minmax(0, 36rem);
-	place-content: center;
-	align-items: center;
-	gap: 2.5rem;
-	padding: 1.5rem;
-}
-@media (min-width: 60rem) {
-	#first {
-		grid-template-columns: minmax(0, 32rem) minmax(0, 38rem);
-		gap: 3.5rem;
-	}
-}
-#shot {
-	margin: 0;
-}
-#shot img {
-	display: block;
-	width: 100%;
-	height: auto;
-	border: 1px solid #2a2a33;
-	border-radius: 0.75rem;
-	box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-}
-#files-access {
-	justify-self: center;
-	width: min(100%, 40rem);
-	padding: 1rem 1.5rem 2.5rem;
-}
-#hero h1 {
-	margin: 0 0 1rem;
-	font-size: clamp(2.25rem, 4.5vw, 3.5rem);
-	line-height: 1.02;
-	font-weight: 700;
-	letter-spacing: -0.04em;
-}
-#hero p {
-	margin: 0 0 1.75rem;
-	font-size: 1.125rem;
-	color: var(--soft);
-}
-#connect {
-	gap: 1rem;
-	padding: 1.5rem;
-	border: 1px solid #2a2a33;
-	border-radius: 1rem;
-}
-#connect h2 {
-	margin: 0;
-	font-size: 1.125rem;
-}
-#connect p {
-	margin: 0;
-}
-#connect label {
-	display: grid;
-	gap: 0.3rem;
-	font-size: 0.8125rem;
-	color: var(--soft);
-}
-#connect input,
-#connect textarea {
-	color: var(--ink);
-	background: var(--raised);
-	border: 1.5px solid var(--line);
-	border-radius: 0.75rem;
-	padding: 0.6rem 0.75rem;
-	width: 100%;
-	resize: vertical;
-}
-#connect textarea {
-	font-family: ui-monospace, monospace;
-	font-size: 0.8125rem;
-}
-#byhand {
-	font-size: 0.875rem;
-}
-#byhand summary {
-	color: var(--accent);
-	cursor: pointer;
-}
-#byhand[open] {
-	display: grid;
-	gap: 0.75rem;
-}
-#signin button {
-	min-height: 3.25rem;
-	border-radius: 0.75rem;
-	font-weight: 600;
-}
-.primary {
-	color: #0b0b0f;
-	background: var(--accent);
-	padding: 0.65rem 1rem;
-}
-#install {
-	gap: 0.5rem;
-	font-size: 0.875rem;
-	color: var(--soft);
-}
-#install div {
-	min-width: 0;
-	display: flex;
-	align-items: center;
-	gap: 0.6rem;
-	padding: 0.5rem 0.5rem 0.5rem 1rem;
-	border-radius: 0.75rem;
-	background: var(--raised);
-}
-#install code {
-	flex: 1;
-	min-width: 0;
-	overflow-x: auto;
-	white-space: nowrap;
-	font: 0.8125rem ui-monospace, monospace;
-	color: var(--ink);
-}
-#signin #install-copy {
-	min-height: 2.75rem;
-	padding: 0 1rem;
-	border-radius: 0.5rem;
-	background: var(--accent);
-	color: var(--ground);
-}
-/* one bright button on the first screen: installing's */
-#connect .primary {
-	background: var(--ink);
+	fill: var(--ink);
 }
 :focus-visible {
 	outline: 2px solid var(--accent);
 	outline-offset: 2px;
 }
 
+/* the first screen: the pitch, the install command, the app, then the facts */
+#signin {
+	min-height: 100%;
+	display: flex;
+	flex-direction: column;
+}
+#start-top {
+	position: sticky;
+	top: 0;
+	z-index: 10;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	padding: 0.625rem 1.5rem;
+	background: var(--glass);
+	border-bottom: 1px solid var(--line);
+	-webkit-backdrop-filter: saturate(140%) blur(16px);
+	backdrop-filter: saturate(140%) blur(16px);
+}
+.brand {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+.brand strong {
+	font-size: 1rem;
+	font-weight: 500;
+	letter-spacing: -0.02em;
+}
+#start-top nav {
+	display: flex;
+	align-items: center;
+	gap: 1.25rem;
+	font-size: 0.875rem;
+}
+#start-top a,
+#start-links a,
+#about .links a {
+	color: var(--soft);
+	text-decoration: none;
+	transition: color 0.15s;
+}
+#start-top a:hover,
+#start-links a:hover,
+#about .links a:hover {
+	color: var(--ink);
+}
+#start-top #open-files {
+	padding: 0.375rem 0.875rem;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	color: var(--ink);
+	transition: border-color 0.15s;
+}
+#start-top #open-files:hover {
+	border-color: var(--line-strong);
+}
+
+#hero {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	justify-items: center;
+	gap: 1.25rem;
+	padding: clamp(3.5rem, 10vh, 6.5rem) 1.5rem 0;
+	text-align: center;
+}
+.eyebrow,
+#about h2 {
+	margin: 0;
+	font: 0.75rem var(--mono);
+	letter-spacing: 0.04em;
+	color: var(--soft);
+}
+#hero h1 {
+	margin: 0;
+	font-size: clamp(2rem, 9vw, 4.75rem);
+	line-height: 1;
+	font-weight: 500;
+	letter-spacing: -0.04em;
+}
+.lede {
+	margin: 0;
+	max-width: 34rem;
+	font-size: 1.0625rem;
+	color: var(--soft);
+	text-wrap: balance;
+}
+#install {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0.75rem;
+	width: min(100%, 40rem);
+	margin-top: 0.75rem;
+	font-size: 0.8125rem;
+	color: var(--soft);
+	scroll-margin-top: 6rem;
+}
+#install div {
+	min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	padding: 0.375rem 0.375rem 0.375rem 1.125rem;
+	background: var(--side);
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	transition: border-color 0.15s;
+}
+#install div:hover {
+	border-color: var(--line-strong);
+}
+#install div::before {
+	content: "$";
+	font-family: var(--mono);
+	color: var(--faint);
+}
+#install code {
+	flex: 1;
+	min-width: 0;
+	overflow-x: auto;
+	white-space: nowrap;
+	text-align: left;
+	font-size: 0.8125rem;
+	line-height: 2.25rem;
+	color: var(--soft);
+	cursor: pointer;
+	scrollbar-width: none;
+	/* the long command fades out instead of ending at a hard edge */
+	-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+	mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+	transition: color 0.15s;
+}
+#install div:hover code {
+	color: var(--ink);
+}
+#install-copy,
+.primary {
+	flex: none;
+	height: 2.25rem;
+	padding: 0 1.125rem;
+	border-radius: 999px;
+	background: var(--ink);
+	color: var(--ground);
+	font-size: 0.875rem;
+	font-weight: 500;
+	transition: opacity 0.15s;
+}
+#install-copy:hover,
+.primary:hover {
+	opacity: 0.88;
+}
+
+#shot {
+	width: min(100% - 3rem, 62rem);
+	margin: clamp(3rem, 8vh, 5rem) auto 0;
+	padding: 0.5rem;
+	background: var(--side);
+	border: 1px solid var(--line);
+	border-radius: 1rem;
+	box-shadow: 0 40px 120px -24px rgba(0, 0, 0, 0.85);
+}
+#shot img {
+	display: block;
+	width: 100%;
+	height: auto;
+	border-radius: 0.625rem;
+}
+
+/* the facts, ruled like a spec sheet */
+#about {
+	width: min(100% - 3rem, 62rem);
+	margin: clamp(4rem, 12vh, 7rem) auto 0;
+}
+#about h2 {
+	margin: 3rem 0 1rem;
+}
+#about h2:first-child {
+	margin-top: 0;
+}
+/* cells on a hairline ground: the 1px gaps are the rules, at any column count */
+.ruled {
+	display: grid;
+	gap: 1px;
+	margin: 0;
+	background: var(--line);
+	border: 1px solid var(--line);
+	border-radius: 0.875rem;
+	overflow: hidden;
+}
+.ruled > div {
+	padding: 1.25rem 1.25rem 1.5rem;
+	background: var(--ground);
+}
+#spec {
+	grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+}
+#plans {
+	grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+}
+.ruled dt,
+.ruled h3 {
+	margin: 0 0 0.5rem;
+	font-size: 0.9375rem;
+	font-weight: 500;
+}
+.ruled dd,
+.ruled p {
+	margin: 0;
+	font-size: 0.875rem;
+	color: var(--soft);
+}
+.ruled code,
+.fine code,
+#connect code {
+	color: var(--ink);
+}
+.ruled .price {
+	margin-bottom: 0.5rem;
+	font-size: 2rem;
+	line-height: 1.1;
+	font-weight: 500;
+	letter-spacing: -0.03em;
+	font-variant-numeric: tabular-nums;
+	color: var(--ink);
+}
+.price span {
+	font-size: 0.875rem;
+	letter-spacing: 0;
+	color: var(--soft);
+}
+.fine {
+	margin: 1rem 0 0;
+	font-size: 0.875rem;
+	color: var(--soft);
+}
+#about .links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 1.5rem;
+	margin: 2.5rem 0 0;
+	font-size: 0.875rem;
+}
+
+/* the vault: a code from one of your computers opens it */
+#files-access {
+	width: min(100% - 3rem, 34rem);
+	margin: clamp(4rem, 12vh, 7rem) auto 0;
+}
+#connect {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 1rem;
+	padding: 1.5rem;
+	background: var(--side);
+	border: 1px solid var(--line);
+	border-radius: 1rem;
+	scroll-margin-top: 6rem;
+}
+#connect h2 {
+	margin: 0;
+	font-size: 1.125rem;
+	font-weight: 500;
+	letter-spacing: -0.02em;
+}
+#connect p {
+	margin: 0;
+	font-size: 0.875rem;
+}
+#connect p:empty {
+	display: none;
+}
+#connect label {
+	display: grid;
+	gap: 0.375rem;
+	font-size: 0.8125rem;
+	color: var(--soft);
+}
+#connect input,
+#connect textarea {
+	width: 100%;
+	padding: 0.625rem 0.75rem;
+	background: var(--ground);
+	border: 1px solid var(--line);
+	border-radius: 0.625rem;
+	color: var(--ink);
+	resize: vertical;
+	transition: border-color 0.15s;
+}
+#connect input:hover,
+#connect textarea:hover {
+	border-color: var(--line-strong);
+}
+#connect input:focus,
+#connect textarea:focus {
+	outline: none;
+	border-color: var(--accent);
+}
+#connect textarea {
+	font: 0.8125rem/1.5 var(--mono);
+}
+::placeholder {
+	color: var(--faint);
+}
+#byhand {
+	font-size: 0.8125rem;
+}
+#byhand summary {
+	color: var(--soft);
+	cursor: pointer;
+	transition: color 0.15s;
+}
+#byhand summary:hover {
+	color: var(--ink);
+}
+#byhand[open] {
+	display: grid;
+	gap: 0.75rem;
+}
+#connect .primary {
+	justify-self: start;
+	padding: 0 1.5rem;
+}
+
+#start-links {
+	display: flex;
+	justify-content: center;
+	gap: 1.5rem;
+	margin-top: clamp(4rem, 12vh, 7rem);
+	padding: 1.5rem;
+	border-top: 1px solid var(--line);
+	font-size: 0.8125rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto;
+	}
+	* {
+		transition: none !important;
+	}
+}

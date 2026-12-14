@@ -662,6 +662,21 @@ async function download(node) {
 
 // a look at one file, over the folder, as Quick Look gives
 let looking = null;
+// the files on show that can be looked at, and where `node` is among them
+function lookable(node) {
+	const files = shownNodes.filter((n) => n.type === "file" && !n.pending);
+	return { files, at: files.indexOf(node) };
+}
+// the file before or after the one looked at, as a gallery steps
+function step(by) {
+	if (!looking) return;
+	const { files, at } = lookable(looking.node);
+	const next = at < 0 ? null : files[at + by];
+	if (!next) return;
+	const row = $("items").querySelector(`[data-index="${shownNodes.indexOf(next)}"]`);
+	if (row) (choose(next, row), row.scrollIntoView({ block: "nearest" }));
+	act(() => look(next));
+}
 async function look(node) {
 	const { kind } = kindOf(node.name);
 	const body = $("look-body");
@@ -674,6 +689,11 @@ async function look(node) {
 	looking = { node, url: null };
 	const mine = looking;
 	$("look-name").textContent = node.name;
+	const { files, at } = lookable(node);
+	$("look-count").textContent = files.length > 1 && at >= 0 ? `${at + 1} / ${files.length}` : "";
+	$("look-prev").hidden = $("look-next").hidden = files.length < 2 || at < 0;
+	$("look-prev").disabled = at <= 0;
+	$("look-next").disabled = at >= files.length - 1;
 	none(`${human(node.size || 0)} · ${when(node)}`);
 	if (!$("look").open) $("look").showModal();
 	if (kind === "other" || (node.size || 0) > LOOK_LIMIT) return;
@@ -735,8 +755,10 @@ const itemOf = (event) => {
 $("items").addEventListener("click", (event) => {
 	const hit = itemOf(event);
 	if (!hit?.node) return;
-	if (coarsePointer.matches || hit.node === selected) return act(() => activate(hit.node));
+	// a picture on the wall opens at one click, as in a gallery
+	const opens = coarsePointer.matches || place === "photos" || hit.node === selected;
 	choose(hit.node, hit.row);
+	if (opens) act(() => activate(hit.node));
 });
 
 $("upload").addEventListener("click", () => $("files").click());
@@ -769,6 +791,16 @@ $("look").addEventListener("close", () => {
 	$("look-body").replaceChildren();
 });
 $("look-close").addEventListener("click", () => $("look").close());
+$("look-prev").addEventListener("click", () => step(-1));
+$("look-next").addEventListener("click", () => step(1));
+$("look").addEventListener("keydown", (event) => {
+	// in a video or a sound, the arrows seek
+	if (event.target.closest("video, audio") || event.altKey || event.ctrlKey || event.metaKey) return;
+	if (event.key === "ArrowLeft") step(-1);
+	if (event.key === "ArrowRight") step(1);
+});
+// a click beside what's shown closes it
+$("look-body").addEventListener("click", (event) => event.target === event.currentTarget && $("look").close());
 $("look-download").addEventListener("click", () => looking && act(() => download(looking.node)));
 // closing your files is a fresh page: nothing of the account outlasts it
 $("lock").addEventListener("click", () => location.reload());
