@@ -12,7 +12,7 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.46/install.sh &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.47/install.sh &&
   echo "a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f" | sha256sum -c && bash "$f"'
 ```
 
