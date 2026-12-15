@@ -54,7 +54,9 @@ use crate::{
 
 /// Go's `os.ModeDir`, as restic stores directory modes.
 const GO_MODE_DIR: u32 = 0x8000_0000;
-/// Bound on re-pushing files that changed while being uploaded, per sync.
+/// Per-sync bound on push/retry rounds (head CAS races or files changing
+/// during upload). Exhausting it returns [`SyncIncomplete`] with remaining
+/// local changes still queued in `pending`.
 const MAX_ROUNDS: usize = 8;
 /// A file modified this recently may still be rewritten within the same
 /// timestamp tick, invisibly to a size and mtime check: see [`racy_window`].
@@ -75,9 +77,8 @@ const MAX_RETRY: u64 = 3600;
 const APPS_LOOK: Duration = Duration::from_secs(60);
 
 /// Where each computer's record of settled conflicts lives under
-/// [`MERGED`], one file per computer, and how many it keeps.
+/// [`MERGED`], one file per computer.
 const CONFLICTS: &str = "conflicts";
-const RECORD: usize = 50;
 
 /// One edit made on two computers that a merge settled.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -441,6 +442,18 @@ enum Local {
 #[derive(Debug, thiserror::Error)]
 #[error("the cloud has no folder {0}")]
 pub struct NoCloudFolder(pub String);
+
+/// A sync ran out of rounds with local changes still waiting to be pushed
+/// (other computers kept winning the head, or local files kept changing
+/// during upload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "couldn't finish pushing local changes after {MAX_ROUNDS} rounds \
+     (other computers or local files kept changing); try again"
+)]
+pub struct SyncIncomplete {
+    pub stats: Stats,
+}
 
 pub struct Engine {
     device: String,
@@ -2320,21 +2333,20 @@ impl Engine {
             }
             Ok(())
         });
-        // the record that syncs: the last month's, at most RECORD of them
+        // the record that syncs: retained for the version window (no count cap,
+        // so a burst in one group never undercounts or evicts another group's notices)
         let name = Path::new(CONFLICTS).join(format!("{}.json", self.device));
         let path = s.merged.join("synced").join(&name);
         let now = unix_now();
         let mut record: Vec<Settled> = merged::read(&path)
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        record.retain(|c| now.saturating_sub(c.at) < 30 * 86_400);
+        record.retain(|c| now.saturating_sub(c.at) < crate::VERSIONS_KEPT.as_secs());
         record.extend(lines.iter().map(|l| Settled {
             at: now,
             doc: rel.to_string_lossy().into_owned(),
             text: l.clone(),
         }));
-        let excess = record.len().saturating_sub(RECORD);
-        _ = record.drain(..excess);
         let synced = serde_json::to_value(&record)
             .map_err(anyhow::Error::from)
             .and_then(|v| merged::write(&path, &v));
@@ -2566,8 +2578,10 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// On I/O and repository errors, and when the coordinator serves a
-    /// history this device can't verify (see [`crate::head::HeadError`]).
+    /// On I/O and repository errors, when the coordinator serves a history
+    /// this device can't verify (see [`crate::head::HeadError`]), and with
+    /// [`SyncIncomplete`] if local changes remain unpushed after the per-sync
+    /// round bound.
     pub fn sync(&mut self) -> Result<Stats> {
         self.alone(Self::sync_alone)
     }
@@ -2587,9 +2601,12 @@ impl Engine {
             })
             .unwrap_or_default();
         self.capture_merged();
-        let stats = self.sync_rounds()?;
+        let (stats, incomplete) = self.sync_rounds()?;
         self.apply_merged();
         self.tell_synced();
+        if incomplete {
+            bail!(SyncIncomplete { stats });
+        }
         Ok(stats)
     }
 
@@ -2727,7 +2744,7 @@ impl Engine {
         Ok(())
     }
 
-    fn sync_rounds(&mut self) -> Result<Stats> {
+    fn sync_rounds(&mut self) -> Result<(Stats, bool)> {
         let mut stats = Stats::default();
         for _ in 0..MAX_ROUNDS {
             // the folder's rules file syncs too, so reread it when it changed
@@ -2796,7 +2813,7 @@ impl Engine {
                 self.state.synced_at = unix_now();
                 // the device chain may have moved even when no files did
                 self.save_state()?;
-                return Ok(stats);
+                return Ok((stats, false));
             }
             // what goes up is about the files' own size: less once
             // compressed and deduplicated, a little more for the records
@@ -2811,7 +2828,7 @@ impl Engine {
             if self.short {
                 // what changed here waits for room
                 self.save_state()?;
-                return Ok(stats);
+                return Ok((stats, false));
             }
             let going: Vec<PathBuf> = local.keys().cloned().collect();
             match self.push(&repo, &trees, local)? {
@@ -2823,7 +2840,7 @@ impl Engine {
                     if self.pending.is_empty() {
                         self.state.synced_at = unix_now();
                         self.save_state()?;
-                        return Ok(stats);
+                        return Ok((stats, false));
                     }
                     self.save_state()?;
                     debug!("{} files changed during upload, pushing again", self.pending.len());
@@ -2831,7 +2848,7 @@ impl Engine {
                 None => stats.retries += 1,
             }
         }
-        Ok(stats)
+        Ok((stats, true))
     }
 
     /// Let versions older than `keep` go, and thin those within it: every

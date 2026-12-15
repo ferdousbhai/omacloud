@@ -533,12 +533,25 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 ),
                 Synced::Ok if over || short => bar.say(bar::Standing::Attention, "storage is full: changes here wait"),
                 Synced::Ok => bar.say(bar::Standing::Synced, "up to date"),
+                Synced::Incomplete => bar.say(bar::Standing::Syncing, "syncing"),
                 Synced::Failed if waiting => {
                     bar.say(bar::Standing::Attention, "waiting to be approved on another computer");
                 }
                 Synced::Failed => bar.say(bar::Standing::Syncing, "couldn't sync, trying again"),
                 Synced::Refused => bar.say(bar::Standing::Attention, "your storage refused this computer's key"),
                 Synced::Stop => bar.say_sticky(bar::Standing::Attention, "stopped: open Omacloud to see why"),
+            }
+            if matches!(synced, Synced::Ok | Synced::Incomplete) {
+                if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
+                    a.arrived(&config.folder, &arrived);
+                }
+                // a file found noisy: told once, to the person and, through
+                // the notification, to their agent
+                for n in engine.take_newly_noisy() {
+                    if let Some(a) = alerts.as_ref() {
+                        a.noisy(&n);
+                    }
+                }
             }
             match synced {
                 Synced::Stop => {
@@ -547,16 +560,6 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     return Ok(Ended::Stopped);
                 }
                 Synced::Ok => {
-                    if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
-                        a.arrived(&config.folder, &arrived);
-                    }
-                    // a file found noisy: told once, to the person and, through
-                    // the notification, to their agent
-                    for n in engine.take_newly_noisy() {
-                        if let Some(a) = alerts.as_ref() {
-                            a.noisy(&n);
-                        }
-                    }
                     // the marker as this sync left it, or else as read
                     // before syncing: anything written since moves it
                     // again, and this computer's own news isn't news to it
@@ -577,7 +580,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                         }
                     }
                 }
-                Synced::Failed => seen_marker = None,
+                Synced::Incomplete | Synced::Failed => seen_marker = None,
                 Synced::Refused => {
                     seen_marker = None;
                     refused_at = Some(Instant::now());
@@ -918,6 +921,8 @@ const FULL_SYNC: Duration = Duration::from_secs(600);
 /// What came of a sync.
 enum Synced {
     Ok,
+    /// Hit the per-sync round cap with local changes still pending: retry on the next turn.
+    Incomplete,
     /// Try again at the next check.
     Failed,
     /// The storage refuses this computer's key: only a new one helps, and
@@ -946,6 +951,15 @@ fn run_sync(
                 info!("synced: {st:?}");
             }
             return Synced::Ok;
+        }
+        Err(e) if let Some(inc) = e.downcast_ref::<omacloud_core::SyncIncomplete>().copied() => {
+            *waiting = false;
+            *moved = inc.stats;
+            warn!(
+                "sync hit round limit with local changes still pending, will retry: {:?}",
+                inc.stats
+            );
+            return Synced::Incomplete;
         }
         Err(e) if e.downcast_ref::<Membership>() == Some(&Membership::NotApproved) => {
             if !*waiting {

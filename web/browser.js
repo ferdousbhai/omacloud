@@ -5,6 +5,7 @@
 import { account } from "./paste.js";
 import * as reader from "./reader.js";
 import { Bucket } from "./s3.js";
+import { each, ending, kindOf, newestSnapshot, placeFiles, ts } from "./vault.js";
 
 const BROWSER_CSS_URL = "browser.css";
 const cssReady = new Promise((resolve) => {
@@ -41,27 +42,6 @@ const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true" class="line"
 const CLOCK = icon("M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 4v5l3.5 2");
 const PHOTO = icon("M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1 1 0 1 0 0-.01");
 
-// how a file can be looked at here, by its name's ending
-const KINDS = {
-	image: { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml" },
-	video: { mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime" },
-	audio: { mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", wav: "audio/wav", flac: "audio/flac" },
-	pdf: { pdf: "application/pdf" },
-	text: Object.fromEntries(
-		"txt md json csv log toml yaml yml sh rs py js ts html css xml ini conf lua".split(" ").map((e) => [e, "text/plain"]),
-	),
-};
-const ending = (name) => (name.includes(".") ? name.split(".").pop().toLowerCase() : "");
-const ts = (t) => (t ? Date.parse(t) || 0 : 0);
-function kindOf(name) {
-	const end = ending(name);
-	for (const [kind, types] of Object.entries(KINDS)) if (Object.hasOwn(types, end)) return { kind, type: types[end] };
-	return { kind: "other", type: "application/octet-stream" };
-}
-
-// how many of the snapshots written last are looked at for the newest
-const NEWEST = 5;
-
 // more than this isn't read just to show it
 const LOOK_LIMIT = 200e6;
 const THUMB_LIMIT = 8e6;
@@ -80,6 +60,8 @@ let uploader = null;
 let pending = [];
 // the snapshot on show, by name
 let latestName = "";
+// decrypted snapshot metadata, cached by snapshot id so refresh() fetches only new ones
+let snapshots = new Map();
 // what's still coming of the account's index files (see readIndexes)
 let indexes;
 // the folders opened so far, from the top: [{ name, tree }]
@@ -110,20 +92,6 @@ let view = kept("view", "grid");
 let sort = kept("sort", "name");
 // a place lists files from everywhere: newest first until asked otherwise
 let placeSort = "date";
-
-// a few at once: a bucket answers many small reads faster side by side
-async function each(items, work, atOnce = 8) {
-	const results = new Array(items.length);
-	let next = 0;
-	const run = async () => {
-		while (next < items.length) {
-			const i = next++;
-			results[i] = await work(items[i]);
-		}
-	};
-	await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, run));
-	return results;
-}
 
 // What's still coming of the account's index files: a blob's read waits
 // on it only until the one that lists it is in.
@@ -293,6 +261,7 @@ export async function connectAccount(found, upload = null) {
 	uploader = upload;
 	bucket = await makeBucket(found);
 	indexes = new Indexes();
+	snapshots = new Map();
 	// what's listed and fetched comes in while the key is opened
 	const opened = unlock(found);
 	readIndexes(opened);
@@ -309,15 +278,8 @@ export async function connectAccount(found, upload = null) {
 	home();
 }
 
-// The newest snapshot; the files are fetched before `opened` (the key) is.
 async function newest(opened) {
-	const written = (await bucket.listed("snapshots")).sort((a, b) => ts(b.modified) - ts(a.modified));
-	const cut = written[Math.min(NEWEST, written.length) - 1]?.modified;
-	const names = written.filter((file, i) => i < NEWEST || file.modified === cut).map((file) => file.name);
-	const stored = await each(names, (name) => bucket.read(`snapshots/${name}`));
-	await opened;
-	const snapshots = names.map((name, i) => ({ name, ...reader.file(stored[i]) }));
-	const latest = snapshots.reduce((a, b) => (a && ts(a.time) > ts(b.time) ? a : b), null);
+	const latest = await newestSnapshot(bucket, reader.file, snapshots, opened);
 	latestName = latest?.name ?? "";
 	return latest;
 }
@@ -440,11 +402,11 @@ async function filesUnder(tree, where, top = false) {
 }
 
 const PLACES = {
-	recents: { title: "Recents", empty: "No files yet.", files: async () => (await allFiles()).toSorted(orders.date).slice(0, 200) },
+	recents: { title: "Recents", empty: "No files yet.", files: async () => placeFiles("recents", await allFiles()) },
 	photos: {
 		title: "Photos",
 		empty: "No pictures in your synced folders.",
-		files: async () => (await allFiles()).filter((n) => kindOf(n.name).kind === "image"),
+		files: async () => placeFiles("photos", await allFiles()),
 	},
 };
 

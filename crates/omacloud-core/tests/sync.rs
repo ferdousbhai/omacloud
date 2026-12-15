@@ -11,8 +11,8 @@ use std::{
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use omacloud_core::{
-    Coordinator, DirCoordinator, Engine, Head, HeadError, JoinRequest, Membership, RepoSpec, Setup, Stats, account,
-    fingerprint,
+    Coordinator, DirCoordinator, Engine, Head, HeadError, JoinRequest, Membership, RepoSpec, Setup, Stats,
+    SyncIncomplete, account, fingerprint,
 };
 use tempfile::TempDir;
 
@@ -625,14 +625,17 @@ fn rotation_locks_out_removed_devices_and_keeps_history() -> Result<()> {
 }
 
 /// Sync until nothing waits to be pushed, as the daemon does: a sync that
-/// keeps losing the race to push returns with its changes still queued, and
-/// only once they're pushed is what was on disk in a snapshot.
+/// keeps losing the race to push returns `SyncIncomplete` with its changes
+/// still queued, and only once they're pushed is what was on disk in a snapshot.
 fn settle(e: &mut Engine) -> Result<()> {
-    e.sync()?;
-    while e.has_pending() {
-        e.sync()?;
+    loop {
+        match e.sync() {
+            Ok(_) if !e.has_pending() => return Ok(()),
+            Ok(_) => {}
+            Err(err) if err.downcast_ref::<SyncIncomplete>().is_some() => {}
+            Err(err) => return Err(err),
+        }
     }
-    Ok(())
 }
 
 /// Two devices edit and delete the same few files at once, syncing every few
@@ -3747,5 +3750,219 @@ fn looking_at_devices_during_a_sync_neither_waits_nor_saves() -> Result<()> {
     syncing.unlock()?;
     a.refresh_devices()?;
     assert_ne!(fs::read(&state)?, before, "not saved once it ended");
+    Ok(())
+}
+
+/// A coordinator that refuses the first `fail_appends` head appends (as if
+/// peers kept winning the CAS race), then delegates normally.
+struct ContestedAppend {
+    inner: Arc<DirCoordinator>,
+    fail_appends: std::sync::Mutex<usize>,
+}
+
+impl Coordinator for ContestedAppend {
+    fn head(&self) -> Result<Option<Head>> {
+        self.inner.head()
+    }
+    fn since(&self, after: u64) -> Result<Vec<Head>> {
+        self.inner.since(after)
+    }
+    fn append(&self, head: &Head) -> Result<bool> {
+        let mut left = self.fail_appends.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return Ok(false);
+        }
+        drop(left);
+        self.inner.append(head)
+    }
+    fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
+        self.inner.forget_heads(seqs)
+    }
+    fn device_head(&self) -> Result<Option<omacloud_core::devices::DeviceEntry>> {
+        self.inner.device_head()
+    }
+    fn devices_since(&self, after: u64) -> Result<Vec<omacloud_core::devices::DeviceEntry>> {
+        self.inner.devices_since(after)
+    }
+    fn append_device(&self, entry: &omacloud_core::devices::DeviceEntry) -> Result<bool> {
+        self.inner.append_device(entry)
+    }
+    fn anchor(&self) -> Result<Option<omacloud_core::Anchor>> {
+        self.inner.anchor()
+    }
+    fn set_anchor(&self, anchor: &omacloud_core::Anchor) -> Result<bool> {
+        self.inner.set_anchor(anchor)
+    }
+    fn epochs(&self) -> Result<Vec<omacloud_core::epoch::EpochRecord>> {
+        self.inner.epochs()
+    }
+    fn append_epoch(&self, record: &omacloud_core::epoch::EpochRecord) -> Result<bool> {
+        self.inner.append_epoch(record)
+    }
+    fn grants(&self, device: &str) -> Result<Vec<omacloud_core::epoch::Grant>> {
+        self.inner.grants(device)
+    }
+    fn put_grant(&self, grant: &omacloud_core::epoch::Grant) -> Result<()> {
+        self.inner.put_grant(grant)
+    }
+    fn requests(&self) -> Result<Vec<JoinRequest>> {
+        self.inner.requests()
+    }
+    fn request(&self, req: &JoinRequest) -> Result<()> {
+        self.inner.request(req)
+    }
+    fn remove_request(&self, device: &str) -> Result<()> {
+        self.inner.remove_request(device)
+    }
+    fn set_synced(&self, device: &str, seq: u64) -> Result<()> {
+        self.inner.set_synced(device, seq)
+    }
+    fn synced(&self) -> Result<BTreeMap<String, u64>> {
+        self.inner.synced()
+    }
+}
+
+/// Exhausting the per-sync round bound with unpushed local changes returns
+/// `SyncIncomplete` instead of silently succeeding, keeps changes queued in
+/// `pending`, and pushes them cleanly once contention ends.
+#[test]
+fn sync_reports_incomplete_when_round_cap_exhausted() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let coord = Arc::new(ContestedAppend {
+        inner: w.coord.clone(),
+        fail_appends: std::sync::Mutex::new(8),
+    });
+    let dir = w.dir("a");
+    let setup = w.setup("a", dir.clone(), Some(w.tmp.path().join("a.state.json")));
+    let mut a = Engine::new(setup, coord)?;
+    let mut b = w.engine("b")?;
+
+    let f = write(&dir, "notes.txt", "pending change\n");
+    _ = a.notice([f]);
+    let err = a.sync().unwrap_err();
+    let inc = err
+        .downcast_ref::<SyncIncomplete>()
+        .expect("exhausted sync rounds should return SyncIncomplete");
+    assert_eq!(inc.stats.retries, 8);
+    assert_eq!(inc.stats.pushed, 0);
+    assert!(a.has_pending(), "unpushed changes remain queued");
+    assert_eq!(a.state().synced_at, 0, "synced_at is not updated before pushing");
+
+    let st = a.sync()?;
+    assert_eq!(st.pushed, 1);
+    assert!(!a.has_pending());
+    assert!(a.state().synced_at > 0);
+
+    b.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join("notes.txt"))?, "pending change\n");
+    Ok(())
+}
+
+/// Settled merge conflict records are retained by time rather than capped at
+/// 50: a burst of >50 Chromium bookmark conflicts keeps the full weekly count
+/// and does not evict an earlier Wi-Fi conflict notice.
+#[test]
+fn settled_conflicts_keep_all_entries_beyond_fifty_and_across_groups() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (ca, cb) = (
+        w.home("a").join(".config/chromium"),
+        w.home("b").join(".config/chromium"),
+    );
+    chromium_profile(&ca);
+    chromium_profile(&cb);
+    let seed_bookmarks = |dir: &Path| {
+        let f = dir.join("Default/Bookmarks");
+        let mut v = read_json(&f);
+        let children: Vec<serde_json::Value> = (0..60)
+            .map(|i| {
+                serde_json::json!({
+                    "date_added": format!("134000003{:08}", i),
+                    "date_last_used": "0",
+                    "guid": format!("6d2f1b0e-2222-4a5b-9c3d-{i:012}"),
+                    "id": format!("{}", 100 + i),
+                    "name": format!("Item {i}"),
+                    "type": "url",
+                    "url": format!("https://example.com/item-{i}"),
+                })
+            })
+            .collect();
+        v["roots"]["other"]["children"] = serde_json::Value::Array(children);
+        fs::write(&f, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    };
+    seed_bookmarks(&ca);
+    seed_bookmarks(&cb);
+
+    let (na, nb) = (FakeNm::default(), FakeNm::default());
+    omacloud_core::wifi::Manager::add(&na, &network("Home", "key-on-a"))?;
+    omacloud_core::wifi::Manager::add(&nb, &network("Home", "key-on-b"))?;
+
+    let (mut a, mut b) = (w.engine_with_apps("a", &na)?, w.engine_with_apps("b", &nb)?);
+    // First sync settles the Wi-Fi key conflict on `b`.
+    a.sync()?;
+    b.sync()?;
+    a.sync()?;
+
+    // Also inject an expired (>30 days old) entry into `b`'s conflict record
+    // to prove time-based pruning still removes stale entries on write.
+    let conflicts_file = w.tmp.path().join("b-merged/synced/conflicts/b.json");
+    let mut existing = read_json(&conflicts_file);
+    existing.as_array_mut().unwrap().insert(
+        0,
+        serde_json::json!({
+            "at": 1,
+            "doc": "wifi/networks.json",
+            "text": "ancient entry",
+        }),
+    );
+    fs::write(&conflicts_file, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+    // Diverge all 60 bookmarks on `a` and `b` within the same week.
+    let rename_all = |dir: &Path, who: &str| {
+        let f = dir.join("Default/Bookmarks");
+        let mut v = read_json(&f);
+        for (i, child) in v["roots"]["other"]["children"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            child["name"] = serde_json::json!(format!("Item {i} ({who})"));
+        }
+        fs::write(&f, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    };
+    rename_all(&ca, "a");
+    rename_all(&cb, "b");
+    _ = a.notice([ca.join("Default/Bookmarks")]);
+    _ = b.notice([cb.join("Default/Bookmarks")]);
+    a.sync()?;
+    b.sync()?;
+    a.sync()?;
+
+    for e in [&a, &b] {
+        let groups = e.settings_status().groups;
+        let chromium = groups.iter().find(|g| g.title == "Chromium: Default").unwrap();
+        assert_eq!(chromium.state, "settled");
+        assert!(
+            chromium
+                .detail
+                .contains("60 edits made on two computers settled this week"),
+            "expected all 60 bookmark conflicts to be retained, got: {}",
+            chromium.detail
+        );
+        let wifi = groups.iter().find(|g| g.group == "wifi").unwrap();
+        assert_eq!(wifi.state, "settled");
+        assert!(
+            wifi.detail.contains("1 edit made on two computers settled this week")
+                && wifi.detail.contains("each keeps its own"),
+            "earlier wifi conflict should not be evicted by chromium burst, got: {}",
+            wifi.detail
+        );
+    }
+
+    // Time-based pruning still dropped the >30 day old entry.
+    let saved = read_json(&conflicts_file);
+    assert_eq!(saved.as_array().unwrap().len(), 61);
+    assert!(!saved.as_array().unwrap().iter().any(|v| v["text"] == "ancient entry"));
     Ok(())
 }

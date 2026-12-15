@@ -15,7 +15,7 @@
 //! | `unavailable` | `unavailable` | 5 |
 
 use omacloud_core::{
-    DeviceError, HeadError, Membership, NoCloudFolder,
+    DeviceError, HeadError, Membership, NoCloudFolder, SyncIncomplete,
     bucket::{NoCreateOnly, key_refused as storage_refused_key, unreachable},
     epoch::EpochError,
 };
@@ -128,6 +128,9 @@ pub fn classify(e: &anyhow::Error) -> CliError {
     if is_waiting(e) {
         return CliError::new("pending", Kind::Error, message).hint("try again in a minute");
     }
+    if e.downcast_ref::<SyncIncomplete>().is_some() {
+        return CliError::new("pending", Kind::Error, message).hint("try again");
+    }
     if is_rollback(e) {
         return CliError::new("verification_failed", Kind::Error, message).hint(
             "the storage's records are older than this computer has seen: it was restored from an old \
@@ -230,6 +233,14 @@ mod tests {
         let io = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
         let c = classify(&anyhow::Error::new(io).context("reaching the storage"));
         assert_eq!((c.code.as_str(), c.kind), ("unavailable", Kind::Unavailable));
+        assert!(c.hint.is_some());
+        let c = classify(&anyhow::Error::new(SyncIncomplete {
+            stats: omacloud_core::Stats {
+                retries: 8,
+                ..omacloud_core::Stats::default()
+            },
+        }));
+        assert_eq!((c.code.as_str(), c.kind), ("pending", Kind::Error));
         assert!(c.hint.is_some());
         let c = classify(&anyhow::anyhow!("something else"));
         assert_eq!(
