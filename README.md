@@ -12,8 +12,8 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.48/install.sh &&
-  echo "ee1ba64ff9fe3267b7c0fb5e87e116158320789bcd5bf10e0c7cbc754d927849  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.49/install.sh &&
+  echo "5889348e76fb96bc0d091914bd2a534e8ce0f605bbb918bb0c49a35406f606d7  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer into its own temp file, verifies its SHA-256, and executes that same file. Pass `--with-skill` (or run `omacloud skill install` later) to register the coding-agent skill. Then open Omacloud (`Super+Space`, type Omacloud) or use the CLI.
@@ -126,7 +126,7 @@ Navigate with Tab/Enter/Space; Escape closes dialogs or steps back in setup. Sho
 
 ## Agent skill and scripting
 
-[plugin/skills/omacloud/SKILL.md](plugin/skills/omacloud/SKILL.md) is embedded in the CLI and opt-in; installing it copies it to `~/.agents/skills/omacloud` and links it into `~/.claude/skills` (refreshed on upgrades if marked `.managed-by-omacloud`):
+[plugin/skills/omacloud/SKILL.md](plugin/skills/omacloud/SKILL.md) is embedded in the CLI and opt-in; installing it copies it to `~/.agents/skills/omacloud` and links it into `~/.claude/skills` (refreshed on upgrades only when explicitly installed via `omacloud skill install`, marked `.opted-in-by-omacloud`):
 
 ```sh
 omacloud skill install

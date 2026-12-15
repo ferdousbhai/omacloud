@@ -553,6 +553,67 @@ fn default_setup_does_not_auto_install_agent_skill() {
     assert!(home.join(".claude/skills/omacloud").symlink_metadata().is_err());
 }
 
+#[test]
+fn upgrade_does_not_refresh_unconsented_legacy_skill_without_opt_in() {
+    let h = Home::new();
+    let home = h.path("A");
+    let skill_dir = home.join(".agents/skills/omacloud");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    // Pre-0.0.48 default setup wrote `.managed-by-omacloud` without recording explicit consent.
+    std::fs::write(
+        skill_dir.join(".managed-by-omacloud"),
+        "This skill is managed by omacloud. Manual edits will be overwritten on upgrade.\n",
+    )
+    .unwrap();
+    std::fs::write(skill_dir.join(".installed-version"), "0.0.47").unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# legacy 0.0.47 skill\n").unwrap();
+
+    // Regular CLI invocation must NOT silently rewrite a copy whose opt-in cannot be established.
+    let out = h.run("a", &["skill"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        "# legacy 0.0.47 skill\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join(".installed-version")).unwrap(),
+        "0.0.47"
+    );
+    assert!(!skill_dir.join(".opted-in-by-omacloud").exists());
+
+    // Explicit opt-in updates the skill and records consent for future upgrade refreshes.
+    let install = h.run("a", &["skill", "install"]);
+    assert_eq!(code(&install), 0, "{}{}", stdout(&install), stderr(&install));
+    assert!(skill_dir.join(".opted-in-by-omacloud").is_file());
+    assert!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md"))
+            .unwrap()
+            .starts_with("---\nname: omacloud")
+    );
+
+    // Once explicit opt-in is recorded, upgrades refresh stale versions.
+    std::fs::write(skill_dir.join(".installed-version"), "0.0.48").unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# stale opted-in skill\n").unwrap();
+    let out = h.run("a", &["skill"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md"))
+            .unwrap()
+            .starts_with("---\nname: omacloud")
+    );
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join(".installed-version")).unwrap(),
+        env!("CARGO_PKG_VERSION")
+    );
+
+    // `skill remove` removes the opt-in marker, skill directory, and Claude link cleanly.
+    let remove = h.run("a", &["skill", "remove"]);
+    assert_eq!(code(&remove), 0, "{}{}", stdout(&remove), stderr(&remove));
+    assert!(!skill_dir.exists());
+    assert!(home.join(".claude/skills/omacloud").symlink_metadata().is_err());
+}
+
 /// `b` joined to `a`'s account with the recovery code; its fingerprint.
 fn join_b(h: &Home, recovery: &str) -> String {
     let args = h.init_args("b");

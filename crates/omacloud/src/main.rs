@@ -668,6 +668,52 @@ const SKILL: agent_skill::Skill = agent_skill::Skill {
     adopts_legacy: false,
 };
 
+/// Distinct from `agent_skill`'s `.managed-by-omacloud` marker, which pre-0.0.48
+/// releases wrote during default account setup as well as explicit installs.
+/// Automatic upgrade refreshes require this explicit opt-in marker so copies
+/// whose original consent cannot be established are never silently rewritten.
+const SKILL_OPT_IN_MARKER: &str = ".opted-in-by-omacloud";
+
+fn skill_dir(home: &Path) -> PathBuf {
+    home.join(".agents/skills").join(SKILL.name)
+}
+
+fn skill_opted_in(home: &Path) -> bool {
+    let dir = skill_dir(home);
+    fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        && fs::symlink_metadata(dir.join(SKILL_OPT_IN_MARKER)).is_ok_and(|m| m.is_file())
+}
+
+fn record_skill_opt_in(home: &Path) -> std::io::Result<()> {
+    let marker = skill_dir(home).join(SKILL_OPT_IN_MARKER);
+    if let Ok(m) = fs::symlink_metadata(&marker)
+        && !m.is_file()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a regular file", marker.display()),
+        ));
+    }
+    fs::write(
+        &marker,
+        "Explicit opt-in recorded by `omacloud skill install`. Upgrades may refresh SKILL.md.\n",
+    )
+}
+
+fn clear_skill_opt_in(home: &Path) -> std::io::Result<()> {
+    let dir = skill_dir(home);
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(dir.join(".managed-by-omacloud")).is_ok_and(|m| m.is_file())
+    {
+        return Ok(());
+    }
+    let marker = dir.join(SKILL_OPT_IN_MARKER);
+    if fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+        fs::remove_file(&marker)?;
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum PackagesCmd {
     /// Show the devices whose package lists are known
@@ -2202,7 +2248,9 @@ fn main() -> std::process::ExitCode {
         "info,rustic_core=warn,opendal::layers::retry=error,opendal::services=error,tracing=warn"
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).init();
-    if let Some(home) = agent_skill::home() {
+    if let Some(home) = agent_skill::home()
+        && skill_opted_in(&home)
+    {
         agent_skill::refresh(&home, &SKILL);
     }
     if let Cmd::Watch { poll } = cli.cmd {
@@ -2262,8 +2310,15 @@ fn skill(action: Option<SkillCmd>) -> Out {
     };
     let home = agent_skill::home().context("no home directory to install the skill into")?;
     let (out, done) = match action {
-        SkillCmd::Install => (agent_skill::install(&home, &SKILL)?, "Installed"),
-        SkillCmd::Remove => (agent_skill::remove(&home, &SKILL)?, "Removed"),
+        SkillCmd::Install => {
+            let out = agent_skill::install(&home, &SKILL)?;
+            record_skill_opt_in(&home)?;
+            (out, "Installed")
+        }
+        SkillCmd::Remove => {
+            clear_skill_opt_in(&home)?;
+            (agent_skill::remove(&home, &SKILL)?, "Removed")
+        }
     };
     let mut text = String::new();
     for p in &out.paths {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.49 (2026-12-15)
+
+- Automatic upgrade refreshes of `~/.agents/skills/omacloud/SKILL.md` now require an explicit opt-in
+  marker (`.opted-in-by-omacloud`) written only by `omacloud skill install` (or
+  `install.sh --with-skill`), so copies created by pre-0.0.48 default setup are never silently
+  rewritten on upgrade.
+- Pinned `install.sh` initial release fetch to `v0.0.49`.
+
 ## 0.0.48 (2026-12-15)
 
 - Account setup (`omacloud init`) no longer auto-installs coding-agent instructions into
