@@ -21,8 +21,8 @@ Check `command -v omacloud`. If missing and requested, explain that the installe
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.47/install.sh &&
-  echo "a8dc49d5d2639f65eb798fc4f41608c1ff8d232a50603b75274015500e32e6f1  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.48/install.sh &&
+  echo "ee1ba64ff9fe3267b7c0fb5e87e116158320789bcd5bf10e0c7cbc754d927849  $f" | sha256sum -c && bash "$f"'
 ```
 
 Never pipe a download into a shell.

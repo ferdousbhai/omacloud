@@ -512,6 +512,47 @@ fn skill_prints_as_data_too() {
     assert!(stdout(&text).starts_with("---\nname: omacloud"));
 }
 
+#[test]
+fn default_setup_does_not_auto_install_agent_skill() {
+    let h = Home::new();
+    let home = h.path("A");
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let args = h.init_args("a");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_omacloud"));
+    cmd.args(&args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", h.path("run"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+        .env_remove("OMACLOUD_CONFIG")
+        .env_remove("OMACLOUD_RECOVERY_CODE")
+        .env_remove("OMACLOUD_JOIN_CODE")
+        .env_remove("OMACLOUD_SITE")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::null());
+    let (out, code) = on_tty(cmd);
+    assert_eq!(code, 0, "{out}");
+    assert!(home.join(".config/omacloud/config.toml").is_file());
+    assert!(!home.join(".agents/skills/omacloud").exists());
+    assert!(!home.join(".claude/skills/omacloud").exists());
+
+    // Explicit opt-in installs and links the skill; remove cleans it up.
+    let install = h.run("a", &["skill", "install"]);
+    assert_eq!(self::code(&install), 0, "{}{}", stdout(&install), stderr(&install));
+    assert!(home.join(".agents/skills/omacloud/SKILL.md").is_file());
+    assert!(home.join(".claude/skills/omacloud").symlink_metadata().is_ok());
+
+    let remove = h.run("a", &["skill", "remove"]);
+    assert_eq!(self::code(&remove), 0, "{}{}", stdout(&remove), stderr(&remove));
+    assert!(!home.join(".agents/skills/omacloud").exists());
+    assert!(home.join(".claude/skills/omacloud").symlink_metadata().is_err());
+}
+
 /// `b` joined to `a`'s account with the recovery code; its fingerprint.
 fn join_b(h: &Home, recovery: &str) -> String {
     let args = h.init_args("b");

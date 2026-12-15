@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.0.48 (2026-12-15)
 
+- Account setup (`omacloud init`) no longer auto-installs coding-agent instructions into
+  `~/.agents/skills/omacloud` or links them into `~/.claude/skills`; agent skill registration is
+  explicitly opt-in via `omacloud skill install` (or `install.sh --with-skill`).
 - Minimal `omacloud.computer`: the first page is the headline, the install command, the app and the
   prices over a slow halftone cloud drawn in glyphs (`web/ambient.js`); **Open files** brings up a
   sheet instead of a form on the page, and whatever is said about opening shows in it at once.
+- Pinned `install.sh` initial release fetch to `v0.0.48`.
 
 ## 0.0.47 (2026-12-14)
 
