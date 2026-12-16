@@ -22,14 +22,16 @@ build() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   # no builder paths in the binaries, so rebuilds match
-  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
+  local remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
+  [[ " ${RUSTFLAGS:-} " == *" $remap "* ]] || export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$remap"
   cargo build --frozen --release -p omacloud -p omacloud-app
 }
 
 check() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
+  local remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
+  [[ " ${RUSTFLAGS:-} " == *" $remap "* ]] || export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$remap"
   cargo test --frozen --release -p omacloud-core --lib
 }
 

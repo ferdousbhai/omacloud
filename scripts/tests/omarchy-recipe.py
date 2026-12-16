@@ -73,3 +73,20 @@ for old, new in (("'gtk4'", "'gtk4' 'openssl'"),
         changed.write_text(text.replace(old, new, 1))
         assert differences(OURS, changed), f'not caught: {old} -> {new}'
 print('drift is caught: passed')
+
+# build() and check() run in one makepkg shell; check() must not append RUSTFLAGS twice and recompile all crates.
+for pkgbuild in (OURS, RECIPE):
+    out = subprocess.run(
+        ['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', r'''
+            source "$1"
+            srcdir=$(mktemp -d)
+            trap 'rm -rf "$srcdir"' EXIT
+            mkdir -p "$srcdir/$pkgname" "$srcdir/$pkgname-$pkgver"
+            cargo() { printf '%s\n' "$RUSTFLAGS"; }
+            (cd "$srcdir"; build; cd "$srcdir"; check)
+        ''', '_', str(pkgbuild)],
+        check=True, capture_output=True, text=True,
+        env={'PATH': '/usr/bin:/bin', 'HOME': '/tmp', 'RUSTFLAGS': '-C opt-level=3'},
+    ).stdout.splitlines()
+    assert len(out) == 2 and out[0] == out[1], f'{pkgbuild}: RUSTFLAGS changed between build() and check(): {out!r}'
+print('RUSTFLAGS stable across build() and check(): passed')

@@ -19,10 +19,28 @@ output=$(realpath -m "${3:-dist/$architecture}")
 cache=$(realpath -m "${PACKAGE_CACHE:-$PWD/target/package-cache/$architecture}")
 mkdir -p "$output" "$cache/pacman" "$cache/cargo"
 
+# When CI configured a remote sccache (e.g. R2), mount the static binary and forward its config.
+sccache_args=()
+if [[ -n ${SCCACHE_BUCKET:-} && -n ${RUSTC_WRAPPER:-} && -x $RUSTC_WRAPPER ]]; then
+  sccache_args=(
+    -v "$RUSTC_WRAPPER:/usr/local/bin/sccache:ro"
+    -e SCCACHE_BIN=/usr/local/bin/sccache
+    -e SCCACHE_BUCKET
+    -e SCCACHE_REGION
+    -e SCCACHE_ENDPOINT
+    -e SCCACHE_S3_KEY_PREFIX
+    -e SCCACHE_SKIP_CACHE_CHECK
+    -e SCCACHE_IDLE_TIMEOUT
+    -e AWS_ACCESS_KEY_ID
+    -e AWS_SECRET_ACCESS_KEY
+  )
+fi
+
 docker run --rm --platform "$platform" \
   -e BUILD_ARCH="$architecture" -e BUILD_VERSION="$version" \
   -e OUTPUT_UID="$(id -u)" -e OUTPUT_GID="$(id -g)" \
   -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/cargo/target \
+  "${sccache_args[@]}" \
   -v "$PWD:/source:ro" -v "$output:/output" \
   -v "$cache/pacman:/var/cache/pacman/pkg" \
   -v "$cache/cargo:/cargo" \
@@ -54,7 +72,18 @@ docker run --rm --platform "$platform" \
     builder=$(id -nu "$OUTPUT_UID")
     mkdir -p /cargo/target
     chown -R "$builder:$OUTPUT_GID" /build /output /cargo
-    su "$builder" -c "export CARGO_HOME=/cargo CARGO_TARGET_DIR=/cargo/target; cd /build/pkgbuild && PKGDEST=/output PKGEXT=.pkg.tar.zst makepkg --force"
+    su "$builder" -s /bin/bash -c "
+      set -euo pipefail
+      export CARGO_HOME=/cargo CARGO_TARGET_DIR=/cargo/target
+      if [[ -n \${SCCACHE_BIN:-} && -x \$SCCACHE_BIN ]]; then
+        \"\$SCCACHE_BIN\" --start-server || true
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+        export RUSTC_WRAPPER=\"\$SCCACHE_BIN\" CARGO_INCREMENTAL=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
+        cleanup() { \"\$SCCACHE_BIN\" --show-stats || true; \"\$SCCACHE_BIN\" --stop-server >/dev/null 2>&1 || true; }
+        trap cleanup EXIT
+      fi
+      cd /build/pkgbuild && PKGDEST=/output PKGEXT=.pkg.tar.zst makepkg --force
+    "
     package=/output/omacloud-$BUILD_VERSION-1-$BUILD_ARCH.pkg.tar.zst
     metadata=$(bsdtar -xOf "$package" .PKGINFO)
     grep -qxF "arch = $BUILD_ARCH" <<< "$metadata"
