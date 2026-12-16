@@ -21,8 +21,6 @@ jobs:
     # quickshell runs the bar widget.
     container: archlinux:latest
     timeout-minutes: 60
-    env:
-      CARGO_HOME: /cargo
     steps:
       # Beyond the build: jq and gtk4 (gtk4-broadwayd) for the app's QA, with a font, since the image has none and
       # GTK warns of text it cannot draw, which fails the QA; restic for the plain restore, which bin/check fails
@@ -38,6 +36,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # Whether this run builds everything, known before the cache is restored, since only such a run may save it.
+      # Root asks, the checkout being its own until the step below.
+      - id: scope
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          full=true
+          if [ -n "$CHANGED" ]; then
+            bin/check $CHANGED --list | grep -q '^everything' || full=false
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+        env:
+          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
       - name: Set up R2 sccache
         if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
         uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
@@ -46,22 +56,17 @@ jobs:
           s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
           s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
           s3-key-prefix: v1/
-      - name: Cache Cargo downloads
-        uses: actions/cache@v6
+      # Hybrid cache: rust-cache keeps warm pushes ~3 min (skipping proc-macros and build scripts), while R2 sccache
+      # rescues cold misses when dependencies or Arch's rustc bump.
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            /cargo/registry/index
-            /cargo/registry/cache
-            /cargo/git/db
-          key: cargo-downloads-x86_64-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-downloads-x86_64-
+          key: deps-opt2
+          save-if: ${{ steps.scope.outputs.full == 'true' }}
       # The checks run as an ordinary user, as the app does: the container's root ignores file permissions, which the
-      # tests of files that can't be deleted rely on. The checkout, and the Cargo cache, become its own.
+      # tests of files that can't be deleted rely on. The checkout, and the target the cache restored, become its own.
       - run: |
           useradd -m tester
-          mkdir -p /cargo
-          chown -R tester . /cargo
+          chown -R tester .
       # Start sccache as tester with R2 creds scoped only to the daemon, so bin/check and S3 tests never see AWS_*.
       - name: Start sccache server
         if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
@@ -107,16 +112,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
           SCCACHE_SKIP_CACHE_CHECK: "1"
         run: '"$RUSTC_WRAPPER" --start-server || true'
-      - name: Cache Cargo downloads
-        uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-downloads-arm64-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-downloads-arm64-
+          key: deps-opt2
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - run: cargo test --locked --workspace
         env:
