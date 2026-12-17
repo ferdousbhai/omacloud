@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#050609">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: your files, settings, agents and keys, the same on every Omarchy computer</title>
 <meta name="description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/logo.svg">
+<link rel="manifest" href="/manifest.json">
 <link rel="canonical" href="https://omacloud.computer/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Omacloud">
@@ -36,6 +40,7 @@
 <section id="hero">
 <h1>Your Omarchy,<br>on every machine.</h1>
 <p class="lede">Files, settings, agents and keys. <span>End-to-end encrypted.</span></p>
+<div id="mobile-cta"><button id="mobile-open" type="button" class="primary">Open my files</button></div>
 <div id="install"><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.49/install.sh &amp;&amp; echo &quot;5889348e76fb96bc0d091914bd2a534e8ce0f605bbb918bb0c49a35406f606d7  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
 </section>
 <figure id="shot"><img src="/overview.png" width="1000" height="662" alt="Omacloud app overview showing Storage at Omacloud, folder switches, and Omarchy settings sync" fetchpriority="high"></figure>
@@ -49,7 +54,11 @@
 <dialog id="unlock" aria-labelledby="unlock-title">
 <form id="connect" autocomplete="off">
 <header><h2 id="unlock-title">Open your files</h2><button id="unlock-close" type="button" aria-label="Close"><svg class="line" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
-<textarea id="pasted" rows="3" spellcheck="false" aria-label="Web code" placeholder="Paste the code from omacloud web&#8209;code"></textarea>
+<div id="pin-unlock" hidden>
+<label>Unlock saved session with PIN <input id="unlock-pin" type="password" inputmode="numeric" autocomplete="off" placeholder="Enter PIN"></label>
+<div class="pin-actions"><button id="pin-open" type="button" class="primary">Unlock</button><button id="pin-forget" type="button" class="ghost">Forget this device</button></div>
+</div>
+<textarea id="pasted" rows="3" spellcheck="false" aria-label="Web code or recovery code" placeholder="Paste a web code or your 28-character recovery code"></textarea>
 <details id="byhand">
 <summary>S3 credentials</summary>
 <label>Endpoint <input name="endpoint" type="url" required placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com"></label>
@@ -70,13 +79,16 @@
 <svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
 <strong>omacloud</strong>
 <span class="grow"></span>
-<button id="home-lock" type="button" title="Close your files">Lock</button>
+<button id="home-pin" type="button" title="Save encrypted session with a PIN">Remember with PIN</button>
+<button id="home-lock" type="button" title="Lock this tab">Lock</button>
+<button id="home-signout" type="button" title="Lock and clear saved session" hidden>Sign Out</button>
 </header>
 <p id="home-status" class="note" role="status"></p>
 <div id="tiles">
 <button id="home-files" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 9.7v7.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg><strong>Files</strong><span>Your synced folders</span></button>
 <button id="home-photos" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M9 9.5a1 1 0 1 0 0-.01"/></svg><strong>Photos</strong><span>Every picture</span></button>
 <button id="home-recents" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zm0 4v5l3.5 2"/></svg><strong>Recents</strong><span>Latest changes</span></button>
+<button id="home-deleted" type="button" class="tile"><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1.5 1.5 0 0 0 1.5 1.4h7A1.5 1.5 0 0 0 17 20l1-13"/></svg><strong>Recently Deleted</strong><span>30-day recovery</span></button>
 </div>
 </main>
 
@@ -85,14 +97,18 @@
 <button id="go-home" type="button" title="Home"><svg class="mark" viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>
 <strong>omacloud</strong></button>
 <span class="grow"></span>
-<button id="lock" type="button" title="Close your files">Lock</button>
+<button id="remember-pin" type="button" title="Save encrypted session with a PIN">Remember</button>
+<button id="lock" type="button" title="Lock this tab">Lock</button>
+<button id="sign-out" type="button" title="Lock and clear saved session" hidden>Sign Out</button>
 </header>
 <nav id="sidebar" aria-label="Folders"></nav>
 <section id="main">
 <div id="toolbar">
 <nav id="path" aria-label="Path"></nav>
 <span class="grow"></span>
-<input id="filter" type="search" placeholder="Search" aria-label="Search this folder">
+<button id="refresh" type="button" title="Check for newer versions">Refresh</button>
+<input id="filter" type="search" placeholder="Search" aria-label="Search files">
+<button id="search-all" type="button" aria-pressed="false" title="Search across every synced folder">All folders</button>
 <select id="sort" aria-label="Sort by">
 <option value="name">Name</option>
 <option value="date">Date</option>
@@ -102,11 +118,16 @@
 <button id="as-grid" type="button" title="Icons" aria-label="Icons"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z"/></svg></button>
 <button id="as-list" type="button" title="List" aria-label="List"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 3h12v2H2zM2 7h12v2H2zM2 11h12v2H2z"/></svg></button>
 </div>
+<button id="select-mode" type="button" aria-pressed="false" title="Select multiple files">Select</button>
+<button id="mkdir" type="button" hidden>New Folder</button>
+<button id="rename" type="button" hidden disabled>Rename</button>
+<button id="delete-item" type="button" hidden disabled>Delete</button>
+<button id="put-back" type="button" hidden disabled>Put Back</button>
 <button id="upload" type="button" hidden>Upload</button>
 <input id="files" type="file" multiple hidden>
 <button id="download" type="button" disabled>Download</button>
 </div>
-<div id="items" role="listbox" aria-label="Files" tabindex="0"></div>
+<div id="items" role="listbox" aria-label="Files" aria-multiselectable="true" tabindex="0"></div>
 <footer id="status" role="status"></footer>
 </section>
 </div>
@@ -116,12 +137,38 @@
 <strong id="look-name"></strong>
 <span id="look-count"></span>
 <span class="grow"></span>
+<button id="look-versions" type="button" hidden>Versions</button>
 <button id="look-download" type="button">Download</button>
 <button id="look-close" type="button" aria-label="Close">Done</button>
 </header>
 <div id="look-body"></div>
 <button id="look-prev" type="button" class="look-nav" title="Previous" aria-label="Previous" hidden><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
 <button id="look-next" type="button" class="look-nav" title="Next" aria-label="Next" hidden><svg class="line" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+</dialog>
+
+<dialog id="versions-dialog" class="sheet" aria-labelledby="versions-title">
+<header><h2 id="versions-title">Version history</h2><button id="versions-close" type="button">Close</button></header>
+<p id="versions-status" class="note" role="status"></p>
+<div id="versions-list"></div>
+</dialog>
+
+<dialog id="pin-dialog" class="sheet" aria-labelledby="pin-title">
+<form id="pin-form" autocomplete="off">
+<header><h2 id="pin-title">Remember this device</h2><button id="pin-cancel" type="button">Cancel</button></header>
+<p class="note">Encrypts your session in this browser with a PIN you choose. Plaintext keys are never stored.</p>
+<label>PIN (4+ characters) <input id="pin-first" type="password" inputmode="numeric" minlength="4" required></label>
+<label>Confirm PIN <input id="pin-second" type="password" inputmode="numeric" minlength="4" required></label>
+<footer><p id="pin-error" class="note" role="status"></p><button type="submit" class="primary">Save PIN</button></footer>
+</form>
+</dialog>
+
+<dialog id="action-dialog" class="sheet" aria-labelledby="action-title">
+<form id="action-form" autocomplete="off">
+<header><h2 id="action-title"></h2><button id="action-cancel" type="button">Cancel</button></header>
+<p id="action-body" class="note"></p>
+<label id="action-field" hidden><span id="action-label"></span><input id="action-input" type="text"></label>
+<footer><p id="action-error" class="note" role="status"></p><button id="action-submit" type="submit" class="primary"></button></footer>
+</form>
 </dialog>
 
 <script type="module" src="app.js"></script>

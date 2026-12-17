@@ -76,10 +76,20 @@ pub fn upload_signed_bytes(path: &str, content: &[u8]) -> Vec<u8> {
     format!("omacloud-upload-v1\n{path}\n{}\n", hex::encode(Sha256::digest(content))).into_bytes()
 }
 
+/// What the session's key signs for a v2 file-management action (`delete`, `rename`, `mkdir`).
+#[must_use]
+pub fn action_signed_bytes(op: &str, path: &str, to: &str) -> Vec<u8> {
+    format!("omacloud-inbox-v2\n{op}\n{path}\n{to}\n").into_bytes()
+}
+
 #[derive(Deserialize)]
 struct Header {
     v: u8,
+    #[serde(default)]
+    op: Option<String>,
     path: String,
+    #[serde(default)]
+    to: Option<String>,
     /// When the file was last changed where it came from (Unix milliseconds).
     #[serde(default)]
     mtime: Option<u64>,
@@ -96,6 +106,15 @@ pub struct Upload {
     pub content: Vec<u8>,
 }
 
+/// An inbox message from a browser, checked against a member's endorsement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InboxItem {
+    Upload(Upload),
+    Delete { path: PathBuf },
+    Rename { from: PathBuf, to: PathBuf },
+    Mkdir { path: PathBuf },
+}
+
 /// A path a browser may name: inside the folder, through no `..`, nothing
 /// hidden, and never Omacloud's own files.
 fn safe(path: &str) -> Option<PathBuf> {
@@ -107,23 +126,25 @@ fn safe(path: &str) -> Option<PathBuf> {
     (plain && path.components().count() > 0).then(|| path.to_path_buf())
 }
 
+/// A path inside one of the synced folders (at least two components, e.g. `Work/doc.md`),
+/// so browser actions can never delete, rename, or replace a top-level synced folder root.
+fn safe_inside_folder(path: &str) -> Option<PathBuf> {
+    safe(path).filter(|p| p.components().count() >= 2)
+}
+
 /// Check what the repository's key opened from the inbox (`plain`: a length,
-/// a header, the content) and give the file. `written` is when the bucket
-/// says the object was written (Unix seconds), and `member` whether a device
-/// is in the account now.
+/// a header, and for uploads the file bytes) and return the checked [`InboxItem`].
 ///
 /// # Errors
 ///
-/// If it isn't an upload, a member didn't vouch for the key that signed it,
-/// the vouching had run out when it was written, or its path isn't one a
-/// browser may name.
-pub fn open(plain: &[u8], written: u64, member: impl Fn(&str) -> bool) -> Result<Upload> {
+/// If the message is malformed, unsigned by an endorsed current member key,
+/// expired, or targets an unsafe path.
+pub fn open_item(plain: &[u8], written: u64, member: impl Fn(&str) -> bool) -> Result<InboxItem> {
     let (len, rest) = plain.split_first_chunk::<4>().context("too short to be an upload")?;
     let len = u32::from_le_bytes(*len) as usize;
     ensure!(len <= rest.len(), "an upload's header runs past its end");
     let (header, content) = rest.split_at(len);
     let header: Header = serde_json::from_slice(header).context("an upload's header doesn't read")?;
-    ensure!(header.v == 1, "an upload of a kind this version doesn't know");
     let endorsement = &header.endorsement;
     ensure!(
         endorsement.signed(),
@@ -137,19 +158,64 @@ pub fn open(plain: &[u8], written: u64, member: impl Fn(&str) -> bool) -> Result
         written <= endorsement.until,
         "the upload was written after its key ran out"
     );
-    if !verify_sig(
-        &endorsement.key,
-        &header.sig,
-        &upload_signed_bytes(&header.path, content),
-    ) {
-        bail!("the upload isn't signed by the key vouched for");
+    match header.v {
+        1 => {
+            if !verify_sig(
+                &endorsement.key,
+                &header.sig,
+                &upload_signed_bytes(&header.path, content),
+            ) {
+                bail!("the upload isn't signed by the key vouched for");
+            }
+            let path = safe(&header.path).with_context(|| format!("an upload may not go to {:?}", header.path))?;
+            Ok(InboxItem::Upload(Upload {
+                path,
+                mtime: header.mtime,
+                content: content.to_vec(),
+            }))
+        }
+        2 => {
+            let op = header.op.as_deref().context("inbox action missing op")?;
+            let to_raw = header.to.as_deref().unwrap_or("");
+            if !verify_sig(
+                &endorsement.key,
+                &header.sig,
+                &action_signed_bytes(op, &header.path, to_raw),
+            ) {
+                bail!("the inbox action isn't signed by the key vouched for");
+            }
+            let path = safe_inside_folder(&header.path)
+                .with_context(|| format!("an inbox action may not touch {:?}", header.path))?;
+            match op {
+                "delete" => Ok(InboxItem::Delete { path }),
+                "mkdir" => Ok(InboxItem::Mkdir { path }),
+                "rename" => {
+                    let to = safe_inside_folder(to_raw)
+                        .with_context(|| format!("an inbox rename may not target {to_raw:?}"))?;
+                    Ok(InboxItem::Rename { from: path, to })
+                }
+                other => bail!("unsupported inbox action {other:?}"),
+            }
+        }
+        _ => bail!("an upload of a kind this version doesn't know"),
     }
-    let path = safe(&header.path).with_context(|| format!("an upload may not go to {:?}", header.path))?;
-    Ok(Upload {
-        path,
-        mtime: header.mtime,
-        content: content.to_vec(),
-    })
+}
+
+/// Check what the repository's key opened from the inbox (`plain`: a length,
+/// a header, the content) and give the file. `written` is when the bucket
+/// says the object was written (Unix seconds), and `member` whether a device
+/// is in the account now.
+///
+/// # Errors
+///
+/// If it isn't an upload, a member didn't vouch for the key that signed it,
+/// the vouching had run out when it was written, or its path isn't one a
+/// browser may name.
+pub fn open(plain: &[u8], written: u64, member: impl Fn(&str) -> bool) -> Result<Upload> {
+    match open_item(plain, written, member)? {
+        InboxItem::Upload(upload) => Ok(upload),
+        _ => bail!("inbox item is an action, not a file upload"),
+    }
 }
 
 #[cfg(test)]
@@ -221,6 +287,50 @@ mod tests {
         ] {
             let plain = upload(&session, &endorsement, bad, b"x");
             assert!(open(&plain, 1, |d| d == member).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn v2_inbox_actions_verify_signatures_and_refuse_top_level_folders() {
+        let (device, session) = (key(), key());
+        let member = public_hex(&device);
+        let endorsement = Endorsement::new(&device, &public_hex(&session), 1000);
+        let make = |op: &str, path: &str, to: &str| {
+            let sig = hex::encode(session.sign(&action_signed_bytes(op, path, to)).to_bytes());
+            let mut h = serde_json::json!({ "v": 2, "op": op, "path": path, "endorsement": endorsement, "sig": sig });
+            if !to.is_empty() {
+                h["to"] = serde_json::json!(to);
+            }
+            let s = h.to_string();
+            let mut plain = u32::try_from(s.len()).unwrap().to_le_bytes().to_vec();
+            plain.extend_from_slice(s.as_bytes());
+            plain
+        };
+        assert_eq!(
+            open_item(&make("delete", "Work/old.md", ""), 900, |d| d == member).unwrap(),
+            InboxItem::Delete {
+                path: PathBuf::from("Work/old.md")
+            }
+        );
+        assert_eq!(
+            open_item(&make("mkdir", "Work/Archive", ""), 900, |d| d == member).unwrap(),
+            InboxItem::Mkdir {
+                path: PathBuf::from("Work/Archive")
+            }
+        );
+        assert_eq!(
+            open_item(&make("rename", "Work/a.md", "Work/b.md"), 900, |d| d == member).unwrap(),
+            InboxItem::Rename {
+                from: PathBuf::from("Work/a.md"),
+                to: PathBuf::from("Work/b.md")
+            }
+        );
+        // Must refuse deleting or renaming a top-level synced folder root or hidden/traversal paths
+        for bad in ["Work", "../Work/a.md", ".omacloud/x", "Work/.hidden"] {
+            assert!(
+                open_item(&make("delete", bad, ""), 900, |d| d == member).is_err(),
+                "{bad}"
+            );
         }
     }
 }

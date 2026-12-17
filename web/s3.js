@@ -5,9 +5,24 @@
 // header a browser asks the bucket's permission for first.
 
 const text = new TextEncoder();
+const textDecoder = new TextDecoder();
 const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 // as S3 wants it: everything but unreserved characters
 const encode = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const retryable = (status) => status === 408 || status === 429 || status >= 500;
+const highestSeqFile = (names) => {
+	let best = null;
+	let bestSeq = -1;
+	for (const name of names) {
+		const m = String(name).match(/^(\d+)\.json$/);
+		if (!m) continue;
+		const seq = Number(m[1]);
+		if (seq > bestSeq) (bestSeq = seq), (best = name);
+	}
+	return best;
+};
 
 async function hmac(key, message) {
 	const k = key instanceof CryptoKey ? key : await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -77,18 +92,27 @@ export class Bucket {
 	}
 
 	async fetch(url, init) {
-		let response;
-		try {
-			response = await fetch(url, init);
-		} catch {
-			// a browser hides why: no answer at all, or one it may not show the page
-			throw new Error(
-				"The bucket did not answer. Check the endpoint. Make sure that the CORS rule of the bucket lets this site read it.",
-			);
+		let lastErr;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (attempt > 0) await wait(250 * 3 ** (attempt - 1) + Math.floor(Math.random() * 120));
+			let response;
+			try {
+				response = await fetch(url, init);
+			} catch {
+				lastErr = new Error(
+					"The bucket did not answer. Check the endpoint. Make sure that the CORS rule of the bucket lets this site read it.",
+				);
+				continue;
+			}
+			if (response.status === 401 || response.status === 403) throw new Error("The bucket refused this key.");
+			if (retryable(response.status) && attempt < 2) {
+				lastErr = new Error(`The bucket answered ${response.status}.`);
+				continue;
+			}
+			if (!response.ok) throw new Error(`The bucket answered ${response.status}.`);
+			return response;
 		}
-		if (response.status === 401 || response.status === 403) throw new Error("The bucket refused this key.");
-		if (!response.ok) throw new Error(`The bucket answered ${response.status}.`);
-		return response;
+		throw lastErr;
 	}
 
 	// the names directly under a folder of the repository, like "index"
@@ -122,6 +146,52 @@ export class Bucket {
 	// repository's folder): what the page uploads goes beside the repository
 	async put(key, bytes) {
 		await this.fetch(await this.url(key, {}, "PUT"), { method: "PUT", body: bytes });
+	}
+
+	// List objects under any raw prefix in the bucket (relative to bucket root).
+	async listRaw(prefix) {
+		const clean = prefix ? `${prefix.replace(/^\/+|\/+$/g, "")}/` : "";
+		const names = [];
+		let token;
+		do {
+			const query = { "list-type": "2", prefix: clean };
+			if (token) query["continuation-token"] = token;
+			const response = await this.fetch(await this.url("", query));
+			const xml = await response.text();
+			for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+				const name = said(entry, "Key").slice(clean.length);
+				const modified = said(entry, "LastModified");
+				if (name && !name.endsWith("/")) names.push({ name, modified });
+			}
+			token = said(xml.replace(/<Contents>[\s\S]*?<\/Contents>/g, ""), "NextContinuationToken") || undefined;
+		} while (token);
+		return names;
+	}
+
+	// Read any raw object key in the bucket (relative to bucket root).
+	async readRaw(key) {
+		const response = await this.fetch(await this.url(key.replace(/^\/+/, "")));
+		return new Uint8Array(await response.arrayBuffer());
+	}
+
+	// Coordination folder prefix beside this repository (handles `omacloud-e<N>` rotated epoch roots).
+	coordPrefix() {
+		const base = this.root.replace(/\/$/, "").replace(/(^|\/)omacloud-e\d+$/, "");
+		return base ? `${base}/omacloud-coordination` : "omacloud-coordination";
+	}
+
+	// Fast head-first lookup: read only the highest signed head record to learn the latest snapshot id.
+	async latestHeadSnapshot() {
+		try {
+			const prefix = `${this.coordPrefix()}/heads`;
+			const entries = await this.listRaw(prefix);
+			const latest = highestSeqFile(entries.map((e) => e.name));
+			if (!latest) return null;
+			const head = JSON.parse(textDecoder.decode(await this.readRaw(`${prefix}/${latest}`)));
+			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;
+		} catch {
+			return null;
+		}
 	}
 
 	// a file of the repository, or `length` bytes of it from `offset`

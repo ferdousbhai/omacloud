@@ -5,6 +5,20 @@
 
 // Dropbox takes a call's arguments in a header, which holds ASCII only.
 const header = (value) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const textDecoder = new TextDecoder();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const retryable = (status) => status === 408 || status === 429 || status >= 500;
+const highestSeqFile = (names) => {
+	let best = null;
+	let bestSeq = -1;
+	for (const name of names) {
+		const m = String(name).match(/^(\d+)\.json$/);
+		if (!m) continue;
+		const seq = Number(m[1]);
+		if (seq > bestSeq) (bestSeq = seq), (best = name);
+	}
+	return best;
+};
 
 export class Dropbox {
 	// root is the repository's folder in the app's folder, like /Omacloud
@@ -18,13 +32,18 @@ export class Dropbox {
 	}
 
 	async fetch(url, init) {
-		let response;
-		try {
-			response = await fetch(url, init);
-		} catch {
-			throw new Error("Dropbox did not answer.");
+		let lastErr;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (attempt > 0) await wait(250 * 3 ** (attempt - 1) + Math.floor(Math.random() * 120));
+			try {
+				const response = await fetch(url, init);
+				if (retryable(response.status) && attempt < 2) continue;
+				return response;
+			} catch {
+				lastErr = new Error("Dropbox did not answer.");
+			}
 		}
-		return response;
+		throw lastErr;
 	}
 
 	// a short-lived token from the long-lived one, renewed a minute early
@@ -108,5 +127,34 @@ export class Dropbox {
 			body: bytes,
 		});
 		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
+	}
+
+	async latestHeadSnapshot() {
+		try {
+			const base = this.root.replace(/(^|\/)omacloud-e\d+$/, "");
+			const dir = `${base}/omacloud-coordination/heads`;
+			const page = await this.call("files/list_folder", { path: dir, limit: 2000 });
+			if (!page) return null;
+			const names = [];
+			let cur = page;
+			while (cur) {
+				for (const entry of cur.entries) if (entry[".tag"] === "file") names.push(entry.name);
+				cur = cur.has_more ? await this.call("files/list_folder/continue", { cursor: cur.cursor }) : null;
+			}
+			const latest = highestSeqFile(names);
+			if (!latest) return null;
+			const response = await this.fetch("https://content.dropboxapi.com/2/files/download", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${await this.token()}`,
+					"Dropbox-API-Arg": header({ path: `${dir}/${latest}` }),
+				},
+			});
+			if (!response.ok) return null;
+			const head = JSON.parse(textDecoder.decode(new Uint8Array(await response.arrayBuffer())));
+			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;
+		} catch {
+			return null;
+		}
 	}
 }

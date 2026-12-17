@@ -33,6 +33,7 @@ export function filesCsp(styleHash = ""): string {
 		"img-src 'self' blob:",
 		"media-src blob:",
 		"frame-src blob:",
+		"manifest-src 'self'",
 		"connect-src 'self' https:",
 		"base-uri 'none'",
 		"form-action 'none'",

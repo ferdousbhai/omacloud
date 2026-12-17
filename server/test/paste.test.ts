@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 // @ts-ignore: the browser page's own script, plain JavaScript
-import { account, linked, pasted } from "../../web/paste.js";
+import { account, linked, pasted, recoveryCode } from "../../web/paste.js";
 
 const printed = `# restore without omacloud: restic or rustic, this bucket and password
 # (repository epoch 0)
@@ -114,6 +114,14 @@ test("a web code for an account in Google Drive names the client and its token",
 	// the token goes nowhere but https, and needs a client
 	assert.equal(account({ ...said, gdrive: { ...drive, token_url: "http://example.com/token" } }), null);
 	assert.equal(account({ ...said, gdrive: { ...drive, client_id: "" } }), null);
+});
+
+test("a 28-character recovery code is recognized and normalized", () => {
+	assert.equal(recoveryCode("K7QM-2XDP-9TTW-H3CA-VN5R-8LGE-4YZB"), "k7qm2xdp9ttwh3cavn5r8lge4yzb");
+	assert.equal(recoveryCode("  k7qm 2xdp 9ttw h3ca vn5r 8lge 4yzb  "), "k7qm2xdp9ttwh3cavn5r8lge4yzb");
+	assert.equal(recoveryCode("too-short"), null);
+	assert.equal(recoveryCode("omacloud-web-e30"), null);
+	assert.equal(recoveryCode(printed), null);
 });
 
 test("anything else isn't taken for it", () => {

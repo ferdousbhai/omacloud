@@ -4,6 +4,20 @@
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const escapeQ = (s) => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+const textDecoder = new TextDecoder();
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const retryable = (status) => status === 408 || status === 429 || status >= 500;
+const highestSeqFile = (names) => {
+	let best = null;
+	let bestSeq = -1;
+	for (const name of names) {
+		const m = String(name).match(/^(\d+)\.json$/);
+		if (!m) continue;
+		const seq = Number(m[1]);
+		if (seq > bestSeq) (bestSeq = seq), (best = name);
+	}
+	return best;
+};
 
 export class Gdrive {
 	// root is the repository's folder in My Drive, like /Omacloud or /Omacloud/omacloud-e1
@@ -22,11 +36,18 @@ export class Gdrive {
 	}
 
 	async fetch(url, init) {
-		try {
-			return await fetch(url, init);
-		} catch {
-			throw new Error("Google Drive did not answer.");
+		let lastErr;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (attempt > 0) await wait(250 * 3 ** (attempt - 1) + Math.floor(Math.random() * 120));
+			try {
+				const response = await fetch(url, init);
+				if (retryable(response.status) && attempt < 2) continue;
+				return response;
+			} catch {
+				lastErr = new Error("Google Drive did not answer.");
+			}
 		}
+		throw lastErr;
 	}
 
 	// a short-lived token from the long-lived one, renewed a minute early
@@ -158,5 +179,26 @@ export class Gdrive {
 		}
 		if (!response.ok) throw new Error(`Google Drive answered ${response.status}.`);
 		return new Uint8Array(await response.arrayBuffer());
+	}
+
+	async latestHeadSnapshot() {
+		try {
+			const base = this.root.replace(/(^|\/)omacloud-e\d+$/, "");
+			const dir = [base, "omacloud-coordination", "heads"].filter(Boolean).join("/");
+			const parents = await this.folderIds(dir);
+			if (!parents) return null;
+			const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
+			const q = `(${clause}) and mimeType != '${FOLDER_MIME}' and trashed = false`;
+			const files = await this.listQuery(q, "nextPageToken,files(id,name)");
+			const latestName = highestSeqFile(files.map((f) => f.name));
+			const match = latestName ? files.find((f) => f.name === latestName) : null;
+			if (!match) return null;
+			const response = await this.authed(`${this.apiUrl}/drive/v3/files/${match.id}?alt=media`);
+			if (!response.ok) return null;
+			const head = JSON.parse(textDecoder.decode(new Uint8Array(await response.arrayBuffer())));
+			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;
+		} catch {
+			return null;
+		}
 	}
 }

@@ -188,3 +188,69 @@ pub unsafe extern "C" fn upload(
         )
     }))
 }
+
+/// A signed inbox action (`delete`, `rename`, or `mkdir`) sealed with the repository key.
+///
+/// # Safety
+///
+/// As [`open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn action(
+    seed: *const u8,
+    seed_len: usize,
+    endorsement: *const u8,
+    endorsement_len: usize,
+    op: *const u8,
+    op_len: usize,
+    path: *const u8,
+    path_len: usize,
+    to: *const u8,
+    to_len: usize,
+    nonce: *const u8,
+    nonce_len: usize,
+) -> *mut u8 {
+    answer(with(|r| {
+        let nonce: [u8; 16] = unsafe { bytes(nonce, nonce_len) }
+            .try_into()
+            .map_err(|_| "a nonce is 16 bytes".to_string())?;
+        crate::upload::make_action(
+            r,
+            unsafe { bytes(seed, seed_len) },
+            unsafe { text(endorsement, endorsement_len) }?,
+            unsafe { text(op, op_len) }?,
+            unsafe { text(path, path_len) }?,
+            unsafe { text(to, to_len) }?,
+            nonce,
+        )
+    }))
+}
+
+/// Derive the 64-char hex account root public key from a 28-char recovery code.
+///
+/// # Safety
+///
+/// As [`open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn recovery_root(code: *const u8, code_len: usize) -> *mut u8 {
+    answer((|| {
+        let hex = crate::recovery::root_hex(unsafe { text(code, code_len) }?)?;
+        Ok(hex.into_bytes())
+    })())
+}
+
+/// Unseal a hex-encoded `crypto_box` sealed box addressed to the recovery code's root key.
+///
+/// # Safety
+///
+/// As [`open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn recovery_open(
+    code: *const u8,
+    code_len: usize,
+    sealed: *const u8,
+    sealed_len: usize,
+) -> *mut u8 {
+    answer((|| {
+        crate::recovery::open(unsafe { text(code, code_len) }?, unsafe { text(sealed, sealed_len) }?)
+    })())
+}

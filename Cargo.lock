@@ -2394,6 +2394,7 @@ version = "0.0.49"
 dependencies = [
  "aes256ctr_poly1305aes",
  "base64",
+ "crypto_box",
  "ed25519-dalek",
  "hex",
  "omacloud-core",

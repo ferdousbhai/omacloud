@@ -435,11 +435,38 @@ svg.line {
 	margin: 0;
 	font-size: 0.8125rem;
 }
+#mobile-cta {
+	display: none;
+	margin-top: 0.5rem;
+}
+#pin-unlock {
+	display: grid;
+	gap: 0.75rem;
+	padding-bottom: 1rem;
+	border-bottom: 1px solid var(--line);
+}
+.pin-actions {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+}
+.ghost {
+	font-size: 0.8125rem;
+	color: var(--soft);
+	transition: color 0.15s;
+}
+.ghost:hover {
+	color: var(--ink);
+}
 #connect .primary {
 	padding: 0 1.5rem;
 }
 
 @media (max-width: 640px) {
+	#mobile-cta {
+		display: flex;
+		justify-content: center;
+	}
 	#shot,
 	#plans {
 		width: calc(100% - 2.5rem);

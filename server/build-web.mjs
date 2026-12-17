@@ -81,7 +81,7 @@ await build({
 					groups: [
 						{
 							name: "app",
-							test: /(?:web\/(?:app|ambient|paste|wasm)\.js|preload-helper)/,
+							test: /(?:web\/(?:app|ambient|paste|session|wasm)\.js|preload-helper)/,
 						},
 					],
 				},
@@ -91,6 +91,7 @@ await build({
 });
 
 copyFileSync(wasmSrc, path.join(outDir, "omacloud_web.wasm"));
+copyFileSync(path.resolve(webDir, "manifest.json"), path.join(outDir, "manifest.json"));
 copyFileSync(path.resolve(serverDir, "../docs/overview.png"), path.join(outDir, "overview.png"));
 copyFileSync(path.resolve(serverDir, "../docs/og-card.png"), path.join(outDir, "og-card.png"));
 

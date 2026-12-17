@@ -68,3 +68,10 @@ export const unseal = (seed, sealed) => json(call("unseal", seed, sealed));
 // with the repository's (see crates/omacloud-web/src/upload.rs)
 export const upload = (seed, endorsement, path, mtime, nonce, content) =>
 	call("upload", seed, endorsement, path, String(mtime), nonce, content);
+// a signed file-management action (`delete`, `rename`, `mkdir`) for the inbox
+export const action = (seed, endorsement, op, path, to, nonce) =>
+	call("action", seed, endorsement, op, path, to || "", nonce);
+// account root public key (64 hex chars) derived from a 28-char recovery code
+export const recoveryRoot = (code) => words.decode(call("recovery_root", code));
+// unseal a hex crypto_box sealed to the recovery code's account root
+export const recoveryOpen = (code, sealedHex) => words.decode(call("recovery_open", code, sealedHex));

@@ -23,6 +23,8 @@ serde_json.workspace = true
 ruzstd = "0.9"
 # signs what a browser uploads; no randomness of its own, so it builds for WebAssembly
 ed25519-dalek = { version = "3", default-features = false }
+# unseals recovery boxes in WebAssembly without getrandom
+crypto_box = { version = "0.9", default-features = false, features = ["alloc", "salsa20", "seal", "rand_core"] }
 
 [dev-dependencies]
 omacloud-core.workspace = true

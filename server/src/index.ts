@@ -157,6 +157,7 @@ export default {
 			// the site is what it's for: installing Omacloud, opening a person's files, and what that page loads
 			if (
 				url.pathname === "/" ||
+				url.pathname === "/manifest.json" ||
 				url.pathname === "/overview.png" ||
 				url.pathname === "/og-card.png" ||
 				url.pathname.startsWith("/assets/") ||

@@ -128,6 +128,16 @@ export function linked(hash) {
 	}
 }
 
+// A 28-character Omacloud recovery code (e.g. K7QM-2XDP-9TTW-H3CA-VN5R-8LGE-4YZB):
+// normalized to lowercase alphanumerics if it looks solely like a recovery code, else null.
+export function recoveryCode(words) {
+	const trimmed = String(words || "").trim();
+	if (!trimmed || /omacloud-web-|:\/\/|\s*=\s*/i.test(trimmed)) return null;
+	if (!/^[A-Za-z0-9\s-]+$/.test(trimmed)) return null;
+	const norm = trimmed.replace(/[\s-]+/g, "").toLowerCase();
+	return norm.length === 28 ? norm : null;
+}
+
 export function pasted(words) {
 	const fromCode = webCode(words);
 	if (fromCode) return fromCode;

@@ -1,0 +1,17 @@
+{
+  "name": "Omacloud",
+  "short_name": "Omacloud",
+  "description": "End-to-end encrypted files, photos, and settings synced across your Omarchy computers.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#050609",
+  "theme_color": "#050609",
+  "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

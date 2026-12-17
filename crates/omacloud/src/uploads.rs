@@ -144,9 +144,9 @@ impl Uploads {
                 .inbox
                 .read(&name)
                 .and_then(|sealed| reader.unseal(&sealed).map_err(anyhow::Error::msg))
-                .and_then(|plain| inbox::open(&plain, written, |device| engine.is_member(device)));
-            let upload = match opened {
-                Ok(upload) => upload,
+                .and_then(|plain| inbox::open_item(&plain, written, |device| engine.is_member(device)));
+            let item = match opened {
+                Ok(item) => item,
                 Err(e) => {
                     warn!("an upload was turned away: {e:#}");
                     if now.saturating_sub(written) > KEEP_BAD {
@@ -158,17 +158,55 @@ impl Uploads {
                     continue;
                 }
             };
-            // a folder or subfolder this computer doesn't sync is another computer's to take
-            if !engine.accepts_upload(&upload.path) {
-                _ = self.skipped.insert(name);
-                continue;
+            match item {
+                inbox::InboxItem::Upload(upload) => {
+                    // a folder or subfolder this computer doesn't sync is another computer's to take
+                    if !engine.accepts_upload(&upload.path) {
+                        _ = self.skipped.insert(name);
+                        continue;
+                    }
+                    let dest = engine.on_disk(&upload.path);
+                    let to = save(root, &dest, &upload)?;
+                    info!("took in {} from a browser", to.display());
+                    let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
+                    taken.push(rel);
+                    self.inbox.remove(&name)?;
+                }
+                inbox::InboxItem::Mkdir { path } => {
+                    if !engine.accepts_upload(&path) {
+                        _ = self.skipped.insert(name);
+                        continue;
+                    }
+                    let dest = engine.on_disk(&path);
+                    make_dir(root, &dest)?;
+                    info!("created folder {} from a browser", dest.display());
+                    _ = engine.notice([dest]);
+                    self.inbox.remove(&name)?;
+                }
+                inbox::InboxItem::Delete { path } => {
+                    if !engine.accepts_upload(&path) {
+                        _ = self.skipped.insert(name);
+                        continue;
+                    }
+                    let dest = engine.on_disk(&path);
+                    delete_safe(root, &dest)?;
+                    info!("deleted {} from a browser", dest.display());
+                    _ = engine.notice([dest]);
+                    self.inbox.remove(&name)?;
+                }
+                inbox::InboxItem::Rename { from, to } => {
+                    if !engine.accepts_upload(&from) || !engine.accepts_upload(&to) {
+                        _ = self.skipped.insert(name);
+                        continue;
+                    }
+                    let src = engine.on_disk(&from);
+                    let dst = engine.on_disk(&to);
+                    let landed = rename_safe(root, &src, &dst)?;
+                    info!("renamed {} -> {} from a browser", src.display(), landed.display());
+                    _ = engine.notice([src, landed]);
+                    self.inbox.remove(&name)?;
+                }
             }
-            let dest = engine.on_disk(&upload.path);
-            let to = save(root, &dest, &upload)?;
-            info!("took in {} from a browser", to.display());
-            let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
-            taken.push(rel);
-            self.inbox.remove(&name)?;
         }
         Ok((done, taken))
     }
@@ -247,6 +285,48 @@ fn save(root: &Path, dest: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
     Ok(to)
 }
 
+/// Create a directory under `root`, refusing symlinks along the path.
+fn make_dir(root: &Path, dest: &Path) -> Result<()> {
+    reject_symlinks(root, dest)?;
+    fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))
+}
+
+/// Remove a file or directory under `root`, refusing symlinks anywhere in the path.
+fn delete_safe(root: &Path, dest: &Path) -> Result<()> {
+    reject_symlinks(root, dest)?;
+    let Ok(meta) = fs::symlink_metadata(dest) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        bail!("refusing to delete symlink {}", dest.display());
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(dest).with_context(|| format!("removing {}", dest.display()))?;
+    } else {
+        fs::remove_file(dest).with_context(|| format!("removing {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Rename a file or directory under `root` without following symlinks or overwriting an existing target.
+fn rename_safe(root: &Path, src: &Path, dst: &Path) -> Result<PathBuf> {
+    reject_symlinks(root, src)?;
+    reject_symlinks(root, dst)?;
+    if fs::symlink_metadata(src).is_err() {
+        return Ok(dst.to_path_buf());
+    }
+    let mut to = dst.to_path_buf();
+    if fs::symlink_metadata(&to).is_ok() {
+        to = free_name(&to);
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    reject_symlinks(root, &to)?;
+    fs::rename(src, &to).with_context(|| format!("renaming {} -> {}", src.display(), to.display()))?;
+    Ok(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +373,33 @@ mod tests {
         };
         assert!(save(dir.path(), &dir.path().join("Escape/pwn.txt"), &escaped).is_err());
         assert!(!outside.path().join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn browser_mkdir_rename_and_delete_are_safe_and_refuse_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        make_dir(root, &root.join("Work/Notes")).unwrap();
+        assert!(root.join("Work/Notes").is_dir());
+
+        fs::write(root.join("Work/Notes/a.txt"), "alpha").unwrap();
+        fs::write(root.join("Work/Notes/b.txt"), "beta").unwrap();
+        // Rename avoids overwriting existing b.txt
+        let landed = rename_safe(root, &root.join("Work/Notes/a.txt"), &root.join("Work/Notes/b.txt")).unwrap();
+        assert_eq!(landed, root.join("Work/Notes/b (2).txt"));
+        assert_eq!(fs::read_to_string(root.join("Work/Notes/b.txt")).unwrap(), "beta");
+        assert_eq!(fs::read_to_string(&landed).unwrap(), "alpha");
+
+        delete_safe(root, &landed).unwrap();
+        assert!(!landed.exists());
+
+        // Symlink escapes must be refused for mkdir, rename, and delete
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep.txt"), "safe").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("Work/Link")).unwrap();
+        assert!(make_dir(root, &root.join("Work/Link/sub")).is_err());
+        assert!(delete_safe(root, &root.join("Work/Link/keep.txt")).is_err());
+        assert!(delete_safe(root, &root.join("Work/Link")).is_err());
+        assert!(outside.path().join("keep.txt").exists());
     }
 }

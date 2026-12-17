@@ -2,7 +2,8 @@
 // storage clients, and WebAssembly reader load only when opening an account.
 
 import { ambient } from "./ambient.js";
-import { linked, pasted } from "./paste.js";
+import { linked, pasted, recoveryCode } from "./paste.js";
+import { clearSavedSession, hasSavedSession, unlockSessionWithPin } from "./session.js";
 import { prefetch } from "./wasm.js";
 
 const $ = (id) => document.getElementById(id);
@@ -52,15 +53,30 @@ async function openAccount(found) {
 	}
 }
 
+async function openRecovery(code) {
+	if (opening) return;
+	opening = true;
+	try {
+		await run("Opening with recovery code…", async () => (await loadBrowser()).openRecoveryCode(code));
+	} finally {
+		opening = false;
+	}
+}
+
 const fill = (form, found) => {
 	for (const [name, value] of Object.entries(found)) if (form.elements[name]) form.elements[name].value = value || "";
 };
 
 function handleCode(text) {
+	const rec = recoveryCode(text);
+	if (rec) {
+		loadBrowser();
+		return openRecovery(rec);
+	}
 	const found = pasted(text);
 	const form = $("connect");
 	if (!found) {
-		status(text ? "This is not a web code. Paste all the text that omacloud web-code prints." : "");
+		status(text ? "Paste a web code from omacloud web-code, or your 28-character recovery code." : "");
 		return;
 	}
 	fill(form, found);
@@ -78,11 +94,11 @@ function handleCode(text) {
 
 $("pasted").addEventListener("input", (event) => handleCode(event.target.value.trim()));
 
-// Pasting a web code anywhere on the landing page opens the vault directly.
+// Pasting a web code or recovery code anywhere on the landing page opens the vault directly.
 document.addEventListener("paste", (event) => {
 	if ($("signin").hidden || event.target.closest("input, textarea")) return;
 	const text = event.clipboardData?.getData("text")?.trim();
-	if (!text || !pasted(text)) return;
+	if (!text || (!pasted(text) && !recoveryCode(text))) return;
 	event.preventDefault();
 	$("pasted").value = text;
 	handleCode(text);
@@ -92,7 +108,10 @@ document.addEventListener("paste", (event) => {
 $("connect").addEventListener("invalid", () => ($("byhand").open = true), true);
 $("connect").addEventListener("submit", (event) => {
 	event.preventDefault();
-	const code = pasted($("pasted").value.trim());
+	const raw = $("pasted").value.trim();
+	const rec = recoveryCode(raw);
+	if (rec) return openRecovery(rec);
+	const code = pasted(raw);
 	// by hand, every field is needed; a code may hold what no field does (the
 	// repository's key, a Dropbox)
 	if (!code && !event.target.reportValidity()) return;
@@ -104,14 +123,55 @@ $("connect").addEventListener("submit", (event) => {
 	openAccount({ ...code, ...Object.fromEntries(typed) });
 });
 
+function refreshPinPanel() {
+	const saved = hasSavedSession();
+	$("pin-unlock").hidden = !saved;
+	$("open-files").textContent = saved ? "Unlock files" : "Open files";
+	if ($("mobile-open")) $("mobile-open").textContent = saved ? "Unlock my files" : "Open my files";
+}
+refreshPinPanel();
+
+async function unlockWithPin() {
+	const pin = $("unlock-pin").value;
+	if (!pin) return status("Enter your PIN.");
+	if (opening) return;
+	opening = true;
+	try {
+		await run("Unlocking…", async () => {
+			const session = await unlockSessionWithPin(pin);
+			$("unlock-pin").value = "";
+			await (await loadBrowser()).connectAccount(session.found, session.upload);
+		});
+	} finally {
+		opening = false;
+	}
+}
+$("pin-open").addEventListener("click", unlockWithPin);
+$("unlock-pin").addEventListener("keydown", (e) => {
+	if (e.key === "Enter") (e.preventDefault(), unlockWithPin());
+});
+$("pin-forget").addEventListener("click", () => {
+	clearSavedSession();
+	$("unlock-pin").value = "";
+	refreshPinPanel();
+	status("Saved session removed from this device.");
+	$("pasted").focus();
+});
+
 // Warm the browser module on first sign-in interaction so a click is instant.
 const warm = () => void loadBrowser();
 $("connect").addEventListener("pointerdown", warm, { once: true, passive: true });
 $("connect").addEventListener("focusin", warm, { once: true, passive: true });
 $("open-files").addEventListener("pointerdown", warm, { once: true, passive: true });
-// asked for, the sheet is ready to be pasted into; come up by itself (a link
-// on a phone), it brings up no keyboard
-$("open-files").addEventListener("click", () => (sheet.showModal(), $("pasted").focus()));
+$("mobile-open")?.addEventListener("pointerdown", warm, { once: true, passive: true });
+const openSheet = () => {
+	refreshPinPanel();
+	sheet.showModal();
+	if (hasSavedSession()) $("unlock-pin").focus();
+	else $("pasted").focus();
+};
+$("open-files").addEventListener("click", openSheet);
+$("mobile-open")?.addEventListener("click", openSheet);
 $("unlock-close").addEventListener("click", () => sheet.close());
 // a press beside the sheet closes it
 sheet.addEventListener("pointerdown", ({ clientX: x, clientY: y }) => {
@@ -146,6 +206,7 @@ $("install-command").addEventListener("click", () => String(getSelection()) || c
 const link = linked(location.hash);
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 if (link) run("Opening your link…", async () => (await loadBrowser()).follow(link));
+else if (hasSavedSession() && matchMedia("(display-mode: standalone)").matches) openSheet();
 // what Stay Signed In kept in this browser, before it was taken out: nothing
 // reads it now, so it goes
 globalThis.indexedDB?.deleteDatabase("omacloud");
