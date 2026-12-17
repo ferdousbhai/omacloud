@@ -48,14 +48,6 @@ jobs:
           echo "full=$full" >> "$GITHUB_OUTPUT"
         env:
           CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
-      - name: Set up R2 sccache
-        if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
-        with:
-          backend: s3
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
       # Hybrid cache: rust-cache keeps warm pushes ~3 min (skipping proc-macros and build scripts), while R2 sccache
       # rescues cold misses when dependencies or Arch's rustc bump.
       - uses: Swatinem/rust-cache@v2
@@ -67,30 +59,16 @@ jobs:
       - run: |
           useradd -m tester
           chown -R tester .
-      # Start sccache as tester with R2 creds scoped only to the daemon, so bin/check and S3 tests never see AWS_*.
-      - name: Start sccache server
+      # Install sccache, isolate Arch's /usr rustc sysroot, and start the daemon as tester with R2 creds scoped only to it.
+      - name: Set up R2 sccache
         if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
-          SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: |
-          if [[ $(rustc --print=sysroot) == /usr ]]; then
-            rm -rf /tmp/rust-sysroot
-            mkdir -p /tmp/rust-sysroot/bin /tmp/rust-sysroot/lib
-            ln -s /usr/lib/rustlib /tmp/rust-sysroot/lib/rustlib
-            for so in /usr/lib/librustc_driver-*.so /usr/lib/libstd-*.so /usr/lib/libLLVM*.so; do
-              [[ -e $so ]] && ln -s "$so" /tmp/rust-sysroot/lib/
-            done
-            cat > /tmp/rust-sysroot/bin/rustc <<'WRAPPER'
-          #!/bin/sh
-          for a in "$@"; do case "$a" in --sysroot|--sysroot=*) exec /usr/bin/rustc "$@" ;; esac; done
-          exec /usr/bin/rustc --sysroot /tmp/rust-sysroot "$@"
-          WRAPPER
-            chmod +x /tmp/rust-sysroot/bin/rustc
-            echo "RUSTC=/tmp/rust-sysroot/bin/rustc" >> "$GITHUB_ENV"
-          fi
-          su tester -c "\"$RUSTC_WRAPPER\" --start-server || true"
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
+        with:
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          run-as: tester
       # What ran and what didn't goes in the summary, as bin/check says it first; root writes it there, the checks
       # being another user's.
       - run: |
@@ -103,7 +81,6 @@ jobs:
           su tester -c "bin/check $CHANGED"
         env:
           CF_SEND_TELEMETRY: "false"
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
           CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
 
   arm:
@@ -115,29 +92,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Set up R2 sccache
         if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
         with:
-          backend: s3
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
-      - name: Start sccache server
-        if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
-          SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: '"$RUSTC_WRAPPER" --start-server || true'
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: deps-opt2
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - run: cargo test --locked --workspace
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       - run: cargo build --locked --workspace --bin omacloud --bin omacloud-app
-        env:
-          SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
 
   packages:
     if: github.event_name == 'workflow_dispatch'
@@ -158,13 +124,11 @@ jobs:
           fetch-depth: 0
       - name: Set up R2 sccache
         if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
-        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        uses: ferdousbhai/setup-r2-sccache@e7442ce6f2f14b490ed3c18bee72cfed05583e56 # v1.0.0
         with:
-          backend: s3
-          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
-          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
-          s3-key-prefix: v1/
-          summary: false
+          bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          start-server: false
       - name: Cache Cargo downloads
         uses: actions/cache@v6
         with:
