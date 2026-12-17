@@ -175,6 +175,29 @@ enum Cmd {
     Pause,
     /// Resume background syncing on this computer
     Resume,
+    /// Update sync preferences (bandwidth cap, battery pause threshold, notifications)
+    Prefs {
+        /// Transfer speed cap (e.g. "5MiB", "20MiB") or "none" for unlimited
+        #[arg(long)]
+        bandwidth: Option<String>,
+        /// Pause on battery below this percentage (0 disables battery pause)
+        #[arg(long)]
+        battery: Option<u8>,
+        /// Desktop notifications ("on" or "off")
+        #[arg(long)]
+        notifications: Option<String>,
+    },
+    /// List or resolve local file conflict copies (*.sync-conflict-*)
+    Conflicts {
+        #[command(subcommand)]
+        action: Option<ConflictsCmd>,
+    },
+    /// Stop syncing and remove this computer's Omacloud configuration (local files stay untouched)
+    SignOut {
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
     /// Which folders of home sync: Desktop, Documents and Pictures to start
     Folders {
         #[command(subcommand)]
@@ -823,6 +846,27 @@ enum FoldersCmd {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConflictsCmd {
+    /// List local file conflict copies
+    List,
+    /// Resolve one file conflict copy
+    Resolve {
+        /// Path to the `.sync-conflict-*` file
+        path: PathBuf,
+        /// Which version to keep: mine (discard conflict copy), theirs (replace original), or both (keep cleanly renamed)
+        #[arg(long, value_enum)]
+        keep: ConflictKeep,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ConflictKeep {
+    Mine,
+    Theirs,
+    Both,
 }
 
 #[derive(Subcommand)]
@@ -2548,6 +2592,109 @@ fn run(cli: Cli) -> Out {
                 return Err(err.into());
             }
             Ok(Response::new(json!({ "paused": false }), "sync resumed"))
+        }
+        Cmd::Prefs {
+            bandwidth,
+            battery,
+            notifications,
+        } => {
+            let mut config = load(&paths)?;
+            if let Some(bw) = bandwidth {
+                let bw = bw.trim();
+                if bw.is_empty() || bw.eq_ignore_ascii_case("none") || bw.eq_ignore_ascii_case("unlimited") {
+                    config.limits.bandwidth = None;
+                } else {
+                    if omacloud_core::throttle::parse_rate(bw).is_err() {
+                        return Err(fail::usage(format!("`{bw}` isn't a valid bandwidth rate"))
+                            .hint("examples: 1MiB, 5MiB, 20MiB, or none")
+                            .into());
+                    }
+                    config.limits.bandwidth = Some(bw.to_string());
+                }
+            }
+            if let Some(pct) = battery {
+                if pct > 100 {
+                    return Err(fail::usage("battery threshold must be between 0 and 100").into());
+                }
+                config.limits.pause_on_battery_below = pct;
+            }
+            if let Some(n) = notifications {
+                match n.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => config.notifications = true,
+                    "off" | "false" | "0" => config.notifications = false,
+                    _ => return Err(fail::usage("notifications must be on or off").into()),
+                }
+            }
+            save(&paths, &config)?;
+            Ok(Response::new(
+                json!({
+                    "bandwidth": config.limits.bandwidth,
+                    "pause_on_battery_below": config.limits.pause_on_battery_below,
+                    "notifications": config.notifications,
+                }),
+                "preferences saved",
+            ))
+        }
+        Cmd::Conflicts { action } => {
+            let config = load(&paths)?;
+            let mut e = engine(&paths, &config)?;
+            e.load_folders()?;
+            let synced = e.folder_list();
+            match action.unwrap_or(ConflictsCmd::List) {
+                ConflictsCmd::List => {
+                    let list = find_file_conflicts(&config.folder, &synced);
+                    let summary = format!("{} file conflicts", list.len());
+                    Ok(Response::new(list, summary))
+                }
+                ConflictsCmd::Resolve { path, keep } => {
+                    let abs = if path.is_absolute() {
+                        path
+                    } else {
+                        config.folder.join(&path)
+                    };
+                    let Some((orig, device)) = parse_conflict_path(&abs) else {
+                        return Err(fail::usage("not a sync conflict file").into());
+                    };
+                    if !abs.exists() {
+                        return Err(fail::not_found("conflict file not found").into());
+                    }
+                    match keep {
+                        ConflictKeep::Mine => {
+                            fs::remove_file(&abs)?;
+                        }
+                        ConflictKeep::Theirs => {
+                            fs::rename(&abs, &orig)?;
+                        }
+                        ConflictKeep::Both => {
+                            let renamed = clean_both_path(&orig, &device);
+                            fs::rename(&abs, &renamed)?;
+                        }
+                    }
+                    Ok(Response::new(json!({ "resolved": abs }), "conflict resolved"))
+                }
+            }
+        }
+        Cmd::SignOut { yes } => {
+            confirm(
+                yes,
+                "signing out of Omacloud on this computer",
+                "Stop syncing and remove Omacloud's configuration on this computer? Your local files stay untouched.",
+            )?;
+            if paths.is_default() {
+                _ = std::process::Command::new("systemctl")
+                    .args(["--user", "stop", "omacloud"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            if paths.config.exists() {
+                fs::remove_file(&paths.config)?;
+            }
+            if paths.data.exists() {
+                _ = fs::remove_dir_all(&paths.data);
+            }
+            Ok(Response::new(json!({ "signed_out": true }), "signed out"))
         }
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
@@ -4715,6 +4862,43 @@ fn status(paths: &Paths) -> Out {
             |b| format!("synced head {}", b.seq)
         )
     );
+    let peer_counts = {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (dev_key, val) in e.choices() {
+            if dev_key == me {
+                continue;
+            }
+            if let Some(arr) = val["folders"].as_array() {
+                for name in arr.iter().filter_map(Value::as_str) {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    };
+    let file_conflicts = find_file_conflicts(&config.folder, &synced);
+    let held_diffs: BTreeMap<String, String> = settings
+        .held
+        .iter()
+        .filter_map(|rel| e.held_diff(rel).map(|diff| (rel.display().to_string(), diff)))
+        .collect();
+    let secrets_preview: Vec<String> = {
+        let list_file = paths.config.with_file_name("secrets");
+        let list = fs::read_to_string(&list_file).ok();
+        omacloud_core::secrets::paths(list.as_deref())
+            .ok()
+            .and_then(|spec| omacloud_core::secrets::collect(&config.folder, &spec).ok())
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|en| format!("~/{}", en.path.display()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let skill_installed = agent_skill::home()
+        .map(|h| h.join(".agents/skills/omacloud/SKILL.md").is_file())
+        .unwrap_or(false);
     let folders = {
         let f = &config.folders;
         // the usual folders this computer doesn't sync, with where they'd be
@@ -4735,7 +4919,11 @@ fn status(paths: &Paths) -> Out {
             .collect();
         json!({
             "synced": synced.iter()
-                .map(|(name, path)| json!({ "name": name, "path": path }))
+                .map(|(name, path)| json!({
+                    "name": name,
+                    "path": path,
+                    "peers": peer_counts.get(name).copied().unwrap_or(0),
+                }))
                 .collect::<Vec<_>>(),
             "skipped": skipped,
             "others": others,
@@ -4744,6 +4932,7 @@ fn status(paths: &Paths) -> Out {
                 .map(|n| here(n))
                 .collect::<Vec<_>>(),
             "held": held,
+            "excluded": f.exclude,
         })
     };
     let data = json!({
@@ -4753,6 +4942,7 @@ fn status(paths: &Paths) -> Out {
         "account_fingerprint": fingerprint(&config.root),
         "folder": config.folder,
         "folders": folders,
+        "file_conflicts": file_conflicts,
         "repo": {
             "kind": kind,
             "repository": repo.repository,
@@ -4772,10 +4962,20 @@ fn status(paths: &Paths) -> Out {
             "on": settings.on,
             "dormant": settings.dormant,
             "held": settings.held,
+            "held_diffs": held_diffs,
             "own": settings.own,
+            "skipped": config.settings_skip,
             "groups": settings.groups,
         },
+        "limits": {
+            "bandwidth": config.limits.bandwidth,
+            "pause_on_battery_below": config.limits.pause_on_battery_below,
+            "notifications": config.notifications,
+            "bar": bar::is_shown(&Paths::config_home()),
+            "skill": skill_installed,
+        },
         "secrets": e.secrets_devices(),
+        "secrets_preview": secrets_preview,
         "noisy": noisy,
         "daemon": daemon,
         "paused": paths.paused().exists(),
@@ -4786,6 +4986,94 @@ fn status(paths: &Paths) -> Out {
         "offline": offline,
     });
     Ok(Response::new(data, summary).human(out.trim_end()))
+}
+
+/// Extract `(original_path, source_device)` from a `name.sync-conflict-<date>-<time>-<device>.ext` file path.
+fn parse_conflict_path(path: &Path) -> Option<(PathBuf, String)> {
+    let fname = path.file_name()?.to_str()?;
+    let idx = fname.find(".sync-conflict-")?;
+    let stem = &fname[..idx];
+    let rest = &fname[idx + ".sync-conflict-".len()..];
+    // rest is `<YYYYMMDD>-<HHMMSS>-<device>[.<ext>]` (possibly `-<n>` suffix)
+    let (tail, ext) = match rest.rfind('.') {
+        Some(dot) if dot > 0 => (&rest[..dot], &rest[dot..]),
+        _ => (rest, ""),
+    };
+    let mut parts = tail.splitn(3, '-');
+    let _date = parts.next()?;
+    let _time = parts.next()?;
+    let device = parts.next().unwrap_or("other").to_string();
+    let orig_name = format!("{stem}{ext}");
+    Some((path.with_file_name(orig_name), device))
+}
+
+/// Pick a non-colliding clean name for keeping both versions of a conflicted file.
+fn clean_both_path(orig: &Path, device: &str) -> PathBuf {
+    let parent = orig.parent().unwrap_or_else(|| Path::new(""));
+    let stem = orig.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = orig.extension().and_then(|e| e.to_str());
+    let dev = device.split('-').next().unwrap_or(device);
+    for n in 0..1000u32 {
+        let suffix = if n == 0 {
+            format!(" (from {dev})")
+        } else {
+            format!(" (from {dev} {n})")
+        };
+        let name = match ext {
+            Some(e) => format!("{stem}{suffix}.{e}"),
+            None => format!("{stem}{suffix}"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} (copy)"))
+}
+
+/// Fast bounded walk of synced folders for `*.sync-conflict-*` files.
+fn find_file_conflicts(home: &Path, synced: &[(String, PathBuf)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = synced.iter().map(|(_, p)| (p.clone(), 0)).collect();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited > 15_000 || out.len() >= 50 || depth > 8 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if matches!(s.as_ref(), ".git" | "node_modules" | ".omacloud" | "target" | ".cache") {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push((p, depth + 1));
+            } else if ft.is_file()
+                && s.contains(".sync-conflict-")
+                && let Some((orig, device)) = parse_conflict_path(&p)
+            {
+                let rel_conflict = p.strip_prefix(home).unwrap_or(&p).display().to_string();
+                let rel_orig = orig.strip_prefix(home).unwrap_or(&orig).display().to_string();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(json!({
+                    "conflict": rel_conflict,
+                    "original": rel_orig,
+                    "path": p,
+                    "original_path": orig,
+                    "device": device,
+                    "size": size,
+                }));
+            }
+        }
+    }
+    out.sort_by(|a, b| a["original"].as_str().cmp(&b["original"].as_str()));
+    out
 }
 
 fn folders(paths: &Paths, action: FoldersCmd) -> Out {
@@ -5381,5 +5669,26 @@ mod tests {
         assert_eq!(custom.config, elsewhere);
         assert_eq!(custom.data, tmp.path().join("elsewhere/config.d"));
         Ok(())
+    }
+
+    #[test]
+    fn conflict_path_parsing_and_clean_both_names() {
+        let (orig, dev) =
+            parse_conflict_path(Path::new("Documents/notes.sync-conflict-20261217-101500-laptop.md")).unwrap();
+        assert_eq!(orig, PathBuf::from("Documents/notes.md"));
+        assert_eq!(dev, "laptop");
+        assert!(parse_conflict_path(Path::new("Documents/notes.md")).is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let orig = tmp.path().join("notes.md");
+        assert_eq!(
+            clean_both_path(&orig, "laptop"),
+            tmp.path().join("notes (from laptop).md")
+        );
+        fs::write(tmp.path().join("notes (from laptop).md"), "taken").unwrap();
+        assert_eq!(
+            clean_both_path(&orig, "laptop"),
+            tmp.path().join("notes (from laptop 1).md")
+        );
     }
 }

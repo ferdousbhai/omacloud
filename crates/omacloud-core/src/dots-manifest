@@ -54,10 +54,11 @@ shared .config/fastfetch/*.jsonc
 local .bash_history
 # herdr's settings, never its sockets, logs or sessions
 shared .config/herdr/config.toml
-# the night light's hours, and the words Omarchy shows about this computer's
+# the night light's hours, custom Omarchy themes, and the words Omarchy shows about this computer's
 # owner. (The lock screen stays: a fingerprint reader is one computer's.)
 shared .config/hypr/hyprsunset.conf
 shared .config/omarchy/branding/*.txt
+shared .config/omarchy/themes/**
 # Web apps installed through Omarchy (Install > Web App): their launchers and
 # icons, and no other program's (settings.rs tells them apart).
 shared .local/share/applications/*.desktop

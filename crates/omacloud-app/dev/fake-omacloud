@@ -29,11 +29,14 @@ def fingerprint(seed):
     return ' '.join(f'{(seed * 7919 + i * 104729) % 65536:04x}' for i in range(8))
 
 
-def folder(name):
-    return {'name': name, 'path': f'{HOME}/{name}'}
+def folder(name, peers=0):
+    d = {'name': name, 'path': f'{HOME}/{name}'}
+    if peers:
+        d['peers'] = peers
+    return d
 
 
-def account(hosted=False, extra=None):
+def account(hosted=False, extra=None, patch=None):
     made_up = {
         'set_up': True,
         'daemon': True,
@@ -44,15 +47,17 @@ def account(hosted=False, extra=None):
         'account_fingerprint': fingerprint(1),
         'repo': {'kind': 'bucket', 'bucket': 'harbour-files', 'endpoint': 'https://fsn1.your-objectstorage.com'},
         'folders': {
-            'synced': [folder('Documents'), folder('Pictures'), folder('Work')],
+            'synced': [folder('Documents', peers=1), folder('Pictures'), folder('Work')],
             'skipped': [folder('Music')],
             'others': [folder('Videos')],
             'more': [folder('Projects'), folder('Recipes')],
+            'excluded': [],
             'held': [
                 {'name': 'Documents/Notes', 'path': f'{HOME}/Documents/Notes', 'syncing': False, 'parent_synced': True},
                 {'name': 'iCloud Drive', 'path': f'{HOME}/iCloud Drive', 'syncing': False, 'parent_synced': True},
             ],
         },
+        'file_conflicts': [],
         'this_device': {'name': ME, 'fingerprint': fingerprint(2), 'role': 'member'},
         'requests': [{'name': ASKING, 'fingerprint': fingerprint(4)}],
         'devices': [
@@ -79,15 +84,35 @@ def account(hosted=False, extra=None):
                 },
                 {'group': 'wifi', 'title': 'Wi-Fi', 'detail': '4 saved networks', 'state': 'conflict'},
             ],
+            'skipped': [],
             'held': ['.config/hypr/bindings.conf'],
+            'held_diffs': {
+                '.config/hypr/bindings.conf': (
+                    '--- This computer\n'
+                    '+++ Other computer\n'
+                    '  bind = SUPER, Return, exec, ghostty\n'
+                    '- bind = SUPER, B, exec, brave\n'
+                    '+ bind = SUPER, B, exec, chromium'
+                ),
+            },
+        },
+        'limits': {
+            'bandwidth': '',
+            'pause_on_battery_below': 20,
+            'notifications': True,
+            'bar': True,
+            'skill': False,
         },
         'secrets': [OTHER],
+        'secrets_preview': ['~/.ssh/id_ed25519', '~/.ssh/config', '~/.config/gh/hosts.yml'],
     }
     if hosted:
         made_up['repo'] = {'kind': 'bucket', 'bucket': 'omacloud-b3f1c2d49a7e', 'endpoint': 'https://acct.r2.cloudflarestorage.com'}
         made_up['storage'] = {'used': 420_000_000, 'quota': 1_000_000_000, 'plan': 'free'}
     if extra:
         made_up.update(extra)
+    if patch:
+        patch(made_up)
     for call in (STATE / 'calls.jsonl').read_text().splitlines():
         change(made_up, json.loads(call))
     return made_up
@@ -128,6 +153,45 @@ def change(a, call):
                 held['syncing'] = word == 'sync'
             if word == 'off':
                 a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
+            if any(g['group'] == name for g in settings.get('groups', [])) or name in settings.get('skipped', []):
+                skipped = settings.setdefault('skipped', [])
+                if word == 'off' and name not in skipped:
+                    skipped.append(name)
+                elif word == 'sync':
+                    settings['skipped'] = [g for g in skipped if g != name]
+        case ['folders', 'exclude', sub]:
+            exc = folders.setdefault('excluded', [])
+            if sub not in exc:
+                exc.append(sub)
+        case ['folders', 'include', sub]:
+            folders['excluded'] = [x for x in folders.get('excluded', []) if x != sub]
+        case ['folders', 'remove', name, *_]:
+            for kind in ('synced', 'skipped', 'others', 'more'):
+                folders[kind] = [f for f in folders[kind] if f['name'] != name]
+        case ['conflicts', 'resolve', *rest]:
+            a['file_conflicts'] = [
+                c for c in a.get('file_conflicts', [])
+                if c.get('conflict') not in rest and c.get('path') not in rest
+            ]
+        case ['prefs', *rest]:
+            limits = a.setdefault('limits', {})
+            i = 0
+            while i < len(rest):
+                if rest[i] == '--bandwidth' and i + 1 < len(rest):
+                    limits['bandwidth'] = '' if rest[i + 1] == 'none' else rest[i + 1]
+                    i += 2
+                elif rest[i] == '--battery' and i + 1 < len(rest):
+                    limits['pause_on_battery_below'] = int(rest[i + 1])
+                    i += 2
+                elif rest[i] == '--notifications' and i + 1 < len(rest):
+                    limits['notifications'] = rest[i + 1] == 'on'
+                    i += 2
+                else:
+                    i += 1
+        case ['bar', word]:
+            a.setdefault('limits', {})['bar'] = word == 'on'
+        case ['skill', word]:
+            a.setdefault('limits', {})['skill'] = word == 'install'
         case ['secrets', 'save'] if ME not in a['secrets']:
             a['secrets'].insert(0, ME)
         case ['sync']:
@@ -210,6 +274,20 @@ def status():
                 },
             },
         })
+    if state == 'parity':
+        def patch(m):
+            m['file_conflicts'] = [{
+                'conflict': 'Documents/budget.sync-conflict-20261217-101500-pier-desktop.xlsx',
+                'original': 'Documents/budget.xlsx',
+                'device': OTHER,
+                'size': 84_200,
+                'path': f'{HOME}/Documents/budget.sync-conflict-20261217-101500-pier-desktop.xlsx',
+            }]
+            m['folders']['excluded'] = ['Documents/Scratch']
+            m['settings']['skipped'] = ['theme']
+        return account(hosted=True, patch=patch)
+    if state == 'gdrive':
+        return account(extra={'repo': {'kind': 'gdrive', 'root': 'Omacloud'}})
     return account()
 
 
@@ -276,6 +354,27 @@ match args:
         secret('a web link')
         print('https://omacloud.computer/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
+    case ['web-code']:
+        secret('a web code')
+        print('Paste it at https://omacloud.computer to open your files in a browser.', file=sys.stderr, flush=True)
+        print('omacloud-web-' + 'pW7rN2kQ9vLm3xTz' * 4)
+        sys.exit(0)
+    case ['versions', path]:
+        data = [
+            {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},
+            {'seq': 412, 'time': '2026-12-15T18:45:00Z', 'device': ME, 'size': 52400, 'deleted': False},
+        ]
+    case ['export', '--to', dest]:
+        secret('the repository password')
+        print(f"RESTIC_PASSWORD='made-up-password' restic -r {dest} restore latest --target <dir>")
+        sys.exit(0)
+    case ['sign-out', *_]:
+        (STATE / 'state').write_text('new')
+        data = {'signed_out': True}
+    case ['restore-machine', *rest]:
+        data = {'from': OTHER, 'pulled': 4, 'replacing': '--replacing' in rest}
+    case ['bucket', 'set-key', *rest]:
+        data = {'seq': 1, 'here_only': '--here-only' in rest}
     case ['subscribe', '--plan', plan, '--yes'] | ['subscribe', '--plan', plan, '--yearly', '--yes']:
         data = {'plan': plan, 'changed': True}
     case ['subscribe', '--plan', plan, '--yearly']:

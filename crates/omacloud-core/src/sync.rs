@@ -1996,6 +1996,25 @@ impl Engine {
             .collect()
     }
 
+    /// A readable unified diff between this computer's file and the parked remote version
+    /// for a held setting conflict (`rel` relative to home).
+    #[must_use]
+    pub fn held_diff(&self, rel: &Path) -> Option<String> {
+        let key = Path::new(settings::PREFIX).join(rel);
+        let parked = self.state.held.get(&key)?;
+        let local_path = self.folder.join(rel);
+        let read_capped = |p: &Path| -> Option<String> {
+            let bytes = fs::read(p).ok()?;
+            if bytes.len() > 64 * 1024 || bytes.contains(&0) {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        };
+        let mine = read_capped(&local_path)?;
+        let theirs = read_capped(parked)?;
+        Some(unified_diff(&mine, &theirs))
+    }
+
     /// This computer's own settings files (manifest scan only, no group/nmcli I/O).
     #[must_use]
     pub fn own_settings(&self) -> Vec<PathBuf> {
@@ -5006,6 +5025,80 @@ impl Read for ProgressReader {
     }
 }
 
+/// Compact unified diff between two UTF-8 settings files (local vs remote).
+fn unified_diff(mine: &str, theirs: &str) -> String {
+    let a: Vec<&str> = mine.lines().collect();
+    let b: Vec<&str> = theirs.lines().collect();
+    let mut ops: Vec<(char, &str)> = Vec::new();
+    if a.len().saturating_mul(b.len()) <= 400_000 {
+        let (n, m) = (a.len(), b.len());
+        let mut dp = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && a[i] == b[j] {
+                ops.push((' ', a[i]));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1]) {
+                ops.push(('-', a[i]));
+                i += 1;
+            } else {
+                ops.push(('+', b[j]));
+                j += 1;
+            }
+        }
+    } else {
+        for line in &a {
+            ops.push(('-', line));
+        }
+        for line in &b {
+            ops.push(('+', line));
+        }
+    }
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (tag, _))| (*tag != ' ').then_some(idx))
+        .collect();
+    if changed.is_empty() {
+        return "Files are identical.".to_string();
+    }
+    let mut out = String::from("--- This computer\n+++ Other computer\n");
+    let mut shown = vec![false; ops.len()];
+    for idx in changed {
+        let lo = idx.saturating_sub(2);
+        let hi = (idx + 3).min(ops.len());
+        for flag in &mut shown[lo..hi] {
+            *flag = true;
+        }
+    }
+    let mut skipping = false;
+    for (idx, (tag, line)) in ops.iter().enumerate() {
+        if shown[idx] {
+            if skipping {
+                out.push_str("...\n");
+                skipping = false;
+            }
+            out.push(*tag);
+            out.push(' ');
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            skipping = true;
+        }
+    }
+    out.trim_end().to_string()
+}
+
 struct LazyFile {
     path: PathBuf,
     file: Option<File>,
@@ -5668,5 +5761,15 @@ mod tests {
         assert_eq!(events.get(Path::new("Documents/gone.txt")), Some(&Some(42)));
         assert_eq!(events.get(Path::new("Documents/added.txt")), Some(&None));
         Ok(())
+    }
+
+    #[test]
+    fn unified_diff_formats_added_removed_and_unchanged_lines() {
+        let diff = unified_diff("a\nb\nc\n", "a\nB\nc\nd\n");
+        assert!(diff.contains("--- This computer\n+++ Other computer\n"));
+        assert!(diff.contains("- b\n"));
+        assert!(diff.contains("+ B\n"));
+        assert!(diff.ends_with("+ d"));
+        assert_eq!(unified_diff("same\n", "same\n"), "Files are identical.");
     }
 }

@@ -260,6 +260,11 @@ fn plugin_link(config_home: &Path) -> PathBuf {
     config_home.join("omarchy/plugins").join(PLUGIN)
 }
 
+/// Whether the Omacloud bar plugin link is currently installed in Omarchy's plugins folder.
+pub fn is_shown(config_home: &Path) -> bool {
+    plugin_link(config_home).symlink_metadata().is_ok()
+}
+
 /// Put the widget in the bar: a link to the packaged widget among Omarchy's
 /// plugins, so a package update updates it, then enabled in the shell.
 ///

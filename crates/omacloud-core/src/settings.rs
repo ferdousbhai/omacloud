@@ -604,13 +604,31 @@ fn additions() -> &'static str {
 #[must_use]
 pub fn group_of(rel: &Path) -> &'static str {
     let mut parts = rel.components().map(|c| c.as_os_str().to_string_lossy());
-    match (parts.next().as_deref(), parts.next().as_deref()) {
-        (Some(".claude" | ".codex" | ".gemini" | ".cursor" | ".pi" | ".grok" | ".copilot" | ".agents"), _)
-        | (Some(".config"), Some("opencode")) => "agents",
-        (Some(".config"), Some("fish" | "git" | "nvim" | "mise" | "starship.toml" | "tmux" | "herdr")) => "shell",
-        (Some(".config" | ".local"), _) => "apps",
+    match (
+        parts.next().as_deref(),
+        parts.next().as_deref(),
+        parts.next().as_deref(),
+    ) {
+        (Some(".claude" | ".codex" | ".gemini" | ".cursor" | ".pi" | ".grok" | ".copilot" | ".agents"), _, _)
+        | (Some(".config"), Some("opencode"), _) => "agents",
+        (Some(".config"), Some("omarchy"), Some("themes")) => "theme",
+        (Some(".config"), Some("fish" | "git" | "nvim" | "mise" | "starship.toml" | "tmux" | "herdr"), _) => "shell",
+        (Some(".config" | ".local"), _, _) => "apps",
         _ => "shell",
     }
+}
+
+/// Custom Omarchy themes may include wallpapers up to this size alongside text config files.
+const THEME_IMAGE_LIMIT: u64 = 20 << 20;
+
+fn is_theme_image(rel: &Path) -> bool {
+    rel.starts_with(".config/omarchy/themes")
+        && rel.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "avif"
+            )
+        })
 }
 
 /// What a `**` entry takes: text files of at most this size, outside
@@ -693,7 +711,9 @@ fn plain_unmanaged_text(rel: &Path, full: &Path, marked_dirs: &mut std::collecti
     let Ok(m) = fs::symlink_metadata(full) else {
         return false;
     };
-    if !m.is_file() || m.len() > DEEP.0 {
+    let theme_img = is_theme_image(rel);
+    let max_len = if theme_img { THEME_IMAGE_LIMIT } else { DEEP.0 };
+    if !m.is_file() || m.len() > max_len {
         return false;
     }
     // the folders of `rel`, from the file's own up to home's
@@ -709,6 +729,9 @@ fn plain_unmanaged_text(rel: &Path, full: &Path, marked_dirs: &mut std::collecti
         if is_marked {
             return false;
         }
+    }
+    if theme_img {
+        return true;
     }
     let Ok(mut f) = fs::File::open(full) else {
         return false;
@@ -1401,6 +1424,28 @@ mod tests {
         let over = Manifest::parse(&format!("shared .bashrc\n{}", additions()))?;
         fs::remove_file(h.join(".bashrc"))?;
         assert_eq!(over.dormant(h), None);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_themes_sync_colors_and_wallpapers() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let h = home.path();
+        fs::create_dir_all(h.join(".config/omarchy/themes/noir/backgrounds"))?;
+        fs::write(h.join(".config/omarchy/themes/noir/colors.toml"), "bg = \"#000000\"\n")?;
+        // PNG magic + binary bytes (not UTF-8) should still sync under themes
+        fs::write(
+            h.join(".config/omarchy/themes/noir/backgrounds/wall.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe",
+        )?;
+        // Random binary executables under themes must NOT sync
+        fs::write(h.join(".config/omarchy/themes/noir/tool.bin"), b"\x7fELF\x00\xff")?;
+        let m = Manifest::parse(BUNDLED)?;
+        let files = m.shared_files(h);
+        assert!(files.contains(&PathBuf::from(".config/omarchy/themes/noir/colors.toml")));
+        assert!(files.contains(&PathBuf::from(".config/omarchy/themes/noir/backgrounds/wall.png")));
+        assert!(!files.contains(&PathBuf::from(".config/omarchy/themes/noir/tool.bin")));
+        assert_eq!(group_of(Path::new(".config/omarchy/themes/noir/colors.toml")), "theme");
         Ok(())
     }
 }

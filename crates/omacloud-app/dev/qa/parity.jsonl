@@ -1,0 +1,50 @@
+# Zero-CLI desktop parity: file conflicts, version history, excluded subfolders,
+# visual storage meter, settings diff viewer, per-group toggles, preferences, and remove from cloud.
+# dev/qa.sh target/debug/omacloud-app dev/qa/parity.jsonl [directory for the shots]
+# state: parity
+
+# Overview shows visual storage bar, file conflicts, Version History, and Excluded subfolders.
+{"do":"wait","role":"list-item","name":"Documents/budget.xlsx","visible":true}
+{"do":"shot","path":"parity-overview.png"}
+
+# Resolve a file conflict with Keep Both.
+{"do":"click","role":"button","name":"Keep Both"}
+{"do":"wait","toasts":["Resolved"]}
+{"do":"wait","role":"list-item","name":"Documents/budget.xlsx","visible":false}
+
+# Excluded subfolders: expand and include Documents/Scratch back.
+{"do":"click","role":"list-item","name":"Excluded subfolders"}
+{"do":"wait","role":"list-item","name":"~/Documents/Scratch","visible":true}
+{"do":"click","role":"button","name":"Include"}
+{"do":"wait","toasts":["Included"]}
+
+# Version History dialog: look up a file and verify saved versions load.
+{"do":"click","role":"button","name":"Browse…"}
+{"do":"wait","dialog":"Version History"}
+{"do":"type","text":"~/Documents/report.pdf","role":"text-box","name":"File path"}
+{"do":"click","role":"button","name":"Look Up"}
+{"do":"wait","role":"label","name":"2 saved versions","visible":true}
+{"do":"shot","path":"parity-versions.png"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+
+# Preferences dialog via Main menu: inspect limits and save.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Preferences…"}
+{"do":"wait","dialog":"Preferences"}
+{"do":"shot","path":"parity-preferences.png"}
+{"do":"click","role":"button","name":"Save"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Preferences saved"]}
+
+# Omarchy settings tab: open Diff viewer for held conflict and inspect per-group switch.
+{"do":"click","role":"toggle-button","name":"Omarchy"}
+{"do":"wait","role":"button","name":"Diff…","visible":true}
+{"do":"shot","path":"parity-settings.png"}
+{"do":"click","role":"button","name":"Diff…"}
+{"do":"wait","dialog":"Changes in ~/.config/hypr/bindings.conf"}
+{"do":"shot","path":"parity-diff.png"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+
+{"do":"quit"}

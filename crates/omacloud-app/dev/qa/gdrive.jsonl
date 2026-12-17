@@ -1,0 +1,12 @@
+# Google Drive account: shows persistent Web Code… instead of ephemeral Open on a Phone… link.
+# dev/qa.sh target/debug/omacloud-app dev/qa/gdrive.jsonl [directory for the shots]
+# state: gdrive
+
+{"do":"wait","role":"button","name":"Web Code…","visible":true}
+{"do":"shot","path":"gdrive-overview.png"}
+{"do":"click","role":"button","name":"Web Code…"}
+{"do":"wait","dialog":"Web read-only code"}
+{"do":"shot","path":"gdrive-web-code.png"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+{"do":"quit"}
