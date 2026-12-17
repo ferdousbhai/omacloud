@@ -52,12 +52,14 @@ docker run --rm --platform "$platform" \
     sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
     if [[ $BUILD_ARCH == aarch64 ]]; then
       printf "Server = https://ca.us.mirror.archlinuxarm.org/\$arch/\$repo\n" > /etc/pacman.d/mirrorlist
-      # Disposable container: never boots a kernel, so skip kernel/firmware/initramfs upgrades.
-      sed -i "/^\[options\]$/a IgnorePkg = linux-aarch64 linux-firmware linux-firmware-* mkinitcpio" /etc/pacman.conf
     fi
     pacman-key --init
     if [[ $BUILD_ARCH == aarch64 ]]; then
       pacman-key --populate archlinuxarm
+      # Disposable container: never boots a kernel, so drop kernel/firmware/initramfs before upgrading
+      # (IgnorePkg alone still lets systemd/kmod upgrades trigger the slow mkinitcpio hook).
+      kernel=$(pacman -Qq | grep -E "^(linux-(aarch64|firmware)|mkinitcpio)" || true)
+      [[ -z $kernel ]] || pacman -Rdd --noconfirm $kernel
     else
       pacman-key --populate archlinux
     fi
