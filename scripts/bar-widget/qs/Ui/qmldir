@@ -1,3 +1,6 @@
 module qs.Ui
 BarWidget 1.0 BarWidget.qml
 WidgetButton 1.0 WidgetButton.qml
+PopupCard 1.0 PopupCard.qml
+Button 1.0 Button.qml
+PanelSeparator 1.0 PanelSeparator.qml

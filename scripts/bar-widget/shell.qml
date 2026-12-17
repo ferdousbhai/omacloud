@@ -8,7 +8,11 @@ ShellRoot {
   Widget {
     id: widget
     readonly property string shown: state_ + " | " + children[0].tooltipText
+    readonly property string details: (progressInfo ? (progressTitle(progressInfo) + " [" + progressMeta(progressInfo) + "]") : "")
+      + " | req=" + requestCount + " conf=" + conflictCount + " noisy=" + noisyCount
+      + " | rec=" + recentFiles.map(function(r) { return plain(r.path) }).join(",")
     onShownChanged: console.log("standing: " + shown)
+    onDetailsChanged: console.log("details: " + details)
     Component.onCompleted: console.log("standing: " + shown)
     onInstalledChanged: {
       if (!installed && Quickshell.env("OMACLOUD_TEST_CLICK") === "1") Qt.callLater(function() { widget.children[0].pressed(Qt.LeftButton) })

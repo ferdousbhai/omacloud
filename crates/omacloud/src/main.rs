@@ -171,6 +171,10 @@ enum Cmd {
     Status,
     /// Sync once and exit
     Sync,
+    /// Pause background syncing on this computer until resumed
+    Pause,
+    /// Resume background syncing on this computer
+    Resume,
     /// Which folders of home sync: Desktop, Documents and Pictures to start
     Folders {
         #[command(subcommand)]
@@ -1188,6 +1192,10 @@ impl Paths {
     /// `status` (and so for the window and agents) to show.
     fn noisy(&self) -> PathBuf {
         self.data.join("noisy.json")
+    }
+    /// Its being there pauses background sync on this computer until `omacloud resume`.
+    fn paused(&self) -> PathBuf {
+        self.data.join("paused")
     }
     /// Its being there says the bar was decided: shown once by the daemon,
     /// or turned on or off by the person. So it's never put back unasked.
@@ -2525,6 +2533,21 @@ fn run(cli: Cli) -> Out {
                 "conflicts": st.conflicts,
             });
             Ok(Response::new(data, summary))
+        }
+        Cmd::Pause => {
+            if let Some(parent) = paths.paused().parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(paths.paused(), "")?;
+            Ok(Response::new(json!({ "paused": true }), "sync paused"))
+        }
+        Cmd::Resume => {
+            if let Err(err) = fs::remove_file(paths.paused())
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            Ok(Response::new(json!({ "paused": false }), "sync resumed"))
         }
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
@@ -4755,6 +4778,7 @@ fn status(paths: &Paths) -> Out {
         "secrets": e.secrets_devices(),
         "noisy": noisy,
         "daemon": daemon,
+        "paused": paths.paused().exists(),
         // the daemon's own line, as the bar shows it: paused, storage full, waiting to be approved...
         // sticky lines (such as a verification stop) remain visible even after the daemon exits.
         "daemon_says": bar::said(&paths.data, paths.is_default())

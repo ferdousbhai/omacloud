@@ -39,5 +39,6 @@ pub use repo::RepoSpec;
 pub use rustic_core::{jiff, repofile::MasterKey};
 pub use sync::{
     Arrived, CHOICES, Deleted, Engine, Folders, KeyChange, Membership, NOISY_EVERY, NOISY_PUSHES, NoCloudFolder, Noisy,
-    PACKAGES, Rotated, SECRETS, SettingsSetup, SettingsStatus, Setup, State, Stats, SyncIncomplete, Version,
+    PACKAGES, ProgressCallback, Rotated, SECRETS, SettingsSetup, SettingsStatus, Setup, State, Stats, SyncIncomplete,
+    SyncProgress, Version,
 };

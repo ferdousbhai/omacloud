@@ -38,6 +38,10 @@
     "one": "Changed {n} time in an hour",
     "other": "Changed {n} times in an hour"
   },
+  "Changes queued · next sync in ~{n} min": {
+    "one": "Changes queued · next sync in ~{n} min",
+    "other": "Changes queued · next sync in ~{n} min"
+  },
   "Changing often": "Changing often",
   "Changing your keys, which uploads everything again.": "Changing your keys, which uploads everything again.",
   "Changing your keys, which uploads everything again. Dropbox then asks you in your browser to allow Omacloud once more.": "Changing your keys, which uploads everything again. Dropbox then asks you in your browser to allow Omacloud once more.",
@@ -58,6 +62,8 @@
   "Details": "Details",
   "Devices": "Devices",
   "Done": "Done",
+  "Downloading changes…": "Downloading changes…",
+  "Downloading {}": "Downloading {}",
   "Dropbox didn't let Omacloud in. Allow it again in the browser.": "Dropbox didn't let Omacloud in. Allow it again in the browser.",
   "Edits on two computers merge. Chromium's are written in while it's closed; history, passwords, cookies and open tabs stay on each computer.": "Edits on two computers merge. Chromium's are written in while it's closed; history, passwords, cookies and open tabs stay on each computer.",
   "Encrypted on this computer before anything leaves. Start with 1 GB free at Omacloud, or use your own Google Drive or Dropbox.": "Encrypted on this computer before anything leaves. Start with 1 GB free at Omacloud, or use your own Google Drive or Dropbox.",
@@ -147,6 +153,7 @@
   "Overview": "Overview",
   "Pages": "Pages",
   "Paste the join code": "Paste the join code",
+  "Pause syncing": "Pause syncing",
   "Paused": "Paused",
   "Paused on battery": "Paused on battery",
   "Pay in your browser. Your storage grows within a minute of paying.": "Pay in your browser. Your storage grows within a minute of paying.",
@@ -177,6 +184,8 @@
   "Resolved": "Resolved",
   "Restore {}'s secrets?": "Restore {}'s secrets?",
   "Restore…": "Restore…",
+  "Resume": "Resume",
+  "Resumed": "Resumed",
   "SSH and GPG keys and tokens travel with settings sync. Turn it on under Omarchy.": "SSH and GPG keys and tokens travel with settings sync. Turn it on under Omarchy.",
   "Save": "Save",
   "Save secrets?": "Save secrets?",
@@ -184,6 +193,7 @@
   "Saved": "Saved",
   "Save…": "Save…",
   "Say which folder, on the drive or NAS": "Say which folder, on the drive or NAS",
+  "Scanning folders…": "Scanning folders…",
   "Seal ~/.ssh, ~/.gnupg and token files (or what ~/.config/omacloud/secrets lists) so they travel with your files. No device can open them: only your recovery code.": "Seal ~/.ssh, ~/.gnupg and token files (or what ~/.config/omacloud/secrets lists) so they travel with your files. No device can open them: only your recovery code.",
   "Secret access key": "Secret access key",
   "Secrets": "Secrets",
@@ -236,6 +246,7 @@
     "other": "Synced {n} minutes ago"
   },
   "Syncing": "Syncing",
+  "Syncing is paused on this computer. Changes wait until you resume.": "Syncing is paused on this computer. Changes wait until you resume.",
   "Syncing with iCloud a last time, then handing the folders to Omacloud.": "Syncing with iCloud a last time, then handing the folders to Omacloud.",
   "Syncing…": "Syncing…",
   "That folder can't be written to. Check the drive and who may write there.": "That folder can't be written to. Check the drive and who may write there.",
@@ -268,6 +279,8 @@
   "Upgrade": "Upgrade",
   "Upgrade storage": "Upgrade storage",
   "Upgraded to 500 GB": "Upgraded to 500 GB",
+  "Uploading changes…": "Uploading changes…",
+  "Uploading {}": "Uploading {}",
   "Use My Own Storage": "Use My Own Storage",
   "Use Omacloud's Storage (1 GB free)": "Use Omacloud's Storage (1 GB free)",
   "Version": "Version",
@@ -302,16 +315,19 @@
   "Your storage returned data that couldn't be verified. Check your storage before restarting sync.": "Your storage returned data that couldn't be verified. Check your storage before restarting sync.",
   "your Dropbox": "your Dropbox",
   "your Google Drive": "your Google Drive",
+  "{0} / {1} files": "{0} / {1} files",
   "{0} left iCloud; Omacloud syncs them now. {1} didn't: {2}": {
     "one": "{0} left iCloud; Omacloud syncs it now. {1} didn't: {2}",
     "other": "{0} left iCloud; Omacloud syncs them now. {1} didn't: {2}"
   },
   "{0} · from {1} · {2}": "{0} · from {1} · {2}",
+  "{0} · {1}": "{0} · {1}",
   "{n} bytes": {
     "one": "{n} byte",
     "other": "{n} bytes"
   },
   "{}\n\nFiles this replaces are backed up first.": "{}\n\nFiles this replaces are backed up first.",
+  "{} / {}": "{} / {}",
   "{} at {}": "{} at {}",
   "{} failed without saying why.": "{} failed without saying why.",
   "{} goes to Omacloud": "{} goes to Omacloud",
@@ -325,5 +341,6 @@
   "{} of {} used": "{} of {} used",
   "{} · in {}": "{} · in {}",
   "{} · {}": "{} · {}",
+  "{}/s": "{}/s",
   "~/{} isn't synced here": "~/{} isn't synced here"
 }

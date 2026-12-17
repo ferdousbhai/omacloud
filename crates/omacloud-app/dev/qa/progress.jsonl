@@ -1,0 +1,17 @@
+# Live sync progress bar and Pause / Resume toggle on Overview.
+# dev/qa.sh target/debug/omacloud-app dev/qa/progress.jsonl [directory for the shots]
+# state: progress
+
+{"do":"wait","role":"label","name":"Syncing…","visible":true}
+{"do":"wait","role":"label","name":"Uploading Documents/Quarterly-Report-2026.pdf","visible":true}
+{"do":"wait","role":"label","name":"12 / 45 files · 48.2 MB / 120 MB · 14.3 MB/s","visible":true}
+{"do":"shot","path":"progress-syncing.png"}
+{"do":"click","role":"button","name":"Pause syncing"}
+{"do":"wait","toasts":["Paused"]}
+{"do":"wait","role":"list-item","name":"Paused","visible":true}
+{"do":"wait","role":"button","name":"Resume","visible":true}
+{"do":"shot","path":"progress-paused.png"}
+{"do":"click","role":"button","name":"Resume"}
+{"do":"wait","toasts":["Resumed"]}
+{"do":"wait","role":"label","name":"Up to date","visible":true}
+{"do":"quit"}

@@ -132,6 +132,12 @@ def change(a, call):
             a['secrets'].insert(0, ME)
         case ['sync']:
             a['synced_at'] = int(time.time())
+        case ['pause']:
+            a['paused'] = True
+            a['daemon_says'] = {'state': 'paused', 'text': 'paused', 'at': int(time.time())}
+        case ['resume']:
+            a['paused'] = False
+            a.pop('daemon_says', None)
         case ['subscribe', '--plan', plan, *_] if 'storage' in a:
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
@@ -187,6 +193,23 @@ def status():
         })
     if state == 'offline-idle':
         return {**account(), 'offline': True}
+    if state == 'progress':
+        return account(extra={
+            'daemon_says': {
+                'state': 'syncing',
+                'text': 'syncing',
+                'at': int(time.time()),
+                'progress': {
+                    'phase': 'pushing',
+                    'file': 'Documents/Quarterly-Report-2026.pdf',
+                    'files_done': 12,
+                    'files_total': 45,
+                    'bytes_done': 48_200_000,
+                    'bytes_total': 120_000_000,
+                    'speed_bps': 14_300_000,
+                },
+            },
+        })
     return account()
 
 

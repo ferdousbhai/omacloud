@@ -399,6 +399,25 @@ impl std::ops::AddAssign for Stats {
     }
 }
 
+/// Live transfer progress during a sync pass, for UI and bar status.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SyncProgress {
+    /// Current phase: `"scanning"`, `"pushing"`, or `"pulling"`.
+    pub phase: String,
+    /// Relative path of the file currently being transferred, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_bps: Option<u64>,
+}
+
+/// Callback invoked as sync progresses through scanning, pulling, and pushing.
+pub type ProgressCallback = Arc<dyn Fn(&SyncProgress) + Send + Sync>;
+
 /// Files another device's push put on this one, see [`Engine::take_arrived`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Arrived {
@@ -536,6 +555,8 @@ pub struct Engine {
     /// head this computer knew then: its index covers that head, so a sync
     /// that finds the same one needn't open it again.
     opened: Option<(u64, Option<u64>, Repo)>,
+    /// Optional progress callback notified during scanning, pulling, and pushing.
+    progress: Option<ProgressCallback>,
 }
 
 /// A file that keeps its folder on this computer, left out as a subfolder
@@ -649,7 +670,25 @@ impl Engine {
             folders,
             choices,
             opened: None,
+            progress: None,
         })
+    }
+
+    /// Install or clear a progress callback notified during sync phases.
+    pub fn set_progress(&mut self, cb: Option<ProgressCallback>) {
+        self.progress = cb;
+    }
+
+    /// Unix timestamp of the last completed sync (0 if never synced).
+    #[must_use]
+    pub fn synced_at(&self) -> u64 {
+        self.state.synced_at
+    }
+
+    fn emit_progress(&self, p: &SyncProgress) {
+        if let Some(cb) = &self.progress {
+            cb(p);
+        }
     }
 
     /// Publish a new bucket key for an account in a bucket, sealed to every
@@ -2770,6 +2809,13 @@ impl Engine {
             self.refresh_synced(&trees, base)?;
             self.held = self.find_held();
             let rejoining = self.find_rejoining(&trees)?;
+            let scanning = self.rescan || !self.pending.is_empty();
+            if scanning {
+                self.emit_progress(&SyncProgress {
+                    phase: "scanning".into(),
+                    ..SyncProgress::default()
+                });
+            }
             if std::mem::take(&mut self.rescan) {
                 self.queue_rescan(&trees, &rejoining)?;
             }
@@ -4167,6 +4213,30 @@ impl Engine {
             }
         }
         let mut sent = Vec::new();
+        let files_total: u64 = local
+            .values()
+            .filter(|c| matches!(c, Local::Put { source: Some(_), .. }))
+            .count() as u64;
+        let bytes_total: u64 = local
+            .values()
+            .map(|c| match c {
+                Local::Put { node, source: Some(_) } => node.meta.size,
+                _ => 0,
+            })
+            .sum();
+        let push_progress = self.progress.as_ref().filter(|_| files_total > 0).map(|cb| {
+            let state = Arc::new(PushProgress {
+                cb: Arc::clone(cb),
+                started: Instant::now(),
+                files_total,
+                bytes_total,
+                files_done: std::sync::atomic::AtomicU64::new(0),
+                bytes_done: std::sync::atomic::AtomicU64::new(0),
+                last_cb_ms: std::sync::atomic::AtomicU64::new(0),
+            });
+            state.emit(None, true);
+            state
+        });
         let edits: Vec<(PathBuf, TreeEdit)> = local
             .into_iter()
             .map(|(path, change)| {
@@ -4178,10 +4248,16 @@ impl Engine {
                         source: Some(src),
                     } => {
                         sent.push((path.clone(), node.meta.size, node.meta.mtime));
-                        TreeEdit::PutFile {
-                            node: *node,
-                            reader: Box::new(LazyFile::new(src)),
-                        }
+                        let reader: Box<dyn Read + Send> = match &push_progress {
+                            Some(prog) => Box::new(ProgressReader {
+                                inner: LazyFile::new(src),
+                                label: path.display().to_string(),
+                                progress: Arc::clone(prog),
+                                finished: false,
+                            }),
+                            None => Box::new(LazyFile::new(src)),
+                        };
+                        TreeEdit::PutFile { node: *node, reader }
                     }
                 };
                 (path, edit)
@@ -4191,6 +4267,9 @@ impl Engine {
         // files are read from here on
         let reading = SystemTime::now();
         let tree = repo.splice_tree(self.base_tree()?, edits)?;
+        if let Some(prog) = &push_progress {
+            prog.emit(None, true);
+        }
 
         let mut snap = SnapshotOptions::default()
             .host(Some(self.device.clone()))
@@ -4379,14 +4458,40 @@ impl Engine {
             std::sync::atomic::AtomicUsize::new(small),
         );
         let done_bytes = std::sync::atomic::AtomicU64::new(0);
+        let done_files = std::sync::atomic::AtomicU64::new(0);
         let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let kept: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
         let started = Instant::now();
         let last_report_ms = std::sync::atomic::AtomicU64::new(0);
+        let last_cb_ms = std::sync::atomic::AtomicU64::new(0);
+        let progress_cb = self.progress.as_ref();
+        let total_files = dests.len() as u64;
+        if let Some(cb) = progress_cb
+            && total_files > 0
+        {
+            cb(&SyncProgress {
+                phase: "pulling".into(),
+                file: dests.first().map(|d| d.0.display().to_string()),
+                files_done: 0,
+                files_total: total_files,
+                bytes_done: 0,
+                bytes_total: total,
+                speed_bps: None,
+            });
+        }
         std::thread::scope(|scope| {
             for t in 0..PULL_THREADS.min(dests.len()) {
-                let (dests, next, next_big, done_bytes, failed, kept, last_report_ms) =
-                    (&dests, &next, &next_big, &done_bytes, &failed, &kept, &last_report_ms);
+                let (dests, next, next_big, done_bytes, done_files, failed, kept, last_report_ms, last_cb_ms) = (
+                    &dests,
+                    &next,
+                    &next_big,
+                    &done_bytes,
+                    &done_files,
+                    &failed,
+                    &kept,
+                    &last_report_ms,
+                    &last_cb_ms,
+                );
                 scope.spawn(move || {
                     use std::sync::atomic::Ordering::Relaxed;
                     loop {
@@ -4398,7 +4503,7 @@ impl Engine {
                             _ if t < BIG_PULLS => next_big.fetch_add(1, Relaxed),
                             _ => return,
                         };
-                        let Some((_, dest, node, base, _)) = dests.get(i) else {
+                        let Some((rel, dest, node, base, _)) = dests.get(i) else {
                             return;
                         };
                         match write_file(dest, repo, node, base.as_ref()) {
@@ -4410,7 +4515,26 @@ impl Engine {
                             }
                         }
                         let done = done_bytes.fetch_add(node.meta.size, Relaxed) + node.meta.size;
+                        let files_now = done_files.fetch_add(1, Relaxed) + 1;
                         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if let Some(cb) = progress_cb {
+                            let prev_cb = last_cb_ms.load(Relaxed);
+                            let at_end = files_now >= total_files;
+                            if (at_end || now_ms.saturating_sub(prev_cb) >= 250)
+                                && last_cb_ms.compare_exchange(prev_cb, now_ms, Relaxed, Relaxed).is_ok()
+                            {
+                                let speed_bps = (now_ms >= 200 && done > 0).then(|| done.saturating_mul(1000) / now_ms);
+                                cb(&SyncProgress {
+                                    phase: "pulling".into(),
+                                    file: Some(rel.display().to_string()),
+                                    files_done: files_now,
+                                    files_total: total_files,
+                                    bytes_done: done,
+                                    bytes_total: total,
+                                    speed_bps,
+                                });
+                            }
+                        }
                         let prev_ms = last_report_ms.load(Relaxed);
                         if now_ms.saturating_sub(prev_ms) >= 5_000
                             && last_report_ms
@@ -4419,7 +4543,7 @@ impl Engine {
                         {
                             info!(
                                 "pulling: {} of {} files, {} of {} MB",
-                                (i + 1).min(dests.len()),
+                                files_now.min(total_files),
                                 dests.len(),
                                 done / 1_000_000,
                                 total / 1_000_000
@@ -4814,6 +4938,74 @@ fn node_meta(m: &fs::Metadata, mtime: Timestamp) -> Metadata {
 
 /// Opens the file on first read, so a large push doesn't hold a descriptor
 /// per file.
+struct PushProgress {
+    cb: ProgressCallback,
+    started: Instant,
+    files_total: u64,
+    bytes_total: u64,
+    files_done: std::sync::atomic::AtomicU64,
+    bytes_done: std::sync::atomic::AtomicU64,
+    last_cb_ms: std::sync::atomic::AtomicU64,
+}
+
+impl PushProgress {
+    fn emit(&self, file: Option<&str>, force: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if !force {
+            let prev = self.last_cb_ms.load(Relaxed);
+            if now_ms.saturating_sub(prev) < 250
+                || self
+                    .last_cb_ms
+                    .compare_exchange(prev, now_ms, Relaxed, Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+        } else {
+            self.last_cb_ms.store(now_ms, Relaxed);
+        }
+        let bytes_done = self.bytes_done.load(Relaxed).min(self.bytes_total);
+        let files_done = self.files_done.load(Relaxed).min(self.files_total);
+        let speed_bps = (now_ms >= 200 && bytes_done > 0).then(|| bytes_done.saturating_mul(1000) / now_ms);
+        (self.cb)(&SyncProgress {
+            phase: "pushing".into(),
+            file: file.map(str::to_string),
+            files_done,
+            files_total: self.files_total,
+            bytes_done,
+            bytes_total: self.bytes_total,
+            speed_bps,
+        });
+    }
+}
+
+struct ProgressReader {
+    inner: LazyFile,
+    label: String,
+    progress: Arc<PushProgress>,
+    finished: bool,
+}
+
+impl Read for ProgressReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.progress
+                .bytes_done
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            self.progress.emit(Some(&self.label), false);
+        } else if !self.finished {
+            self.finished = true;
+            self.progress
+                .files_done
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.progress.emit(Some(&self.label), false);
+        }
+        Ok(n)
+    }
+}
+
 struct LazyFile {
     path: PathBuf,
     file: Option<File>,

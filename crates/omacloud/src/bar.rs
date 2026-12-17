@@ -10,10 +10,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::json;
 
 /// The widget's id in Omarchy's shell.
@@ -49,53 +51,79 @@ impl Standing {
     }
 }
 
-/// The daemon's side: remembers what it last said, so the file is written
-/// only when something changed.
-pub struct Bar {
-    file: PathBuf,
-    said: Option<(Standing, String, bool, Instant)>,
+/// Hosted storage summary embedded in `bar.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BarStorage {
+    pub used: u64,
+    pub quota: u64,
+    pub plan: String,
 }
 
-/// How often what was said is said again, so it doesn't go old.
-pub const AGAIN: Duration = Duration::from_secs(30);
+/// One recently arrived file embedded in `bar.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BarRecent {
+    pub path: String,
+    pub folder: String,
+    pub from: String,
+    pub at: u64,
+}
 
-impl Bar {
-    /// For the account the packaged daemon runs, the file the widget
-    /// watches, in the session's runtime directory (in memory, gone at
-    /// logout). Any other account's daemon keeps its own in `data`, so a
-    /// test never speaks for the real one.
-    pub fn new(data: &Path, default: bool) -> Self {
-        Self {
-            file: file(data, default),
-            said: None,
-        }
-    }
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
-    /// Say how sync stands. A failure to write only leaves the bar behind.
-    pub fn say(&mut self, standing: Standing, text: &str) {
-        self.write(standing, text, false);
-    }
+/// Rich, backward-compatible status details written alongside `state`/`text`/`at`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BarExtras {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<omacloud_core::SyncProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paced_until: Option<u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub requests: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub conflicts: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub noisy: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<BarStorage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<BarRecent>,
+}
 
-    /// Say how sync stands and keep it shown after the daemon exits (used when
-    /// sync stopped and requires the user's attention).
-    pub fn say_sticky(&mut self, standing: Standing, text: &str) {
-        self.write(standing, text, true);
-    }
+struct BarInner {
+    file: PathBuf,
+    said: Option<(Standing, String, bool, Instant)>,
+    extras: BarExtras,
+    keep_on_drop: bool,
+}
 
-    fn write(&mut self, standing: Standing, text: &str, sticky: bool) {
-        if self
-            .said
-            .as_ref()
-            .is_some_and(|(s, t, st, at)| *s == standing && t == text && *st == sticky && at.elapsed() < AGAIN)
+impl BarInner {
+    fn write(&mut self, standing: Standing, text: &str, sticky: bool, force: bool) {
+        if !force
+            && self
+                .said
+                .as_ref()
+                .is_some_and(|(s, t, st, at)| *s == standing && t == text && *st == sticky && at.elapsed() < AGAIN)
         {
             return;
         }
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let line = if sticky {
-            json!({ "state": standing.name(), "text": text, "at": at, "sticky": true }).to_string()
-        } else {
-            json!({ "state": standing.name(), "text": text, "at": at }).to_string()
-        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("state".into(), json!(standing.name()));
+        obj.insert("text".into(), json!(text));
+        obj.insert("at".into(), json!(at));
+        if sticky {
+            obj.insert("sticky".into(), json!(true));
+        }
+        if let Ok(serde_json::Value::Object(extra_map)) = serde_json::to_value(&self.extras) {
+            for (k, v) in extra_map {
+                obj.insert(k, v);
+            }
+        }
+        let line = serde_json::Value::Object(obj).to_string();
         // written whole beside it, then moved: the widget never reads half
         let part = self.file.with_extension("json.part");
         let written = self
@@ -108,11 +136,85 @@ impl Bar {
             self.said = Some((standing, text.to_string(), sticky, Instant::now()));
         }
     }
+}
+
+/// The daemon's side: remembers what it last said, so the file is written
+/// only when something changed.
+pub struct Bar {
+    inner: Arc<Mutex<BarInner>>,
+}
+
+/// How often what was said is said again, so it doesn't go old.
+pub const AGAIN: Duration = Duration::from_secs(30);
+
+impl Bar {
+    /// For the account the packaged daemon runs, the file the widget
+    /// watches, in the session's runtime directory (in memory, gone at
+    /// logout). Any other account's daemon keeps its own in `data`, so a
+    /// test never speaks for the real one.
+    pub fn new(data: &Path, default: bool) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BarInner {
+                file: file(data, default),
+                said: None,
+                extras: BarExtras::default(),
+                keep_on_drop: false,
+            })),
+        }
+    }
+
+    /// Say how sync stands. A failure to write only leaves the bar behind.
+    pub fn say(&mut self, standing: Standing, text: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let had_progress = inner.extras.progress.take().is_some();
+        inner.write(standing, text, false, had_progress);
+    }
+
+    /// Say how sync stands and keep it shown after the daemon exits (used when
+    /// sync stopped and requires the user's attention).
+    pub fn say_sticky(&mut self, standing: Standing, text: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.extras.progress = None;
+        inner.keep_on_drop = true;
+        inner.write(standing, text, true, true);
+    }
+
+    /// Keep the last line in `bar.json` on drop (e.g. during a seamless reload or sticky stop).
+    pub fn keep(&mut self) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.keep_on_drop = true;
+    }
+
+    /// Update persistent extras (counts, storage, synced_at, recent arrivals, pacing)
+    /// and rewrite `bar.json` immediately when they change.
+    pub fn set_extras(&mut self, mut extras: BarExtras) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        extras.progress = inner.extras.progress.clone();
+        if inner.extras == extras {
+            return;
+        }
+        inner.extras = extras;
+        if let Some((standing, text, sticky, _)) = inner.said.clone() {
+            inner.write(standing, &text, sticky, true);
+        }
+    }
+
+    /// A progress callback for [`omacloud_core::Engine::set_progress`] that writes live
+    /// transfer progress into `bar.json` while sync is active.
+    pub fn progress_callback(&self) -> omacloud_core::ProgressCallback {
+        let inner = Arc::clone(&self.inner);
+        Arc::new(move |progress: &omacloud_core::SyncProgress| {
+            let mut guard = inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.extras.progress = Some(progress.clone());
+            guard.write(Standing::Syncing, "syncing", false, true);
+        })
+    }
 
     /// Still here: say the same again once it's getting old.
     pub fn beat(&mut self) {
-        if let Some((standing, text, sticky, _)) = self.said.clone() {
-            self.write(standing, &text, sticky);
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((standing, text, sticky, _)) = inner.said.clone() {
+            inner.write(standing, &text, sticky, false);
         }
     }
 }
@@ -123,14 +225,19 @@ fn file(data: &Path, default: bool) -> PathBuf {
     dir.join("bar.json")
 }
 
-/// What the daemon says in the bar now (`state`, `text`, `at`), for `status`; none when it said nothing.
+/// What the daemon says in the bar now (`state`, `text`, `at`, ...), for `status`; none when it said nothing.
 pub fn said(data: &Path, default: bool) -> Option<serde_json::Value> {
     serde_json::from_slice(&fs::read(file(data, default)).ok()?).ok()
 }
 
 impl Drop for Bar {
     fn drop(&mut self) {
-        self.say(Standing::Stopped, "not running");
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.keep_on_drop {
+            inner.extras.progress = None;
+            inner.extras.paced_until = None;
+            inner.write(Standing::Stopped, "not running", false, true);
+        }
     }
 }
 
@@ -225,6 +332,53 @@ mod tests {
         assert!(read().contains(r#""state":"synced""#));
         drop(bar);
         assert!(read().contains(r#""state":"stopped""#));
+    }
+
+    #[test]
+    fn bar_keeps_line_on_reload_and_writes_progress_and_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || {
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(dir.path().join("bar.json")).unwrap())
+                .unwrap()
+        };
+        let mut bar = Bar::new(dir.path(), false);
+        bar.say(Standing::Synced, "up to date");
+        bar.set_extras(BarExtras {
+            requests: 1,
+            conflicts: 2,
+            storage: Some(BarStorage {
+                used: 420,
+                quota: 1000,
+                plan: "free".into(),
+            }),
+            ..BarExtras::default()
+        });
+        let v = read();
+        assert_eq!(v["requests"], 1);
+        assert_eq!(v["conflicts"], 2);
+        assert_eq!(v["storage"]["used"], 420);
+
+        let cb = bar.progress_callback();
+        cb(&omacloud_core::SyncProgress {
+            phase: "pushing".into(),
+            file: Some("Documents/report.pdf".into()),
+            files_done: 1,
+            files_total: 3,
+            bytes_done: 500,
+            bytes_total: 1500,
+            speed_bps: Some(250),
+        });
+        let v = read();
+        assert_eq!(v["state"], "syncing");
+        assert_eq!(v["progress"]["phase"], "pushing");
+        assert_eq!(v["progress"]["file"], "Documents/report.pdf");
+
+        bar.say(Standing::Synced, "up to date");
+        let v = read();
+        assert!(v.get("progress").is_none());
+        bar.keep();
+        drop(bar);
+        assert_eq!(read()["state"], "synced");
     }
 
     /// Every line the daemon writes is in the widget's catalog

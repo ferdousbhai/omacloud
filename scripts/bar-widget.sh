@@ -57,8 +57,8 @@ mkdir -p "$work/shell/Ui" "$work/shell/Commons" "$work/shell/i18n" "$work/run" "
 chmod 700 "$work/run"
 cp "$plugin/Widget.qml" "$here/bar-widget/shell.qml" "$work/shell/"
 cp "$plugin/i18n/"*.json "$work/shell/i18n/"
-cp "$here/bar-widget/qs/Ui/"*.qml "$work/shell/Ui/"
-cp "$here/bar-widget/qs/Commons/"*.qml "$work/shell/Commons/"
+cp "$here/bar-widget/qs/Ui/"*.qml "$here/bar-widget/qs/Ui/qmldir" "$work/shell/Ui/"
+cp "$here/bar-widget/qs/Commons/"*.qml "$here/bar-widget/qs/Commons/qmldir" "$work/shell/Commons/"
 # The widget asks for `omacloud` by its name on the path: the path it runs with holds what it needs for that, an
 # xdg-open that only writes down what it was asked to open (the real one is never on it) and, in bin, a stand-in
 # omacloud while the test wants one installed.
@@ -163,6 +163,18 @@ shows 5 'attention | Omacloud: stopped: open Omacloud to see why'
 # Markup in a line is shown as text, never read as a tag by the bar's tooltip.
 say attention '<img src=x>'
 shows 5 'attention | Omacloud: ‹img src=x›'
+# Rich popover fields (progress, alerts, recent arrivals with markup-shaped filenames) load safely.
+now=$(date +%s)
+printf '{"state":"syncing","text":"syncing","at":%s,"progress":{"phase":"pushing","file":"Work/a.pdf","files_done":2,"files_total":5,"bytes_done":4000000,"bytes_total":10000000,"speed_bps":2000000},"requests":1,"conflicts":2,"noisy":1,"storage":{"used":420000000,"quota":1000000000,"plan":"free"},"recent":[{"path":"Docs/<script>.txt","folder":"/tmp/x","from":"pier","at":%s}]}' "$now" "$now" \
+  >"$work/run/omacloud/bar.json.part"
+mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
+shows 5 'syncing | Omacloud: syncing'
+for _ in $(seq 50); do
+  grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=1 | rec=Docs/‹script›.txt' "$work/log" && break
+  sleep 0.1
+done
+grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=1 | rec=Docs/‹script›.txt' "$work/log" \
+  || { echo "bar-widget: popover details did not match:" >&2; cat "$work/log" >&2; exit 1; }
 # The words come from the catalog: a line it knows is shown as the catalog says, and its tooltip too, as the
 # catalog changes.
 jq '.["daemon.up to date"] = "in step" | .tooltip = "Omacloud says: %1"' "$plugin/i18n/en.json" \

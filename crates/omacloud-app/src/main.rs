@@ -44,6 +44,11 @@ const APP_ID: &str = "com.ferdousbhai.Omacloud";
 /// icon and the Wayland app id of every window (omui sets it).
 const NAME: &str = "omacloud";
 
+const APP_CSS: &str = "\
+.attention-dot { min-width: 6px; min-height: 6px; border-radius: 999px; background-color: @om_accent; margin-left: 4px; }\n\
+.sync-progress trough { min-height: 4px; border-radius: 2px; background-color: alpha(@om_text, 0.14); }\n\
+.sync-progress progress { min-height: 4px; border-radius: 2px; background-color: @om_accent; }\n";
+
 fn main() -> glib::ExitCode {
     i18n::register_all(&[("en", include_str!("i18n/en.json"))]);
     let mut args = std::env::args();
@@ -55,7 +60,7 @@ fn main() -> glib::ExitCode {
         APP_ID,
         NAME,
         "Omacloud",
-        "",
+        APP_CSS,
         |app| build(app, None),
         |app, asked| {
             let page = asked
@@ -500,12 +505,15 @@ struct Ui {
     stack: gtk::Stack,
     /// Its tabs and sync button, which mean nothing until setup is done.
     header: gtk::HeaderBar,
+    tabs_bar: gtk::Box,
     sync_button: gtk::Button,
     shell: Rc<omui::Shell>,
     overview: gtk::Box,
     devices: gtk::Box,
     settings: gtk::Box,
     secrets: gtk::Box,
+    /// Keeps the `bar.json` watcher alive for the lifetime of the window.
+    bar_monitor: RefCell<Option<gio::FileMonitor>>,
     /// Whether `recall` was found on `$PATH` when the window opened.
     has_recall: bool,
     /// Whether the overview page holds setup, which may be partway through.
@@ -560,6 +568,7 @@ fn overview_key(s: &Value) -> Value {
     serde_json::json!({
         "folders": &s["folders"],
         "daemon": &s["daemon"],
+        "paused": &s["paused"],
         "synced_at": synced_at,
         "synced_when": synced_at.map(synced_when),
         "fresh": synced_at.is_some_and(|t| secs_since(t) < 3600),
@@ -695,6 +704,69 @@ impl Ui {
         });
     }
 
+    /// React immediately when the daemon updates `bar.json`: refresh live progress
+    /// in place and trigger a full quiet status refresh when state or counts change.
+    fn on_bar_updated(self: &Rc<Self>) {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(runtime).join("omacloud/bar.json");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(new_bar) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        let mut need_full = false;
+        let mut patched = false;
+        if let Some(Ok(cur)) = self.status.borrow_mut().as_mut() {
+            let old = &cur["daemon_says"];
+            let state_changed = old["state"] != new_bar["state"]
+                || old["text"] != new_bar["text"]
+                || old["requests"] != new_bar["requests"]
+                || old["conflicts"] != new_bar["conflicts"]
+                || old["noisy"] != new_bar["noisy"]
+                || old["synced_at"] != new_bar["synced_at"];
+            if old != &new_bar {
+                cur["daemon_says"] = new_bar;
+                patched = true;
+            }
+            if state_changed {
+                need_full = true;
+            }
+        }
+        if patched {
+            self.render(false);
+        }
+        if need_full {
+            self.refresh_quietly();
+        }
+    }
+
+    /// Update subtle accent indicator dots on tabs that have pending actions.
+    fn update_tab_dots(&self, devices_attention: bool, settings_attention: bool) {
+        for (i, show) in [(1usize, devices_attention), (2usize, settings_attention)] {
+            if let Some(tab) = children(self.tabs_bar.upcast_ref()).nth(i)
+                && let Some(content) = tab.first_child()
+            {
+                let existing = children(&content).find(|w| w.has_css_class("attention-dot"));
+                match (existing, show) {
+                    (Some(dot), _) => dot.set_visible(show),
+                    (None, true) => {
+                        if let Some(box_w) = content.downcast_ref::<gtk::Box>() {
+                            let dot = gtk::Box::builder()
+                                .css_classes(["attention-dot"])
+                                .valign(gtk::Align::Center)
+                                .build();
+                            box_w.append(&dot);
+                        }
+                    }
+                    (None, false) => {}
+                }
+            }
+        }
+    }
+
     /// Draws the pages from the last status. `again` is a switch of
     /// language: the same pages are drawn in it, with what was typed and
     /// where the keyboard was kept, since nothing else changed.
@@ -717,6 +789,11 @@ impl Ui {
             }
             Ok(s) => {
                 self.show_tabs(true);
+                let is_member = s["this_device"]["role"] == "member";
+                self.update_tab_dots(
+                    is_member && !array(&s["requests"]).is_empty(),
+                    !array(&s["settings"]["held"]).is_empty(),
+                );
                 // setup's pages are another thing: the keyboard has no place to keep there
                 let was_setting_up = self.setting_up.replace(false);
                 self.setup_nav.replace(None);
@@ -1043,7 +1120,8 @@ fn fill_menu(menu: &gio::Menu) {
 fn build(app: &gtk::Application, page: Option<&str>) {
     let stack = gtk::Stack::new();
     // the tabs follow the pages as they are added, and their titles
-    let header = omui::header(Some(omui::tabs(&stack).upcast_ref()));
+    let tabs_bar = omui::tabs(&stack);
+    let header = omui::header(Some(tabs_bar.upcast_ref()));
     const PAGES: [(&str, &str); 4] = [
         ("overview", name::CLOUD),
         ("devices", name::COMPUTER),
@@ -1110,12 +1188,14 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         window: window.clone(),
         stack: stack.clone(),
         header,
+        tabs_bar,
         sync_button: sync.clone(),
         shell: omui::Shell::new(&window, &stack),
         overview,
         devices,
         settings,
         secrets,
+        bar_monitor: RefCell::new(None),
         has_recall,
         setting_up: Cell::new(false),
         setup_nav: RefCell::new(None),
@@ -1170,8 +1250,44 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         }
         _ => glib::ControlFlow::Break,
     });
+    if let Some(monitor) = watch_bar_file(&ui) {
+        ui.bar_monitor.replace(Some(monitor));
+    }
     ui.refresh();
     window.present();
+}
+
+/// Watch `$XDG_RUNTIME_DIR/omacloud/bar.json` for instant live progress and
+/// state transitions (skipped when `OMACLOUD_CONFIG` isolates a custom/QA account).
+fn watch_bar_file(ui: &Rc<Ui>) -> Option<gio::FileMonitor> {
+    if std::env::var_os("OMACLOUD_CONFIG").is_some() {
+        return None;
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let path = std::path::PathBuf::from(runtime).join("omacloud/bar.json");
+    let file = gio::File::for_path(path);
+    let monitor = file
+        .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        .ok()?;
+    let weak = Rc::downgrade(ui);
+    monitor.connect_changed(move |_, _, _, event| {
+        if !matches!(
+            event,
+            gio::FileMonitorEvent::Changed
+                | gio::FileMonitorEvent::ChangesDoneHint
+                | gio::FileMonitorEvent::Created
+                | gio::FileMonitorEvent::MovedIn
+        ) {
+            return;
+        }
+        if let Some(ui) = weak.upgrade()
+            && ui.is_open()
+            && !ui.setting_up.get()
+        {
+            ui.on_bar_updated();
+        }
+    });
+    Some(monitor)
 }
 
 /// One widget on the way from the pages down to the one with the keyboard: what it is, and where it stood.
@@ -2090,6 +2206,7 @@ fn recall_row(ui: &Rc<Ui>) -> Option<Row> {
 fn daemon_says(said: &Value) -> Option<(String, Option<&'static str>)> {
     match said["text"].as_str()? {
         "syncing" => Some((tr("Syncing…"), None)),
+        "paused" => Some((tr("Paused"), Some(name::PAUSE))),
         "paused on battery" => Some((tr("Paused on battery"), Some(name::WARNING))),
         "storage is full: changes here wait" => {
             Some((tr("Your storage is full: changes here wait"), Some(name::WARNING)))
@@ -2134,6 +2251,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let removed = s["this_device"]["role"] == "removed";
     let waiting_approval = s["this_device"]["role"] == "waiting";
     let offline = s["offline"] == Value::Bool(true);
+    let manual_paused = s["paused"] == Value::Bool(true) || s["daemon_says"]["text"] == "paused";
     let sticky_stop = (!daemon && s["daemon_says"]["sticky"] == Value::Bool(true))
         .then(|| daemon_says(&s["daemon_says"]))
         .flatten();
@@ -2148,6 +2266,8 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         (tr("Not syncing"), Some(name::WARNING))
     } else if waiting_approval {
         (tr("Waiting to be approved on another computer"), Some(name::WARNING))
+    } else if manual_paused {
+        (tr("Paused"), Some(name::PAUSE))
     } else if let Some(said) = daemon_says(&s["daemon_says"]) {
         said
     } else if offline {
@@ -2164,6 +2284,13 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     } else {
         place.trim().to_string()
     };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let paced_mins = s["daemon_says"]["paced_until"]
+        .as_u64()
+        .filter(|&until| until > now_unix && s["daemon_says"]["state"] != "syncing")
+        .map(|until| (until - now_unix).div_ceil(60).max(1));
     let my_fp = text(&s["this_device"]["fingerprint"]);
     let status = row(
         &state,
@@ -2173,8 +2300,16 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
             tr("Your storage returned data that couldn't be verified. Check your storage before restarting sync.")
         } else if waiting_approval && !my_fp.is_empty() {
             tr!("Approve this fingerprint on another computer: {}", my_fp)
+        } else if manual_paused {
+            tr("Syncing is paused on this computer. Changes wait until you resume.")
         } else if offline {
             tr("Your storage can't be reached: this is how things stood when it last could")
+        } else if let Some(mins) = paced_mins {
+            tr!(
+                "{0} · {1}",
+                trn!("Changes queued · next sync in ~{n} min", mins),
+                status_place
+            )
         } else if daemon {
             tr!("{} · in {}", synced, status_place)
         } else {
@@ -2200,8 +2335,32 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
             ui2.act(&["systemctl", "--user", "start", "omacloud"], &tr("Started"));
         });
         status.add_suffix(&start);
+    } else if daemon && manual_paused && !removed && !waiting_approval {
+        let resume = button(&tr("Resume"), Some("suggested-action"));
+        let ui2 = ui.clone();
+        resume.connect_clicked(move |_| {
+            ui2.act(&["omacloud", "resume"], &tr("Resumed"));
+        });
+        status.add_suffix(&resume);
+    } else if daemon && !removed && !waiting_approval {
+        let pause = gtk::Button::builder()
+            .icon_name(name::PAUSE)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let tip = tr("Pause syncing");
+        pause.set_tooltip_text(Some(&tip));
+        pause.update_property(&[gtk::accessible::Property::Label(&tip)]);
+        let ui2 = ui.clone();
+        pause.connect_clicked(move |_| {
+            ui2.act(&["omacloud", "pause"], &tr("Paused"));
+        });
+        status.add_suffix(&pause);
     }
     sync.add(&status.widget);
+    if daemon && s["daemon_says"]["state"] == "syncing" && s["daemon_says"]["progress"].is_object() {
+        sync.add(&progress_row(&s["daemon_says"]["progress"]));
+    }
     if s["storage"].is_object() {
         sync.add(&storage_row(ui, &s["storage"]).widget);
     }
@@ -2285,6 +2444,80 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     more.add(&details.widget);
     column.append(&more.widget);
     page
+}
+
+/// Live transfer progress row inside Overview's top card.
+fn progress_row(p: &Value) -> gtk::ListBoxRow {
+    let phase = p["phase"].as_str().unwrap_or("syncing");
+    let file = p["file"].as_str().unwrap_or("");
+    let headline = match phase {
+        "scanning" => tr("Scanning folders…"),
+        "pushing" if !file.is_empty() => tr!("Uploading {}", file),
+        "pushing" => tr("Uploading changes…"),
+        "pulling" if !file.is_empty() => tr!("Downloading {}", file),
+        "pulling" => tr("Downloading changes…"),
+        _ => tr("Syncing…"),
+    };
+    let files_done = p["files_done"].as_u64().unwrap_or(0);
+    let files_total = p["files_total"].as_u64().unwrap_or(0);
+    let bytes_done = p["bytes_done"].as_u64().unwrap_or(0);
+    let bytes_total = p["bytes_total"].as_u64().unwrap_or(0);
+    let speed = p["speed_bps"].as_u64().unwrap_or(0);
+
+    let mut meta = Vec::new();
+    if files_total > 0 {
+        meta.push(tr!(
+            "{0} / {1} files",
+            i18n::format_int(files_done as i64),
+            i18n::format_int(files_total as i64)
+        ));
+    }
+    if bytes_total > 0 {
+        meta.push(tr!("{} / {}", human(bytes_done), human(bytes_total)));
+    }
+    if speed > 0 {
+        meta.push(tr!("{}/s", human(speed)));
+    }
+
+    let box_w = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(14)
+        .margin_end(14)
+        .build();
+    let title = gtk::Label::builder()
+        .label(&headline)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .build();
+    box_w.append(&title);
+
+    let bar = gtk::ProgressBar::builder().css_classes(["sync-progress"]).build();
+    if bytes_total > 0 {
+        bar.set_fraction((bytes_done as f64 / bytes_total as f64).clamp(0.0, 1.0));
+    } else if files_total > 0 {
+        bar.set_fraction((files_done as f64 / files_total as f64).clamp(0.0, 1.0));
+    } else {
+        bar.set_fraction(0.15);
+    }
+    box_w.append(&bar);
+
+    if !meta.is_empty() {
+        let sub = gtk::Label::builder()
+            .label(meta.join(" · "))
+            .xalign(0.0)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        box_w.append(&sub);
+    }
+
+    gtk::ListBoxRow::builder()
+        .activatable(false)
+        .selectable(false)
+        .child(&box_w)
+        .build()
 }
 
 /// Storage at Omacloud: how full it is, as the daemon last heard, and more of

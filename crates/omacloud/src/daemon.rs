@@ -179,6 +179,19 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         .then(|| alerts::Alerts::new((!paths.is_default()).then_some(paths.config.as_path())));
     let mut uploads = uploads::Uploads::new(&config.repo, poll);
     let mut bar = bar::Bar::new(&paths.data, paths.is_default());
+    engine.set_progress(Some(bar.progress_callback()));
+    let mut storage_info: Option<bar::BarStorage> = paths
+        .hosted()
+        .exists()
+        .then(|| fs::read(paths.storage_standing()).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .map(|v| bar::BarStorage {
+            used: v["used"].as_u64().unwrap_or(0),
+            quota: v["quota"].as_u64().unwrap_or(0),
+            plan: v["plan"].as_str().unwrap_or("free").to_string(),
+        });
+    let mut recent: std::collections::VecDeque<bar::BarRecent> = std::collections::VecDeque::with_capacity(6);
     // in Omarchy's bar from the first run on, as its other sync shows there;
     // once only, so taking it out stays taken out. One that failed isn't
     // decided: the shell may not have been up yet, and the next start asks
@@ -208,7 +221,8 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     // through: a sync that keeps failing mustn't walk every file each poll
     let mut rescan_at: Option<Instant> = None;
     let mut requests_at: Option<Instant> = None;
-    let mut has_requests = false;
+    let mut pending_requests: usize = 0;
+    let mut manual_paused = false;
     let mut last_ok = false;
     loop {
         if stop_signal.load(std::sync::atomic::Ordering::SeqCst) {
@@ -243,6 +257,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     || c.coordination_bucket != config.coordination_bucket
                 {
                     info!("config changed; restarting into it");
+                    bar.keep();
                     return Ok(Ended::Upgraded);
                 }
                 if c.folders != current_folders {
@@ -274,6 +289,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // between syncs: an upgrade restarts into the new binary
         if exe.as_ref().is_some_and(Exe::replaced) {
             info!("omacloud was upgraded; restarting into the new version");
+            bar.keep();
             return Ok(Ended::Upgraded);
         }
         // the folders of home that sync, never all of home. Folders appear as
@@ -293,9 +309,12 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             };
             (d, mode)
         }));
-        // and the config, so a choice made in the app or the CLI is followed now rather than at the next look
+        // and the config and data dir, so choices and pause/resume take effect immediately
         if let Some(dir) = paths.config.parent().filter(|d| !d.as_os_str().is_empty()) {
             wanted.push((dir.to_path_buf(), RecursiveMode::NonRecursive));
+        }
+        if paths.data.is_dir() {
+            wanted.push((paths.data.clone(), RecursiveMode::NonRecursive));
         }
         if watches.follow(&wanted) {
             // what changed before the watch began went unseen
@@ -350,7 +369,13 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     plan_name = new_plan;
                     last_quota = quota_u64;
                     // for `status`, which asks the site nothing
-                    if let Err(e) = save_storage_standing(paths, used.max(0.0) as u64, quota_u64, &plan_name) {
+                    let used_u64 = used.max(0.0) as u64;
+                    storage_info = Some(bar::BarStorage {
+                        used: used_u64,
+                        quota: quota_u64,
+                        plan: plan_name.clone(),
+                    });
+                    if let Err(e) = save_storage_standing(paths, used_u64, quota_u64, &plan_name) {
                         debug!("noting how full the storage is: {e:#}");
                     }
                     // what this computer adds stops short of the quota
@@ -395,12 +420,20 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             }
         }
         // changes noticed while paused stay pending and go out on resume
-        let pause = power::should_pause(power::battery(), config.limits.pause_on_battery_below);
-        if pause != paused {
-            paused = pause;
+        let now_manual = paths.paused().exists();
+        if now_manual != manual_paused {
+            manual_paused = now_manual;
+            info!("{} sync", if manual_paused { "pausing" } else { "resuming" });
+        }
+        let battery_pause = power::should_pause(power::battery(), config.limits.pause_on_battery_below);
+        if battery_pause != paused {
+            paused = battery_pause;
             info!("{} sync (battery)", if paused { "pausing" } else { "resuming" });
         }
-        if paused {
+        let any_paused = manual_paused || paused;
+        if manual_paused {
+            bar.say(bar::Standing::Paused, "paused");
+        } else if paused {
             bar.say(bar::Standing::Paused, "paused on battery");
         }
         // whether every other computer rings this one, once a pass
@@ -419,7 +452,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // idle: one look at the change marker instead of a sync, with a full
         // sync now and then in case a write didn't mark itself
         let refused = refused_at.is_some_and(|t: Instant| t.elapsed() < REFUSED_WAIT);
-        let marker = if paused || refused {
+        let marker = if any_paused || refused {
             None
         } else if marker_at.is_some_and(|t| t.elapsed() < wait(active_at, heard)) {
             last_marker.clone()
@@ -467,7 +500,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         let held = turn.filter(|_| {
             engine.has_pending() && !folders_changed && marker.is_some() && marker == seen_marker && full_at.is_some()
         });
-        if !paused && !refused && !idle && held.is_none() {
+        if !any_paused && !refused && !idle && held.is_none() {
             // a sync for a folder chosen spends no turn: a person choosing isn't a folder that keeps changing
             let chosen = std::mem::take(&mut folders_changed);
             // now and then, look at everything: a watcher can miss changes
@@ -531,7 +564,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             let has_held = !engine.held_settings().is_empty();
             last_ok = matches!(synced, Synced::Ok);
             match &synced {
-                Synced::Ok if has_requests => bar.say(bar::Standing::Attention, "a computer is asking to join"),
+                Synced::Ok if pending_requests > 0 => bar.say(bar::Standing::Attention, "a computer is asking to join"),
                 Synced::Ok if has_held => bar.say(
                     bar::Standing::Attention,
                     "a setting changed on two computers: choose one",
@@ -552,8 +585,28 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 }
             }
             if matches!(synced, Synced::Ok | Synced::Incomplete) {
-                if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
-                    a.arrived(&config.folder, &arrived);
+                if let Some(arrived) = engine.take_arrived() {
+                    let now_ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    for rel in arrived.files.iter().rev().take(5) {
+                        let full = config.folder.join(rel);
+                        let folder = full.parent().unwrap_or(&config.folder).to_string_lossy().into_owned();
+                        let path = rel.to_string_lossy().into_owned();
+                        recent.retain(|r| r.path != path);
+                        recent.push_front(bar::BarRecent {
+                            path,
+                            folder,
+                            from: arrived.from.clone(),
+                            at: now_ts,
+                        });
+                        while recent.len() > 5 {
+                            recent.pop_back();
+                        }
+                    }
+                    if let Some(a) = alerts.as_ref() {
+                        a.arrived(&config.folder, &arrived);
+                    }
                 }
                 // a file found noisy: told once, to the person and, through
                 // the notification, to their agent
@@ -565,8 +618,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             }
             match synced {
                 Synced::Stop(_) => {
-                    // what it says stays after this ends
-                    std::mem::forget(bar);
+                    // what it says stays after this ends (say_sticky already sets keep_on_drop)
                     return Ok(Ended::Stopped);
                 }
                 Synced::Ok => {
@@ -597,7 +649,10 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     // storage at Omacloud took it back: the account's newest key, and restart into it
                     if paths.hosted().exists() {
                         match regain_hosted_key(paths, &engine) {
-                            Ok(true) => return Ok(Ended::Upgraded),
+                            Ok(true) => {
+                                bar.keep();
+                                return Ok(Ended::Upgraded);
+                            }
                             Ok(false) => {}
                             Err(e) => warn!("getting a key to the storage again: {e:#}"),
                         }
@@ -608,7 +663,10 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             // key just refused can't read one
             if refused_at.is_none_or(|t: Instant| t.elapsed() >= REFUSED_WAIT) {
                 match follow_bucket_key(paths, &mut engine) {
-                    Ok(true) => return Ok(Ended::Upgraded),
+                    Ok(true) => {
+                        bar.keep();
+                        return Ok(Ended::Upgraded);
+                    }
                     Ok(false) => {
                         if let Err(e) = retire_old_token(paths, &mut engine) {
                             warn!("retiring the old token: {e:#}");
@@ -622,7 +680,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // kept open by the hourly look at what syncs here, for a sync that didn't come
         engine.close_repo();
         // check join requests and held settings even while idle
-        if !paused && !refused {
+        if !any_paused && !refused {
             let polled_requests = if requests_at.is_none_or(|t| t.elapsed() >= REQUESTS_EVERY) {
                 requests_at = Some(Instant::now());
                 engine.requests().ok()
@@ -630,12 +688,12 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 None
             };
             if let Some(reqs) = &polled_requests {
-                let now_has_requests = !reqs.is_empty();
-                if now_has_requests != has_requests {
-                    has_requests = now_has_requests;
+                let now_count = reqs.len();
+                if now_count != pending_requests {
+                    pending_requests = now_count;
                     if last_ok {
                         let has_held = !engine.held_settings().is_empty();
-                        if has_requests {
+                        if pending_requests > 0 {
                             bar.say(bar::Standing::Attention, "a computer is asking to join");
                         } else if has_held {
                             bar.say(
@@ -655,10 +713,29 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             }
         }
         // what a browser uploaded: saved here, for the next sync to carry
-        if let (Some(u), false) = (uploads.as_mut(), paused || refused) {
+        if let (Some(u), false) = (uploads.as_mut(), any_paused || refused) {
             let names: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
             u.take_in(&mut engine, &config.folder, &names);
         }
+        // publish rich status extras to bar.json for the popover and desktop app
+        let now_noisy = engine.noisy();
+        let paced_until = held.filter(|_| !over && !short).map(|d| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |now| now.as_secs())
+                .saturating_add(d.as_secs())
+        });
+        let synced_at = engine.synced_at();
+        bar.set_extras(bar::BarExtras {
+            progress: None,
+            paced_until,
+            requests: pending_requests,
+            conflicts: engine.held_settings().len(),
+            noisy: now_noisy.len(),
+            storage: storage_info.clone(),
+            synced_at: (synced_at > 0).then_some(synced_at),
+            recent: recent.iter().cloned().collect(),
+        });
         // a folder made in home: offer to sync it, once
         if let Some(a) = alerts.as_mut() {
             let synced: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
@@ -677,7 +754,6 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             until
         };
         // what `status` shows of them, when it changed
-        let now_noisy = engine.noisy();
         if now_noisy != last_noisy {
             match serde_json::to_vec(&now_noisy) {
                 Ok(bytes) => _ = fs::write(paths.noisy(), bytes),
