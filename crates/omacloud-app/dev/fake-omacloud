@@ -205,6 +205,8 @@ def change(a, call):
         case ['subscribe', '--plan', plan, *_] if 'storage' in a:
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
+        case ['compact', *_] if 'storage' in a:
+            a['storage'] = {**a['storage'], 'used': min(a['storage']['used'], 280_000_000)}
 
 
 def status():
@@ -375,6 +377,8 @@ match args:
         data = {'from': OTHER, 'pulled': 4, 'replacing': '--replacing' in rest}
     case ['bucket', 'set-key', *rest]:
         data = {'seq': 1, 'here_only': '--here-only' in rest}
+    case ['compact', *_]:
+        data = {'dropped_versions': 12, 'keep_days': 0}
     case ['subscribe', '--plan', plan, '--yes'] | ['subscribe', '--plan', plan, '--yearly', '--yes']:
         data = {'plan': plan, 'changed': True}
     case ['subscribe', '--plan', plan, '--yearly']:

@@ -715,7 +715,37 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // what a browser uploaded: saved here, for the next sync to carry
         if let (Some(u), false) = (uploads.as_mut(), any_paused || refused) {
             let names: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
-            u.take_in(&mut engine, &config.folder, &names);
+            let taken = u.take_in(&mut engine, &config.folder, &names);
+            if !taken.is_empty() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                for rel in &taken {
+                    let full = config.folder.join(rel);
+                    let folder = full.parent().unwrap_or(&config.folder).to_string_lossy().into_owned();
+                    let path = rel.to_string_lossy().into_owned();
+                    recent.retain(|r| r.path != path);
+                    recent.push_front(bar::BarRecent {
+                        path,
+                        folder,
+                        from: "your browser".to_string(),
+                        at: now,
+                    });
+                    while recent.len() > 5 {
+                        _ = recent.pop_back();
+                    }
+                }
+                _ = engine.notice(taken.iter().map(|r| config.folder.join(r)));
+                if let Some(a) = alerts.as_ref() {
+                    a.arrived(
+                        &config.folder,
+                        &omacloud_core::Arrived {
+                            from: "your browser".to_string(),
+                            files: taken,
+                        },
+                    );
+                }
+            }
         }
         // publish rich status extras to bar.json for the popover and desktop app
         let now_noisy = engine.noisy();
@@ -748,6 +778,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // wake at least once a bar beat, for the beat itself and the rest the loop looks at
         // (uploads, new folders, config and ignore reloads, the battery, an upgrade)
         let until = until.min(bar::AGAIN);
+        let until = uploads.as_ref().map_or(until, |u| until.min(u.next_wait()));
         let until = if expecting_upgrade {
             until.min(Duration::from_secs(15))
         } else {

@@ -1124,6 +1124,7 @@ fn fill_menu(menu: &gio::Menu, has_icloud: bool) {
         menu.append(Some(&tr("Move from iCloud…")), Some("win.move-from-icloud"));
     }
     menu.append(Some(&tr("Preferences…")), Some("win.preferences"));
+    menu.append(Some(&tr("Free Cloud Space…")), Some("win.compact"));
     menu.append(Some(&tr("Catch Up From a Computer…")), Some("win.restore-machine"));
     menu.append(Some(&tr("Update Storage Key…")), Some("win.update-key"));
     menu.append(Some(&tr("Sign Out…")), Some("win.sign-out"));
@@ -1235,6 +1236,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         add_menu_action("move-from-icloud", move_from_icloud);
     }
     add_menu_action("preferences", show_preferences);
+    add_menu_action("compact", confirm_compact);
     add_menu_action("restore-machine", show_restore_machine);
     add_menu_action("update-key", show_update_key);
     add_menu_action("sign-out", confirm_sign_out);
@@ -2661,6 +2663,12 @@ fn storage_row(ui: &Rc<Ui>, storage: &Value) -> Row {
         tr!("{} of {} used", used, quota)
     };
     let r = row(&tr("Storage at Omacloud"), &subtitle);
+    if storage["used"].as_u64().unwrap_or(0) > 0 {
+        let free_btn = button(&tr("Free Space…"), Some("flat"));
+        let ui = ui.clone();
+        free_btn.connect_clicked(move |_| confirm_compact(&ui));
+        r.add_suffix(&free_btn);
+    }
     if free {
         let more = button(&tr("Upgrade"), None);
         let ui = ui.clone();
@@ -5228,6 +5236,27 @@ fn show_update_key(ui: &Rc<Ui>) {
             dialog.present(&ui.window);
         }
     }
+}
+
+/// Confirm and immediately compact cloud storage (`omacloud compact --keep-days 0 --yes`).
+fn confirm_compact(ui: &Rc<Ui>) {
+    let ui2 = ui.clone();
+    ui.confirm(
+        || tr("Free cloud space now?"),
+        || {
+            tr(
+                "Drops earlier file versions and Recently Deleted history right away to reclaim cloud space. Your \
+                 current synced files stay untouched.",
+            )
+        },
+        &[("compact", || tr("Free Space Now"), Appearance::Suggested)],
+        move |_| {
+            ui2.act(
+                &["omacloud", "compact", "--keep-days", "0", "--yes"],
+                &tr("Cloud space freed"),
+            );
+        },
+    );
 }
 
 /// Confirm signing out of Omacloud on this computer (leaves local files untouched).

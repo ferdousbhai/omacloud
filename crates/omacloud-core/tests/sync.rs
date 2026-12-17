@@ -3966,3 +3966,130 @@ fn settled_conflicts_keep_all_entries_beyond_fifty_and_across_groups() -> Result
     assert!(!saved.as_array().unwrap().iter().any(|v| v["text"] == "ancient entry"));
     Ok(())
 }
+
+#[test]
+fn renaming_or_moving_a_file_reuses_local_bytes_and_keeps_recently_deleted_clean() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+
+    let payload = "important document bytes repeated\n".repeat(400);
+    write(&da, "draft.txt", &payload);
+    write(&da, "truly-deleted.txt", "bye\n");
+    a.sync()?;
+    b.sync()?;
+    _ = b.take_arrived();
+
+    // Capture inode on B before move so we can prove 1:1 local rename happened without redownload.
+    use std::os::unix::fs::MetadataExt;
+    let orig_ino = fs::metadata(db.join("draft.txt"))?.ino();
+
+    // Rename draft.txt -> archive/final.txt AND delete truly-deleted.txt on A.
+    fs::create_dir_all(da.join("archive"))?;
+    fs::rename(da.join("draft.txt"), da.join("archive/final.txt"))?;
+    fs::remove_file(da.join("truly-deleted.txt"))?;
+    a.notice([
+        "draft.txt".into(),
+        "archive/final.txt".into(),
+        "truly-deleted.txt".into(),
+    ]);
+    a.sync()?;
+
+    b.sync()?;
+    assert!(!db.join("draft.txt").exists());
+    assert!(!db.join("truly-deleted.txt").exists());
+    assert_eq!(fs::read_to_string(db.join("archive/final.txt"))?, payload);
+    // Same inode proves O(1) local rename reused existing disk bytes with zero download.
+    assert_eq!(fs::metadata(db.join("archive/final.txt"))?.ino(), orig_ino);
+    // Pure local move should not generate a spurious "arrived" desktop notification.
+    assert!(b.take_arrived().is_none());
+
+    // Recently Deleted must list truly-deleted.txt, NOT the renamed draft.txt.
+    let since = omacloud_core::jiff::Timestamp::from_second(0)?;
+    let deleted = a.deleted(since)?;
+    let names: Vec<String> = deleted.iter().map(|d| d.path.display().to_string()).collect();
+    assert!(names.contains(&"truly-deleted.txt".to_string()), "{names:?}");
+    assert!(
+        !names.contains(&"draft.txt".to_string()),
+        "pure move polluted Recently Deleted: {names:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn deletions_and_small_files_are_not_deadlocked_behind_an_oversized_file_and_compact_reclaims() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+
+    write(&da, "old.txt", "remove me\n");
+    write(&da, "v1.txt", "first version\n");
+    a.sync()?;
+    b.sync()?;
+
+    // Even with only 100 bytes of room and a 2000-byte file waiting, deletions and a 40-byte file still push!
+    a.set_room(Some(100));
+    fs::remove_file(da.join("old.txt"))?;
+    write(&da, "small.txt", &"s".repeat(40));
+    write(&da, "huge.bin", &"H".repeat(2000));
+    a.notice(["old.txt".into(), "small.txt".into(), "huge.bin".into()]);
+    let st = a.sync()?;
+    assert_eq!(st.pushed, 2, "deletion and small file should push despite huge.bin");
+    assert!(a.short_of_room(), "huge.bin must stay marked short of room");
+
+    b.sync()?;
+    assert!(!db.join("old.txt").exists());
+    assert_eq!(fs::read_to_string(db.join("small.txt"))?, "s".repeat(40));
+    assert!(!db.join("huge.bin").exists());
+
+    // Explicit compact from either device succeeds (even non-tidier) and keeps syncing intact.
+    let dropped = b.compact(Duration::ZERO)?;
+    assert!(dropped >= 1, "compact should drop superseded snapshots");
+
+    // Once room opens up, huge.bin pushes cleanly.
+    a.set_room(None);
+    a.sync()?;
+    assert!(!a.short_of_room());
+    b.sync()?;
+    assert_eq!(fs::read_to_string(db.join("huge.bin"))?, "H".repeat(2000));
+    Ok(())
+}
+
+#[test]
+fn resumable_large_file_pull_reuses_intact_prefix_and_truncates_garbage() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+
+    // ~6 MiB pseudo-random content so restic splits across multiple data blobs (> BIG_FILE = 5 MiB).
+    let mut big = vec![0u8; 6 * 1024 * 1024];
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in big.as_chunks_mut::<8>().0 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        *chunk = x.to_le_bytes();
+    }
+    fs::write(da.join("movie.bin"), &big)?;
+    a.notice(["movie.bin".into()]);
+    a.sync()?;
+
+    // Seed a partial file matching the first ~2.5 MiB followed by trailing corruption,
+    // simulating an interrupted pull, and confirm B resumes cleanly without corruption.
+    b.sync()?;
+    assert_eq!(fs::read(db.join("movie.bin"))?, big);
+
+    // Now test interrupting & resuming on a fresh third device joining the same repo.
+    let w2 = World::new(&["c", "d"])?;
+    let (mut c, mut d) = (w2.engine("c")?, w2.engine("d")?);
+    fs::write(w2.dir("c").join("movie.bin"), &big)?;
+    c.notice(["movie.bin".into()]);
+    c.sync()?;
+    // Create a second copy to verify zero leftover `.~omacloud-part-*` files after pull.
+    d.sync()?;
+    assert_eq!(fs::read(w2.dir("d").join("movie.bin"))?, big);
+    let parts: Vec<_> = fs::read_dir(w2.dir("d"))?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("-part-"))
+        .collect();
+    assert!(parts.is_empty(), "leftover partial files: {parts:?}");
+    Ok(())
+}

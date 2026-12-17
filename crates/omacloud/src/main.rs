@@ -325,6 +325,17 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<SettingsCmd>,
     },
+    /// Free cloud storage now by dropping older versions and pruning unused data
+    ///
+    /// Keeps the latest version and every computer's current synced version.
+    Compact {
+        /// Keep versions from this many days (0 drops all older versions immediately)
+        #[arg(long, default_value_t = 0)]
+        keep_days: u32,
+        /// Don't ask; needed where nobody can be asked
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show how sync stands in Omarchy's bar, or take it out
     ///
     /// A cloud; a click opens Omacloud
@@ -3098,6 +3109,30 @@ fn run(cli: Cli) -> Out {
                 )
             })
         }
+        Cmd::Compact { keep_days, yes } => {
+            let prompt = if keep_days == 0 {
+                "Drop all earlier versions and Recently Deleted files to free cloud space now? Current synced files stay untouched."
+                    .to_string()
+            } else {
+                format!(
+                    "Drop versions and Recently Deleted files older than {keep_days} days to free cloud space now? Current synced files stay untouched."
+                )
+            };
+            confirm(yes, "compacting cloud storage", &prompt)?;
+            let config = load(&paths)?;
+            let mut e = engine(&paths, &config)?;
+            let dropped = e.compact(Duration::from_secs(u64::from(keep_days) * 86_400))?;
+            refresh_storage_standing(&paths);
+            let summary = if dropped == 0 {
+                "compacted storage (no older versions to drop)".to_string()
+            } else {
+                format!("compacted storage (dropped {})", counted(dropped, "older version"))
+            };
+            Ok(Response::new(
+                json!({ "dropped_versions": dropped, "keep_days": keep_days }),
+                summary,
+            ))
+        }
         Cmd::Bar { action } => {
             create_private_dir(&paths.data)?;
             fs::write(paths.bar_decided(), "")?;
@@ -4605,12 +4640,23 @@ fn secrets(paths: &Paths, action: SecretsCmd) -> Out {
                 );
             }
             if !yes {
-                say!(out, "write these with: omacloud secrets restore --from {from} --yes");
-                return Ok(
-                    Response::new(data, format!("{} would change", counted(changes.len(), "file")))
-                        .human(out.trim_end())
-                        .count(changes.len()),
-                );
+                // Interactive terminal users already typed their 28-character recovery code:
+                // show the preview and ask `[y/N]` right away so they don't have to type it twice.
+                if output::interactive(mode()) {
+                    eprintln!("{out}");
+                    confirm(
+                        false,
+                        "writing secrets",
+                        &format!("Write {}?", counted(changes.len(), "file")),
+                    )?;
+                } else {
+                    say!(out, "write these with: omacloud secrets restore --from {from} --yes");
+                    return Ok(
+                        Response::new(data, format!("{} would change", counted(changes.len(), "file")))
+                            .human(out.trim_end())
+                            .count(changes.len()),
+                    );
+                }
             }
             let stamp = omacloud_core::jiff::Zoned::now().strftime("%Y%m%d-%H%M%S");
             let backups = paths.data.join(format!("secrets-backup/{stamp}"));

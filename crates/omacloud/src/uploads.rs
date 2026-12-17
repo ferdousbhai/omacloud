@@ -14,8 +14,12 @@ use anyhow::{Context, Result, bail};
 use log::{info, warn};
 use omacloud_core::{Engine, Inbox, RepoSpec, inbox};
 
-/// How often the marker is read: one small read.
-const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// How often the marker is read while idle: one small read.
+const LOOK_EVERY: Duration = Duration::from_secs(15);
+
+/// How often to re-check right after a browser upload arrives (multi-file phone batches).
+const FAST_LOOK: Duration = Duration::from_secs(5);
+const FAST_WINDOW: Duration = Duration::from_secs(120);
 
 /// How long a file that fails its checks is left before it's removed: a key
 /// rotation under way can make a good one unreadable for a while.
@@ -32,13 +36,15 @@ pub struct Uploads {
     skipped_for: Option<(Option<String>, Vec<String>)>,
     skipped: HashSet<String>,
     looked: Option<Instant>,
+    /// Last time a browser upload arrived, to poll faster for follow-up files.
+    active_until: Option<Instant>,
 }
 
 impl Uploads {
     /// For an account at a provider; `None` for one kept in a folder.
-    /// Once a minute at the daemon's default `--poll 10`, and sooner with a faster one, as the tests use.
+    /// Every 15 seconds at the daemon's default `--poll 10`, and sooner with a faster one, as the tests use.
     pub fn new(repo: &RepoSpec, poll: Duration) -> Option<Self> {
-        let look_every = poll.saturating_mul(6).clamp(Duration::from_secs(1), LOOK_EVERY);
+        let look_every = poll.saturating_mul(2).clamp(Duration::from_secs(1), LOOK_EVERY);
         repo.is_remote()
             .then(|| Inbox::beside(repo).ok())
             .flatten()
@@ -49,20 +55,39 @@ impl Uploads {
                 skipped_for: None,
                 skipped: HashSet::new(),
                 looked: None,
+                active_until: None,
             })
+    }
+
+    /// How soon the daemon should next wake to check the inbox (5s during active upload batches).
+    pub fn next_wait(&self) -> Duration {
+        if self.active_until.is_some_and(|until| Instant::now() < until) {
+            self.look_every.min(FAST_LOOK)
+        } else {
+            self.look_every
+        }
     }
 
     /// Take in what's waiting, if it's time to look and something changed.
     /// `folders` are the names of the folders of `root` this computer syncs.
+    /// Returns the relative paths of files newly taken in.
     /// A failure is only logged: the next look tries again.
-    pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: &[String]) {
-        if self.looked.is_some_and(|t| t.elapsed() < self.look_every) {
-            return;
+    pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: &[String]) -> Vec<PathBuf> {
+        let interval = if self.active_until.is_some_and(|until| Instant::now() < until) {
+            self.look_every.min(FAST_LOOK)
+        } else {
+            self.look_every
+        };
+        if self.looked.is_some_and(|t| t.elapsed() < interval) {
+            return Vec::new();
         }
         self.looked = Some(Instant::now());
         let marker = match self.inbox.marker() {
             Ok(marker) => marker,
-            Err(e) => return warn!("looking at the inbox: {e:#}"),
+            Err(e) => {
+                warn!("looking at the inbox: {e:#}");
+                return Vec::new();
+            }
         };
         let key = (marker.clone(), folders.to_vec());
         if self.skipped_for.as_ref() != Some(&key) {
@@ -70,26 +95,36 @@ impl Uploads {
             self.skipped_for = Some(key);
         }
         if self.seen.as_ref() == Some(&marker) {
-            return;
+            return Vec::new();
         }
         // nothing was ever uploaded: nothing to list
         if marker.is_none() {
             self.seen = Some(marker);
-            return;
+            return Vec::new();
         }
         match self.take_all(engine, root) {
             // only when all of it went through (or is accounted for): what's left is tried again
-            Ok(true) => self.seen = Some(marker),
-            Ok(false) => {}
-            Err(e) => warn!("taking in uploads: {e:#}"),
+            Ok((done, taken)) => {
+                if done {
+                    self.seen = Some(marker);
+                }
+                if !taken.is_empty() {
+                    self.active_until = Some(Instant::now() + FAST_WINDOW);
+                }
+                taken
+            }
+            Err(e) => {
+                warn!("taking in uploads: {e:#}");
+                Vec::new()
+            }
         }
     }
 
-    /// Whether nothing is left to try again under the current `(marker, folders)`.
-    fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<bool> {
+    /// Returns `(all_accounted_for, newly_saved_relative_paths)`.
+    fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<(bool, Vec<PathBuf>)> {
         let waiting = self.inbox.waiting()?;
         if waiting.is_empty() {
-            return Ok(true);
+            return Ok((true, Vec::new()));
         }
         // who is in the account now decides whose word counts
         _ = engine.refresh_devices()?;
@@ -100,6 +135,7 @@ impl Uploads {
             .context("the repository's key didn't open")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut done = true;
+        let mut taken = Vec::new();
         for (name, written) in waiting {
             if self.skipped.contains(&name) {
                 continue;
@@ -130,9 +166,11 @@ impl Uploads {
             let dest = engine.on_disk(&upload.path);
             let to = save(root, &dest, &upload)?;
             info!("took in {} from a browser", to.display());
+            let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
+            taken.push(rel);
             self.inbox.remove(&name)?;
         }
-        Ok(done)
+        Ok((done, taken))
     }
 }
 

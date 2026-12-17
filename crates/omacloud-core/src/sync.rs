@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     rc::Rc,
@@ -35,7 +35,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ed25519_dalek::SigningKey;
 use log::{debug, info, trace, warn};
 use rustic_core::{
-    CheckOptions, Id, LimitOption, PruneOptions, SnapshotOptions, TreeEdit, TreeId,
+    CheckOptions, DataId, Id, LimitOption, PruneOptions, SnapshotOptions, TreeEdit, TreeId,
     jiff::{self, Timestamp, tz::TimeZone},
     repofile::{ConfigFile, Metadata, Node, NodeType, SnapshotFile},
 };
@@ -2889,20 +2889,56 @@ impl Engine {
                     _ => 0,
                 })
                 .sum();
-            self.short = self.room.is_some_and(|room| adding > room);
-            if self.short {
-                // what changed here waits for room
-                self.save_state()?;
-                return Ok((stats, false));
+            let mut deferred = BTreeMap::new();
+            let mut push_adding = adding;
+            if let Some(room) = self.room
+                && adding > room
+            {
+                // Never deadlock deletions, settings, or small files behind one oversized file.
+                let mut push_now = BTreeMap::new();
+                let mut files = Vec::new();
+                for (path, change) in local {
+                    match &change {
+                        Local::Delete | Local::Put { source: None, .. } => {
+                            _ = push_now.insert(path, change);
+                        }
+                        Local::Put { node, source: Some(_) } => {
+                            files.push((!path.starts_with(".omacloud"), node.meta.size, path, change));
+                        }
+                    }
+                }
+                files.sort_by_key(|(is_user_file, size, _, _)| (*is_user_file, *size));
+                let mut used = 0u64;
+                for (_, size, path, change) in files {
+                    if used.saturating_add(size) <= room {
+                        used = used.saturating_add(size);
+                        _ = push_now.insert(path, change);
+                    } else {
+                        _ = deferred.insert(path, change);
+                    }
+                }
+                local = push_now;
+                push_adding = used;
+                self.short = !deferred.is_empty();
+                if local.is_empty() {
+                    // nothing fits yet: wait for room
+                    self.pending.extend(deferred.into_keys());
+                    self.save_state()?;
+                    return Ok((stats, false));
+                }
+            } else {
+                self.short = false;
             }
             let going: Vec<PathBuf> = local.keys().cloned().collect();
             match self.push(&repo, &trees, local)? {
                 Some((pushed, moved)) => {
                     stats.pushed += pushed;
-                    self.room = self.room.map(|room| room.saturating_sub(adding));
+                    self.room = self.room.map(|room| room.saturating_sub(push_adding));
                     self.note_pushed(&going);
                     self.pending = moved;
-                    if self.pending.is_empty() {
+                    let has_deferred = !deferred.is_empty();
+                    self.pending.extend(deferred.into_keys());
+                    if self.pending.is_empty() || has_deferred {
                         self.state.synced_at = unix_now();
                         self.save_state()?;
                         return Ok((stats, false));
@@ -2910,7 +2946,10 @@ impl Engine {
                     self.save_state()?;
                     debug!("{} files changed during upload, pushing again", self.pending.len());
                 }
-                None => stats.retries += 1,
+                None => {
+                    self.pending.extend(deferred.into_keys());
+                    stats.retries += 1;
+                }
             }
         }
         Ok((stats, true))
@@ -2934,7 +2973,18 @@ impl Engine {
     ///
     /// On repository errors.
     pub fn tidy(&mut self, keep: Duration) -> Result<Option<usize>> {
-        self.tidy_as(keep, false)
+        self.tidy_as(keep, false, false)
+    }
+
+    /// Reclaim storage immediately on explicit user request: drops snapshots
+    /// older than `keep` (still preserving the latest version and every
+    /// member computer's current synced head) and prunes unused packs now.
+    ///
+    /// # Errors
+    ///
+    /// On repository errors.
+    pub fn compact(&mut self, keep: Duration) -> Result<usize> {
+        Ok(self.tidy_as(keep, true, true)?.unwrap_or(0))
     }
 
     /// [`Self::tidy`], deleting unused data at once rather than marking it:
@@ -2945,14 +2995,14 @@ impl Engine {
     /// On repository errors.
     #[doc(hidden)]
     pub fn tidy_at_once(&mut self, keep: Duration) -> Result<Option<usize>> {
-        self.tidy_as(keep, true)
+        self.tidy_as(keep, true, false)
     }
 
-    fn tidy_as(&mut self, keep: Duration, at_once: bool) -> Result<Option<usize>> {
-        self.alone(|e| e.tidy_as_alone(keep, at_once))
+    fn tidy_as(&mut self, keep: Duration, at_once: bool, force_here: bool) -> Result<Option<usize>> {
+        self.alone(|e| e.tidy_as_alone(keep, at_once, force_here))
     }
 
-    fn tidy_as_alone(&mut self, keep: Duration, at_once: bool) -> Result<Option<usize>> {
+    fn tidy_as_alone(&mut self, keep: Duration, at_once: bool, force_here: bool) -> Result<Option<usize>> {
         self.state.devices.advance(self.coord.as_ref())?;
         let me = self.device_key();
         let members = self.state.devices.members().valid;
@@ -2982,7 +3032,7 @@ impl Engine {
             .keys()
             .find(|d| synced_lately(d))
             .or_else(|| members.keys().next());
-        if tidier != Some(&me) {
+        if !force_here && tidier != Some(&me) {
             // the tidier deletes the heads of versions gone; this history
             // lets them go too
             let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
@@ -3005,7 +3055,9 @@ impl Engine {
             .collect();
         let named: Vec<String> = heads.iter().rev().filter_map(|h| self.snapshot_now(h)).collect();
         standing.extend(named.first().cloned());
-        standing.extend(named.iter().find(|id| old.contains(*id)).cloned());
+        if !keep.is_zero() {
+            standing.extend(named.iter().find(|id| old.contains(*id)).cloned());
+        }
         // inside the window, older versions thin out: every one from the
         // last day, then the last of each hour for a week, then of each day
         let place: BTreeMap<&String, usize> = named.iter().rev().enumerate().map(|(i, id)| (id, i)).collect();
@@ -3164,28 +3216,49 @@ impl Engine {
                 continue;
             }
             let after_time = after.time.timestamp();
+            let mut removed: Vec<(PathBuf, u64, Option<Vec<DataId>>)> = Vec::new();
+            let mut added_contents: BTreeSet<Vec<DataId>> = BTreeSet::new();
             diff_deleted(
                 &read,
                 Some(before.tree),
                 Some(after.tree),
                 Path::new(""),
-                &mut |path, removed_size| match removed_size {
-                    None => _ = gone.remove(&path),
+                &mut |path, removed_size, content| match removed_size {
+                    None => {
+                        _ = gone.remove(&path);
+                        if let Some(blobs) = content
+                            && !blobs.is_empty()
+                        {
+                            _ = added_contents.insert(blobs.to_vec());
+                        }
+                    }
                     Some(size) => {
-                        _ = gone.insert(
-                            path.clone(),
-                            Deleted {
-                                path,
-                                seq: *seq,
-                                time: after_time,
-                                device: after.hostname.clone(),
-                                last: *last,
-                                size,
-                            },
-                        );
+                        removed.push((path, size, content.map(<[DataId]>::to_vec)));
                     }
                 },
             )?;
+            for (path, size, content) in removed {
+                // Pure renames/moves carry the exact non-empty content blobs to a new path
+                // in the same transition and should not clutter Recently Deleted.
+                if size > 0
+                    && content
+                        .as_ref()
+                        .is_some_and(|blobs| !blobs.is_empty() && added_contents.contains(blobs))
+                {
+                    continue;
+                }
+                _ = gone.insert(
+                    path.clone(),
+                    Deleted {
+                        path,
+                        seq: *seq,
+                        time: after_time,
+                        device: after.hostname.clone(),
+                        last: *last,
+                        size,
+                    },
+                );
+            }
         }
         let mut out: Vec<Deleted> = gone.into_values().collect();
         out.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| a.path.cmp(&b.path)));
@@ -3974,15 +4047,27 @@ impl Engine {
                 }
             }
         }
+        // Before deleting removed paths, satisfy renames/moves locally from
+        // the deleted paths whose on-disk bytes already match the incoming
+        // content blobs: instant O(1) moves with zero remote bytes downloaded.
+        // Still run `self.remove` for all `deletes` afterward so empty parent
+        // directories of moved files are pruned cleanly (`NotFound` is ignored).
+        let moved_writes = self.apply_local_moves(repo, trees, base_tree, &deletes, &writes)?;
         // deepest first, so directories empty out before they're removed and
         // a directory replaced by a file is gone before the file is written
         for path in deletes.iter().rev() {
             trees.with_lookup(base_tree, path, |base| self.remove(path, base))??;
         }
-        stats.conflicts += self.write_all(repo, trees, &writes)?;
+        let writes_to_fetch: Vec<(PathBuf, Node)> = writes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !moved_writes.contains(i))
+            .map(|(_, item)| item.clone())
+            .collect();
+        stats.conflicts += self.write_all(repo, trees, &writes_to_fetch)?;
         self.reserved.clear(); // the copies exist on disk now
-        // what a person would call new files: not internal `.omacloud/` files, not folders
-        let files = writes
+        // what a person would call new files: not internal `.omacloud/` files, not folders, not pure local moves
+        let files = writes_to_fetch
             .iter()
             .filter(|(path, node)| !node.is_dir() && !path.starts_with(".omacloud"))
             .map(|(path, _)| path.clone());
@@ -4442,6 +4527,146 @@ impl Engine {
         Ok(())
     }
 
+    /// Satisfy renamed/moved files locally from paths about to be deleted,
+    /// verifying content blob hashes against the local file before reusing it.
+    /// Returns the indices in `writes` that were satisfied locally.
+    fn apply_local_moves(
+        &mut self,
+        repo: &Repo,
+        trees: &Trees<'_>,
+        base_tree: Option<TreeId>,
+        deletes: &[PathBuf],
+        writes: &[(PathBuf, Node)],
+    ) -> Result<HashSet<usize>> {
+        let mut satisfied = HashSet::new();
+        let mut consumed = HashSet::new();
+        if deletes.is_empty() || writes.is_empty() {
+            return Ok(satisfied);
+        }
+        // Index non-empty regular files in `deletes` by their restic blob list.
+        let mut sources: BTreeMap<Vec<DataId>, Vec<(PathBuf, PathBuf, Node)>> = BTreeMap::new();
+        for del in deletes {
+            if del.starts_with(".omacloud") {
+                continue;
+            }
+            let Some(src_disk) = self.local(del) else {
+                continue;
+            };
+            let Some(base_node) = trees.lookup(base_tree, del)? else {
+                continue;
+            };
+            if !base_node.is_file() || base_node.meta.size == 0 {
+                continue;
+            }
+            let Some(blobs) = base_node.content.as_ref().filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            if fs::symlink_metadata(&src_disk).is_ok_and(|m| m.is_file()) && !changed_since(&src_disk, Some(&base_node))
+            {
+                sources
+                    .entry(blobs.clone())
+                    .or_default()
+                    .push((del.clone(), src_disk, base_node));
+            }
+        }
+        if sources.is_empty() {
+            return Ok(satisfied);
+        }
+        // Count how many writes want each content list so 1:1 renames can use
+        // O(1) `fs::rename` while 1:N copies use `fs::copy`.
+        let mut demand: BTreeMap<&[DataId], usize> = BTreeMap::new();
+        for (path, node) in writes {
+            if !path.starts_with(".omacloud")
+                && node.is_file()
+                && node.meta.size > 0
+                && let Some(blobs) = node.content.as_deref().filter(|b| !b.is_empty())
+                && sources.contains_key(blobs)
+            {
+                *demand.entry(blobs).or_default() += 1;
+            }
+        }
+        if demand.is_empty() {
+            return Ok(satisfied);
+        }
+        let mut created_dirs = HashSet::new();
+        let mut verified: HashSet<PathBuf> = HashSet::new();
+        for (idx, (path, node)) in writes.iter().enumerate() {
+            if path.starts_with(".omacloud") || !node.is_file() || node.meta.size == 0 {
+                continue;
+            }
+            let Some(blobs) = node.content.as_deref().filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            let Some(cands) = sources.get(blobs) else {
+                continue;
+            };
+            // Skip edge cases where the destination collides with an ancestor/descendant delete.
+            if deletes.iter().any(|d| path.starts_with(d) || d.starts_with(path)) {
+                continue;
+            }
+            let Some(dest) = self.local(path) else {
+                continue;
+            };
+            let base_dest = trees.lookup(base_tree, path)?;
+            if changed_since(&dest, base_dest.as_ref()) {
+                continue;
+            }
+            let Some((src_rel, src_disk, _)) = cands.iter().find(|(rel, _, _)| !consumed.contains(rel)) else {
+                continue;
+            };
+            if !verified.contains(src_disk) {
+                if !file_matches(repo, src_disk, node)? {
+                    continue;
+                }
+                _ = verified.insert(src_disk.clone());
+            }
+            self.prepare_write(path, node, &mut created_dirs)?;
+            let parent = dest.parent().ok_or_else(|| anyhow!("bad path"))?;
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| node.name().to_string_lossy().into_owned());
+            let tmp = parent.join(format!(
+                "{TEMP_PREFIX}{name}-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let can_rename = demand.get(blobs).copied().unwrap_or(0) == 1;
+            let moved_in_place = if can_rename && fs::rename(src_disk, &tmp).is_ok() {
+                true
+            } else {
+                if fs::copy(src_disk, &tmp).is_err() {
+                    _ = fs::remove_file(&tmp);
+                    continue;
+                }
+                false
+            };
+            let apply_meta = (|| -> Result<()> {
+                let f = File::open(&tmp)?;
+                let mode = node.meta.mode.map_or(0o644, |m| m & 0o777);
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+                if let Some(mtime) = node.meta.mtime {
+                    f.set_modified(SystemTime::from(mtime))?;
+                }
+                Ok(())
+            })();
+            if apply_meta.is_err() || fs::rename(&tmp, &dest).is_err() {
+                if moved_in_place {
+                    _ = fs::rename(&tmp, src_disk);
+                } else {
+                    _ = fs::remove_file(&tmp);
+                }
+                continue;
+            }
+            if moved_in_place {
+                _ = consumed.insert(src_rel.clone());
+            }
+            _ = satisfied.insert(idx);
+            debug!("reused local file {} -> {}", src_rel.display(), path.display());
+        }
+        Ok(satisfied)
+    }
+
     /// Write every node, fetching contents concurrently: each file is at
     /// least one request to the repository, and in sequence a pull of many
     /// small files over a slow link would take minutes. Returns how many
@@ -4755,14 +4980,48 @@ fn write_file(dest: &Path, repo: &Repo, node: &Node, base: Option<&Node>) -> Res
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| node.name().to_string_lossy().into_owned());
-    let tmp = parent.join(format!(
-        "{TEMP_PREFIX}{name}-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let resumable =
+        node.is_file() && node.meta.size > BIG_FILE && node.content.as_ref().is_some_and(|blobs| blobs.len() > 1);
+    let tmp = if resumable {
+        let digest = content_digest(node.content.as_deref().unwrap_or_default());
+        parent.join(format!("{TEMP_PREFIX}part-{name}-{digest}"))
+    } else {
+        parent.join(format!(
+            "{TEMP_PREFIX}{name}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ))
+    };
     let prep = (|| -> Result<()> {
         if let NodeType::Symlink { .. } = node.node_type {
             std::os::unix::fs::symlink(node.node_type.to_link(), &tmp)?;
+        } else if resumable {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&tmp)?;
+            let blobs = node.content.as_deref().unwrap_or_default();
+            let (matched_blobs, matched_bytes) = verified_prefix(repo, &mut f, blobs);
+            f.set_len(matched_bytes)?;
+            f.seek(SeekFrom::Start(matched_bytes))?;
+            if matched_blobs < blobs.len() {
+                let mut rem = node.clone();
+                rem.content = Some(blobs[matched_blobs..].to_vec());
+                if let Err(e) = repo.dump(&rem, &mut f) {
+                    _ = f.flush();
+                    return Err(e.into());
+                }
+            }
+            let mode = node.meta.mode.map_or(0o644, |m| m & 0o777);
+            if mode != 0o600 {
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            if let Some(mtime) = node.meta.mtime {
+                f.set_modified(SystemTime::from(mtime))?;
+            }
         } else {
             let mut f = fs::OpenOptions::new()
                 .write(true)
@@ -4781,7 +5040,9 @@ fn write_file(dest: &Path, repo: &Repo, node: &Node, base: Option<&Node>) -> Res
         Ok(())
     })();
     if let Err(e) = prep {
-        _ = fs::remove_file(&tmp);
+        if !resumable {
+            _ = fs::remove_file(&tmp);
+        }
         return Err(e);
     }
     // checked last, as late as can be: a download can take a while
@@ -4789,10 +5050,51 @@ fn write_file(dest: &Path, repo: &Repo, node: &Node, base: Option<&Node>) -> Res
         return Ok(Some(tmp));
     }
     if let Err(e) = fs::rename(&tmp, &dest) {
-        _ = fs::remove_file(&tmp);
+        if !resumable {
+            _ = fs::remove_file(&tmp);
+        }
         return Err(e.into());
     }
     Ok(None)
+}
+
+/// Short deterministic hex digest of a file's blob list for resumable `.part` naming.
+fn content_digest(blobs: &[DataId]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for id in blobs {
+        h.update(hex(id).as_bytes());
+    }
+    hex::encode(&h.finalize()[..6])
+}
+
+/// Count how many leading `blobs` are already intact in `file` so a large pull
+/// can resume after an interruption instead of starting over from byte 0.
+fn verified_prefix(repo: &Repo, file: &mut File, blobs: &[DataId]) -> (usize, u64) {
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return (0, 0);
+    };
+    if len == 0 || file.seek(SeekFrom::Start(0)).is_err() {
+        return (0, 0);
+    }
+    let mut reader = io::BufReader::new(file);
+    let mut matched = 0usize;
+    let mut offset = 0u64;
+    for id in blobs {
+        let Ok(entry) = repo.get_index_entry(id) else {
+            break;
+        };
+        let blob_len = u64::from(entry.data_length());
+        if offset.saturating_add(blob_len) > len {
+            break;
+        }
+        if !id.blob_matches_reader(blob_len, &mut reader) {
+            break;
+        }
+        matched += 1;
+        offset += blob_len;
+    }
+    (matched, offset)
 }
 
 /// Whether what's at `path` is no longer what the base recorded (`base`, or
@@ -5322,13 +5624,14 @@ fn diff_trees(
 
 /// Diff two trees for [`Engine::deleted`]: skips `.omacloud` at the root
 /// without decoding it, clones no nodes, and reports either a created/changed
-/// path (`None`) or a deleted leaf's size (`Some(size)`).
+/// path (`None`) or a deleted leaf's size (`Some(size)`), along with the
+/// leaf's content blob list when it is a regular file.
 fn diff_deleted(
     read: &impl Fn(Option<TreeId>) -> Result<Rc<TreeNodes>>,
     a: Option<TreeId>,
     b: Option<TreeId>,
     prefix: &Path,
-    on_event: &mut impl FnMut(PathBuf, Option<u64>),
+    on_event: &mut impl FnMut(PathBuf, Option<u64>, Option<&[DataId]>),
 ) -> Result<Option<(bool, bool)>> {
     if a == b {
         return Ok(None);
@@ -5351,7 +5654,7 @@ fn diff_deleted(
         let y_empty_dir =
             y_is_dir && (!x_is_dir || x_dir != y_dir) && empty.map_or(y_dir.is_none(), |(_, empty)| empty);
         match (x.filter(|n| is_leaf(n)), y.filter(|n| is_leaf(n))) {
-            (Some(x), None) => on_event(path, Some(x.meta.size)),
+            (Some(x), None) => on_event(path, Some(x.meta.size), x.content.as_deref()),
             (x, Some(y))
                 if x.is_none_or(|x| {
                     x.node_type != y.node_type
@@ -5360,9 +5663,9 @@ fn diff_deleted(
                         || x.meta.mode != y.meta.mode
                 }) =>
             {
-                on_event(path, None);
+                on_event(path, None, y.content.as_deref());
             }
-            _ if y_empty_dir => on_event(path, None),
+            _ if y_empty_dir => on_event(path, None, None),
             _ => {}
         }
         Ok(())
@@ -5752,7 +6055,7 @@ mod tests {
             }
         };
         let mut events = BTreeMap::new();
-        _ = diff_deleted(&read, Some(root_a), Some(root_b), Path::new(""), &mut |p, ev| {
+        _ = diff_deleted(&read, Some(root_a), Some(root_b), Path::new(""), &mut |p, ev, _| {
             _ = events.insert(p, ev);
         })?;
         // `.omacloud` subtrees were never read

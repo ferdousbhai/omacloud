@@ -7,6 +7,14 @@
 {"do":"wait","role":"list-item","name":"Documents/budget.xlsx","visible":true}
 {"do":"shot","path":"parity-overview.png"}
 
+# Free cloud space immediately via storage row button.
+{"do":"click","role":"button","name":"Free Space…"}
+{"do":"wait","dialog":"Free cloud space now?"}
+{"do":"click","role":"button","name":"Free Space Now"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Cloud space freed"]}
+{"do":"wait","role":"label","name":"280 MB of the free 1 GB used","visible":true}
+
 # Resolve a file conflict with Keep Both.
 {"do":"click","role":"button","name":"Keep Both"}
 {"do":"wait","toasts":["Resolved"]}
