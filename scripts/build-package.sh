@@ -72,10 +72,26 @@ docker run --rm --platform "$platform" \
     builder=$(id -nu "$OUTPUT_UID")
     mkdir -p /cargo/target
     chown -R "$builder:$OUTPUT_GID" /build /output /cargo
+    # Arch installs rustc under /usr, so sccache hashes all of /usr/lib/*.so and invalidates
+    # the Rust cache on any unrelated library update. Isolate rustc sysroot to rust/LLVM libs.
+    if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN && $(rustc --print=sysroot) == /usr ]]; then
+      rm -rf /tmp/rust-sysroot
+      mkdir -p /tmp/rust-sysroot/bin /tmp/rust-sysroot/lib
+      ln -s /usr/lib/rustlib /tmp/rust-sysroot/lib/rustlib
+      for so in /usr/lib/librustc_driver-*.so /usr/lib/libstd-*.so /usr/lib/libLLVM*.so; do
+        [[ -e $so ]] && ln -s "$so" /tmp/rust-sysroot/lib/
+      done
+      printf "%s\n" "#!/bin/sh" \
+        "for a in \"\$@\"; do case \"\$a\" in --sysroot|--sysroot=*) exec /usr/bin/rustc \"\$@\" ;; esac; done" \
+        "exec /usr/bin/rustc --sysroot /tmp/rust-sysroot \"\$@\"" \
+        > /tmp/rust-sysroot/bin/rustc
+      chmod +x /tmp/rust-sysroot/bin/rustc
+    fi
     su "$builder" -s /bin/bash -c "
       set -euo pipefail
       export CARGO_HOME=/cargo CARGO_TARGET_DIR=/cargo/target
       if [[ -n \${SCCACHE_BIN:-} && -x \$SCCACHE_BIN ]]; then
+        [[ ! -x /tmp/rust-sysroot/bin/rustc ]] || export RUSTC=/tmp/rust-sysroot/bin/rustc
         \"\$SCCACHE_BIN\" --start-server || true
         unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
         export RUSTC_WRAPPER=\"\$SCCACHE_BIN\" CARGO_INCREMENTAL=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
