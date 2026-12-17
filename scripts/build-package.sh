@@ -49,6 +49,12 @@ docker run --rm --platform "$platform" \
     # the Docker seccomp profile can reject pacman Landlock setup. This
     # setting applies only to the disposable build container.
     sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
+    sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
+    if [[ $BUILD_ARCH == aarch64 ]]; then
+      printf "Server = https://ca.us.mirror.archlinuxarm.org/\$arch/\$repo\n" > /etc/pacman.d/mirrorlist
+      # Disposable container: never boots a kernel, so skip kernel/firmware/initramfs upgrades.
+      sed -i "/^\[options\]$/a IgnorePkg = linux-aarch64 linux-firmware linux-firmware-* mkinitcpio" /etc/pacman.conf
+    fi
     pacman-key --init
     if [[ $BUILD_ARCH == aarch64 ]]; then
       pacman-key --populate archlinuxarm
@@ -97,6 +103,9 @@ docker run --rm --platform "$platform" \
         export RUSTC_WRAPPER=\"\$SCCACHE_BIN\" CARGO_INCREMENTAL=0 SCCACHE_IGNORE_SERVER_IO_ERROR=1
         cleanup() { \"\$SCCACHE_BIN\" --show-stats || true; \"\$SCCACHE_BIN\" --stop-server >/dev/null 2>&1 || true; }
         trap cleanup EXIT
+      fi
+      if command -v ld.lld >/dev/null 2>&1; then
+        export RUSTFLAGS=\"\${RUSTFLAGS:+\$RUSTFLAGS }-C link-arg=-fuse-ld=lld\"
       fi
       cd /build/pkgbuild && PKGDEST=/output PKGEXT=.pkg.tar.zst makepkg --force
     "

@@ -32,7 +32,14 @@ check() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   local remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/src"
   [[ " ${RUSTFLAGS:-} " == *" $remap "* ]] || export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$remap"
-  cargo test --frozen --release -p omacloud-core --lib
+  (
+    # Under sccache, skip single-threaded fat LTO on the unshipped unit-test binary
+    # (build() keeps [profile.release] fat LTO untouched for shipped binaries).
+    if [[ -n ${RUSTC_WRAPPER:-} ]]; then
+      export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    fi
+    cargo test --frozen --release -p omacloud-core --lib
+  )
 }
 
 package() {

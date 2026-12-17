@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     # Arch, as the computers Omacloud runs on: its gtk4 has the broadway display the app's QA is drawn on, and its
     # quickshell runs the bar widget.
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      options: --tmpfs /tmp:rw,exec,nosuid,nodev,size=4g
     timeout-minutes: 60
     steps:
       # Beyond the build: jq and gtk4 (gtk4-broadwayd) for the app's QA, with a font, since the image has none and
@@ -27,9 +29,10 @@ jobs:
       # without; quickshell and qt6-declarative (qmllint) for the bar widget; util-linux's `script` and curl for the
       # checks on a stand-in bucket; nodejs and npm for the Worker; rust-wasm for the browser page's reader, built
       # to WebAssembly; libarchive's bsdtar and unzip for the packaging tests.
-      - run: >
-          pacman -Syu --noconfirm --needed base-devel git rust rust-wasm gtk4 ttf-dejavu jq restic quickshell qt6-declarative
-          python nodejs npm curl util-linux libarchive unzip
+      - run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed base-devel git rust rust-wasm gtk4 ttf-dejavu jq restic quickshell qt6-declarative \
+            python nodejs npm curl util-linux libarchive unzip
       # All of history, so that the push before this one is there to compare with. No token kept: nothing here
       # pushes, and checkout keeps it in a file of root's outside the checkout that tester's git would have to read.
       - uses: actions/checkout@v7
@@ -52,7 +55,7 @@ jobs:
       # rescues cold misses when dependencies or Arch's rustc bump.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: deps-opt2
+          key: deps-opt2-lld
           save-if: ${{ steps.scope.outputs.full == 'true' }}
       # The checks run as an ordinary user, as the app does: the container's root ignores file permissions, which the
       # tests of files that can't be deleted rely on. The checkout, and the target the cache restored, become its own.
@@ -81,6 +84,7 @@ jobs:
           su tester -c "bin/check $CHANGED"
         env:
           CF_SEND_TELEMETRY: "false"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
           CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
 
   arm:
@@ -100,10 +104,14 @@ jobs:
           secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: deps-opt2
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+          key: deps-opt2-lld
+      - run: sudo apt-get -o Acquire::Languages=none update && sudo apt-get install -y --no-install-recommends libgtk-4-dev lld
       - run: cargo test --locked --workspace
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       - run: cargo build --locked --workspace --bin omacloud --bin omacloud-app
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
 
   packages:
     if: github.event_name == 'workflow_dispatch'
