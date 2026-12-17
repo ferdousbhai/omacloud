@@ -74,7 +74,23 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
           SCCACHE_SKIP_CACHE_CHECK: "1"
-        run: su tester -c "\"$RUSTC_WRAPPER\" --start-server || true"
+        run: |
+          if [[ $(rustc --print=sysroot) == /usr ]]; then
+            rm -rf /tmp/rust-sysroot
+            mkdir -p /tmp/rust-sysroot/bin /tmp/rust-sysroot/lib
+            ln -s /usr/lib/rustlib /tmp/rust-sysroot/lib/rustlib
+            for so in /usr/lib/librustc_driver-*.so /usr/lib/libstd-*.so /usr/lib/libLLVM*.so; do
+              [[ -e $so ]] && ln -s "$so" /tmp/rust-sysroot/lib/
+            done
+            cat > /tmp/rust-sysroot/bin/rustc <<'WRAPPER'
+          #!/bin/sh
+          for a in "$@"; do case "$a" in --sysroot|--sysroot=*) exec /usr/bin/rustc "$@" ;; esac; done
+          exec /usr/bin/rustc --sysroot /tmp/rust-sysroot "$@"
+          WRAPPER
+            chmod +x /tmp/rust-sysroot/bin/rustc
+            echo "RUSTC=/tmp/rust-sysroot/bin/rustc" >> "$GITHUB_ENV"
+          fi
+          su tester -c "\"$RUSTC_WRAPPER\" --start-server || true"
       # What ran and what didn't goes in the summary, as bin/check says it first; root writes it there, the checks
       # being another user's.
       - run: |
