@@ -12,6 +12,14 @@
 {"do":"key","keys":"<Control>Return"}
 {"do":"wait","toasts":["Paste the join code"]}
 {"do":"wait","role":"button","name":"Add This Computer","visible":true}
+# Expanding the recovery code alone explains how to recover without another computer.
+{"do":"click","role":"list-item","name":"Have your recovery code too?"}
+{"do":"type","text":"K7QM-2XDP-9TTW-H3CA-VN5R-8LGE-4YZB","role":"text-box","name":"Recovery code"}
+{"do":"click","role":"button","name":"Add This Computer"}
+{"do":"wait","toasts":["To recover without another computer, go back and pick your storage provider first."]}
+{"do":"focus","role":"text-box","name":"Recovery code"}
+{"do":"key","keys":"<Control>a"}
+{"do":"key","keys":"BackSpace"}
 # In a field `?` is typed, and F1 still lists the keys.
 {"do":"type","text":"?","role":"text-box","name":"Join code"}
 {"do":"wait","dialog":null}

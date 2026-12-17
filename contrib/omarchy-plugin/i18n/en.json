@@ -10,5 +10,7 @@
   "daemon.couldn't sync, trying again": "couldn't sync, trying again",
   "daemon.your storage refused this computer's key": "your storage refused this computer's key",
   "daemon.stopped: open Omacloud to see why": "stopped: open Omacloud to see why",
+  "daemon.stopped: verification failed": "stopped: verification failed",
+  "daemon.a computer is asking to join": "a computer is asking to join",
   "daemon.a setting changed on two computers: choose one": "a setting changed on two computers: choose one"
 }

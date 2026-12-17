@@ -33,7 +33,7 @@ def folder(name):
     return {'name': name, 'path': f'{HOME}/{name}'}
 
 
-def account(hosted=False):
+def account(hosted=False, extra=None):
     made_up = {
         'set_up': True,
         'daemon': True,
@@ -53,7 +53,7 @@ def account(hosted=False):
                 {'name': 'iCloud Drive', 'path': f'{HOME}/iCloud Drive', 'syncing': False, 'parent_synced': True},
             ],
         },
-        'this_device': {'name': ME, 'role': 'member'},
+        'this_device': {'name': ME, 'fingerprint': fingerprint(2), 'role': 'member'},
         'requests': [{'name': ASKING, 'fingerprint': fingerprint(4)}],
         'devices': [
             {'name': ME, 'fingerprint': fingerprint(2), 'this': True},
@@ -86,6 +86,8 @@ def account(hosted=False):
     if hosted:
         made_up['repo'] = {'kind': 'bucket', 'bucket': 'omacloud-b3f1c2d49a7e', 'endpoint': 'https://acct.r2.cloudflarestorage.com'}
         made_up['storage'] = {'used': 420_000_000, 'quota': 1_000_000_000, 'plan': 'free'}
+    if extra:
+        made_up.update(extra)
     for call in (STATE / 'calls.jsonl').read_text().splitlines():
         change(made_up, json.loads(call))
     return made_up
@@ -124,6 +126,8 @@ def change(a, call):
             held = next((h for h in folders.get('held', []) if h['name'] == name), None)
             if held is not None:
                 held['syncing'] = word == 'sync'
+            if word == 'off':
+                a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
         case ['secrets', 'save'] if ME not in a['secrets']:
             a['secrets'].insert(0, ME)
         case ['sync']:
@@ -153,6 +157,36 @@ def status():
         # removed from the account on another computer: the daemon stopped for good
         made_up = account()
         return {**made_up, 'daemon': False, 'this_device': {**made_up['this_device'], 'role': 'removed'}}
+    if state == 'waiting':
+        made_up = account()
+        return {**made_up, 'this_device': {**made_up['this_device'], 'role': 'waiting'}}
+    if state == 'stopped':
+        made_up = account()
+        return {
+            **made_up,
+            'daemon': False,
+            'daemon_says': {
+                'state': 'attention',
+                'text': 'stopped: verification failed',
+                'at': int(time.time()) - 300,
+                'sticky': True,
+            },
+        }
+    if state == 'folder-nas':
+        made_up = account()
+        made_up['repo'] = {'kind': 'path', 'repository': '/run/media/nas/omacloud'}
+        return made_up
+    if state == 'noisy':
+        return account(extra={
+            'noisy': [{
+                'path': 'Work/dev.log',
+                'on_disk': f'{HOME}/Work/dev.log',
+                'pushes': 14,
+                'since': int(time.time()) - 1800,
+            }],
+        })
+    if state == 'offline-idle':
+        return {**account(), 'offline': True}
     return account()
 
 
@@ -219,7 +253,7 @@ match args:
         secret('a web link')
         print('https://omacloud.computer/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
-    case ['subscribe', '--plan', plan, '--yes']:
+    case ['subscribe', '--plan', plan, '--yes'] | ['subscribe', '--plan', plan, '--yearly', '--yes']:
         data = {'plan': plan, 'changed': True}
     case ['subscribe', '--plan', plan, '--yearly']:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}&interval=year', 'plan': plan, 'interval': 'year'}
@@ -230,13 +264,13 @@ match args:
     case ['deleted']:
         data = [
             {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,
-             'size': 482133, 'version': 409},
+             'deleted_at': '2026-12-10T15:30:00Z', 'size': 482133, 'version': 409},
             {'relative': 'Pictures/harbour.jpg', 'path': f'{HOME}/Pictures/harbour.jpg', 'device': ME,
-             'size': 3204551, 'version': 411},
+             'deleted_at': '2026-12-11T09:12:00Z', 'size': 3204551, 'version': 411},
         ]
     case ['secrets', 'restore', *rest] if os.environ.get('OMACLOUD_RECOVERY_CODE', '').startswith('WRONG'):
         fail('recovery_code_rejected', 'the recovery code did not open the bundle', 'check the recovery code and try again')
     case ['secrets', 'restore', *rest]:
         data = {'written': 2} if '--yes' in rest else {
-            'changes': [{'action': 'replace', 'path': '~/.ssh/id_ed25519'}, {'action': 'write', 'path': '~/.ssh/config'}]}
+            'changes': [{'action': 'replace', 'path': '~/.ssh/id_ed25519'}, {'action': 'new', 'path': '~/.ssh/config'}]}
 print(json.dumps({'ok': True, 'data': data}))

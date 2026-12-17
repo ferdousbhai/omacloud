@@ -81,9 +81,12 @@ code=$(sed -n 's/^recovery code: //p' "$work/init")
 [ "$(stat -c %a "$work/a/config.toml")" = 600 ] || fail "the config with the bucket's key is readable by others"
 at_home a "$OMACLOUD" --config "$work/a/config.toml" --json status | python3 -c '
 import json, sys
-storage = json.load(sys.stdin)["data"]["storage"]
-assert storage == {"used": 0, "quota": 1000000000, "plan": "free"}, storage' || fail "init didn't note initial free storage"
+data = json.load(sys.stdin)["data"]
+storage = data["storage"]
+assert storage == {"used": 0, "quota": 1000000000, "plan": "free"}, storage
+assert data["folders"]["synced"] == [], data["folders"]["synced"]' || fail "init didn't note initial free storage with folders off"
 oc a subscription | grep -q "free up to 1 GB" || fail "no subscription isn't said to be free storage: $(oc a subscription)"
+oc a folders add Documents >/dev/null || fail "adding Documents on free hosted storage failed"
 
 # its key at the site is left there sealed, for the recovery code
 key=$(cat "$work/a/config.d/subscription.key")

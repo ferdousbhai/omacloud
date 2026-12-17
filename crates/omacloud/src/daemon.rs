@@ -207,6 +207,9 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     // when everything was last looked over, whether or not that sync went
     // through: a sync that keeps failing mustn't walk every file each poll
     let mut rescan_at: Option<Instant> = None;
+    let mut requests_at: Option<Instant> = None;
+    let mut has_requests = false;
+    let mut last_ok = false;
     loop {
         if stop_signal.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(Ended::Interrupted);
@@ -526,7 +529,9 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 }
             }
             let has_held = !engine.held_settings().is_empty();
+            last_ok = matches!(synced, Synced::Ok);
             match &synced {
+                Synced::Ok if has_requests => bar.say(bar::Standing::Attention, "a computer is asking to join"),
                 Synced::Ok if has_held => bar.say(
                     bar::Standing::Attention,
                     "a setting changed on two computers: choose one",
@@ -537,9 +542,14 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 Synced::Failed if waiting => {
                     bar.say(bar::Standing::Attention, "waiting to be approved on another computer");
                 }
-                Synced::Failed => bar.say(bar::Standing::Syncing, "couldn't sync, trying again"),
+                Synced::Failed => bar.say(bar::Standing::Attention, "couldn't sync, trying again"),
                 Synced::Refused => bar.say(bar::Standing::Attention, "your storage refused this computer's key"),
-                Synced::Stop => bar.say_sticky(bar::Standing::Attention, "stopped: open Omacloud to see why"),
+                Synced::Stop(StopReason::Revoked) => {
+                    bar.say_sticky(bar::Standing::Attention, "stopped: open Omacloud to see why");
+                }
+                Synced::Stop(StopReason::Unverified) => {
+                    bar.say_sticky(bar::Standing::Attention, "stopped: verification failed");
+                }
             }
             if matches!(synced, Synced::Ok | Synced::Incomplete) {
                 if let (Some(a), Some(arrived)) = (alerts.as_ref(), engine.take_arrived()) {
@@ -554,7 +564,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 }
             }
             match synced {
-                Synced::Stop => {
+                Synced::Stop(_) => {
                     // what it says stays after this ends
                     std::mem::forget(bar);
                     return Ok(Ended::Stopped);
@@ -612,11 +622,37 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // kept open by the hourly look at what syncs here, for a sync that didn't come
         engine.close_repo();
         // check join requests and held settings even while idle
-        if !paused
-            && !refused
-            && let Some(a) = alerts.as_mut()
-        {
-            a.check(&mut engine);
+        if !paused && !refused {
+            let polled_requests = if requests_at.is_none_or(|t| t.elapsed() >= REQUESTS_EVERY) {
+                requests_at = Some(Instant::now());
+                engine.requests().ok()
+            } else {
+                None
+            };
+            if let Some(reqs) = &polled_requests {
+                let now_has_requests = !reqs.is_empty();
+                if now_has_requests != has_requests {
+                    has_requests = now_has_requests;
+                    if last_ok {
+                        let has_held = !engine.held_settings().is_empty();
+                        if has_requests {
+                            bar.say(bar::Standing::Attention, "a computer is asking to join");
+                        } else if has_held {
+                            bar.say(
+                                bar::Standing::Attention,
+                                "a setting changed on two computers: choose one",
+                            );
+                        } else if over || short {
+                            bar.say(bar::Standing::Attention, "storage is full: changes here wait");
+                        } else {
+                            bar.say(bar::Standing::Synced, "up to date");
+                        }
+                    }
+                }
+            }
+            if let Some(a) = alerts.as_mut() {
+                a.check(&mut engine, polled_requests.as_deref());
+            }
         }
         // what a browser uploaded: saved here, for the next sync to carry
         if let (Some(u), false) = (uploads.as_mut(), paused || refused) {
@@ -918,6 +954,15 @@ impl Exe {
 /// How long an idle device goes without a full sync, change marker or not.
 const FULL_SYNC: Duration = Duration::from_secs(600);
 
+/// How often to look for join requests; the change feed only wakes the daemon for new versions.
+const REQUESTS_EVERY: Duration = Duration::from_secs(60);
+
+/// Why sync stopped until a human looks.
+enum StopReason {
+    Revoked,
+    Unverified,
+}
+
 /// What came of a sync.
 enum Synced {
     Ok,
@@ -929,7 +974,7 @@ enum Synced {
     /// saving it restarts the daemon.
     Refused,
     /// Sync must stop until a human looks.
-    Stop,
+    Stop(StopReason),
 }
 
 /// One sync. `hosted`: the storage is Omacloud's, whose keys only its site gives.
@@ -1000,12 +1045,18 @@ fn run_sync(
         // until a human looks
         Err(e) if e.downcast_ref::<Membership>().is_some() || fail::is_unverified(&e) => {
             log::error!("refusing to sync: {e}");
-            if e.downcast_ref::<Membership>() == Some(&Membership::Revoked)
-                && let Some(a) = alerts
-            {
-                a.removed();
-            }
-            return Synced::Stop;
+            let reason = if e.downcast_ref::<Membership>() == Some(&Membership::Revoked) {
+                if let Some(a) = alerts {
+                    a.removed();
+                }
+                StopReason::Revoked
+            } else {
+                if let Some(a) = alerts {
+                    a.unverified();
+                }
+                StopReason::Unverified
+            };
+            return Synced::Stop(reason);
         }
         Err(e) => warn!("sync failed, will retry: {e:#}"),
     }

@@ -500,6 +500,7 @@ struct Ui {
     stack: gtk::Stack,
     /// Its tabs and sync button, which mean nothing until setup is done.
     header: gtk::HeaderBar,
+    sync_button: gtk::Button,
     shell: Rc<omui::Shell>,
     overview: gtk::Box,
     devices: gtk::Box,
@@ -564,8 +565,10 @@ fn overview_key(s: &Value) -> Value {
         "fresh": synced_at.is_some_and(|t| secs_since(t) < 3600),
         "repo": &s["repo"],
         "role": &s["this_device"]["role"],
+        "fingerprint": &s["this_device"]["fingerprint"],
         "daemon_says": &s["daemon_says"],
         "offline": &s["offline"],
+        "noisy": &s["noisy"],
         "storage": &s["storage"],
         "account_fingerprint": &s["account_fingerprint"],
         "account": &s["account"],
@@ -969,10 +972,14 @@ fn shortcuts(app: &gtk::Application, ui: &Rc<Ui>) {
     // The tabs and Sync now are hidden through setup, and so are their keys.
     add(ui, "sync", None, |ui, _| {
         if ui.header.is_visible() && !ui.busy.sync.replace(true) {
+            let spinner = omui::spinner();
+            spinner.set_size_request(16, 16);
+            ui.sync_button.set_child(Some(&spinner));
             let ui = ui.clone();
             let done = tr("Synced");
             cli_then(&["omacloud", "sync"], Vec::new(), move |r| {
                 ui.busy.sync.set(false);
+                ui.sync_button.set_icon_name(name::REFRESH);
                 ui.toast(&r.map_or_else(|e| e.shown(), |_| done));
                 ui.refresh();
             });
@@ -1103,6 +1110,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         window: window.clone(),
         stack: stack.clone(),
         header,
+        sync_button: sync.clone(),
         shell: omui::Shell::new(&window, &stack),
         overview,
         devices,
@@ -1492,13 +1500,15 @@ fn waiting(ui: &Rc<Ui>, text: impl Fn() -> String + 'static) -> Dialog {
     dialog
 }
 
-/// Run `omacloud init` with `args` (and secrets in `env`, never on the
-/// command line), then show what came of it.
-fn run_init(ui: &Rc<Ui>, args: Vec<String>, env: Vec<(String, String)>, wait: impl Fn() -> String + 'static) {
-    let mut argv = vec!["omacloud".to_string(), "init".to_string()];
-    argv.extend(args);
-    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let ui2 = ui.clone();
+/// Run a long CLI command on a PTY behind a `One Moment` dialog that supports
+/// Cancel and — once the CLI prints a browser link — Open Again.
+fn run_stoppable_waiting(
+    ui: &Rc<Ui>,
+    argv: &[&str],
+    env: Vec<(String, String)>,
+    wait: impl Fn() -> String + 'static,
+    on_done: impl FnOnce(Result<String, Failure>) + 'static,
+) {
     let busy = waiting(ui, wait);
     // A payment or a sign-in waits in the browser, for half an hour at most: Cancel stops it, and Open Again goes
     // back to the page, once the CLI has said where it is.
@@ -1532,15 +1542,26 @@ fn run_init(ui: &Rc<Ui>, args: Vec<String>, env: Vec<(String, String)>, wait: im
         }
         None => glib::ControlFlow::Break,
     });
-    // creating an account prints its recovery code: only to a terminal
-    stoppable_then(&argv_ref, env, Some(stoppable), move |r| match r {
-        Err(_) if cancelled.get() => busy.force_close(),
-        Err(e) => {
-            busy.force_close();
-            ui2.toast(&e.shown());
+    stoppable_then(argv, env, Some(stoppable), move |r| {
+        busy.force_close();
+        if r.is_err() && cancelled.get() {
+            return;
         }
+        on_done(r);
+    });
+}
+
+/// Run `omacloud init` with `args` (and secrets in `env`, never on the
+/// command line), then show what came of it.
+fn run_init(ui: &Rc<Ui>, args: Vec<String>, env: Vec<(String, String)>, wait: impl Fn() -> String + 'static) {
+    let mut argv = vec!["omacloud".to_string(), "init".to_string()];
+    argv.extend(args);
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let ui2 = ui.clone();
+    // creating an account prints its recovery code: only to a terminal
+    run_stoppable_waiting(ui, &argv_ref, env, wait, move |r| match r {
+        Err(e) => ui2.toast(&e.shown()),
         Ok(out) => {
-            busy.force_close();
             // set up: keep it syncing from now on, not from the next login
             run_then(&["systemctl", "--user", "start", "omacloud"], |_| {});
             if !ui2.is_open() {
@@ -1639,9 +1660,12 @@ fn show_recovery_code(ui: &Rc<Ui>, code: String) {
             }
         });
     }
-    let (window, ui2) = (ui.window.clone(), ui.clone());
+    let ui2 = ui.clone();
     dialog.connect_response(move |_, id| match id {
-        "copy" => window.clipboard().set_text(&code),
+        "copy" => {
+            ui2.window.clipboard().set_text(&code);
+            ui2.toast(&tr("Copied"));
+        }
         _ => ui2.refresh(),
     });
     dialog.present(&ui.window);
@@ -1778,6 +1802,19 @@ fn recovery_group() -> (Group, gtk::PasswordEntry) {
     (g, code)
 }
 
+/// Optional recovery code alongside a join code, to approve immediately.
+fn join_recovery_group() -> (Group, gtk::PasswordEntry) {
+    let g = Group::new("", "");
+    let more = ExpanderRow::new(
+        &tr("Have your recovery code too?"),
+        &tr("Approve this computer right away without confirming on another computer."),
+    );
+    let (row, code) = omui::password_row(&tr("Recovery code"));
+    more.add_row(&row.widget);
+    g.add(&more.widget);
+    (g, code)
+}
+
 /// The recovery code typed in, if any; `None` if it can't be one.
 fn recovery_env(ui: &Rc<Ui>, entry: &gtk::PasswordEntry) -> Option<Vec<(String, String)>> {
     let typed = entry.text().to_string();
@@ -1853,10 +1890,10 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
     let (what, sync_args) = choose_what_syncs(ui, true);
-    let create = Group::new(
+    let create = Rc::new(Group::new(
         &tr("Your bucket"),
         &tr("Make a private bucket and a key that reaches it at your provider, then give them here."),
-    );
+    ));
     let (rescue_group, rescue) = recovery_group();
     let names: Vec<String> = (0..PROVIDERS.len()).map(|i| provider_words(i).0).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1878,7 +1915,8 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (secret_row, secret) = omui::password_row(&tr("Secret access key"));
     create.add(&secret_row.widget);
     {
-        // a folder has no bucket and no key
+        // a folder has no bucket and no key, and isn't called a bucket
+        let create = create.clone();
         let rows = [
             bucket_row.widget.clone(),
             key_id_row.widget.clone(),
@@ -1886,6 +1924,17 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         ];
         provider.connect_selected_notify(move |p| {
             let bucket = provider_at(p.selected()) != FOLDER;
+            if bucket {
+                create.set_title(&tr("Your bucket"));
+                create.set_description(&tr(
+                    "Make a private bucket and a key that reaches it at your provider, then give them here.",
+                ));
+            } else {
+                create.set_title(&tr("Your drive or NAS"));
+                create.set_description(&tr(
+                    "Pick a folder on an external drive (ext4 or btrfs) or a mounted NAS share.",
+                ));
+            }
             for row in &rows {
                 row.set_visible(bucket);
             }
@@ -1957,7 +2006,7 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         ),
     );
     let (jcode_row, jcode) = omui::password_row(&tr("Join code"));
-    let (rescue_group, code) = recovery_group();
+    let (rescue_group, code) = join_recovery_group();
     join.add(&jcode_row.widget);
     let join_button = button(&tr("Add This Computer"), Some("suggested-action"));
     {
@@ -1965,7 +2014,13 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         join_button.connect_clicked(move |_| {
             let j = jcode.text().trim().to_string();
             if j.is_empty() {
-                ui.toast(&tr("Paste the join code"));
+                if !code.text().trim().is_empty() {
+                    ui.toast(&tr(
+                        "To recover without another computer, go back and pick your storage provider first.",
+                    ));
+                } else {
+                    ui.toast(&tr("Paste the join code"));
+                }
                 return;
             }
             let Some(mut env) = recovery_env(&ui, &code) else {
@@ -2031,18 +2086,30 @@ fn recall_row(ui: &Rc<Ui>) -> Option<Row> {
     Some(search)
 }
 
-/// What the daemon says in the bar when something's in the way: in the window's words, with its icon.
+/// What the daemon says in the bar when something's happening or in the way: in the window's words, with its icon.
 fn daemon_says(said: &Value) -> Option<(String, Option<&'static str>)> {
-    let text = match said["text"].as_str()? {
-        "paused on battery" => tr("Paused on battery"),
-        "storage is full: changes here wait" => tr("Your storage is full: changes here wait"),
-        "waiting to be approved on another computer" => tr("Waiting to be approved on another computer"),
-        "couldn't sync, trying again" => tr("Couldn't sync, trying again"),
-        "your storage refused this computer's key" => tr("Your storage refused this computer's key"),
-        "a setting changed on two computers: choose one" => tr("A setting changed on two computers: choose one"),
-        _ => return None,
-    };
-    Some((text, Some(name::WARNING)))
+    match said["text"].as_str()? {
+        "syncing" => Some((tr("Syncing…"), None)),
+        "paused on battery" => Some((tr("Paused on battery"), Some(name::WARNING))),
+        "storage is full: changes here wait" => {
+            Some((tr("Your storage is full: changes here wait"), Some(name::WARNING)))
+        }
+        "waiting to be approved on another computer" => {
+            Some((tr("Waiting to be approved on another computer"), Some(name::WARNING)))
+        }
+        "a computer is asking to join" => Some((tr("A computer is asking to join"), Some(name::WARNING))),
+        "couldn't sync, trying again" => Some((tr("Couldn't sync, trying again"), Some(name::WARNING))),
+        "your storage refused this computer's key" => {
+            Some((tr("Your storage refused this computer's key"), Some(name::WARNING)))
+        }
+        "a setting changed on two computers: choose one" => Some((
+            tr("A setting changed on two computers: choose one"),
+            Some(name::WARNING),
+        )),
+        "stopped: verification failed" => Some((tr("Sync stopped: couldn't verify your account"), Some(name::WARNING))),
+        "stopped: open Omacloud to see why" => Some((tr("Sync stopped"), Some(name::WARNING))),
+        _ => None,
+    }
 }
 
 fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
@@ -2065,12 +2132,26 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let fresh = synced_at.is_some_and(|t| secs_since(t) < 3600);
     // the daemon stops for good on a removed computer, and the bar sends the person here to see why
     let removed = s["this_device"]["role"] == "removed";
+    let waiting_approval = s["this_device"]["role"] == "waiting";
+    let offline = s["offline"] == Value::Bool(true);
+    let sticky_stop = (!daemon && s["daemon_says"]["sticky"] == Value::Bool(true))
+        .then(|| daemon_says(&s["daemon_says"]))
+        .flatten();
+    let verification_failed = !daemon
+        && s["daemon_says"]["sticky"] == Value::Bool(true)
+        && s["daemon_says"]["text"] == "stopped: verification failed";
     let (state, icon) = if removed {
         (tr("Removed from the account"), Some(name::WARNING))
+    } else if let Some(said) = sticky_stop.clone() {
+        said
     } else if !daemon {
         (tr("Not syncing"), Some(name::WARNING))
+    } else if waiting_approval {
+        (tr("Waiting to be approved on another computer"), Some(name::WARNING))
     } else if let Some(said) = daemon_says(&s["daemon_says"]) {
         said
+    } else if offline {
+        (tr("Offline"), Some(name::OFFLINE))
     } else if fresh {
         (tr("Up to date"), Some(name::CHECK))
     } else if synced_at.is_some() {
@@ -2083,11 +2164,16 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     } else {
         place.trim().to_string()
     };
+    let my_fp = text(&s["this_device"]["fingerprint"]);
     let status = row(
         &state,
         &if removed {
             tr("This computer was removed from the account. Its files here stay as they are.")
-        } else if s["offline"] == Value::Bool(true) {
+        } else if verification_failed {
+            tr("Your storage returned data that couldn't be verified. Check your storage before restarting sync.")
+        } else if waiting_approval && !my_fp.is_empty() {
+            tr!("Approve this fingerprint on another computer: {}", my_fp)
+        } else if offline {
             tr("Your storage can't be reached: this is how things stood when it last could")
         } else if daemon {
             tr!("{} · in {}", synced, status_place)
@@ -2097,6 +2183,15 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     );
     if let Some(icon) = icon {
         status.add_prefix(&omui::icon(icon));
+    }
+    if waiting_approval && !my_fp.is_empty() {
+        let copy = button(&tr("Copy"), Some("flat"));
+        let (ui2, fp) = (ui.clone(), my_fp.clone());
+        copy.connect_clicked(move |_| {
+            ui2.window.clipboard().set_text(&fp);
+            ui2.toast(&tr("Copied"));
+        });
+        status.add_suffix(&copy);
     }
     if !daemon && !removed {
         let start = button(&tr("Start"), Some("suggested-action"));
@@ -2119,6 +2214,41 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     show.connect_clicked(move |_| show_deleted(&ui2));
     deleted.add_suffix(&show);
     column.append(&sync.widget);
+    let noisy = array(&s["noisy"]);
+    if !noisy.is_empty() {
+        let g = Group::new(
+            &tr("Changing often"),
+            &tr("Synced every 30 minutes so they don't pile up versions."),
+        );
+        for n in noisy {
+            let on_disk = text(&n["on_disk"]);
+            let rel = text(&n["path"]);
+            let shown = if !on_disk.is_empty() {
+                short_path(&on_disk)
+            } else {
+                rel.clone()
+            };
+            let target = if !on_disk.is_empty() { on_disk } else { rel };
+            let pushes = n["pushes"].as_u64().unwrap_or(0);
+            let sub = if pushes > 0 {
+                trn!("Changed {n} times in an hour", pushes)
+            } else {
+                String::new()
+            };
+            let rw = row(&shown, &sub);
+            let stop = button(&tr("Stop Syncing"), Some("flat"));
+            let ui2 = ui.clone();
+            stop.connect_clicked(move |_| {
+                ui2.act(
+                    &["omacloud", "choose", "--", &target, "off"],
+                    &tr("Stopped syncing here"),
+                );
+            });
+            rw.add_suffix(&stop);
+            g.add(&rw.widget);
+        }
+        column.append(&g.widget);
+    }
     for g in &folder_groups {
         column.append(&g.widget);
     }
@@ -2145,7 +2275,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
                 .map_or_else(|| tr("None yet"), i18n::format_int),
         ),
         (
-            tr("Key epoch"),
+            tr("Encryption version"),
             s["epoch"].as_i64().map_or_else(|| tr("No key yet"), i18n::format_int),
         ),
     ] {
@@ -2263,20 +2393,40 @@ fn upgrade(ui: &Rc<Ui>) {
     dialog.present(&ui.window);
 }
 
-/// Move an active 100 GB subscription up to 500 GB, with Stripe prorating the rest of the month.
+/// Move an active 100 GB subscription up to 500 GB, preserving the current billing cycle
+/// (monthly or yearly) unless the user opts to switch to yearly.
 fn upgrade_to_500gb(ui: &Rc<Ui>) {
+    let dialog = Dialog::new(Some(""), Some(""));
+    dialog.add_response("cancel", "");
+    dialog.set_response_translated("cancel", "Cancel");
+    dialog.add_response("upgrade", "");
+    dialog.set_response_translated("upgrade", "Upgrade");
+    dialog.set_response_appearance("upgrade", Appearance::Suggested);
+    dialog.set_close_response("cancel");
+    dialog.bind(|dialog| {
+        dialog.set_heading(&tr("Move to 500 GB?"));
+        dialog.set_body(&tr(
+            "500 GB for $99 a year ($9.99/mo), matching your current billing cycle. Stripe prorates the difference \
+             for the rest of this billing period.",
+        ));
+    });
+    let (row, yearly_sw) = omui::switch_row(&tr("Switch to yearly ($99/yr, save 18%)"), "", false);
+    let group = Group::new("", "");
+    group.add(&row.widget);
+    dialog.set_extra_child(Some(group.widget.upcast_ref()));
     let ui2 = ui.clone();
-    ui.confirm(
-        || tr("Move to 500 GB?"),
-        || tr("500 GB for $9.99 a month. Stripe charges the difference for the rest of this month."),
-        &[("upgrade", || tr("Upgrade"), Appearance::Suggested)],
-        move |_| {
-            ui2.act(
-                &["omacloud", "subscribe", "--plan", "500gb", "--yes"],
-                &tr("Upgraded to 500 GB"),
-            );
-        },
-    );
+    dialog.connect_response(move |_, id| {
+        if id != "upgrade" {
+            return;
+        }
+        let mut args = vec!["omacloud", "subscribe", "--plan", "500gb"];
+        if yearly_sw.is_active() {
+            args.push("--yearly");
+        }
+        args.push("--yes");
+        ui2.act(&args, &tr("Upgraded to 500 GB"));
+    });
+    dialog.present(&ui.window);
 }
 
 /// Stripe's page for the card or ending the subscription, once what ending it
@@ -2293,8 +2443,8 @@ fn manage(ui: &Rc<Ui>) {
             || {
                 tr(
                     "Stripe's page changes the card or ends the subscription. If it ends while your storage holds \
-                     more than the free 1 GB, that storage is deleted when the month you paid for is over. The files \
-                     on your computers stay.",
+                     more than the free 1 GB, that storage is deleted when your current billing period ends. The \
+                     files on your computers stay.",
                 )
             },
             &[("open", || tr("Open Stripe"), Appearance::Suggested)],
@@ -2303,12 +2453,32 @@ fn manage(ui: &Rc<Ui>) {
     });
 }
 
+/// Format an ISO 8601 timestamp from `omacloud deleted` as a localized date.
+fn deleted_when(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let dt = glib::DateTime::from_iso8601(raw, None).ok()?;
+    let local = dt.to_local().unwrap_or(dt);
+    Some(i18n::format_date(&local))
+}
+
+/// Subtitle for one Recently Deleted row.
+fn deleted_subtitle(deleted_at: &str, device: &str, size: u64) -> String {
+    match deleted_when(deleted_at) {
+        Some(when) => tr!("{0} · from {1} · {2}", when, device, human(size)),
+        None => tr!("From {} · {}", device, human(size)),
+    }
+}
+
 /// Files deleted in the last 30 days, each with a button that writes its
 /// last version back where it was.
 fn show_deleted(ui: &Rc<Ui>) {
     struct DeletedRow {
         row: Row,
         button: gtk::Button,
+        busy: Rc<Cell<bool>>,
+        deleted_at: String,
         device: String,
         size: u64,
     }
@@ -2339,11 +2509,13 @@ fn show_deleted(ui: &Rc<Ui>) {
         dialog.bind(move |_| {
             say();
             let put_label = tr("Put Back");
+            let putting_label = tr("Putting back…");
             let mut entries = entries.borrow_mut();
             entries.retain(|e| e.row.widget.parent().is_some());
             for e in entries.iter() {
-                e.row.set_subtitle(&tr!("Deleted on {} · {}", e.device, human(e.size)));
-                e.button.set_label(&put_label);
+                e.row.set_subtitle(&deleted_subtitle(&e.deleted_at, &e.device, e.size));
+                e.button
+                    .set_label(if e.busy.get() { &putting_label } else { &put_label });
             }
         });
     }
@@ -2363,7 +2535,7 @@ fn show_deleted(ui: &Rc<Ui>) {
         let words: fn() -> String = if files.is_empty() {
             || tr("Nothing was deleted in the last 30 days.")
         } else {
-            || tr("Put Back writes the last version where it was. Older versions stay under `omacloud versions`.")
+            || tr("Put Back restores the last version where it was.")
         };
         *note.borrow_mut() = Box::new(words);
         say();
@@ -2388,7 +2560,8 @@ fn show_deleted(ui: &Rc<Ui>) {
                     };
                     let size = f["size"].as_u64().unwrap_or(0);
                     let device = text(&f["device"]);
-                    let rw = row(&text(&f["relative"]), &tr!("Deleted on {} · {}", device, human(size)));
+                    let deleted_at = text(&f["deleted_at"]);
+                    let rw = row(&text(&f["relative"]), &deleted_subtitle(&deleted_at, &device, size));
                     let put = button(&put_label, Some("flat"));
                     // weak ref to the row avoids a list -> row -> button -> list/row cycle
                     let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries.clone());
@@ -2397,11 +2570,19 @@ fn show_deleted(ui: &Rc<Ui>) {
                     // is removed, to nowhere. So a press while one runs does nothing, and the keyboard is moved on to the
                     // next row before this one goes, where someone at the keyboard goes on.
                     let busy = Rc::new(Cell::new(false));
-                    put.connect_clicked(move |_| {
-                        if busy.replace(true) {
+                    let (busy2, put_weak) = (busy.clone(), put.downgrade());
+                    put.connect_clicked(move |btn| {
+                        if busy2.replace(true) {
                             return;
                         }
-                        let (ui, rw, busy, entries) = (ui.clone(), rw2.clone(), busy.clone(), entries2.clone());
+                        btn.set_label(&tr("Putting back…"));
+                        let (ui, rw, busy, entries, put_weak) = (
+                            ui.clone(),
+                            rw2.clone(),
+                            busy2.clone(),
+                            entries2.clone(),
+                            put_weak.clone(),
+                        );
                         cli_then(
                             &["omacloud", "restore", "--at", &version, "--to", &path, "--", &path],
                             Vec::new(),
@@ -2419,6 +2600,9 @@ fn show_deleted(ui: &Rc<Ui>) {
                                 }
                                 Err(e) => {
                                     busy.set(false);
+                                    if let Some(btn) = put_weak.upgrade() {
+                                        btn.set_label(&tr("Put Back"));
+                                    }
                                     ui.toast(&e.shown());
                                 }
                             },
@@ -2429,6 +2613,8 @@ fn show_deleted(ui: &Rc<Ui>) {
                     entries.borrow_mut().push(DeletedRow {
                         row: rw,
                         button: put.clone(),
+                        busy,
+                        deleted_at,
                         device,
                         size,
                     });
@@ -2668,19 +2854,68 @@ fn show_web_link(ui: &Rc<Ui>) {
             }
             _ = cr.fill();
         });
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        content.set_halign(gtk::Align::Center);
+        content.append(&picture);
+        let countdown = gtk::Label::builder()
+            .css_classes(["dim-label", "numeric"])
+            .halign(gtk::Align::Center)
+            .build();
+        let left = Rc::new(Cell::new(300u32));
+        let format_left = |secs: u32| {
+            if secs == 0 {
+                tr("Link expired")
+            } else {
+                tr!("Expires in {}", format!("{}:{:02}", secs / 60, secs % 60))
+            }
+        };
+        countdown.set_label(&format_left(left.get()));
+        content.append(&countdown);
         let dialog = Dialog::new(Some(""), Some(""));
         dialog.set_heading_translated("Open on a phone");
         dialog.set_body_translated(
             "Point your phone's camera at this. Your files open in its browser, read straight from your storage. It \
              works for five minutes, or until you close this.",
         );
-        show_only(&dialog, &picture);
+        show_only(&dialog, &content);
         dialog.add_response("copy", "");
         dialog.set_response_translated("copy", "Copy Link");
         dialog.add_response("close", "");
         dialog.set_response_translated("close", "Done");
         dialog.set_response_appearance("close", Appearance::Suggested);
         dialog.set_close_response("close");
+        {
+            let (left, countdown) = (left.clone(), countdown.downgrade());
+            dialog.bind(move |_| {
+                if let Some(label) = countdown.upgrade() {
+                    label.set_label(&format_left(left.get()));
+                }
+            });
+        }
+        {
+            let (weak_dialog, weak_pic, weak_label, left) = (
+                dialog.downgrade(),
+                picture.downgrade(),
+                countdown.downgrade(),
+                left.clone(),
+            );
+            glib::timeout_add_seconds_local(1, move || {
+                let (Some(dialog), Some(label)) = (weak_dialog.upgrade(), weak_label.upgrade()) else {
+                    return glib::ControlFlow::Break;
+                };
+                let next = left.get().saturating_sub(1);
+                left.set(next);
+                label.set_label(&format_left(next));
+                if next == 0 {
+                    if let Some(pic) = weak_pic.upgrade() {
+                        pic.set_opacity(0.25);
+                    }
+                    dialog.set_response_enabled("copy", false);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        }
         let ui3 = ui2.clone();
         dialog.connect_response(move |_, id| {
             if id == "copy" {
@@ -2694,6 +2929,35 @@ fn show_web_link(ui: &Rc<Ui>) {
         });
         dialog.present(&ui2.window);
     });
+}
+
+/// A flat icon button that opens `path` in the default file manager.
+fn open_folder_button(ui: &Rc<Ui>, path: &str, name: &str) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .icon_name(name::FOLDER_OPEN)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    let tip = tr!("Open {}", name);
+    b.set_tooltip_text(Some(&tip));
+    b.update_property(&[gtk::accessible::Property::Label(&tip)]);
+    let (ui, path) = (ui.clone(), path.to_string());
+    b.connect_clicked(move |_| {
+        let ui = ui.clone();
+        run_then(&["xdg-open", &path], move |r| {
+            if let Err(e) = r {
+                ui.toast(&e.shown());
+            }
+        });
+    });
+    b
+}
+
+/// Inserts `before` directly ahead of `anchor` inside its parent box (keeping switches aligned).
+fn insert_before_suffix(before: &impl IsA<gtk::Widget>, anchor: &impl IsA<gtk::Widget>) {
+    if let Some(parent) = anchor.parent() {
+        before.insert_before(&parent, Some(anchor));
+    }
 }
 
 /// The folders every Omarchy computer has, in their usual order. They are
@@ -2741,6 +3005,10 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
     });
     let folder_row = |(name, path, state): (String, String, &'static str)| {
         let (r, switch) = omui::switch_row(&name, "", state == "synced");
+        if state == "synced" || std::path::Path::new(&path).is_dir() {
+            let open = open_folder_button(ui, &path, &name);
+            insert_before_suffix(&open, &switch);
+        }
         let resetting = Rc::new(Cell::new(false));
         let (ui2, name2, resetting2) = (ui.clone(), name.clone(), resetting.clone());
         switch.connect_state_set(move |sw, want| {
@@ -2787,11 +3055,8 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
         subtitle_with_size(ui, &r, &path, again);
         r
     };
-    let folders_group = Group::new(
-        &tr("Folders"),
-        &tr("Each one is the same on all your computers that sync it."),
-    );
-    if s["repo"]["kind"] != "gdrive" {
+    let folders_group = Group::new(&tr("Folders"), "");
+    if matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox")) {
         folders_group.set_header_suffix(Some(phone_button(ui).upcast_ref()));
     }
     for r in rows {
@@ -2828,7 +3093,12 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
             let parent_synced = h["parent_synced"].as_bool().unwrap_or(true);
             if parent_synced {
                 let (ui2, name2) = (ui.clone(), name.clone());
-                let r = switch_row(&name, syncing, move |want| {
+                let (r, sw) = omui::switch_row(&name, "", syncing);
+                if syncing || std::path::Path::new(&path).is_dir() {
+                    let open = open_folder_button(ui, &path, &name);
+                    insert_before_suffix(&open, &sw);
+                }
+                sw.connect_state_set(move |_, want| {
                     let word = if want { "sync" } else { "off" };
                     let toast = if want {
                         tr("Syncing")
@@ -2836,6 +3106,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                         tr("Stopped syncing here")
                     };
                     ui2.act(&["omacloud", "choose", "--", &name2, word], &toast);
+                    glib::Propagation::Stop
                 });
                 subtitle_with_size(ui, &r, &path, again);
                 other.add(&r.widget);
@@ -2882,7 +3153,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
 /// large home directories never stall day-1 sync while Omarchy settings sync immediately.
 /// Returns the group and what to add to `omacloud init`.
 fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Group, impl Fn() -> Vec<String> + use<>) {
-    let g = Group::new(&tr("What to sync"), &tr("You can change these any time."));
+    let g = Group::new(&tr("What to sync"), "");
     let home = std::env::var("HOME").unwrap_or_default();
     let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let dirs = std::fs::read_to_string(format!("{config_home}/user-dirs.dirs")).unwrap_or_default();
@@ -2940,9 +3211,32 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Group, impl Fn() -> Vec<
 
 fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let (page, column) = page();
+    let me = &s["this_device"];
+    let is_member = me["role"] == "member";
+    let is_waiting = me["role"] == "waiting";
+
+    if is_waiting {
+        let fp = text(&me["fingerprint"]);
+        let g = Group::new(
+            &tr("Waiting for approval"),
+            &tr("On a computer that already syncs, open Devices and approve the request matching this fingerprint."),
+        );
+        let rw = row(&tr("This device's fingerprint"), &fp);
+        if !fp.is_empty() {
+            let copy = button(&tr("Copy"), Some("flat"));
+            let ui2 = ui.clone();
+            copy.connect_clicked(move |_| {
+                ui2.window.clipboard().set_text(&fp);
+                ui2.toast(&tr("Copied"));
+            });
+            rw.add_suffix(&copy);
+        }
+        g.add(&rw.widget);
+        column.append(&g.widget);
+    }
 
     let requests = array(&s["requests"]);
-    if !requests.is_empty() {
+    if is_member && !requests.is_empty() {
         let g = Group::new(
             &tr("Asking to join"),
             &tr("Approve a device only if it shows the same fingerprint."),
@@ -2976,25 +3270,30 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         column.append(&g.widget);
     }
 
-    let me = &s["this_device"];
+    let is_path = s["repo"]["kind"] == "path";
     let g = Group::new(
         &tr("Devices"),
-        &if me["role"] == "waiting" {
-            tr("This device is waiting for approval.")
+        &if is_member && is_path {
+            tr("To add another computer, choose Use My Own Storage → A Drive or NAS with the same folder.")
         } else {
             String::new()
         },
     );
-    if me["role"] == "member" {
+    if is_member && !is_path {
         let add = button(&tr("Show Join Code"), Some("flat"));
         let ui2 = ui.clone();
         add.connect_clicked(move |_| show_join_code(&ui2));
         g.set_header_suffix(Some(add.upcast_ref()));
     }
-    let storage_kind = match s["repo"]["kind"].as_str() {
-        Some("dropbox") => StorageKind::Dropbox,
-        Some("gdrive") => StorageKind::Gdrive,
-        _ => StorageKind::Bucket,
+    let storage_kind = if s["storage"].is_object() {
+        StorageKind::Hosted
+    } else {
+        match s["repo"]["kind"].as_str() {
+            Some("dropbox") => StorageKind::Dropbox,
+            Some("gdrive") => StorageKind::Gdrive,
+            Some("path") => StorageKind::Folder,
+            _ => StorageKind::Bucket,
+        }
     };
     for d in array(&s["devices"]) {
         let (name, fp) = (text(&d["name"]), text(&d["fingerprint"]));
@@ -3003,7 +3302,7 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
             let tag = gtk::Label::new(Some(&tr("This device")));
             tag.add_css_class("dim-label");
             rw.add_suffix(&tag);
-        } else {
+        } else if is_member {
             let remove = button(&tr("Remove…"), Some("flat"));
             let ui2 = ui.clone();
             remove.connect_clicked(move |_| {
@@ -3058,6 +3357,8 @@ fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
 
 #[derive(Clone, Copy)]
 enum StorageKind {
+    Hosted,
+    Folder,
     Bucket,
     Dropbox,
     Gdrive,
@@ -3075,19 +3376,21 @@ fn cut_off(ui: &Rc<Ui>, argv: &[&str], storage: StorageKind) {
             "Changing your keys, which uploads everything again. Google Drive then asks you in your browser to allow \
              Omacloud once more.",
         ),
-        StorageKind::Bucket => tr("Changing your keys, which uploads everything again."),
+        StorageKind::Hosted | StorageKind::Folder | StorageKind::Bucket => {
+            tr("Changing your keys, which uploads everything again.")
+        }
     };
     let done = match storage {
+        StorageKind::Hosted => tr("Removed. Your keys were rotated and your other computers switch automatically."),
+        StorageKind::Folder => tr("Removed. Your keys were rotated so it can't read anything new."),
         StorageKind::Dropbox => tr("Removed. It's cut off once your other computers have switched"),
         StorageKind::Gdrive => tr("Removed. Google Drive cut it off; allow Omacloud again on your other computers"),
         StorageKind::Bucket => tr("Removed. Now make a new key at your provider, and run omacloud bucket set-key"),
     };
-    let busy = waiting(ui, wait);
-    let ui = ui.clone();
-    cli_then(argv, Vec::new(), move |removed| {
-        busy.force_close();
-        ui.toast(&removed.map_or_else(|e| e.shown(), |_| done));
-        ui.refresh();
+    let ui2 = ui.clone();
+    run_stoppable_waiting(ui, argv, Vec::new(), wait, move |removed| {
+        ui2.toast(&removed.map_or_else(|e| e.shown(), |_| done));
+        ui2.refresh();
     });
 }
 
@@ -3145,10 +3448,9 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let g = Group::new(
         &tr("Omarchy settings"),
         &tr(
-            "The shared files in Omarchy's dots manifest (bindings, look and feel, terminals, shell), AI agents' \
-             settings and skills, Chromium's bookmarks and settings, and saved Wi-Fi networks. Ones about the \
-             computer, like monitors, are backed up only; sign-in files are off. API keys written into settings \
-             files sync with them, encrypted.",
+            "Shared Omarchy config (bindings, look and feel, terminals, shell), AI agents' settings and skills, \
+             Chromium's bookmarks and settings, and saved Wi-Fi networks. Machine-specific files like monitors are \
+             backed up only; sign-in tokens stay on this computer. API keys inside settings files sync encrypted.",
         ),
     );
     let ui2 = ui.clone();
@@ -3160,9 +3462,9 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
         }
     });
     g.add(&sw.widget);
-    // why it stands down is the CLI's, in its English
+    // why it is paused is the CLI's, in its English
     if let Some(why) = st["dormant"].as_str().filter(|_| on) {
-        g.add(&row(&tr("Standing down"), why).widget);
+        g.add(&row(&tr("Paused"), why).widget);
     }
     column.append(&g.widget);
 
@@ -3228,7 +3530,7 @@ fn state_label(group: &str, state: &str) -> String {
         ("chromium", "waiting") => tr("Waiting for Chromium to close"),
         (_, "waiting") => tr("Waiting to apply"),
         (_, "install") => tr("Extensions to install"),
-        (_, "settled") => tr("Edits settled"),
+        (_, "settled") => tr("Merged"),
         (_, "refused") => tr("Not applied"),
         (_, "failed") => tr("Can't write"),
         (_, "conflict") => tr("Choose below"),
@@ -3293,7 +3595,7 @@ fn secrets(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     if s["settings"]["on"].as_bool() != Some(true) {
         let g = Group::new(
             &tr("Secrets"),
-            &tr("ssh and gpg keys and tokens travel with settings sync. Turn it on under Omarchy."),
+            &tr("SSH and GPG keys and tokens travel with settings sync. Turn it on under Omarchy."),
         );
         column.append(&g.widget);
         column.append(&if_you_lose_everything().widget);
@@ -3361,7 +3663,7 @@ fn code_entry() -> (Group, gtk::PasswordEntry) {
 fn change_word(action: &str) -> String {
     match action {
         "replace" => tr("Replace"),
-        "write" => tr("Write"),
+        "new" | "write" => tr("Write"),
         other => other.to_string(),
     }
 }
@@ -3714,10 +4016,11 @@ fn show_text(ui: &Rc<Ui>, heading: impl Fn() -> String + 'static, body: impl Fn(
     dialog.set_response_translated("copy", "Copy");
     dialog.set_response_appearance("copy", Appearance::Suggested);
     dialog.set_close_response("close");
-    let (window, content) = (ui.window.clone(), content.to_string());
+    let (ui2, content) = (ui.clone(), content.to_string());
     dialog.connect_response(move |_, id| {
         if id == "copy" {
-            window.clipboard().set_text(&content);
+            ui2.window.clipboard().set_text(&content);
+            ui2.toast(&tr("Copied"));
         }
     });
     dialog.present(&ui.window);

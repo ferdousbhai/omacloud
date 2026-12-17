@@ -14,10 +14,6 @@ use std::{
 
 use omacloud_core::{Engine, fingerprint};
 
-/// How often to look for join requests; the change feed only wakes the
-/// daemon for new versions.
-const REQUESTS_EVERY: Duration = Duration::from_secs(60);
-
 /// How often to look for new folders in home: one directory listing.
 const FOLDERS_EVERY: Duration = Duration::from_secs(10);
 
@@ -57,26 +53,11 @@ fn changed_since(path: &Path) -> Option<Duration> {
     then.elapsed().ok()
 }
 
-/// The message of a failed command's JSON error line on stderr (the last line
-/// after any warnings).
-fn failure(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    text.lines()
-        .rev()
-        .find_map(|line| {
-            serde_json::from_str::<serde_json::Value>(line.trim())
-                .ok()
-                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-        })
-        .unwrap_or_default()
-}
-
 pub struct Alerts {
     /// The config to open the Omacloud app with, when it isn't the default.
     config: Option<PathBuf>,
     requests: BTreeSet<String>,
     held: BTreeSet<PathBuf>,
-    requests_at: Option<Instant>,
     key_refused: bool,
     clock_wrong: bool,
     storage_full: bool,
@@ -134,7 +115,6 @@ impl Alerts {
             config: config.map(Path::to_path_buf),
             requests: BTreeSet::new(),
             held: BTreeSet::new(),
-            requests_at: None,
             key_refused: false,
             clock_wrong: false,
             storage_full: false,
@@ -143,7 +123,7 @@ impl Alerts {
     }
 
     /// Announce what is new since the last look.
-    pub fn check(&mut self, engine: &mut Engine) {
+    pub fn check(&mut self, engine: &mut Engine, requests: Option<&[omacloud_core::JoinRequest]>) {
         let held = engine.held_settings();
         self.held.retain(|p| held.contains(p));
         for path in held {
@@ -158,11 +138,7 @@ impl Alerts {
                 );
             }
         }
-        if self.requests_at.is_some_and(|t| t.elapsed() < REQUESTS_EVERY) {
-            return;
-        }
-        self.requests_at = Some(Instant::now());
-        let Ok(requests) = engine.requests() else {
+        let Some(requests) = requests else {
             return;
         };
         self.requests.retain(|d| requests.iter().any(|r| r.device == *d));
@@ -194,6 +170,26 @@ impl Alerts {
                 "--",
                 "This device was removed",
                 "Another device removed it from the account, so it has stopped syncing. Your files here stay.",
+            ])
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Say that sync stopped because storage data could not be verified. Waits
+    /// for `notify-send` to hand it over, since the daemon exits right after.
+    pub fn unverified(&self) {
+        if notifications_muted() {
+            return;
+        }
+        _ = Command::new("notify-send")
+            .args([
+                "--app-name=Omacloud",
+                "--icon=omacloud",
+                "--urgency=critical",
+                "--",
+                "Sync stopped: couldn't verify your account",
+                "Your storage returned data that couldn't be verified, so syncing stopped to protect your files. Open \
+                 Omacloud to check.",
             ])
             .stderr(Stdio::null())
             .status();
@@ -270,54 +266,18 @@ impl Alerts {
         }
         let held = |n: &String| home.join(n).join(omacloud_core::sync::HELD_MARKER).is_file();
         for name in fresh.into_iter().filter(|n| !synced.contains(n) && !held(n)) {
-            self.offer_folder(home, &name);
+            self.offer_folder(&name);
         }
     }
 
-    /// Clicking the notification is its `default` action: the only one
-    /// Omarchy's shell runs, as it shows no buttons.
-    fn offer_folder(&self, home: &Path, name: &str) {
-        if notifications_muted() {
-            return;
-        }
-        let (name, path) = (name.to_string(), home.join(name));
-        let config = self.config.clone();
-        std::thread::spawn(move || {
-            let Ok(out) = Command::new("notify-send")
-                .args([
-                    "--app-name=Omacloud",
-                    "--icon=omacloud",
-                    // as long as Omarchy's shell shows one
-                    "--expire-time=30000",
-                    &format!("--action=default=Sync {name}"),
-                    "--",
-                    &format!("Sync {name}?"),
-                    &format!("~/{name} is new on this computer. Click to sync it on all your computers."),
-                ])
-                .stderr(Stdio::null())
-                .output()
-            else {
-                return;
-            };
-            if String::from_utf8_lossy(&out.stdout).trim() != "default" {
-                return;
-            }
-            let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
-            let mut add = Command::new(me);
-            add.args(["folders", "add", "--json", "--"]).arg(&path);
-            if let Some(config) = config {
-                add.env("OMACLOUD_CONFIG", config);
-            }
-            let (summary, body) = match add.stdin(Stdio::null()).output() {
-                Ok(out) if out.status.success() => (format!("{name} now syncs"), String::new()),
-                Ok(out) => (format!("{name} couldn't be added"), failure(&out.stderr)),
-                Err(e) => (format!("{name} couldn't be added"), e.to_string()),
-            };
-            _ = Command::new("notify-send")
-                .args(["--app-name=Omacloud", "--icon=omacloud", "--", &summary, &body])
-                .stderr(Stdio::null())
-                .status();
-        });
+    /// Clicking the notification opens Overview so the user sees the folder's
+    /// size and chooses consciously instead of auto-syncing on a stray click.
+    fn offer_folder(&self, name: &str) {
+        self.show(
+            &format!("Sync {name}?"),
+            &format!("~/{name} is new on this computer. Click to open Omacloud and choose whether to sync it."),
+            "overview",
+        );
     }
 
     /// Say that files came from another device: what iCloud never does and a
@@ -515,10 +475,10 @@ fn refused_words(kind: &str) -> &'static str {
             "Google Drive turned this device away. If Omacloud was allowed again from another device, run omacloud \
              bucket set-key --here-only to allow it here too."
         }
-        // the site's daily check takes back the key of free storage holding far more than its 1 GB
         "omacloud" => {
-            "Omacloud's storage turned this device away, as it holds more than three times the free 1 GB. Subscribe \
-             with omacloud subscribe --plan 100gb, and every computer gets back in by itself within minutes."
+            "Omacloud's storage turned this device away (usually when free 1 GB storage is well over quota, or a key \
+             was rotated). Open Omacloud or run omacloud subscribe --plan 100gb if needed; otherwise this computer \
+             reconnects by itself within minutes."
         }
         _ => {
             "Your bucket refused this device's key. If the key was changed while this device was away, run omacloud \

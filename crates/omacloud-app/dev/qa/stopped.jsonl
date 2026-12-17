@@ -1,0 +1,8 @@
+# The daemon stopped with a sticky verification failure: Overview explains why instead of saying generic Not syncing.
+# dev/qa.sh target/debug/omacloud-app dev/qa/stopped.jsonl [directory for the shots]
+# state: stopped
+
+{"do":"wait","role":"label","name":"Sync stopped: couldn't verify your account","visible":true}
+{"do":"wait","role":"label","name":"Your storage returned data that couldn't be verified. Check your storage before restarting sync.","visible":true}
+{"do":"shot","path":"stopped-verification.png"}
+{"do":"quit"}

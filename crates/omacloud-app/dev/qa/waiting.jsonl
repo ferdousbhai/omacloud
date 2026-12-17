@@ -1,0 +1,18 @@
+# This computer is waiting for approval on another computer: Overview and Devices both show its fingerprint with Copy,
+# and member-only controls (Approve…, Show Join Code, Remove…) are hidden.
+# dev/qa.sh target/debug/omacloud-app dev/qa/waiting.jsonl [directory for the shots]
+# state: waiting
+
+{"do":"wait","role":"label","name":"Waiting to be approved on another computer","visible":true}
+{"do":"wait","role":"button","name":"Copy","visible":true}
+{"do":"shot","path":"waiting-overview.png"}
+{"do":"click","role":"toggle-button","name":"Devices"}
+{"do":"wait","role":"group","name":"Waiting for approval","visible":true}
+{"do":"wait","role":"list-item","name":"This device's fingerprint","visible":true}
+{"do":"wait","role":"button","name":"Approve…","visible":false}
+{"do":"wait","role":"button","name":"Show Join Code","visible":false}
+{"do":"wait","role":"button","name":"Remove…","visible":false}
+{"do":"shot","path":"waiting-devices.png"}
+{"do":"click","role":"button","name":"Copy"}
+{"do":"wait","toasts":["Copied"]}
+{"do":"quit"}

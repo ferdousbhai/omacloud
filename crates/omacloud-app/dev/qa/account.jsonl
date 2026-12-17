@@ -8,8 +8,10 @@
 
 # The overview, once the status has answered.
 {"do":"wait","role":"list-item","name":"Documents","visible":true}
+{"do":"wait","role":"button","name":"Open Documents","visible":true}
 {"do":"wait","focus":{"role":"toggle-button","name":"Overview"}}
 {"do":"shot","path":"overview.png"}
+{"do":"click","role":"button","name":"Open Documents"}
 
 # Folders, from the keyboard: stopping one asks first, and Escape cancels and leaves its switch on; Stop Syncing stops
 # it. One that is off and one of home's other folders start at once; Omarchy settings go off and on.

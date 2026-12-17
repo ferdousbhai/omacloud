@@ -1,0 +1,12 @@
+# A noisy file throttled to every 30 minutes shows on Overview with a one-click Stop Syncing action.
+# dev/qa.sh target/debug/omacloud-app dev/qa/noisy.jsonl [directory for the shots]
+# state: noisy
+
+{"do":"wait","role":"group","name":"Changing often","visible":true}
+{"do":"wait","role":"list-item","name":"~/Work/dev.log","visible":true}
+{"do":"wait","role":"label","name":"Changed 14 times in an hour","visible":true}
+{"do":"shot","path":"noisy-overview.png"}
+{"do":"click","role":"button","name":"Stop Syncing","in":{"role":"list-item","name":"~/Work/dev.log"}}
+{"do":"wait","toasts":["Stopped syncing here"]}
+{"do":"wait","role":"group","name":"Changing often","visible":false}
+{"do":"quit"}

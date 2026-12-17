@@ -18,7 +18,8 @@
 {"do":"key","keys":"Return"}
 {"do":"wait","focus":{"role":"combo-box","name":"Provider"}}
 
-# A folder on a drive or NAS takes no bucket and no key.
+# A folder on a drive or NAS takes no bucket and no key, and isn't called a bucket.
+{"do":"wait","role":"group","name":"Your drive or NAS","visible":true}
 {"do":"wait","role":"text-box","name":"Folder on it (/run/media/...)","visible":true}
 {"do":"wait","role":"text-box","name":"Bucket name","visible":false}
 {"do":"wait","role":"text-box","name":"Access key ID","visible":false}

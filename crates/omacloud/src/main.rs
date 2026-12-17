@@ -2411,9 +2411,19 @@ fn run(cli: Cli) -> Out {
                     .map(|u| (*u).to_string())
                     .collect()
             });
+            // On the free 1 GB hosted tier, default to no home folders unless explicitly
+            // passed via --folders (matching README and the desktop app) so large home
+            // folders don't immediately overflow the free tier on day 1.
+            let free_hosted_new = !recovering && hosted_initial.as_ref().is_some_and(|(p, _)| p == "free");
             let add = chosen
                 .map_or_else(
-                    || DEFAULT_FOLDERS.iter().map(|s| (*s).to_string()).collect(),
+                    || {
+                        if free_hosted_new {
+                            std::collections::BTreeSet::new()
+                        } else {
+                            DEFAULT_FOLDERS.iter().map(|s| (*s).to_string()).collect()
+                        }
+                    },
                     |c| c.into_iter().collect::<std::collections::BTreeSet<_>>(),
                 )
                 .into_iter()
@@ -2541,18 +2551,25 @@ fn run(cli: Cli) -> Out {
                             .human(format!("You're on the {size} plan already.")),
                     );
                 }
-                confirm(
-                    yes,
-                    "changing the plan",
-                    &format!(
-                        "Move your subscription to {size} of storage at {price} a {period}? Stripe charges or credits \
-                         the difference for the rest of this period."
-                    ),
-                )?;
+                let prompt = if yearly {
+                    format!(
+                        "Move your subscription to {size} of storage at {yearly_price} a year? Stripe charges or \
+                         credits the difference for the rest of this billing period."
+                    )
+                } else {
+                    format!(
+                        "Move your subscription to {size} of storage ({yearly_price}/yr if billed yearly, \
+                         {monthly}/mo if monthly)? Stripe charges or credits the difference for the rest of this \
+                         billing period."
+                    )
+                };
+                confirm(yes, "changing the plan", &prompt)?;
                 let said = plan.change(name, yearly)?;
                 refresh_storage_standing(&paths);
+                let actual_yearly = said["interval"].as_str() == Some("year") || yearly;
+                let (actual_price, actual_period) = plan_terms(monthly, yearly_price, actual_yearly);
                 return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
-                    "Your subscription is now {size} of storage at {price} a {period}."
+                    "Your subscription is now {size} of storage at {actual_price} a {actual_period}."
                 )));
             }
             if is_active {
@@ -2603,7 +2620,7 @@ fn run(cli: Cli) -> Out {
                     let stored = paths.hosted().exists() || plan.storage_paid() > 0;
                     let warning = if stored {
                         "Your files are kept in storage at Omacloud. If you end the subscription while it holds more \
-                         than the free 1 GB, that storage is deleted when the month you paid for is over, and the \
+                         than the free 1 GB, that storage is deleted when your current billing period ends, and the \
                          files in it can't be brought back. The files on your computers stay. To keep the versions \
                          and deleted files too, copy everything to storage of your own first: `omacloud export \
                          --to`.\n\n"
@@ -2636,7 +2653,11 @@ fn run(cli: Cli) -> Out {
                     refresh_storage_standing(&paths);
                     let human = if said["active"] == json!(true) {
                         match said["plan"].as_str().and_then(|p| storage_plan(Some(p)).ok()) {
-                            Some((_, size, price, _)) => format!("Subscribed ({size} plan, {price}/month)."),
+                            Some((_, size, monthly, yearly_price)) => match said["interval"].as_str() {
+                                Some("year") => format!("Subscribed ({size} plan, {yearly_price}/year)."),
+                                Some("month") => format!("Subscribed ({size} plan, {monthly}/month)."),
+                                _ => format!("Subscribed ({size} plan)."),
+                            },
                             None => "Subscribed.".to_string(),
                         }
                     } else if said["status"] == json!("none") && paths.hosted().exists() {
@@ -2782,11 +2803,11 @@ fn run(cli: Cli) -> Out {
             }
             let config = load(&paths)?;
             if config.coordinator != BUCKET {
-                return Err(
-                    fail::unsupported("this account keeps in step through a shared directory, not a bucket")
-                        .hint("other computers join with `omacloud init --repo <path> --coordinator <directory>`")
-                        .into(),
-                );
+                return Err(fail::unsupported(
+                    "this account keeps in step through a folder on a drive or NAS, not a bucket",
+                )
+                .hint("other computers join with `omacloud init --provider folder --path <folder>`")
+                .into());
             }
             let code = JoinCode {
                 repo: config.repo.clone(),
@@ -3256,6 +3277,13 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                 );
                 say!(out, "{}", leftover_text(&r));
                 rotated = json!({ "epoch": r.epoch, "snapshots": r.snapshots, "left": r.left });
+            } else if paths.hosted().exists() || config.coordinator != BUCKET {
+                say!(
+                    out,
+                    "It still holds the repository key it had. If the device is lost or not trusted, run \
+                     `omacloud devices revoke {} --lost` to rotate your keys.",
+                    fingerprint(&key)
+                );
             } else {
                 say!(
                     out,
@@ -3312,6 +3340,50 @@ fn devices(paths: &Paths, action: DevicesCmd) -> Out {
                         "The old Dropbox token is revoked once your other computers have switched."
                     );
                 }
+            } else if lost && paths.hosted().exists() {
+                let mut rotated_hosted = false;
+                if let Some(plan) = plan::Plan::read(&paths.subscription()) {
+                    match plan.storage() {
+                        Ok(made) => {
+                            if let (Ok(id), Ok(secret)) =
+                                (answered(&made, "access_key_id"), answered(&made, "secret_access_key"))
+                            {
+                                let new_key = Credentials::S3 {
+                                    access_key_id: id,
+                                    secret_access_key: secret,
+                                };
+                                if let Err(err) = leave_key(&plan, &e, &new_key) {
+                                    warn!("leaving the new hosted storage key for other computers: {err:#}");
+                                }
+                                let mut updated = config.clone();
+                                updated.repo.set_key(&new_key);
+                                if let Err(err) = save(paths, &updated) {
+                                    warn!("saving the new hosted storage key: {err:#}");
+                                } else {
+                                    rotated_hosted = true;
+                                }
+                            }
+                        }
+                        Err(err) => warn!("rotating hosted storage key: {err:#}"),
+                    }
+                }
+                if rotated_hosted {
+                    say!(
+                        out,
+                        "Rotated the hosted storage key. Your other computers switch automatically."
+                    );
+                } else {
+                    say!(
+                        out,
+                        "Your encryption keys were rotated so {name} can't read anything new."
+                    );
+                }
+            } else if lost && config.coordinator != BUCKET {
+                say!(
+                    out,
+                    "Your encryption keys were rotated so {name} can't read anything new. Remove its access to the \
+                     drive or NAS as well."
+                );
             } else if lost {
                 say!(
                     out,
@@ -4684,7 +4756,9 @@ fn status(paths: &Paths) -> Out {
         "noisy": noisy,
         "daemon": daemon,
         // the daemon's own line, as the bar shows it: paused, storage full, waiting to be approved...
-        "daemon_says": daemon.then(|| bar::said(&paths.data, paths.is_default())).flatten(),
+        // sticky lines (such as a verification stop) remain visible even after the daemon exits.
+        "daemon_says": bar::said(&paths.data, paths.is_default())
+            .filter(|v| daemon || v["sticky"] == json!(true)),
         "offline": offline,
     });
     Ok(Response::new(data, summary).human(out.trim_end()))

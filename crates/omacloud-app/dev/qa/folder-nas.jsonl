@@ -1,0 +1,12 @@
+# An account on a Drive or NAS: Open on a Phone… and Show Join Code are hidden because neither applies to a local path.
+# dev/qa.sh target/debug/omacloud-app dev/qa/folder-nas.jsonl [directory for the shots]
+# state: folder-nas
+
+{"do":"wait","role":"list-item","name":"Documents","visible":true}
+{"do":"wait","role":"button","name":"Open on a Phone…","visible":false}
+{"do":"shot","path":"folder-nas-overview.png"}
+{"do":"click","role":"toggle-button","name":"Devices"}
+{"do":"wait","role":"button","name":"Show Join Code","visible":false}
+{"do":"wait","role":"label","name":"To add another computer, choose Use My Own Storage → A Drive or NAS with the same folder.","visible":true}
+{"do":"shot","path":"folder-nas-devices.png"}
+{"do":"quit"}

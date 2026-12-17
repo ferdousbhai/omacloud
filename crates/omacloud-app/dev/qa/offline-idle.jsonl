@@ -1,0 +1,9 @@
+# Storage unreachable without a more specific daemon line: Overview says Offline rather than Up to date.
+# dev/qa.sh target/debug/omacloud-app dev/qa/offline-idle.jsonl [directory for the shots]
+# state: offline-idle
+
+{"do":"wait","role":"label","name":"Offline","visible":true}
+{"do":"wait","role":"label","name":"Up to date","visible":false}
+{"do":"wait","role":"label","name":"Your storage can't be reached: this is how things stood when it last could","visible":true}
+{"do":"shot","path":"offline-idle.png"}
+{"do":"quit"}
