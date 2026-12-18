@@ -1,6 +1,6 @@
 # Omacloud
 
-Zero-knowledge, end-to-end encrypted sync of files, [Omarchy](https://omarchy.org) desktop settings, AI agent configs, browser and Wi-Fi state, package lists, and SSH/GPG keys across Omarchy computers (x86_64 and aarch64). Built on plain restic repositories with key-rotation epochs, hash-chained device approvals, an in-browser WASM reader ([omacloud.computer](https://omacloud.computer/)), a GTK4 desktop app, an Omarchy bar widget, and a JSON-native CLI for AI agents.
+Zero-knowledge, end-to-end encrypted sync of files, [Omarchy](https://omarchy.org) desktop settings, AI agent configs, browser and Wi-Fi state, package lists, and SSH/GPG keys across Omarchy computers (x86_64 and aarch64). Built on plain restic repositories with key-rotation epochs, hash-chained device approvals, an in-browser WASM reader ([omacloud.computer](https://omacloud.computer/)), a built-in OAuth 2.1 MCP server to chat with your synced files from Gemini, Claude, or Codex on your phone, a GTK4 desktop app, an Omarchy bar widget, and a JSON-native CLI for AI agents.
 
 1 GB free on Omacloud's hosted storage, or free on your own Google Drive (Google One), Dropbox, S3-compatible bucket (Cloudflare R2, Hetzner, AWS S3, MinIO, SeaweedFS), or local drive/NAS. No account with us on your own storage, no analytics, and `omacloud export` restores everything with plain `restic` or `rustic`.
 
@@ -92,14 +92,14 @@ omacloud secrets restore --from laptop --yes               # SSH/GPG keys (promp
 
 - **Versions:** kept 30 days (every version for 24h, hourly for 7d, daily to 30d). `omacloud versions <path>`, `omacloud restore <path> --at <n> [--to <dest>]`, and `omacloud deleted` (or Recently Deleted in Overview).
 - **Browser ([omacloud.computer](https://omacloud.computer/)):** static WASM reader decrypting directly in the tab (Files, Photos, Recents). Nothing stays signed in; closing the tab or pressing Lock clears keys. Open on a phone via `omacloud web-link` (or Open on a Phone in the app): 5-minute QR/link carrying keys in the URL `#` fragment (never sent to the server), supporting uploads up to 100 MB (a running computer ingests them within ~1 min). `omacloud web-code` prints a persistent read-only code. Buckets need a CORS rule ([docs/providers.md](docs/providers.md#reading-in-a-browser)); Dropbox needs nothing; Google Drive supports `web-code` read-only (no web links or uploads).
-- **Remote AI apps on your phone (Gemini, Claude, ChatGPT):** run a local Streamable HTTP + OAuth 2.1 MCP server on your Omarchy machine (`127.0.0.1:7432`) and expose it through a tunnel you control — encryption keys and secrets never leave your machine:
+- **Chat with your files from your phone (Gemini, Claude, Codex, ChatGPT):** run a local Streamable HTTP + OAuth 2.1 MCP server on your Omarchy machine (`127.0.0.1:7432`) and expose it through a tunnel you control; encryption keys and secrets never leave your machine:
   ```sh
   omacloud mcp init --enable                  # or --pair-only (10-min codes only) or --read-only
   tailscale funnel --bg 7432                  # or --https=8443 7432 if port 443 is busy
   # or: cloudflared tunnel --url http://127.0.0.1:7432
   omacloud mcp pair                           # mint a 10-minute one-time approval code
   ```
-  Add `https://<your-tunnel-host>/mcp` in Gemini (`gemini.google.com` -> Settings -> Connected Apps -> Add a custom app; syncs automatically to the Android/iOS Gemini app) or Claude Connectors. Access is sandboxed strictly to your synced folders (hidden files, symlinks, `.omacloud`, excluded subfolders, and SSH/GPG secrets are always blocked). Manage or revoke anytime with `omacloud mcp status` and `omacloud mcp revoke <id|--all>`.
+  Add `https://<your-tunnel-host>/mcp` in Gemini (`gemini.google.com` -> Settings -> Connected Apps -> Add a custom app; syncs to the Android/iOS Gemini app), Claude (`claude.ai` -> Settings -> Connectors -> Add custom connector; syncs to the Claude mobile app), ChatGPT Connectors, or Codex (`codex mcp add omacloud --url https://<your-tunnel-host>/mcp && codex mcp login omacloud`). Search (including local Recall semantic/OCR search when installed), read, edit, and restore 30-day versions directly from chat. Access is sandboxed strictly to your synced folders (hidden files, symlinks, `.omacloud`, excluded subfolders, and SSH/GPG secrets are always blocked). Manage or revoke anytime with `omacloud mcp status` and `omacloud mcp revoke <id|--all>`.
 - **Leaving:** `omacloud export` prints the plain `restic`/`rustic` restore command with password and credentials (rclone for Drive/Dropbox); `omacloud export --to <folder>` copies the repository locally first.
 
 ## Lost computer
