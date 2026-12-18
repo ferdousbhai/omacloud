@@ -928,8 +928,9 @@ button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 .client-head strong{font-size:.9375rem}
 .client-head span{font-size:.75rem;color:var(--soft)}
 .client-row .hint{margin:.35rem 0 .5rem}
-.client-row .cmd{padding:.38rem .45rem .38rem .75rem}
-.client-row .cmd code{font-size:.8125rem}
+.client-row .cmd{padding:.42rem .5rem .42rem .75rem;align-items:flex-start}
+.client-row .cmd::before{line-height:1.45}
+.client-row .cmd code{font-size:.78rem;line-height:1.45;white-space:normal;word-break:break-word;overflow-x:visible}
 .meta{font-size:.8125rem;color:var(--soft)}
 a{color:var(--accent)}
 footer{text-align:center;padding:1.25rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
