@@ -1,6 +1,6 @@
 // omacloud.computer: Omacloud in a browser, what the site keeps for accounts that ask (paid.ts), and the public pages.
 
-import { type Paid, d1Store, daily, paid } from "./paid.ts";
+import { type Paid, type UsageEntry, d1Store, daily, paid } from "./paid.ts";
 import * as pages from "./pages.ts";
 import { filesCsp, secureAsset, secureDocument } from "./security-headers.ts";
 
@@ -23,9 +23,12 @@ async function files(req: Request, env: Env, url: URL): Promise<Response> {
 // Omacloud's mark (contrib/omacloud.svg), for where another site shows it.
 const LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -10 64 64"><path fill="#7aa2f7" d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>';
 
+// Per-isolate advisory usage cache (plain numbers, never cross-request Promises).
+const USAGE_CACHE = new Map<string, UsageEntry>();
+
 // What paid.ts runs on (subscriptions), once it's all there: a deploy without Stripe's keys or the database serves the
 // pages and nothing else.
-function accounts(env: Env): Paid | null {
+function accounts(env: Env, ctx?: ExecutionContext): Paid | null {
 	if (!env.DB || !env.STRIPE_SECRET_KEY || !env.STRIPE_WEBHOOK_SECRET || !env.STRIPE_PRODUCT) return null;
 	return {
 		store: d1Store(env.DB),
@@ -39,6 +42,8 @@ function accounts(env: Env): Paid | null {
 		addressKey: env.ADDRESS_KEY || undefined,
 		fetch: (input, init) => fetch(input, init),
 		now: () => Math.floor(Date.now() / 1000),
+		usageCache: USAGE_CACHE,
+		waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
 	};
 }
 
@@ -134,13 +139,13 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 }
 
 export default {
-	async fetch(req, env): Promise<Response> {
+	async fetch(req, env, ctx?: ExecutionContext): Promise<Response> {
 		const url = new URL(req.url);
 		if (url.pathname === "/google/token" && req.method === "POST") {
 			return googleToken(req, env);
 		}
 		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/subscribe/")) {
-			const tier = accounts(env);
+			const tier = accounts(env, ctx);
 			try {
 				const answered = tier && (await paid(tier, req));
 				if (answered) return answered;

@@ -14,12 +14,20 @@ use anyhow::{Context, Result, bail};
 use log::{info, warn};
 use omacloud_core::{Engine, Inbox, RepoSpec, inbox};
 
-/// How often the marker is read while idle: one small read.
-const LOOK_EVERY: Duration = Duration::from_secs(15);
+/// Idle inbox polling starts at 1 minute and backs off exponentially to 15 minutes
+/// (browser uploads also touch coordination's `changed` marker to wake the daemon sooner).
+const IDLE_MIN: Duration = Duration::from_secs(60);
+const IDLE_MAX: Duration = Duration::from_secs(900);
 
-/// How often to re-check right after a browser upload arrives (multi-file phone batches).
+/// How often to re-check right after a browser upload or action arrives (multi-file phone batches).
 const FAST_LOOK: Duration = Duration::from_secs(5);
 const FAST_WINDOW: Duration = Duration::from_secs(120);
+
+/// Exponential idle backoff from `base` up to `max` after consecutive empty polls.
+fn idle_backoff(base: Duration, max: Duration, idle_polls: u32) -> Duration {
+    let shift = idle_polls.saturating_sub(1).min(10);
+    base.saturating_mul(1u32 << shift).min(max)
+}
 
 /// How long a file that fails its checks is left before it's removed: a key
 /// rotation under way can make a good one unreadable for a while.
@@ -27,30 +35,42 @@ const KEEP_BAD: u64 = 24 * 3600;
 
 pub struct Uploads {
     inbox: Inbox,
-    /// Minimum interval between inbox marker checks (capped at [`LOOK_EVERY`]).
-    look_every: Duration,
+    /// Starting idle interval between inbox marker checks (1m at default `--poll 10`).
+    base_look: Duration,
+    /// Maximum idle interval between inbox marker checks (15m at default `--poll 10`).
+    max_look: Duration,
+    /// Consecutive polls that found no browser activity (drives exponential backoff).
+    idle_polls: u32,
     /// The marker as last acted on; the outer `None` before the first look.
     seen: Option<Option<String>>,
     /// Inbox entry names left for another computer under this `(marker, folders)` pair,
-    /// so we don't re-download them every minute while nothing changed.
+    /// so we don't re-download them while nothing changed.
     skipped_for: Option<(Option<String>, Vec<String>)>,
     skipped: HashSet<String>,
     looked: Option<Instant>,
-    /// Last time a browser upload arrived, to poll faster for follow-up files.
+    /// Last time browser activity arrived, to poll faster for follow-up files.
     active_until: Option<Instant>,
 }
 
 impl Uploads {
     /// For an account at a provider; `None` for one kept in a folder.
-    /// Every 15 seconds at the daemon's default `--poll 10`, and sooner with a faster one, as the tests use.
+    /// Starts at 1 minute (backing off to 15 minutes when idle) at the daemon's
+    /// default `--poll 10`, and scales down with a faster poll for tests.
     pub fn new(repo: &RepoSpec, poll: Duration) -> Option<Self> {
-        let look_every = poll.saturating_mul(2).clamp(Duration::from_secs(1), LOOK_EVERY);
+        let base_look = if poll >= Duration::from_secs(10) {
+            IDLE_MIN
+        } else {
+            poll.saturating_mul(2).clamp(Duration::from_secs(1), IDLE_MIN)
+        };
+        let max_look = base_look.saturating_mul(15).clamp(base_look, IDLE_MAX);
         repo.is_remote()
             .then(|| Inbox::beside(repo).ok())
             .flatten()
             .map(|inbox| Self {
                 inbox,
-                look_every,
+                base_look,
+                max_look,
+                idle_polls: 0,
                 seen: None,
                 skipped_for: None,
                 skipped: HashSet::new(),
@@ -59,12 +79,29 @@ impl Uploads {
             })
     }
 
-    /// How soon the daemon should next wake to check the inbox (5s during active upload batches).
-    pub fn next_wait(&self) -> Duration {
-        if self.active_until.is_some_and(|until| Instant::now() < until) {
-            self.look_every.min(FAST_LOOK)
+    fn current_interval(&self, now: Instant) -> Duration {
+        if self.active_until.is_some_and(|until| now < until) {
+            self.base_look.min(FAST_LOOK)
         } else {
-            self.look_every
+            idle_backoff(self.base_look, self.max_look, self.idle_polls)
+        }
+    }
+
+    /// Force an inbox check on the next pass (e.g. coordination's `changed` moved or the computer woke).
+    pub fn wake(&mut self) {
+        self.looked = None;
+    }
+
+    /// How soon the daemon should next wake to check the inbox (5s during active upload batches,
+    /// backing off from 1m up to 15m while idle).
+    pub fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let interval = self.current_interval(now);
+        match self.looked {
+            Some(t) => interval
+                .saturating_sub(now.saturating_duration_since(t))
+                .max(Duration::from_secs(1)),
+            None => interval,
         }
     }
 
@@ -73,19 +110,17 @@ impl Uploads {
     /// Returns the relative paths of files newly taken in.
     /// A failure is only logged: the next look tries again.
     pub fn take_in(&mut self, engine: &mut Engine, root: &Path, folders: &[String]) -> Vec<PathBuf> {
-        let interval = if self.active_until.is_some_and(|until| Instant::now() < until) {
-            self.look_every.min(FAST_LOOK)
-        } else {
-            self.look_every
-        };
-        if self.looked.is_some_and(|t| t.elapsed() < interval) {
+        let now = Instant::now();
+        let interval = self.current_interval(now);
+        if self.looked.is_some_and(|t| now.saturating_duration_since(t) < interval) {
             return Vec::new();
         }
-        self.looked = Some(Instant::now());
+        self.looked = Some(now);
         let marker = match self.inbox.marker() {
             Ok(marker) => marker,
             Err(e) => {
                 warn!("looking at the inbox: {e:#}");
+                self.idle_polls = self.idle_polls.saturating_add(1);
                 return Vec::new();
             }
         };
@@ -95,36 +130,42 @@ impl Uploads {
             self.skipped_for = Some(key);
         }
         if self.seen.as_ref() == Some(&marker) {
+            self.idle_polls = self.idle_polls.saturating_add(1);
             return Vec::new();
         }
         // nothing was ever uploaded: nothing to list
         if marker.is_none() {
             self.seen = Some(marker);
+            self.idle_polls = self.idle_polls.saturating_add(1);
             return Vec::new();
         }
         match self.take_all(engine, root) {
             // only when all of it went through (or is accounted for): what's left is tried again
-            Ok((done, taken)) => {
+            Ok((done, acted, taken)) => {
                 if done {
                     self.seen = Some(marker);
                 }
-                if !taken.is_empty() {
+                if acted {
+                    self.idle_polls = 0;
                     self.active_until = Some(Instant::now() + FAST_WINDOW);
+                } else {
+                    self.idle_polls = self.idle_polls.saturating_add(1);
                 }
                 taken
             }
             Err(e) => {
                 warn!("taking in uploads: {e:#}");
+                self.idle_polls = self.idle_polls.saturating_add(1);
                 Vec::new()
             }
         }
     }
 
-    /// Returns `(all_accounted_for, newly_saved_relative_paths)`.
-    fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<(bool, Vec<PathBuf>)> {
+    /// Returns `(all_accounted_for, any_browser_action_applied, newly_saved_relative_paths)`.
+    fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<(bool, bool, Vec<PathBuf>)> {
         let waiting = self.inbox.waiting()?;
         if waiting.is_empty() {
-            return Ok((true, Vec::new()));
+            return Ok((true, false, Vec::new()));
         }
         // who is in the account now decides whose word counts
         _ = engine.refresh_devices()?;
@@ -135,6 +176,7 @@ impl Uploads {
             .context("the repository's key didn't open")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut done = true;
+        let mut acted = false;
         let mut taken = Vec::new();
         for (name, written) in waiting {
             if self.skipped.contains(&name) {
@@ -170,6 +212,7 @@ impl Uploads {
                     info!("took in {} from a browser", to.display());
                     let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
                     taken.push(rel);
+                    acted = true;
                     self.inbox.remove(&name)?;
                 }
                 inbox::InboxItem::Mkdir { path } => {
@@ -181,6 +224,7 @@ impl Uploads {
                     make_dir(root, &dest)?;
                     info!("created folder {} from a browser", dest.display());
                     _ = engine.notice([dest]);
+                    acted = true;
                     self.inbox.remove(&name)?;
                 }
                 inbox::InboxItem::Delete { path } => {
@@ -192,6 +236,7 @@ impl Uploads {
                     delete_safe(root, &dest)?;
                     info!("deleted {} from a browser", dest.display());
                     _ = engine.notice([dest]);
+                    acted = true;
                     self.inbox.remove(&name)?;
                 }
                 inbox::InboxItem::Rename { from, to } => {
@@ -204,11 +249,12 @@ impl Uploads {
                     let landed = rename_safe(root, &src, &dst)?;
                     info!("renamed {} -> {} from a browser", src.display(), landed.display());
                     _ = engine.notice([src, landed]);
+                    acted = true;
                     self.inbox.remove(&name)?;
                 }
             }
         }
-        Ok((done, taken))
+        Ok((done, acted, taken))
     }
 }
 
@@ -401,5 +447,16 @@ mod tests {
         assert!(delete_safe(root, &root.join("Work/Link/keep.txt")).is_err());
         assert!(delete_safe(root, &root.join("Work/Link")).is_err());
         assert!(outside.path().join("keep.txt").exists());
+    }
+
+    #[test]
+    fn idle_inbox_polling_backs_off_from_1m_to_15m() {
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 0), Duration::from_secs(60));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 1), Duration::from_secs(60));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 2), Duration::from_secs(120));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 3), Duration::from_secs(240));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 4), Duration::from_secs(480));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 5), Duration::from_secs(900));
+        assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 50), Duration::from_secs(900));
     }
 }

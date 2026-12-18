@@ -101,6 +101,7 @@ function tier() {
 		stripeProduct: "prod_one",
 		fetch: net,
 		now: () => clock.now,
+		usageCache: new Map(),
 	};
 	return { p, asked, emptied, storedBytes, held, reqCounts, given, clock };
 }
@@ -644,4 +645,76 @@ test("a paid plan that ends holding more than 1 GB is deleted, and its account w
 	assert.ok(asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}`) && a.method === "DELETE"));
 	assert.equal(await p.store.storage(id), null);
 	assert.equal((await said(await ask(p, key))).plan, "free");
+});
+
+test("GET /api/storage skips GraphQL with ?usage=0, caches analytics for 5 minutes, and caches READ_WRITE perm group", async () => {
+	const { p, asked, held, clock } = freeTier();
+	// Distinct account ID so perm-group cache assertion is independent of earlier tests
+	p.buckets = { token: "r2", account: "acct-cache-test" };
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	await ask(p, key);
+	await ask(p, key);
+	const permCalls = asked.filter((a) => a.url.includes("/tokens/permission_groups"));
+	assert.equal(permCalls.length, 1, "READ_WRITE permission group ID should be cached per account");
+
+	await call(p, "/api/storage/key", { method: "PUT", key, body: JSON.stringify({ access_key_id: "key-2", record: "sealed-rec" }) });
+	held.set(bucket, 0.25e9);
+
+	// `?usage=0` returns bucket/endpoint/record without hitting R2 GraphQL analytics
+	const beforeSkip = asked.length;
+	const skipped = await said(await call(p, "/api/storage?usage=0", { key }));
+	assert.equal(skipped.bucket, bucket);
+	assert.equal(skipped.record, "sealed-rec");
+	assert.equal(skipped.used, 0);
+	assert.equal(asked.slice(beforeSkip).filter((a) => a.url.endsWith("/graphql")).length, 0);
+
+	// Standard GET /api/storage queries GraphQL once and serves cached value within 5 minutes
+	const beforeFirst = asked.length;
+	assert.equal((await said(await ask(p, key, undefined, "GET"))).used, 0.25e9);
+	assert.equal(asked.slice(beforeFirst).filter((a) => a.url.endsWith("/graphql")).length, 1);
+
+	held.set(bucket, 0.75e9);
+	clock.now += 120;
+	const beforeCached = asked.length;
+	assert.equal((await said(await ask(p, key, undefined, "GET"))).used, 0.25e9);
+	assert.equal(asked.slice(beforeCached).filter((a) => a.url.endsWith("/graphql")).length, 0);
+
+	// Past the 5-minute TTL, GraphQL is queried again
+	clock.now += 200;
+	const beforeRefresh = asked.length;
+	assert.equal((await said(await ask(p, key, undefined, "GET"))).used, 0.75e9);
+	assert.equal(asked.slice(beforeRefresh).filter((a) => a.url.endsWith("/graphql")).length, 1);
+});
+
+test("Stripe webhook offloads sweep() to waitUntil when provided", async () => {
+	const { p, emptied, held } = freeTier();
+	const bucket = `omacloud-${id.slice(0, 32)}`;
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
+	await ask(p, key);
+	held.set(bucket, 1.5e9);
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
+	assert.ok((await p.store.storage(id))?.ended);
+
+	// Pause bucket deletion so we can verify webhook returns before sweep completes
+	emptied.value = true;
+	let releaseDelete!: () => void;
+	const origFetch = p.fetch;
+	p.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		if (/\/r2\/buckets\/[^/]+$/.test(String(input)) && init?.method === "DELETE") {
+			await new Promise<void>((r) => (releaseDelete = r));
+		}
+		return origFetch(input, init);
+	}) as typeof fetch;
+
+	const background: Promise<unknown>[] = [];
+	p.waitUntil = (promise) => void background.push(promise);
+
+	const res = await fromStripe(p, "customer.subscription.updated", { id: "sub_none", status: "active" });
+	assert.equal(res.status, 200);
+	assert.equal(background.length, 1);
+	// Sweep is still in flight; ended row is still present until waitUntil finishes
+	assert.ok((await p.store.storage(id))?.ended);
+	releaseDelete();
+	await Promise.all(background);
+	assert.equal(await p.store.storage(id), null);
 });

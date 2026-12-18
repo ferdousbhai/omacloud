@@ -5106,7 +5106,8 @@ fn status(paths: &Paths) -> Out {
     } else {
         "waiting"
     };
-    let (requests_raw, settings, daemon) = std::thread::scope(|s| {
+    let daemon = daemon_running(paths);
+    let (requests_raw, settings) = std::thread::scope(|s| {
         let reqs = s.spawn(|| {
             if offline {
                 Vec::new()
@@ -5114,20 +5115,8 @@ fn status(paths: &Paths) -> Out {
                 e.requests().unwrap_or_default()
             }
         });
-        let daemon = s.spawn(|| {
-            std::process::Command::new("systemctl")
-                .args(["--user", "is-active", "--quiet", "omacloud"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        });
         let settings = e.settings_status();
-        (
-            reqs.join().unwrap_or_default(),
-            settings,
-            daemon.join().unwrap_or(false),
-        )
+        (reqs.join().unwrap_or_default(), settings)
     });
     let requests = request_list(&requests_raw);
     let synced = e.folder_list();
@@ -5257,13 +5246,8 @@ fn status(paths: &Paths) -> Out {
         let list = fs::read_to_string(&list_file).ok();
         omacloud_core::secrets::paths(list.as_deref())
             .ok()
-            .and_then(|spec| omacloud_core::secrets::collect(&config.folder, &spec).ok())
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|en| format!("~/{}", en.path.display()))
-                    .collect()
-            })
+            .and_then(|spec| omacloud_core::secrets::list(&config.folder, &spec).ok())
+            .map(|paths| paths.into_iter().map(|path| format!("~/{}", path.display())).collect())
             .unwrap_or_default()
     };
     let skill_installed = agent_skill::home()

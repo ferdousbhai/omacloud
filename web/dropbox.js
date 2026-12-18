@@ -129,10 +129,32 @@ export class Dropbox {
 		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
 	}
 
+	// Coordination folder prefix beside this repository (handles `omacloud-e<N>` rotated epoch roots).
+	coordPrefix() {
+		const base = this.root.replace(/^\/+|\/+$/g, "").replace(/(^|\/)omacloud-e\d+$/, "");
+		return base ? `${base}/omacloud-coordination` : "omacloud-coordination";
+	}
+
+	// Read the 32-byte coordination `changed` marker (null if absent or unreachable).
+	async changedMarker() {
+		try {
+			const response = await this.fetch("https://content.dropboxapi.com/2/files/download", {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${await this.token()}`,
+					"Dropbox-API-Arg": header({ path: `/${this.coordPrefix()}/changed` }),
+				},
+			});
+			if (!response.ok) return null;
+			return textDecoder.decode(new Uint8Array(await response.arrayBuffer()));
+		} catch {
+			return null;
+		}
+	}
+
 	async latestHeadSnapshot() {
 		try {
-			const base = this.root.replace(/(^|\/)omacloud-e\d+$/, "");
-			const dir = `${base}/omacloud-coordination/heads`;
+			const dir = `/${this.coordPrefix()}/heads`;
 			const page = await this.call("files/list_folder", { path: dir, limit: 2000 });
 			if (!page) return null;
 			const names = [];

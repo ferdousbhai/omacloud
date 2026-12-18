@@ -57,14 +57,22 @@ export async function makeBucket(b: Buckets, net: typeof fetch, name: string, or
 	]);
 }
 
+// Static R2 permission group IDs cached per Worker isolate (plain strings only, never cross-request Promises).
+const readWriteGroupIds = new Map<string, string>();
+
 /** A key that reads and writes the bucket `name`, and no other. */
 export async function makeKey(b: Buckets, net: typeof fetch, name: string): Promise<BucketKey> {
-	const groups = (await must(b, net, "naming the permission", `tokens/permission_groups?name=${encodeURIComponent(READ_WRITE)}`, "GET")) as { id: string; name: string }[];
-	const group = groups.find((g) => g.name === READ_WRITE);
-	if (!group) throw new Error(`Cloudflare has no permission named ${READ_WRITE}`);
+	let groupId = readWriteGroupIds.get(b.account);
+	if (!groupId) {
+		const groups = (await must(b, net, "naming the permission", `tokens/permission_groups?name=${encodeURIComponent(READ_WRITE)}`, "GET")) as { id: string; name: string }[];
+		const group = groups.find((g) => g.name === READ_WRITE);
+		if (!group) throw new Error(`Cloudflare has no permission named ${READ_WRITE}`);
+		groupId = group.id;
+		readWriteGroupIds.set(b.account, groupId);
+	}
 	const token = (await must(b, net, "making the bucket's key", "tokens", "POST", {
 		name: `omacloud storage ${name}`,
-		policies: [{ effect: "allow", permission_groups: [{ id: group.id }], resources: { [`com.cloudflare.edge.r2.bucket.${b.account}_default_${name}`]: "*" } }],
+		policies: [{ effect: "allow", permission_groups: [{ id: groupId }], resources: { [`com.cloudflare.edge.r2.bucket.${b.account}_default_${name}`]: "*" } }],
 	})) as { id: string; value: string };
 	// R2's S3 key for a token: its id, and the SHA-256 of its value
 	return { id: token.id, secret: hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token.value))) };

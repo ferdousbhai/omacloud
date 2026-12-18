@@ -53,6 +53,7 @@ const THUMB_MAX_ENTRIES = 80;
 const TEXT_LIMIT = 1e6;
 const UPLOAD_LIMIT = 100e6;
 
+const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const dateFmt = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
 const dateTimeFmt = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -69,6 +70,8 @@ let uploader = null;
 let pending = [];
 // the snapshot on show, by name
 let latestName = "";
+// last seen 32-byte `omacloud-coordination/changed` marker for lightweight 60s polling
+let lastChangedMarker = null;
 // decrypted snapshot metadata, cached by snapshot id
 let snapshots = new Map();
 // lazy-loaded full snapshot list (newest-first) for Versions & Recently Deleted
@@ -318,7 +321,7 @@ export async function openRecoveryCode(code) {
 	const planKey = JSON.parse(reader.recoveryOpen(code, sealed));
 
 	status("Finding your storage…");
-	const stRes = await fetch("/api/storage", {
+	const stRes = await fetch("/api/storage?usage=0", {
 		headers: { Authorization: `Bearer ${planKey}` },
 		cache: "no-store",
 	});
@@ -378,6 +381,7 @@ export async function connectAccount(found, upload = null) {
 	snapshots = new Map();
 	fullSnapshots = null;
 	deletedCache = null;
+	lastChangedMarker = null;
 	const opened = unlock(found);
 	readIndexes(opened);
 	const [, latest] = await Promise.all([opened.then(() => status("Finding your files…")), newest(opened)]);
@@ -388,9 +392,20 @@ export async function connectAccount(found, upload = null) {
 	status("");
 	$("signin").hidden = true;
 	updateSessionButtons();
+	syncChangedMarker();
 	await Promise.all([sidebar(), cssReady]);
 	startBackgroundCheck();
 	home();
+}
+
+function syncChangedMarker() {
+	if (typeof bucket?.changedMarker !== "function") return;
+	bucket
+		.changedMarker()
+		.then((m) => {
+			if (m !== null) lastChangedMarker = m;
+		})
+		.catch(() => {});
 }
 
 async function newest(opened) {
@@ -399,13 +414,25 @@ async function newest(opened) {
 	return latest;
 }
 
-// Lightweight background head-change check while tab is visible (1 tiny request per minute).
+// Lightweight background head-change check while tab is visible: polls the 32-byte
+// `omacloud-coordination/changed` marker and only lists `heads/` when it actually moves.
 let bgTimer = null;
 function startBackgroundCheck() {
 	if (bgTimer) clearInterval(bgTimer);
 	bgTimer = setInterval(async () => {
 		if (document.hidden || !bucket || typeof bucket.latestHeadSnapshot !== "function") return;
 		try {
+			if (typeof bucket.changedMarker === "function") {
+				const marker = await bucket.changedMarker();
+				if (marker !== null) {
+					if (lastChangedMarker === null) {
+						lastChangedMarker = marker;
+						return;
+					}
+					if (marker === lastChangedMarker) return;
+					lastChangedMarker = marker;
+				}
+			}
 			const headId = await bucket.latestHeadSnapshot();
 			if (headId && headId !== latestName && !$("browser").hidden) {
 				const st = $("status");
@@ -423,6 +450,7 @@ async function refresh() {
 	const before = latestName;
 	const latest = await newest();
 	if (!latest || latest.name === before) return false;
+	syncChangedMarker();
 	readIndexes();
 	everything = undefined;
 	fullSnapshots = null;
@@ -434,8 +462,10 @@ async function refresh() {
 		if (!next) break;
 		trail.push({ name, tree: next.subtree });
 	}
-	const have = new Set((await allFiles()).map((file) => `${file.where}/${file.name}`));
-	pending = pending.filter((file) => !have.has(`${file.where}/${file.name}`));
+	if (pending.length) {
+		const have = new Set((await allFiles()).map((file) => `${file.where}/${file.name}`));
+		pending = pending.filter((file) => !have.has(`${file.where}/${file.name}`));
+	}
 	await sidebar();
 	if ($("browser").hidden) return true;
 	await (place ? openPlace(place) : open());
@@ -462,6 +492,20 @@ const nodeFullPath = (node) => {
 const randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n));
 const toHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 
+// Notify desktop daemons of new inbox items: rewrite `omacloud-inbox/changed` and
+// best-effort bump `omacloud-coordination/changed` so backed-off daemons wake immediately.
+async function touchInbox() {
+	const markHex = toHex(randomBytes(16));
+	const mark = textEncoder.encode(markHex);
+	await bucket.put(`${uploader.inbox}/changed`, mark);
+	if (typeof bucket.coordPrefix === "function") {
+		try {
+			await bucket.put(`${bucket.coordPrefix()}/changed`, mark);
+			lastChangedMarker = markHex;
+		} catch {}
+	}
+}
+
 async function send(files, where = folderPath()) {
 	if (!uploader || !where) throw new Error("Open one of your folders first. Then upload.");
 	for (const file of files) {
@@ -487,19 +531,21 @@ async function send(files, where = folderPath()) {
 			sent++;
 		}
 	} finally {
-		if (sent > 0) await bucket.put(`${uploader.inbox}/changed`, randomBytes(16));
+		if (sent > 0) await touchInbox();
 	}
 	show();
 	say(`Uploaded ${sent} ${sent === 1 ? "file" : "files"}. ${sent === 1 ? "It shows" : "They show"} here after one of your computers receives ${sent === 1 ? "it" : "them"}.`);
 	watchForVersion();
 }
 
-async function sendAction(op, path, to = "") {
+async function sendAction(op, path, to = "", notify = true) {
 	if (!uploader) throw new Error("File edits require opening via Open on a Phone (web link).");
 	const sealed = reader.action(uploader.seed, uploader.endorsement, op, path, to, randomBytes(16));
 	await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
-	await bucket.put(`${uploader.inbox}/changed`, randomBytes(16));
-	watchForVersion();
+	if (notify) {
+		await touchInbox();
+		watchForVersion();
+	}
 }
 
 let watching = 0;
@@ -916,15 +962,18 @@ async function putBackDeleted() {
 		return downloadSelected();
 	}
 	let count = 0;
-	for (const node of files) {
-		const target = node.path || nodeFullPath(node);
-		say(`Restoring ${node.name}…`);
-		const content = await readFileBytes(node);
-		const sealed = reader.upload(uploader.seed, uploader.endorsement, target, node._ts || Date.now(), randomBytes(16), content);
-		await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
-		count++;
+	try {
+		for (const node of files) {
+			const target = node.path || nodeFullPath(node);
+			say(`Restoring ${node.name}…`);
+			const content = await readFileBytes(node);
+			const sealed = reader.upload(uploader.seed, uploader.endorsement, target, node._ts || Date.now(), randomBytes(16), content);
+			await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
+			count++;
+		}
+	} finally {
+		if (count > 0) await touchInbox();
 	}
-	await bucket.put(`${uploader.inbox}/changed`, randomBytes(16));
 	watchForVersion();
 	say(`Sent ${count} deleted ${count === 1 ? "file" : "files"} back to your computer to restore.`);
 }
@@ -1298,7 +1347,18 @@ $("delete-item").addEventListener("click", () => {
 		body: "Your computer removes them on its next sync. You can recover deleted files for 30 days from Recently Deleted.",
 		submitLabel: "Delete",
 		onSubmit: async () => {
-			for (const item of targets) await sendAction("delete", `${dir}/${item.name}`);
+			let queued = 0;
+			try {
+				for (const item of targets) {
+					await sendAction("delete", `${dir}/${item.name}`, "", false);
+					queued++;
+				}
+			} finally {
+				if (queued > 0) {
+					await touchInbox();
+					watchForVersion();
+				}
+			}
 			clearSelection();
 			say(`Scheduled deletion of ${targets.length} ${targets.length === 1 ? "item" : "items"} on your computer…`);
 		},

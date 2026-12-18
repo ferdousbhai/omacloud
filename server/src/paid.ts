@@ -71,6 +71,12 @@ export interface Store {
 	forgetFree(before: number): Promise<void>;
 }
 
+export interface UsageEntry {
+	bytes: number;
+	requests: number;
+	at: number;
+}
+
 export interface Paid {
 	store: Store;
 	site: string;
@@ -84,6 +90,10 @@ export interface Paid {
 	addressKey?: string;
 	fetch: typeof fetch;
 	now: () => number;
+	// Short-TTL per-isolate cache for advisory GET /api/storage analytics (plain data only).
+	usageCache?: Map<string, UsageEntry>;
+	// Background task hook (Worker `ctx.waitUntil`) for non-blocking webhook cleanup.
+	waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 // What's sold: storage, `bytes` of it, billed monthly or yearly (two months off
@@ -109,6 +119,29 @@ const MAX_REQUESTS: Record<string, number> = {
 	"500gb": 5_000_000,
 };
 const DAY = 24 * 3600;
+// Short TTL for advisory GET /api/storage R2 GraphQL analytics (which already lag minutes).
+const USAGE_TTL = 300;
+const USAGE_CACHE_MAX = 1000;
+
+async function cachedUsage(p: Paid, buckets: Buckets, bucket: string): Promise<{ bytes: number; requests: number }> {
+	const now = p.now();
+	const cache = p.usageCache;
+	const key = `${buckets.account}:${bucket}`;
+	const hit = cache?.get(key);
+	if (hit && now >= hit.at && now - hit.at < USAGE_TTL) {
+		return { bytes: hit.bytes, requests: hit.requests };
+	}
+	const fresh = await usage(buckets, p.fetch, bucket, now);
+	if (cache) {
+		cache.delete(key);
+		cache.set(key, { bytes: fresh.bytes, requests: fresh.requests, at: now });
+		if (cache.size > USAGE_CACHE_MAX) {
+			const oldest = cache.keys().next().value;
+			if (oldest !== undefined) cache.delete(oldest);
+		}
+	}
+	return fresh;
+}
 // The plan an account's storage is on and what it holds: a subscription's while one with storage runs, else free.
 const standing = (s: { status: string | null; plan?: string | null } | null) =>
 	active(s) && sold(s.plan) ? { plan: s.plan, quota: PLANS[s.plan].bytes } : { plan: "free", quota: FREE_BYTES };
@@ -262,7 +295,11 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 			if (!active(now)) await end(p, s.id);
 		}
 	}
-	await sweep(p);
+	if (p.waitUntil) {
+		p.waitUntil(sweep(p).catch((e) => console.error("sweep failed:", e)));
+	} else {
+		await sweep(p);
+	}
 	return json({ received: true });
 }
 
@@ -405,9 +442,11 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			// daily check takes back the keys of free storage well over it),
 			// and how many requests it took this month, to see what an
 			// account costs; and the key a computer left, for one whose key
-			// was taken back
+			// was taken back. `?usage=0` skips GraphQL analytics when only
+			// bucket/record metadata is needed (e.g. browser recovery sign-in).
 			const live = kept && !kept.ended ? kept : null;
-			const held = live ? await usage(p.buckets, p.fetch, live.bucket, p.now()) : { bytes: 0, requests: 0 };
+			const skipUsage = url.searchParams.get("usage") === "0";
+			const held = live && !skipUsage ? await cachedUsage(p, p.buckets, live.bucket) : { bytes: 0, requests: 0 };
 			const record = live && !live.overdrawn ? (live.record ?? null) : null;
 			return json({ bucket: kept?.bucket ?? null, endpoint: endpoint(p.buckets), plan, quota, used: held.bytes, requests: held.requests, record });
 		}
@@ -427,11 +466,18 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			}
 			// a network's new free storage is counted, under its keyed hash, alongside a global daily circuit breaker
 			const address = plan === "free" && !kept ? await hmac(p.addressKey as string, network(req.headers.get("cf-connecting-ip") ?? "")) : null;
-			if (address && (await p.store.freeGiven(address, p.now() - DAY)) >= FREE_A_DAY) {
-				return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
-			}
-			if (address && p.store.freeGivenTotal && (await p.store.freeGivenTotal(p.now() - DAY)) >= FREE_GLOBAL_A_DAY) {
-				return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
+			if (address) {
+				const since = p.now() - DAY;
+				const [netCount, totalCount] = await Promise.all([
+					p.store.freeGiven(address, since),
+					p.store.freeGivenTotal ? p.store.freeGivenTotal(since) : Promise.resolve(0),
+				]);
+				if (netCount >= FREE_A_DAY) {
+					return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
+				}
+				if (totalCount >= FREE_GLOBAL_A_DAY) {
+					return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
+				}
 			}
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
 			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);

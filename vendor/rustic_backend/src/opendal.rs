@@ -527,9 +527,10 @@ impl WriteBackend for OpenDALBackend {
                     .attach_context("type", tpe.to_string())
                 )?;
         }
-        // Omacloud: Dropbox makes a file's folders when it's uploaded, and
-        // rate-limits 256 folders made at once until a retry gives up
-        if self.operator.info().scheme() == "dropbox" {
+        // Omacloud: Dropbox makes a file's folders when it's uploaded (and
+        // rate-limits 256 folders made at once); S3 prefixes need no empty
+        // directory marker objects either, saving 256 PUTs per init/rotation.
+        if matches!(self.operator.info().scheme(), "dropbox" | "s3") {
             return Ok(());
         }
         // creating 256 dirs can be slow on remote backends, hence we parallelize it.

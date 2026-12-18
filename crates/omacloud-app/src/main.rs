@@ -514,6 +514,8 @@ struct Ui {
     devices: gtk::Box,
     settings: gtk::Box,
     secrets: gtk::Box,
+    /// Live sync progress widgets on Overview, updated in place without rebuilding the page.
+    progress: RefCell<Option<ProgressWidgets>>,
     /// Keeps the `bar.json` watcher alive for the lifetime of the window.
     bar_monitor: RefCell<Option<gio::FileMonitor>>,
     /// Whether `recall` was found on `$PATH` when the window opened.
@@ -542,6 +544,12 @@ struct Ui {
 
 type SizeWaiter = (Row, u64, Option<Rc<dyn Fn()>>);
 
+struct ProgressWidgets {
+    title: gtk::Label,
+    bar: gtk::ProgressBar,
+    meta: gtk::Label,
+}
+
 /// Makes `child` all that a page of the window holds.
 fn put(page: &gtk::Box, child: &impl IsA<gtk::Widget>) {
     omui::clear(page);
@@ -567,6 +575,25 @@ fn put_keeping_scroll(page: &gtk::Box, child: &gtk::ScrolledWindow) {
     }
 }
 
+/// `daemon_says` slice for `overview_key`: excludes `"at"` (30s heartbeat) and `"progress"`
+/// (updated in place at 4 Hz), keeping `"has_progress"` so showing/hiding the row rebuilds once.
+fn daemon_says_key(said: &Value) -> Value {
+    let Some(obj) = said.as_object() else {
+        return said.clone();
+    };
+    let mut kept = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k != "at" && k != "progress" {
+            kept.insert(k.clone(), v.clone());
+        }
+    }
+    kept.insert(
+        "has_progress".into(),
+        Value::Bool(obj.get("progress").is_some_and(Value::is_object)),
+    );
+    Value::Object(kept)
+}
+
 fn overview_key(s: &Value) -> Value {
     let synced_at = s["synced_at"].as_u64();
     serde_json::json!({
@@ -580,7 +607,7 @@ fn overview_key(s: &Value) -> Value {
         "repo": &s["repo"],
         "role": &s["this_device"]["role"],
         "fingerprint": &s["this_device"]["fingerprint"],
-        "daemon_says": &s["daemon_says"],
+        "daemon_says": daemon_says_key(&s["daemon_says"]),
         "offline": &s["offline"],
         "noisy": &s["noisy"],
         "storage": &s["storage"],
@@ -749,6 +776,16 @@ impl Ui {
         }
     }
 
+    fn update_progress(&self, s: &Value) {
+        if let Some(widgets) = self.progress.borrow().as_ref()
+            && s["daemon"].as_bool().unwrap_or(false)
+            && s["daemon_says"]["state"] == "syncing"
+            && s["daemon_says"]["progress"].is_object()
+        {
+            apply_progress(widgets, &s["daemon_says"]["progress"]);
+        }
+    }
+
     /// Update subtle accent indicator dots on tabs that have pending actions.
     fn update_tab_dots(&self, devices_attention: bool, settings_attention: bool) {
         for (i, show) in [(1usize, devices_attention), (2usize, settings_attention)] {
@@ -784,6 +821,7 @@ impl Ui {
             // no config yet: this computer needs setting up
             Ok(s) if s["set_up"] == Value::Bool(false) => {
                 self.rendered.borrow_mut().clear();
+                self.progress.replace(None);
                 self.show_tabs(false);
                 if again && self.setting_up.get() {
                     self.setup_again();
@@ -818,6 +856,7 @@ impl Ui {
                     )
                 };
                 if !(do_ov || do_dev || do_set || do_sec) {
+                    self.update_progress(&s);
                     return;
                 }
                 let visible = self.stack.visible_child_name();
@@ -838,6 +877,8 @@ impl Ui {
                 };
                 if do_ov {
                     put_keeping_scroll(&self.overview, &overview(self, &s, again));
+                } else {
+                    self.update_progress(&s);
                 }
                 if do_dev {
                     put_keeping_scroll(&self.devices, &devices(self, &s));
@@ -864,6 +905,7 @@ impl Ui {
             }
             Err(e) => {
                 self.rendered.borrow_mut().clear();
+                self.progress.replace(None);
                 self.show_tabs(true);
                 self.setting_up.set(false);
                 self.setup_nav.replace(None);
@@ -1207,6 +1249,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         devices,
         settings,
         secrets,
+        progress: RefCell::new(None),
         bar_monitor: RefCell::new(None),
         has_recall,
         setting_up: Cell::new(false),
@@ -2390,7 +2433,11 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     }
     sync.add(&status.widget);
     if daemon && s["daemon_says"]["state"] == "syncing" && s["daemon_says"]["progress"].is_object() {
-        sync.add(&progress_row(&s["daemon_says"]["progress"]));
+        let (row, widgets) = progress_row(&s["daemon_says"]["progress"]);
+        sync.add(&row);
+        ui.progress.replace(Some(widgets));
+    } else {
+        ui.progress.replace(None);
     }
     if s["storage"].is_object() {
         sync.add(&storage_row(ui, &s["storage"]).widget);
@@ -2547,8 +2594,8 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     page
 }
 
-/// Live transfer progress row inside Overview's top card.
-fn progress_row(p: &Value) -> gtk::ListBoxRow {
+/// Update the live transfer progress widgets in place from a `bar.json` `progress` object.
+fn apply_progress(widgets: &ProgressWidgets, p: &Value) {
     let phase = p["phase"].as_str().unwrap_or("syncing");
     let file = p["file"].as_str().unwrap_or("");
     let headline = match phase {
@@ -2580,6 +2627,28 @@ fn progress_row(p: &Value) -> gtk::ListBoxRow {
         meta.push(tr!("{}/s", human(speed)));
     }
 
+    widgets.title.set_label(&headline);
+    if bytes_total > 0 {
+        widgets
+            .bar
+            .set_fraction((bytes_done as f64 / bytes_total as f64).clamp(0.0, 1.0));
+    } else if files_total > 0 {
+        widgets
+            .bar
+            .set_fraction((files_done as f64 / files_total as f64).clamp(0.0, 1.0));
+    } else {
+        widgets.bar.set_fraction(0.15);
+    }
+    if meta.is_empty() {
+        widgets.meta.set_visible(false);
+    } else {
+        widgets.meta.set_label(&meta.join(" · "));
+        widgets.meta.set_visible(true);
+    }
+}
+
+/// Live transfer progress row inside Overview's top card.
+fn progress_row(p: &Value) -> (gtk::ListBoxRow, ProgressWidgets) {
     let box_w = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
@@ -2589,36 +2658,29 @@ fn progress_row(p: &Value) -> gtk::ListBoxRow {
         .margin_end(14)
         .build();
     let title = gtk::Label::builder()
-        .label(&headline)
         .xalign(0.0)
         .ellipsize(gtk::pango::EllipsizeMode::Middle)
         .build();
     box_w.append(&title);
 
     let bar = gtk::ProgressBar::builder().css_classes(["sync-progress"]).build();
-    if bytes_total > 0 {
-        bar.set_fraction((bytes_done as f64 / bytes_total as f64).clamp(0.0, 1.0));
-    } else if files_total > 0 {
-        bar.set_fraction((files_done as f64 / files_total as f64).clamp(0.0, 1.0));
-    } else {
-        bar.set_fraction(0.15);
-    }
     box_w.append(&bar);
 
-    if !meta.is_empty() {
-        let sub = gtk::Label::builder()
-            .label(meta.join(" · "))
-            .xalign(0.0)
-            .css_classes(["dim-label", "caption"])
-            .build();
-        box_w.append(&sub);
-    }
+    let meta = gtk::Label::builder()
+        .xalign(0.0)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    box_w.append(&meta);
 
-    gtk::ListBoxRow::builder()
+    let widgets = ProgressWidgets { title, bar, meta };
+    apply_progress(&widgets, p);
+
+    let row = gtk::ListBoxRow::builder()
         .activatable(false)
         .selectable(false)
         .child(&box_w)
-        .build()
+        .build();
+    (row, widgets)
 }
 
 /// Visual storage bar right under the hosted storage row, colored by utilization.
@@ -5619,5 +5681,31 @@ mod tests {
         assert_eq!(super::overview_key(&base), super::overview_key(&new_device));
         assert_eq!(super::settings_key(&base), super::settings_key(&new_device));
         assert_eq!(super::secrets_key(&base), super::secrets_key(&new_device));
+
+        // 30s bar heartbeats (`at`) and live `progress` ticks do not invalidate `overview_key`.
+        let mut heartbeat = base.clone();
+        heartbeat["daemon_says"] = serde_json::json!({ "state": "synced", "text": "up to date", "at": 100 });
+        let mut heartbeat2 = base.clone();
+        heartbeat2["daemon_says"] = serde_json::json!({ "state": "synced", "text": "up to date", "at": 130 });
+        assert_eq!(super::overview_key(&heartbeat), super::overview_key(&heartbeat2));
+
+        let mut syncing_no_prog = base.clone();
+        syncing_no_prog["daemon_says"] = serde_json::json!({ "state": "syncing", "text": "syncing", "at": 200 });
+        let mut syncing_p1 = base.clone();
+        syncing_p1["daemon_says"] = serde_json::json!({
+            "state": "syncing",
+            "text": "syncing",
+            "at": 201,
+            "progress": { "phase": "pushing", "bytes_done": 100, "bytes_total": 1000 }
+        });
+        let mut syncing_p2 = base.clone();
+        syncing_p2["daemon_says"] = serde_json::json!({
+            "state": "syncing",
+            "text": "syncing",
+            "at": 202,
+            "progress": { "phase": "pushing", "bytes_done": 800, "bytes_total": 1000, "speed_bps": 400 }
+        });
+        assert_ne!(super::overview_key(&syncing_no_prog), super::overview_key(&syncing_p1));
+        assert_eq!(super::overview_key(&syncing_p1), super::overview_key(&syncing_p2));
     }
 }

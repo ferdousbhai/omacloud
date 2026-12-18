@@ -5,8 +5,9 @@ from unconditional dependency features into `full-services`, and OpenDAL's
 `layers-throttle` moved into `throttle` (Omacloud throttles in `throttle.rs`,
 so `governor` and its duplicate `rand` stay out of the build). Three source
 changes, marked `Omacloud:` in `src/opendal.rs`: creating a repository on
-Dropbox skips making the 256 `data/` subfolders, which Dropbox rate-limits
-when made at once and makes anyway when a file is uploaded into them; and
+Dropbox or S3 skips making the 256 `data/` subfolders (Dropbox rate-limits
+256 folders made at once and creates them on upload; S3 prefixes need no
+empty directory markers); and
 every request has a deadline (OpenDAL's `TimeoutLayer`, under the retries),
 since its HTTP client has none and a request on a dead connection otherwise
 waits forever; and every operator uses the HTTP client Omacloud gives it

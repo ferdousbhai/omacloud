@@ -78,14 +78,11 @@ fn plain(p: &Path) -> bool {
     p.components().next().is_some() && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-/// Regular files at or under `paths`, relative to `home`. Symlinks, sockets
-/// and missing paths are skipped.
-///
-/// # Errors
-///
-/// If a file can't be read, or the files add up to more than 16 MB.
-pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
-    fn go(home: &Path, rel: &Path, out: &mut Vec<Entry>, total: &mut u64) -> Result<()> {
+/// Walk regular files at or under `paths`, relative to `home`, collecting
+/// `(path, mode)` without reading file contents. Symlinks, sockets and missing
+/// paths are skipped.
+fn walk(home: &Path, paths: &[PathBuf]) -> Result<Vec<(PathBuf, u32)>> {
+    fn go(home: &Path, rel: &Path, out: &mut Vec<(PathBuf, u32)>, total: &mut u64) -> Result<()> {
         let full = home.join(rel);
         let meta = match fs::symlink_metadata(&full) {
             Ok(m) => m,
@@ -110,11 +107,7 @@ pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
                 *total <= MAX_BYTES,
                 "the secrets add up to more than 16 MB; list fewer paths in ~/.config/omacloud/secrets"
             );
-            out.push(Entry {
-                path: rel.to_path_buf(),
-                mode: meta.permissions().mode() & 0o7777,
-                data: fs::read(&full).with_context(|| format!("reading {}", full.display()))?,
-            });
+            out.push((rel.to_path_buf(), meta.permissions().mode() & 0o7777));
         }
         Ok(())
     }
@@ -122,9 +115,37 @@ pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
     for p in paths {
         go(home, p, &mut out, &mut total)?;
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    out.dedup_by(|a, b| a.path == b.path);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
     Ok(out)
+}
+
+/// Relative paths of regular files at or under `paths` that [`collect`] would
+/// bundle, without reading file contents. Symlinks, sockets and missing paths
+/// are skipped.
+///
+/// # Errors
+///
+/// If a path can't be inspected, or the files add up to more than 16 MB.
+pub fn list(home: &Path, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    Ok(walk(home, paths)?.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Regular files at or under `paths`, relative to `home`. Symlinks, sockets
+/// and missing paths are skipped.
+///
+/// # Errors
+///
+/// If a file can't be read, or the files add up to more than 16 MB.
+pub fn collect(home: &Path, paths: &[PathBuf]) -> Result<Vec<Entry>> {
+    walk(home, paths)?
+        .into_iter()
+        .map(|(path, mode)| {
+            let full = home.join(&path);
+            let data = fs::read(&full).with_context(|| format!("reading {}", full.display()))?;
+            Ok(Entry { path, mode, data })
+        })
+        .collect()
 }
 
 fn encode(entries: &[Entry]) -> Vec<u8> {
@@ -297,6 +318,32 @@ mod tests {
         };
         assert!(restore(h, &[entry], &h.join("b")).is_err());
         assert!(fs::read_dir(outside.path())?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn list_matches_collect_without_reading_file_bytes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let h = home.path();
+        fs::create_dir_all(h.join(".ssh"))?;
+        let key = h.join(".ssh/id_ed25519");
+        fs::write(&key, "super secret")?;
+        fs::write(h.join(".ssh/config"), "Host a\n")?;
+        let spec = paths(None)?;
+        let listed = list(h, &spec)?;
+        let collected: Vec<PathBuf> = collect(h, &spec)?.into_iter().map(|e| e.path).collect();
+        assert_eq!(listed, collected);
+
+        // Unreadable file (0o000): `list` succeeds via metadata alone, while `collect` fails for non-root.
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o000))?;
+        let listed_unreadable = list(h, &spec);
+        let collected_unreadable = collect(h, &spec);
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(listed_unreadable?, listed);
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(collected_unreadable.is_err());
+        }
         Ok(())
     }
 }

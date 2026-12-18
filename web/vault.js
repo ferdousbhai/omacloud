@@ -137,18 +137,47 @@ export async function fileVersions(snaps, readTree, segments) {
 	return out;
 }
 
-async function collectFilesMap(readTree, treeId, where = "", top = false, out = new Map()) {
-	const list = await readTree(treeId);
-	for (const n of list) {
+// Diff two snapshot trees (`beforeId` -> `afterId`), skipping identical subtree IDs in O(1).
+// Populates `removed` with files present in `before` and absent in `after`, and `addedContents`
+// with non-empty content blob keys of files newly introduced in `after` (to suppress pure moves).
+async function diffDeletedTrees(readTree, beforeId, afterId, where, top, removed, addedContents) {
+	if (beforeId === afterId) return;
+	const [beforeList, afterList] = await Promise.all([
+		beforeId ? readTree(beforeId) : [],
+		afterId ? readTree(afterId) : [],
+	]);
+	const beforeMap = new Map();
+	for (const n of beforeList) {
 		if (top && n.name === ".omacloud") continue;
-		const full = where ? `${where}/${n.name}` : n.name;
-		if (n.type === "file") {
-			out.set(full, { ...n, where });
-		} else if (n.type === "dir" && n.subtree) {
-			await collectFilesMap(readTree, n.subtree, full, false, out);
-		}
+		beforeMap.set(n.name, n);
 	}
-	return out;
+	const afterMap = new Map();
+	for (const n of afterList) {
+		if (top && n.name === ".omacloud") continue;
+		afterMap.set(n.name, n);
+	}
+	const subdiffs = [];
+	const visit = (name, b, a) => {
+		const full = where ? `${where}/${name}` : name;
+		const bFile = b?.type === "file" ? b : null;
+		const aFile = a?.type === "file" ? a : null;
+		if (bFile && !aFile) {
+			removed.push({ ...bFile, where, path: full });
+		} else if (aFile && !bFile && (aFile.size || 0) > 0) {
+			const ck = contentKey(aFile);
+			if (ck) addedContents.add(ck);
+		}
+		const bSub = b?.type === "dir" && b.subtree ? b.subtree : null;
+		const aSub = a?.type === "dir" && a.subtree ? a.subtree : null;
+		if (bSub !== aSub) subdiffs.push([bSub, aSub, full]);
+	};
+	for (const [name, b] of beforeMap) visit(name, b, afterMap.get(name));
+	for (const [name, a] of afterMap) {
+		if (!beforeMap.has(name)) visit(name, undefined, a);
+	}
+	if (subdiffs.length) {
+		await each(subdiffs, ([bSub, aSub, full]) => diffDeletedTrees(readTree, bSub, aSub, full, false, removed, addedContents), 4);
+	}
 }
 
 // Compute files deleted within the window `sinceMs` that are no longer present in the
@@ -156,34 +185,35 @@ async function collectFilesMap(readTree, treeId, where = "", top = false, out = 
 // the same snapshot transition). `snaps` is sorted newest-first.
 export async function recentlyDeleted(snaps, readTree, sinceMs = Date.now() - 30 * 86_400_000) {
 	if (snaps.length < 2) return [];
-	const latestFiles = await collectFilesMap(readTree, snaps[0].tree, "", true);
+	const latestTree = snaps[0].tree;
+	const latestExists = new Map();
+	const existsInLatest = async (path) => {
+		if (latestExists.has(path)) return latestExists.get(path);
+		const node = await lookupNode(readTree, latestTree, path.split("/"));
+		const hit = node?.type === "file";
+		latestExists.set(path, hit);
+		return hit;
+	};
 	const gone = new Map();
-	let newerMap = latestFiles;
 	for (let i = 0; i < snaps.length - 1; i++) {
 		const after = snaps[i];
 		const before = snaps[i + 1];
 		if (ts(after.time) < sinceMs) break;
-		const olderMap = await collectFilesMap(readTree, before.tree, "", true);
-		// Content blobs newly introduced in `after` (for detecting pure renames/moves).
+		if (before.tree === after.tree) continue;
+		const removed = [];
 		const addedContents = new Set();
-		for (const [path, node] of newerMap) {
-			if (!olderMap.has(path) && (node.size || 0) > 0) {
-				const ck = contentKey(node);
-				if (ck) addedContents.add(ck);
-			}
-		}
-		for (const [path, node] of olderMap) {
-			if (newerMap.has(path) || latestFiles.has(path) || gone.has(path)) continue;
-			const ck = contentKey(node);
-			if ((node.size || 0) > 0 && ck && addedContents.has(ck)) continue;
-			gone.set(path, {
-				...node,
-				path,
+		await diffDeletedTrees(readTree, before.tree, after.tree, "", true, removed, addedContents);
+		for (const item of removed) {
+			if (gone.has(item.path)) continue;
+			const ck = contentKey(item);
+			if ((item.size || 0) > 0 && ck && addedContents.has(ck)) continue;
+			if (await existsInLatest(item.path)) continue;
+			gone.set(item.path, {
+				...item,
 				deletedAt: after.time,
 				hostname: after.hostname || "",
 			});
 		}
-		newerMap = olderMap;
 	}
 	return [...gone.values()].sort((a, b) => ts(b.deletedAt) - ts(a.deletedAt));
 }

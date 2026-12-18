@@ -33,6 +33,7 @@ export class Gdrive {
 		this.refreshing = null;
 		this.folders = new Map();
 		this.files = new Map();
+		this._changedId = null;
 	}
 
 	async fetch(url, init) {
@@ -181,10 +182,38 @@ export class Gdrive {
 		return new Uint8Array(await response.arrayBuffer());
 	}
 
+	coordPrefix() {
+		const base = this.root.replace(/(^|\/)omacloud-e\d+$/, "");
+		return [base, "omacloud-coordination"].filter(Boolean).join("/");
+	}
+
+	// Read the 32-byte coordination `changed` marker (null if absent or unreachable).
+	async changedMarker() {
+		try {
+			if (!this._changedId) {
+				const parents = await this.folderIds(this.coordPrefix());
+				if (!parents) return null;
+				const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
+				const q = `(${clause}) and name = 'changed' and mimeType != '${FOLDER_MIME}' and trashed = false`;
+				const found = await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id");
+				if (!found.length) return null;
+				this._changedId = found[0].id;
+			}
+			const response = await this.authed(`${this.apiUrl}/drive/v3/files/${this._changedId}?alt=media`);
+			if (response.status === 404) {
+				this._changedId = null;
+				return null;
+			}
+			if (!response.ok) return null;
+			return textDecoder.decode(new Uint8Array(await response.arrayBuffer()));
+		} catch {
+			return null;
+		}
+	}
+
 	async latestHeadSnapshot() {
 		try {
-			const base = this.root.replace(/(^|\/)omacloud-e\d+$/, "");
-			const dir = [base, "omacloud-coordination", "heads"].filter(Boolean).join("/");
+			const dir = `${this.coordPrefix()}/heads`;
 			const parents = await this.folderIds(dir);
 			if (!parents) return null;
 			const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");

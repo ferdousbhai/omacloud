@@ -3,6 +3,8 @@ import { test } from "node:test";
 
 // @ts-ignore: the browser page's own script, plain JavaScript
 import { fileVersions, newestSnapshot, placeFiles, recentlyDeleted } from "../../web/vault.js";
+// @ts-ignore: plain JavaScript S3 client
+import { Bucket } from "../../web/s3.js";
 // @ts-ignore: plain JavaScript session module
 import { deserializeSession, serializeSession, unwrapWithPin, wrapWithPin } from "../../web/session.js";
 // @ts-ignore: plain JavaScript ZIP builder
@@ -201,6 +203,83 @@ test("fileVersions deduplicates unchanged snapshots and recentlyDeleted suppress
 		["Docs/gone.txt"],
 	);
 	assert.equal(deleted[0].hostname, "desktop");
+});
+
+test("recentlyDeleted skips unchanged subtrees, ignores recreated files, and handles deleted folders", async () => {
+	const trees: Record<string, unknown[]> = {
+		root1: [
+			{ name: ".omacloud", type: "dir", subtree: "oma" },
+			{ name: "BigUnchanged", type: "dir", subtree: "big" },
+			{ name: "Work", type: "dir", subtree: "w1" },
+			{ name: "OldFolder", type: "dir", subtree: "old" },
+		],
+		root2: [
+			{ name: ".omacloud", type: "dir", subtree: "oma2" },
+			{ name: "BigUnchanged", type: "dir", subtree: "big" },
+			{ name: "Work", type: "dir", subtree: "w2" },
+		],
+		root3: [
+			{ name: "BigUnchanged", type: "dir", subtree: "big" },
+			{ name: "Work", type: "dir", subtree: "w3" },
+		],
+		big: [{ name: "huge.bin", type: "file", size: 999, content: ["big1"] }],
+		w1: [
+			{ name: "recreated.txt", type: "file", size: 5, mtime: "2026-12-10T00:00:00Z", content: ["r1"] },
+			{ name: "moved-across.txt", type: "file", size: 20, mtime: "2026-12-10T00:00:00Z", content: ["m1"] },
+		],
+		w2: [{ name: "dest.txt", type: "file", size: 20, mtime: "2026-12-12T00:00:00Z", content: ["m1"] }],
+		w3: [
+			{ name: "dest.txt", type: "file", size: 20, mtime: "2026-12-12T00:00:00Z", content: ["m1"] },
+			{ name: "recreated.txt", type: "file", size: 9, mtime: "2026-12-14T00:00:00Z", content: ["r2"] },
+		],
+		old: [{ name: "inside.md", type: "file", size: 12, mtime: "2026-12-10T00:00:00Z", content: ["o1"] }],
+	};
+	const readIds: string[] = [];
+	const readTree = async (id: string) => {
+		readIds.push(id);
+		return trees[id] ?? [];
+	};
+	const snaps = [
+		{ name: "s3", time: "2026-12-15T10:00:00Z", hostname: "laptop", tree: "root3" },
+		{ name: "s2", time: "2026-12-12T10:00:00Z", hostname: "desktop", tree: "root2" },
+		{ name: "s1", time: "2026-12-10T10:00:00Z", hostname: "laptop", tree: "root1" },
+	];
+
+	const deleted = await recentlyDeleted(snaps, readTree, Date.parse("2026-12-01T00:00:00Z"));
+	assert.deepEqual(
+		deleted.map((d: { path: string }) => d.path),
+		["OldFolder/inside.md"],
+	);
+	assert.ok(!readIds.includes("big"), `unchanged subtree should not be read: ${readIds.join(", ")}`);
+	assert.ok(!readIds.includes("oma") && !readIds.includes("oma2"), `.omacloud should be skipped: ${readIds.join(", ")}`);
+});
+
+test("Bucket.changedMarker reads 32-byte coordination marker and returns null when absent", async () => {
+	const origFetch = globalThis.fetch;
+	const seenUrls: string[] = [];
+	let status = 200;
+	let body = "0123456789abcdef0123456789abcdef";
+	globalThis.fetch = (async (url: string | URL | Request) => {
+		seenUrls.push(String(url));
+		return new Response(status === 200 ? body : "NotFound", { status });
+	}) as typeof fetch;
+	try {
+		const b = new Bucket({
+			endpoint: "https://example.r2.cloudflarestorage.com",
+			bucket: "my-bucket",
+			root: "prefix/omacloud-e2",
+			region: "auto",
+			accessKeyId: "AKIA",
+			secretAccessKey: "secret",
+		});
+		assert.equal(await b.changedMarker(), body);
+		assert.match(seenUrls[0], /\/my-bucket\/prefix\/omacloud-coordination\/changed\?/);
+
+		status = 404;
+		assert.equal(await b.changedMarker(), null);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
 });
 
 test("PIN-wrapped session encrypts credentials cleanly and rejects wrong PIN", async () => {

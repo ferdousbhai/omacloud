@@ -221,6 +221,8 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     // through: a sync that keeps failing mustn't walk every file each poll
     let mut rescan_at: Option<Instant> = None;
     let mut requests_at: Option<Instant> = None;
+    let mut requests_marker: Option<String> = None;
+    let mut uploads_marker: Option<String> = None;
     let mut pending_requests: usize = 0;
     let mut manual_paused = false;
     let mut last_ok = false;
@@ -234,6 +236,9 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         if slept || doorbell.as_ref().is_some_and(|b| b.was_rung()) {
             if slept {
                 info!("awake again: looking for changes");
+                if let Some(u) = uploads.as_mut() {
+                    u.wake();
+                }
             }
             marker_at = None;
             active_at = Instant::now();
@@ -463,12 +468,16 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         };
         // apps that wrote files: a cheap local look, at most once a minute
         engine.look_at_apps();
+        let full_interval = full_every(wait(active_at, heard), heard);
+        let full_due = full_at.is_none_or(|t: Instant| t.elapsed() >= full_interval);
+        let requests_changed = marker.is_some() && marker != requests_marker;
+        let uploads_changed = marker.is_some() && uploads_marker.is_some() && marker != uploads_marker;
         let idle = !engine.has_pending()
             && !folders_changed
             && marker.is_some()
             && marker == seen_marker
             // and the full sync backs off with the polling
-            && full_at.is_some_and(|t: Instant| t.elapsed() < full_every(wait(active_at, heard), heard));
+            && !full_due;
         // changes that keep coming wait for their turn, unless there's
         // news to bring in anyway
         let wall = std::time::SystemTime::now()
@@ -628,9 +637,16 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     seen_marker = match engine.take_own_marker() {
                         Some(own) => {
                             last_marker = Some(own.clone());
+                            // Our own push bumped `changed`: don't treat it as a remote request or browser upload.
+                            if !requests_changed {
+                                requests_marker = Some(own.clone());
+                            }
+                            if !uploads_changed && uploads_marker.is_some() {
+                                uploads_marker = Some(own.clone());
+                            }
                             Some(own)
                         }
-                        None => marker,
+                        None => marker.clone(),
                     };
                     full_at = Some(Instant::now());
                     // daily: versions past the window go (one computer of
@@ -679,10 +695,19 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         }
         // kept open by the hourly look at what syncs here, for a sync that didn't come
         engine.close_repo();
-        // check join requests and held settings even while idle
+        // check join requests on `changed` movement or periodic full sync (and held settings locally)
         if !any_paused && !refused {
-            let polled_requests = if requests_at.is_none_or(|t| t.elapsed() >= REQUESTS_EVERY) {
+            let requests_every = if marker.is_none() && !config.repo.is_remote() {
+                FULL_SYNC
+            } else {
+                full_interval
+            };
+            let requests_due = requests_changed || requests_at.is_none_or(|t| t.elapsed() >= requests_every);
+            let polled_requests = if requests_due {
                 requests_at = Some(Instant::now());
+                if last_marker.is_some() {
+                    requests_marker = last_marker.clone();
+                }
                 engine.requests().ok()
             } else {
                 None
@@ -714,6 +739,12 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         }
         // what a browser uploaded: saved here, for the next sync to carry
         if let (Some(u), false) = (uploads.as_mut(), any_paused || refused) {
+            if uploads_changed {
+                u.wake();
+            }
+            if last_marker.is_some() {
+                uploads_marker = last_marker.clone();
+            }
             let names: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
             let taken = u.take_in(&mut engine, &config.folder, &names);
             if !taken.is_empty() {
@@ -1060,9 +1091,6 @@ impl Exe {
 
 /// How long an idle device goes without a full sync, change marker or not.
 const FULL_SYNC: Duration = Duration::from_secs(600);
-
-/// How often to look for join requests; the change feed only wakes the daemon for new versions.
-const REQUESTS_EVERY: Duration = Duration::from_secs(60);
 
 /// Why sync stopped until a human looks.
 enum StopReason {

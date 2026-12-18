@@ -180,6 +180,16 @@ export class Bucket {
 		return base ? `${base}/omacloud-coordination` : "omacloud-coordination";
 	}
 
+	// Read the 32-byte coordination `changed` marker (null if absent or unreachable).
+	async changedMarker() {
+		try {
+			const response = await this.fetch(await this.url(`${this.coordPrefix()}/changed`));
+			return textDecoder.decode(new Uint8Array(await response.arrayBuffer()));
+		} catch {
+			return null;
+		}
+	}
+
 	// Fast head-first lookup: read only the highest signed head record to learn the latest snapshot id.
 	async latestHeadSnapshot() {
 		try {
