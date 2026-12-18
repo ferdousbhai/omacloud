@@ -24,6 +24,7 @@ mod dropbox;
 mod fail;
 mod gdrive;
 mod loopback;
+mod mcp;
 mod output;
 mod plan;
 mod power;
@@ -80,7 +81,7 @@ secrets),
 a result goes to stdout; a failure goes to stderr (below).
 
 Commands that print a secret (init when it creates an account, join-code,
-export, web-code, web-link) print only to a terminal, in text mode, with stdin
+export, web-code, web-link, mcp init/pair/token) print only to a terminal, in text mode, with stdin
 a terminal too.
 
 Exit codes: 0 ok, 1 failed. A failure goes to stderr, as error:/hint: lines
@@ -347,6 +348,15 @@ enum Cmd {
     Skill {
         #[command(subcommand)]
         action: Option<SkillCmd>,
+    },
+    /// Tunnel your synced folders to Gemini, Claude, or ChatGPT over MCP (OAuth 2.1)
+    ///
+    /// Runs a local Streamable HTTP MCP server (default 127.0.0.1:7432) that you expose
+    /// through your own HTTPS tunnel (Tailscale Funnel or Cloudflare Tunnel). Encryption
+    /// keys and secrets never leave this computer.
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
     },
     /// Keep the folders in sync until stopped (the background sync)
     Watch {
@@ -695,6 +705,77 @@ enum SkillCmd {
     Install,
     /// Remove the skill and link that `skill install` created; anything
     /// else is left alone
+    Remove,
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Initialize MCP access on this computer and print a one-time access code
+    Init {
+        /// Local address to listen on [default: 127.0.0.1:7432]
+        #[arg(long)]
+        bind: Option<String>,
+        /// Public HTTPS tunnel origin (e.g. https://my-pc.tailnet.ts.net:8443)
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Restrict connected AI clients to read-only tools (no writes, renames, or deletes)
+        #[arg(long, conflicts_with = "read_write")]
+        read_only: bool,
+        /// Allow connected AI clients to write, rename, delete, and restore inside synced folders
+        #[arg(long, conflicts_with = "read_only")]
+        read_write: bool,
+        /// Require a fresh 10-minute `omacloud mcp pair` code for every approval (no static access code)
+        #[arg(long)]
+        pair_only: bool,
+        /// Also install and start the user systemd service (`omacloud-mcp.service`)
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Run the local Streamable HTTP + OAuth 2.1 MCP server in the foreground
+    Serve {
+        /// Local address to listen on (overrides configured bind address)
+        #[arg(long)]
+        bind: Option<String>,
+        /// Public HTTPS tunnel origin (overrides configured public_url)
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Force read-only mode for this server process
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Print a 10-minute single-use pairing code to authorize an AI client (Gemini, Claude, ...)
+    Pair,
+    /// Print a revocable personal Bearer token for clients that use static headers
+    Token {
+        /// Label shown in `omacloud mcp status`
+        #[arg(long, default_value = "personal")]
+        name: String,
+        /// Restrict this token to read-only tools
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Show MCP server status, tunnel URL, and connected AI clients
+    Status,
+    /// Revoke one connected client/token by ID prefix, or `--all`
+    Revoke {
+        /// Token ID (or prefix) from `omacloud mcp status`
+        id: Option<String>,
+        /// Revoke every connected AI client and token
+        #[arg(long, conflicts_with = "id")]
+        all: bool,
+    },
+    /// Install or remove the user systemd service (`omacloud-mcp.service`)
+    Service {
+        #[command(subcommand)]
+        action: McpServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpServiceCmd {
+    /// Install and start `~/.config/systemd/user/omacloud-mcp.service`
+    Install,
+    /// Stop, disable, and remove `~/.config/systemd/user/omacloud-mcp.service`
     Remove,
 }
 
@@ -2296,7 +2377,13 @@ fn main() -> std::process::ExitCode {
         Ok(cli) => cli,
         Err(code) => return code.into(),
     };
-    let daemon = matches!(cli.cmd, Cmd::Watch { .. });
+    let daemon = matches!(
+        cli.cmd,
+        Cmd::Watch { .. }
+            | Cmd::Mcp {
+                action: McpCmd::Serve { .. }
+            }
+    );
     // the daemon's stdout and stderr are its journal: text, unless asked
     let mode = if daemon { cli.out.asked_mode() } else { cli.out.mode() };
     _ = MODE.set(mode);
@@ -2397,6 +2484,240 @@ fn skill(action: Option<SkillCmd>) -> Out {
     };
     let data = json!({ "paths": out.paths, "notices": out.notices });
     Ok(Response::new(data, summary.clone()).human(if text.is_empty() { summary } else { text }))
+}
+
+fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
+    let omacloud_cfg = (!paths.is_default()).then(|| paths.config.clone());
+    let mcp_paths = mcp::McpPaths::new(&paths.data, omacloud_cfg);
+    match action {
+        McpCmd::Init {
+            bind,
+            public_url,
+            read_only,
+            read_write,
+            pair_only,
+            enable,
+        } => {
+            if !pair_only && !output::to_terminal(mode()) {
+                return Err(fail::terminal_required("the MCP access code").into());
+            }
+            let ro_opt = if read_only {
+                Some(true)
+            } else if read_write {
+                Some(false)
+            } else {
+                None
+            };
+            let (cfg, passphrase) = mcp::init_mcp(&mcp_paths, bind, public_url, ro_opt, pair_only)?;
+            let mut unit_path = None;
+            if enable {
+                unit_path = Some(mcp::install_systemd_unit(&mcp_paths)?);
+                mcp::enable_systemd_unit()?;
+            }
+            let port = cfg.bind.rsplit_once(':').map_or("7432", |(_, p)| p);
+            let endpoint = cfg
+                .public_url
+                .as_deref()
+                .map(|u| format!("{u}/mcp"))
+                .unwrap_or_else(|| "https://<your-tunnel-host>/mcp".to_string());
+            let mut out = String::new();
+            say!(out, "Omacloud MCP initialized.");
+            say!(out);
+            if let Some(code) = passphrase {
+                say!(out, "Access code (save it now, or run `omacloud mcp pair` anytime):");
+                say!(out, "  {code}");
+            } else {
+                say!(out, "Approval mode: one-time pairing codes only (`omacloud mcp pair`).");
+            }
+            say!(out);
+            say!(out, "Listen:  http://{}", cfg.bind);
+            say!(
+                out,
+                "Mode:    {}",
+                if cfg.read_only {
+                    "read-only"
+                } else {
+                    "read + write inside synced folders"
+                }
+            );
+            if let Some(u) = &cfg.public_url {
+                say!(out, "Public:  {u}/mcp");
+            }
+            if let Some(unit) = &unit_path {
+                say!(out, "Service: started ({})", unit.display());
+            } else {
+                say!(out, "Run:     omacloud mcp serve   (or `omacloud mcp service install`)");
+            }
+            say!(out);
+            say!(out, "Expose over HTTPS with a tunnel you control:");
+            say!(out, "  Tailscale Funnel:  tailscale funnel --bg {port}");
+            say!(
+                out,
+                "                     (if port 443 is busy: tailscale funnel --bg --https=8443 {port})"
+            );
+            say!(out, "  Cloudflare Tunnel: cloudflared tunnel --url http://{}", cfg.bind);
+            say!(out);
+            say!(
+                out,
+                "Then add {endpoint} in Gemini (gemini.google.com -> Settings -> Connected Apps -> Add a custom app) or Claude Connectors."
+            );
+            Ok(Response::new(
+                json!({
+                    "initialized": true,
+                    "bind": cfg.bind,
+                    "public_url": cfg.public_url,
+                    "read_only": cfg.read_only,
+                    "pair_only": pair_only,
+                    "service_enabled": enable,
+                }),
+                "MCP initialized",
+            )
+            .human(out.trim_end()))
+        }
+        McpCmd::Serve {
+            bind,
+            public_url,
+            read_only,
+        } => {
+            mcp::serve(mcp_paths, bind, public_url, read_only)?;
+            Ok(Response::new(json!({ "stopped": true }), "MCP server stopped"))
+        }
+        McpCmd::Pair => {
+            if !output::to_terminal(mode()) {
+                return Err(fail::terminal_required("a one-time MCP pairing code").into());
+            }
+            let (code, expires_at) = mcp::create_pair_code(&mcp_paths)?;
+            let mut out = String::new();
+            say!(out, "One-time pairing code (valid 10 minutes):");
+            say!(out, "  {code}");
+            say!(out);
+            say!(
+                out,
+                "Enter this code on the Omacloud approval page when connecting Gemini, Claude, or ChatGPT."
+            );
+            Ok(Response::new(json!({ "expires_at": expires_at }), "pairing code created").human(out.trim_end()))
+        }
+        McpCmd::Token { name, read_only } => {
+            if !output::to_terminal(mode()) {
+                return Err(fail::terminal_required("a personal MCP Bearer token").into());
+            }
+            let (raw, rec) = mcp::mint_static_token(&mcp_paths, &name, read_only)?;
+            let mut out = String::new();
+            say!(out, "Personal MCP Bearer token ({}, id {}):", rec.client_name, rec.id);
+            say!(out, "  {raw}");
+            say!(out);
+            say!(
+                out,
+                "Use in header `Authorization: Bearer <token>`. Revoke anytime with `omacloud mcp revoke {}`.",
+                rec.id
+            );
+            Ok(Response::new(
+                json!({
+                    "id": rec.id,
+                    "name": rec.client_name,
+                    "read_only": rec.read_only,
+                    "expires_at": rec.access_expires_at,
+                }),
+                format!("created token {}", rec.id),
+            )
+            .human(out.trim_end()))
+        }
+        McpCmd::Status => {
+            let Some(cfg) = mcp::load_config(&mcp_paths)? else {
+                let msg = "MCP is not set up on this computer. Run `omacloud mcp init --enable` to start.";
+                return Ok(Response::new(json!({ "initialized": false }), "MCP not initialized").human(msg));
+            };
+            let state = mcp::load_state(&mcp_paths)?;
+            let listening = mcp::is_listening(&cfg.bind);
+            let clients: Vec<Value> = state
+                .tokens
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "client_name": t.client_name,
+                        "read_only": t.read_only || cfg.read_only,
+                        "created_at": t.created_at,
+                        "last_used_at": t.last_used_at,
+                        "expires_at": t.access_expires_at,
+                    })
+                })
+                .collect();
+            let mut out = String::new();
+            say!(out, "MCP server: {}", if listening { "listening" } else { "stopped" });
+            say!(out, "Bind:       http://{}", cfg.bind);
+            if let Some(u) = &cfg.public_url {
+                say!(out, "MCP URL:    {u}/mcp");
+            }
+            say!(
+                out,
+                "Mode:       {}",
+                if cfg.read_only {
+                    "read-only"
+                } else {
+                    "read + write inside synced folders"
+                }
+            );
+            say!(out, "Clients:    {}", clients.len());
+            for t in &state.tokens {
+                let perm = if t.read_only || cfg.read_only { "ro" } else { "rw" };
+                say!(out, "  {}  {} ({perm})", t.id, t.client_name);
+            }
+            let summary = format!(
+                "MCP {} on {}, {} connected client(s)",
+                if listening { "listening" } else { "stopped" },
+                cfg.bind,
+                clients.len()
+            );
+            Ok(Response::new(
+                json!({
+                    "initialized": true,
+                    "listening": listening,
+                    "bind": cfg.bind,
+                    "public_url": cfg.public_url,
+                    "mcp_url": cfg.public_url.as_deref().map(|u| format!("{u}/mcp")),
+                    "read_only": cfg.read_only,
+                    "pair_only": cfg.pass_hash.is_empty(),
+                    "clients": clients,
+                }),
+                summary,
+            )
+            .human(out.trim_end()))
+        }
+        McpCmd::Revoke { id, all } => {
+            if !all && id.is_none() {
+                return Err(fail::usage("give a token id from `omacloud mcp status`, or `--all`").into());
+            }
+            let removed = mcp::revoke_tokens(&mcp_paths, id.as_deref(), all)?;
+            let summary = if all {
+                format!("revoked all ({removed}) MCP token(s)")
+            } else {
+                format!("revoked {removed} MCP token(s)")
+            };
+            Ok(Response::new(json!({ "revoked": removed, "all": all }), summary))
+        }
+        McpCmd::Service { action } => match action {
+            McpServiceCmd::Install => {
+                if mcp::load_config(&mcp_paths)?.is_none() {
+                    return Err(fail::setup("mcp_not_initialized", "MCP is not initialized yet")
+                        .hint("run `omacloud mcp init --enable` first")
+                        .into());
+                }
+                let unit = mcp::install_systemd_unit(&mcp_paths)?;
+                mcp::enable_systemd_unit()?;
+                let msg = format!("Installed and started {}", unit.display());
+                Ok(Response::new(json!({ "installed": true, "unit": unit }), msg.clone()).human(msg))
+            }
+            McpServiceCmd::Remove => {
+                let removed = mcp::remove_systemd_unit()?;
+                let msg = match &removed {
+                    Some(p) => format!("Stopped and removed {}", p.display()),
+                    None => "No omacloud-mcp.service unit found.".to_string(),
+                };
+                Ok(Response::new(json!({ "removed": removed.is_some(), "unit": removed }), msg.clone()).human(msg))
+            }
+        },
+    }
 }
 
 fn run(cli: Cli) -> Out {
@@ -2692,12 +3013,14 @@ fn run(cli: Cli) -> Out {
                 "Stop syncing and remove Omacloud's configuration on this computer? Your local files stay untouched.",
             )?;
             if paths.is_default() {
-                _ = std::process::Command::new("systemctl")
-                    .args(["--user", "stop", "omacloud"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                for unit in ["omacloud", "omacloud-mcp"] {
+                    _ = std::process::Command::new("systemctl")
+                        .args(["--user", "stop", unit])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
             }
             if paths.config.exists() {
                 fs::remove_file(&paths.config)?;
@@ -2709,6 +3032,7 @@ fn run(cli: Cli) -> Out {
         }
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
+        Cmd::Mcp { action } => run_mcp(&paths, action),
         Cmd::Status => status(&paths),
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Subscribe {

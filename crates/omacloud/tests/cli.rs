@@ -1374,3 +1374,50 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
     assert!(e["message"].as_str().unwrap().contains("Documents"), "{e}");
     assert!(e["hint"].as_str().unwrap().contains("choose Documents sync"), "{e}");
 }
+
+#[test]
+fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
+    let h = Home::new();
+
+    // `mcp init` (with static code), `mcp pair`, and `mcp token` all refuse piped stdout.
+    for args in [&["mcp", "init"][..], &["mcp", "pair"][..], &["mcp", "token"][..]] {
+        let e = machine_error(&h.run("a", args), "terminal_required", "usage");
+        assert!(!e["message"].as_str().unwrap().is_empty(), "{args:?}: {e}");
+    }
+
+    // `mcp status` before init reports initialized: false cleanly.
+    let st0 = json(&h.run("a", &["mcp", "status"]));
+    assert_eq!(st0["data"]["initialized"], false, "{st0}");
+
+    // `mcp init --pair-only` prints no secret, so it succeeds piped and initializes config.
+    let init = json(&h.run(
+        "a",
+        &[
+            "mcp",
+            "init",
+            "--pair-only",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "https://example.ts.net:8443",
+        ],
+    ));
+    assert_eq!(init["data"]["initialized"], true, "{init}");
+    assert_eq!(init["data"]["pair_only"], true, "{init}");
+    assert_eq!(init["data"]["public_url"], "https://example.ts.net:8443", "{init}");
+
+    let st1 = json(&h.run("a", &["mcp", "status"]));
+    assert_eq!(st1["data"]["initialized"], true, "{st1}");
+    assert_eq!(st1["data"]["mcp_url"], "https://example.ts.net:8443/mcp", "{st1}");
+    assert_eq!(st1["data"]["clients"], serde_json::json!([]), "{st1}");
+
+    // `mcp pair` works on a TTY and prints a one-time code.
+    let (pair_out, pair_exit) = on_tty(h.cmd("a", &["mcp", "pair"]));
+    assert_eq!(pair_exit, 0, "{pair_out}");
+    assert!(pair_out.contains("One-time pairing code"), "{pair_out}");
+
+    // `mcp revoke` requires either an id or `--all`.
+    let _ = machine_error(&h.run("a", &["mcp", "revoke"]), "usage", "usage");
+    let rev = json(&h.run("a", &["mcp", "revoke", "--all"]));
+    assert_eq!(rev["data"]["revoked"], 0, "{rev}");
+}

@@ -88,10 +88,18 @@ omacloud restore-machine --from laptop --yes               # settings, files, pa
 omacloud secrets restore --from laptop --yes               # SSH/GPG keys (prompts for recovery code)
 ```
 
-## Versions, browser access, and leaving
+## Versions, browser access, remote AI (MCP), and leaving
 
 - **Versions:** kept 30 days (every version for 24h, hourly for 7d, daily to 30d). `omacloud versions <path>`, `omacloud restore <path> --at <n> [--to <dest>]`, and `omacloud deleted` (or Recently Deleted in Overview).
 - **Browser ([omacloud.computer](https://omacloud.computer/)):** static WASM reader decrypting directly in the tab (Files, Photos, Recents). Nothing stays signed in; closing the tab or pressing Lock clears keys. Open on a phone via `omacloud web-link` (or Open on a Phone in the app): 5-minute QR/link carrying keys in the URL `#` fragment (never sent to the server), supporting uploads up to 100 MB (a running computer ingests them within ~1 min). `omacloud web-code` prints a persistent read-only code. Buckets need a CORS rule ([docs/providers.md](docs/providers.md#reading-in-a-browser)); Dropbox needs nothing; Google Drive supports `web-code` read-only (no web links or uploads).
+- **Remote AI apps on your phone (Gemini, Claude, ChatGPT):** run a local Streamable HTTP + OAuth 2.1 MCP server on your Omarchy machine (`127.0.0.1:7432`) and expose it through a tunnel you control — encryption keys and secrets never leave your machine:
+  ```sh
+  omacloud mcp init --enable                  # or --pair-only (10-min codes only) or --read-only
+  tailscale funnel --bg 7432                  # or --https=8443 7432 if port 443 is busy
+  # or: cloudflared tunnel --url http://127.0.0.1:7432
+  omacloud mcp pair                           # mint a 10-minute one-time approval code
+  ```
+  Add `https://<your-tunnel-host>/mcp` in Gemini (`gemini.google.com` -> Settings -> Connected Apps -> Add a custom app; syncs automatically to the Android/iOS Gemini app) or Claude Connectors. Access is sandboxed strictly to your synced folders (hidden files, symlinks, `.omacloud`, excluded subfolders, and SSH/GPG secrets are always blocked). Manage or revoke anytime with `omacloud mcp status` and `omacloud mcp revoke <id|--all>`.
 - **Leaving:** `omacloud export` prints the plain `restic`/`rustic` restore command with password and credentials (rclone for Drive/Dropbox); `omacloud export --to <folder>` copies the repository locally first.
 
 ## Lost computer
@@ -145,7 +153,7 @@ Install before `omacloud` is present: `/plugin install omacloud --marketplace fe
 | `unavailable` | Storage, network, or systemd unreachable |
 | `error` | Anything else |
 
-Interactive prompts and confirmations require a TTY on stdin and stdout; otherwise pass `OMACLOUD_*` env vars and `--yes`. Secret-printing commands (`init` for a new account, `join-code`, `web-code`, `web-link`, `export`) refuse off-TTY with `terminal_required` (guard against accidental capture, not a boundary against full-PTY wrappers; see [docs/design.md](docs/design.md)).
+Interactive prompts and confirmations require a TTY on stdin and stdout; otherwise pass `OMACLOUD_*` env vars and `--yes`. Secret-printing commands (`init` for a new account, `join-code`, `web-code`, `web-link`, `export`, `mcp init` without `--pair-only`, `mcp pair`, `mcp token`) refuse off-TTY with `terminal_required` (guard against accidental capture, not a boundary against full-PTY wrappers; see [docs/design.md](docs/design.md)).
 
 `omacloud watch` exit codes (used by systemd): `2` removed/unverifiable/retired storage (no restart), `75` upgrade/settings/key reload (restart), `1` other error.
 
