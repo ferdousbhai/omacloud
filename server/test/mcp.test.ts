@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type McpClientRow, type McpCodeRow, type McpStore, type McpTokenRow, handleMcp } from "../src/mcp.ts";
+import {
+	type McpClientRow,
+	type McpCodeRow,
+	type McpPairingRow,
+	type McpStore,
+	type McpTokenRow,
+	handleMcp,
+	normalizePairCode,
+} from "../src/mcp.ts";
 import { type WasmReader, isPublicHttpsUrl, normalizePath } from "../src/mcp-vault.ts";
 
 function memoryMcpStore(): {
@@ -9,10 +17,12 @@ function memoryMcpStore(): {
 	clients: Map<string, McpClientRow>;
 	codes: Map<string, McpCodeRow>;
 	tokens: Map<string, McpTokenRow>;
+	pairings: Map<string, McpPairingRow>;
 } {
 	const clients = new Map<string, McpClientRow>();
 	const codes = new Map<string, McpCodeRow>();
 	const tokens = new Map<string, McpTokenRow>();
+	const pairings = new Map<string, McpPairingRow>();
 	const store: McpStore = {
 		async getClient(id) {
 			return clients.get(id) ?? null;
@@ -59,8 +69,37 @@ function memoryMcpStore(): {
 			}
 			return n;
 		},
+		async putPairing(row, now) {
+			for (const [k, v] of pairings) {
+				if (v.expires_at < now) pairings.delete(k);
+			}
+			pairings.set(row.id, { ...row });
+		},
+		async getPairing(id) {
+			return pairings.get(id) ?? null;
+		},
+		async updatePairingPrefs(id, folders, readOnly) {
+			const row = pairings.get(id);
+			if (!row || row.status !== "pending") return false;
+			row.folders = folders;
+			row.read_only = readOnly;
+			return true;
+		},
+		async completePairing(id, wrappedResult) {
+			const row = pairings.get(id);
+			if (!row || row.status !== "pending") return false;
+			row.status = "ready";
+			row.wrapped_result = wrappedResult;
+			return true;
+		},
+		async takeReadyPairing(id) {
+			const row = pairings.get(id);
+			if (!row || row.status !== "ready") return null;
+			pairings.delete(id);
+			return row;
+		},
 	};
-	return { store, clients, codes, tokens };
+	return { store, clients, codes, tokens, pairings };
 }
 
 async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
@@ -472,6 +511,227 @@ test("OAuth 2.1 split-key flow keeps zero vault secrets in D1 and executes remot
 		assert.equal(revRes?.status, 200);
 		assert.equal((await callMcp(tok2.access_token, "ping")).status, 401);
 		for (const row of tokens.values()) assert.equal(row.server_half, "");
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("Short-code pairing approves OAuth and /mcp/manage without storing vault secrets or raw codes in D1", async () => {
+	assert.equal(normalizePairCode("k7m4-p9x2"), "K7M4P9X2");
+	assert.equal(normalizePairCode(" K7M4 P9X2 "), "K7M4P9X2");
+	assert.equal(normalizePairCode("0000-1111"), null);
+	assert.equal(normalizePairCode("SHORT"), null);
+
+	const origFetch = globalThis.fetch;
+	const puts: Array<{ key: string; body: string }> = [];
+	globalThis.fetch = makeFakeS3Fetch(puts);
+	try {
+		const { store, pairings, codes, tokens } = memoryMcpStore();
+		const now = 1_800_000_000;
+		const deps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-master-token-key-at-least-32-bytes-long",
+			createReader: fakeReaderFactory({ "trip.md": "Flight SQ938\n" }),
+			now: () => now,
+		};
+
+		// 1. Register client and load /oauth/authorize -> receives 8-char pair code + browser poll token
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }),
+			}),
+		);
+		const reg = (await regRes!.json()) as { client_id: string };
+		const { verifier, challenge } = await pkcePair();
+
+		const authUrl = new URL("https://omacloud.computer/oauth/authorize");
+		authUrl.searchParams.set("client_id", reg.client_id);
+		authUrl.searchParams.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("code_challenge", challenge);
+		authUrl.searchParams.set("code_challenge_method", "S256");
+		authUrl.searchParams.set("state", "st-pair");
+		const authPage = await handleMcp(deps, new Request(authUrl));
+		assert.equal(authPage?.status, 200);
+		const html = await authPage!.text();
+		const codeMatch = html.match(/data-code="([A-Z2-9]{4}-[A-Z2-9]{4})"/);
+		const pollMatch = html.match(/data-poll="([0-9a-f]{64})"/);
+		assert.ok(codeMatch && pollMatch, "authorize page should include pair code and poll token");
+		const pairCode = codeMatch[1];
+		const pollToken = pollMatch[1];
+		assert.match(html, new RegExp(`omacloud mcp approve ${pairCode}`));
+
+		// Verify raw pair code and poll token are never stored in D1.
+		const d1Before = JSON.stringify([...pairings.values()]);
+		assert.doesNotMatch(d1Before, new RegExp(pairCode.replace("-", "")));
+		assert.doesNotMatch(d1Before, new RegExp(pollToken));
+
+		// Wrong poll token is rejected on both prefs and status.
+		const badPrefs = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/prefs", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: "0".repeat(64), folders: "Documents", read_only: true }),
+			}),
+		);
+		assert.equal(badPrefs?.status, 403);
+		const badStatus = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/status", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: "0".repeat(64) }),
+			}),
+		);
+		assert.equal(badStatus?.status, 403);
+
+		// 2. Browser narrows options via /oauth/pair/prefs, and status is still pending.
+		const prefsRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/prefs", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: pollToken, folders: "Documents", read_only: true }),
+			}),
+		);
+		assert.equal(prefsRes?.status, 200);
+		const pendingRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/status", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: pollToken }),
+			}),
+		);
+		assert.equal(((await pendingRes!.json()) as { status: string }).status, "pending");
+
+		// 3. CLI approves via POST /oauth/pair (lowercase without dash also works).
+		const pairRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode.toLowerCase().replace("-", ""), credential: makeWebCode(true) }),
+			}),
+		);
+		assert.equal(pairRes?.status, 200);
+		const pairJson = (await pairRes!.json()) as { ok: boolean; client_name: string; read_only: boolean; folders: string[] };
+		assert.equal(pairJson.ok, true);
+		assert.equal(pairJson.client_name, "Claude");
+		assert.equal(pairJson.read_only, true);
+		assert.deepEqual(pairJson.folders, ["Documents"]);
+
+		// Second approval of the same code is rejected.
+		const reuseRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, credential: makeWebCode(true) }),
+			}),
+		);
+		assert.equal(reuseRes?.status, 404);
+
+		// Verify zero vault secrets in D1 pairings or codes while waiting for browser poll.
+		const d1AfterPair = JSON.stringify([[...pairings.values()], [...codes.values()]]);
+		assert.doesNotMatch(d1AfterPair, /SUPER_SECRET_BUCKET_KEY/);
+		assert.doesNotMatch(d1AfterPair, /MASTER_ENC_KEY_SECRET/);
+
+		// 4. Browser polls /oauth/pair/status -> gets redirect URL and deletes pairing row atomically.
+		const readyRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/status", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: pollToken }),
+			}),
+		);
+		const ready = (await readyRes!.json()) as { status: string; redirect: string };
+		assert.equal(ready.status, "ready");
+		assert.equal(pairings.size, 0);
+		const redir = new URL(ready.redirect);
+		assert.equal(redir.origin + redir.pathname, "https://claude.ai/api/mcp/auth_callback");
+		assert.equal(redir.searchParams.get("state"), "st-pair");
+		const authCode = redir.searchParams.get("code") ?? "";
+		assert.ok(authCode.startsWith("omc_cd_"));
+
+		// Exchange code with PKCE -> read-only tools only (browser read_only pref applied!).
+		const tokRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					code: authCode,
+					client_id: reg.client_id,
+					redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+					code_verifier: verifier,
+				}).toString(),
+			}),
+		);
+		const tok = (await tokRes!.json()) as { access_token: string };
+		const toolsRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${tok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			}),
+		);
+		const toolNames = ((await toolsRes!.json()) as { result: { tools: Array<{ name: string }> } }).result.tools.map((t) => t.name);
+		assert.ok(!toolNames.includes("write_file"), "browser read_only toggle must restrict MCP tools");
+		assert.equal(tokens.size, 1);
+
+		// 5. /mcp/manage short-code pairing opens the connected apps list via POST session!
+		const managePage = await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage"));
+		assert.equal(managePage?.status, 200);
+		const mHtml = await managePage!.text();
+		const mCode = mHtml.match(/data-code="([A-Z2-9]{4}-[A-Z2-9]{4})"/)?.[1] ?? "";
+		const mPoll = mHtml.match(/data-poll="([0-9a-f]{64})"/)?.[1] ?? "";
+		assert.ok(mCode && mPoll);
+
+		const mPair = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: mCode, credential: makeWebCode(false) }),
+			}),
+		);
+		assert.equal(mPair?.status, 200);
+		assert.equal(((await mPair!.json()) as { purpose: string }).purpose, "manage");
+
+		const mReady = (await (
+			await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/pair/status", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ code: mCode, poll_token: mPoll }),
+				}),
+			)
+		)!.json()) as { status: string; session: string };
+		assert.equal(mReady.status, "ready");
+		assert.ok(mReady.session);
+
+		const listRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp/manage", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ action: "session", session: mReady.session }).toString(),
+			}),
+		);
+		assert.equal(listRes?.status, 200);
+		const listHtml = await listRes!.text();
+		assert.match(listHtml, /Claude/);
+		assert.match(listHtml, /Revoke/);
 	} finally {
 		globalThis.fetch = origFetch;
 	}

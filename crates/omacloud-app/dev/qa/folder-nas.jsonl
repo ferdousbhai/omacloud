@@ -4,6 +4,7 @@
 
 {"do":"wait","role":"list-item","name":"Documents","visible":true}
 {"do":"wait","role":"button","name":"Open on a Phone…","visible":false}
+{"do":"wait","role":"button","name":"Connect AI…","visible":false}
 {"do":"shot","path":"folder-nas-overview.png"}
 {"do":"click","role":"toggle-button","name":"Devices"}
 {"do":"wait","role":"button","name":"Show Join Code","visible":false}

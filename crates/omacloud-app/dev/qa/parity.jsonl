@@ -36,6 +36,15 @@
 {"do":"key","keys":"Escape"}
 {"do":"wait","dialog":null}
 
+# Connect AI dialog: enter an 8-character browser approval code and approve.
+{"do":"click","role":"button","name":"Connect AI…"}
+{"do":"wait","dialog":"Connect AI"}
+{"do":"type","text":"K7M4-P9X2","role":"text-box","name":"Approval code"}
+{"do":"shot","path":"parity-connect-ai.png"}
+{"do":"click","role":"button","name":"Approve"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Approved Claude (claude.ai): read + write, all synced folders."]}
+
 # Preferences dialog via Main menu: inspect limits and save.
 {"do":"click","role":"button","name":"Main menu"}
 {"do":"click","role":"menu-item","name":"Preferences…"}

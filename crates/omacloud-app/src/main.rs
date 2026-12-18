@@ -2564,6 +2564,15 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         excl_row.add_row(&rw.widget);
     }
     files.add(&excl_row.widget);
+    if matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox" | "gdrive")) {
+        let can_write = matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox"));
+        let ai = row(&tr("AI apps"), &tr("Gemini, Claude, Codex, or ChatGPT"));
+        let connect = button(&tr("Connect AI…"), None);
+        let ui2 = ui.clone();
+        connect.connect_clicked(move |_| show_connect_ai(&ui2, can_write));
+        ai.add_suffix(&connect);
+        files.add(&ai.widget);
+    }
     if let Some(search) = recall_row(ui) {
         files.add(&search.widget);
     }
@@ -4869,6 +4878,93 @@ fn show_versions(ui: &Rc<Ui>) {
         path_entry.connect_activate(move |_| lookup());
     }
     dialog.present(&ui.window);
+}
+
+/// Approve an AI app (Gemini, Claude, Codex, or ChatGPT) using the 8-character code shown at omacloud.computer.
+fn show_connect_ai(ui: &Rc<Ui>, can_write: bool) {
+    let dialog = Dialog::new(Some(""), Some(""));
+    dialog.bind(|d| {
+        d.set_heading(&tr("Connect AI"));
+        d.set_body(&tr(
+            "Add the server URL in Gemini, Claude, Codex, or ChatGPT, then enter the 8-character code it shows.",
+        ));
+    });
+    let g = Group::new("", "");
+    let url = "https://omacloud.computer/mcp";
+    let url_row = row(&tr("Server URL"), url);
+    let copy_url = button(&tr("Copy"), Some("flat"));
+    {
+        let ui2 = ui.clone();
+        copy_url.connect_clicked(move |_| {
+            ui2.window.clipboard().set_text(url);
+            ui2.toast(&tr("Copied"));
+        });
+    }
+    url_row.add_suffix(&copy_url);
+    g.add(&url_row.widget);
+    let (code_row, code_entry) = omui::entry_row(&tr("Approval code"), "");
+    g.add(&code_row.widget);
+    let ro_switch = if can_write {
+        let (ro_row, sw) = omui::switch_row(&tr("Read-only"), "", false);
+        g.add(&ro_row.widget);
+        Some(sw)
+    } else {
+        None
+    };
+    dialog.set_extra_child(Some(g.widget.upcast_ref()));
+    dialog.add_response("cancel", "");
+    dialog.set_response_translated("cancel", "Cancel");
+    dialog.add_response("approve", "");
+    dialog.set_response_translated("approve", "Approve");
+    dialog.set_response_appearance("approve", Appearance::Suggested);
+    dialog.set_response_enabled("approve", false);
+    dialog.set_default_response("approve");
+    code_entry.set_activates_default(true);
+    {
+        let weak_dialog = dialog.downgrade();
+        code_entry.connect_changed(move |e| {
+            if let Some(d) = weak_dialog.upgrade() {
+                d.set_response_enabled("approve", !e.text().trim().is_empty());
+            }
+        });
+    }
+    dialog.set_close_response("cancel");
+    let (ui2, entry2) = (ui.clone(), code_entry.clone());
+    dialog.connect_response(move |_, id| {
+        if id != "approve" {
+            return;
+        }
+        let code = entry2.text().trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        let mut args = vec!["omacloud", "mcp", "approve"];
+        if ro_switch.as_ref().is_some_and(gtk::Switch::is_active) {
+            args.push("--read-only");
+        }
+        args.push("--");
+        args.push(&code);
+        let ui3 = ui2.clone();
+        tty_then(&args, Vec::new(), move |r| {
+            if !ui3.is_open() {
+                return;
+            }
+            match r {
+                Err(e) => ui3.toast(&e.shown()),
+                Ok(out) => {
+                    let msg = out
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| tr("Approved"));
+                    ui3.toast(&msg);
+                }
+            }
+        });
+    });
+    dialog.present(&ui.window);
+    code_entry.grab_focus();
 }
 
 /// Dialog to exclude a subfolder inside a synced folder from this computer.

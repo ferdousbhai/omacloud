@@ -28,11 +28,15 @@ const textDecoder = new TextDecoder();
 const MCP_SCOPE = "omacloud";
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const AUTH_CODE_TTL = 300; // 5 minutes
+const PAIR_TTL = 600; // 10 minutes
+const MANAGE_SESSION_TTL = 120; // 2 minutes
 const ACCESS_TOKEN_TTL = 30 * 86_400; // 30 days
 const REFRESH_TOKEN_TTL = 180 * 86_400; // 180 days
 const CSRF_TTL = 900; // 15 minutes
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
-const MCP_SERVER_VERSION = "0.0.50";
+const MCP_SERVER_VERSION = "0.0.51";
+// Unambiguous 32-char alphabet (omits 0, 1, I, O) -> exact 5 bits per char, 40 bits for 8 chars.
+const PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
 export interface McpClientRow {
 	client_id: string;
@@ -75,6 +79,23 @@ export interface McpTokenRow {
 	revoked: number;
 }
 
+export interface McpPairingRow {
+	id: string; // sha256("omacloud-pair-id-v1:" + normalizedCode)
+	poll_token_hash: string; // sha256(browser poll token)
+	purpose: "authorize" | "manage";
+	client_id: string;
+	client_name: string;
+	redirect_uri: string;
+	code_challenge: string;
+	state: string;
+	scope: string;
+	folders: string; // JSON array
+	read_only: number;
+	status: "pending" | "ready";
+	wrapped_result: string | null;
+	expires_at: number;
+}
+
 export interface McpStore {
 	getClient(clientId: string): Promise<McpClientRow | null>;
 	putClient(row: McpClientRow): Promise<void>;
@@ -86,6 +107,11 @@ export interface McpStore {
 	revokeToken(id: string): Promise<boolean>;
 	listTokensByAccount(accountHash: string): Promise<McpTokenRow[]>;
 	revokeAllByAccount(accountHash: string): Promise<number>;
+	putPairing(row: McpPairingRow, now: number): Promise<void>;
+	getPairing(id: string): Promise<McpPairingRow | null>;
+	updatePairingPrefs(id: string, folders: string, readOnly: number): Promise<boolean>;
+	completePairing(id: string, wrappedResult: string): Promise<boolean>;
+	takeReadyPairing(id: string): Promise<McpPairingRow | null>;
 }
 
 export interface McpDeps {
@@ -164,6 +190,25 @@ export function d1McpStore(db: D1Database): McpStore {
 					)`,
 				),
 				db.prepare("CREATE INDEX IF NOT EXISTS mcp_tokens_account ON mcp_tokens (account_hash, revoked)"),
+				db.prepare(
+					`CREATE TABLE IF NOT EXISTS mcp_pairings (
+						id TEXT PRIMARY KEY,
+						poll_token_hash TEXT NOT NULL,
+						purpose TEXT NOT NULL,
+						client_id TEXT NOT NULL,
+						client_name TEXT NOT NULL,
+						redirect_uri TEXT NOT NULL,
+						code_challenge TEXT NOT NULL,
+						state TEXT NOT NULL,
+						scope TEXT NOT NULL,
+						folders TEXT NOT NULL,
+						read_only INTEGER NOT NULL,
+						status TEXT NOT NULL,
+						wrapped_result TEXT,
+						expires_at INTEGER NOT NULL
+					)`,
+				),
+				db.prepare("CREATE INDEX IF NOT EXISTS mcp_pairings_expires ON mcp_pairings (expires_at)"),
 			])
 			.then(() => {
 				INITIALIZED_DBS.add(db);
@@ -279,6 +324,61 @@ export function d1McpStore(db: D1Database): McpStore {
 				.bind(accountHash)
 				.run();
 			return res.meta?.changes ?? 0;
+		},
+		async putPairing(row, now) {
+			await init();
+			await db.batch([
+				db.prepare("DELETE FROM mcp_pairings WHERE expires_at < ?").bind(now),
+				db
+					.prepare(
+						`INSERT INTO mcp_pairings
+						(id, poll_token_hash, purpose, client_id, client_name, redirect_uri, code_challenge, state, scope, folders, read_only, status, wrapped_result, expires_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					)
+					.bind(
+						row.id,
+						row.poll_token_hash,
+						row.purpose,
+						row.client_id,
+						row.client_name,
+						row.redirect_uri,
+						row.code_challenge,
+						row.state,
+						row.scope,
+						row.folders,
+						row.read_only,
+						row.status,
+						row.wrapped_result,
+						row.expires_at,
+					),
+			]);
+		},
+		async getPairing(id) {
+			await init();
+			return (await db.prepare("SELECT * FROM mcp_pairings WHERE id = ?").bind(id).first<McpPairingRow>()) ?? null;
+		},
+		async updatePairingPrefs(id, folders, readOnly) {
+			await init();
+			const res = await db
+				.prepare("UPDATE mcp_pairings SET folders = ?, read_only = ? WHERE id = ? AND status = 'pending'")
+				.bind(folders, readOnly, id)
+				.run();
+			return (res.meta?.changes ?? 0) > 0;
+		},
+		async completePairing(id, wrappedResult) {
+			await init();
+			const res = await db
+				.prepare("UPDATE mcp_pairings SET status = 'ready', wrapped_result = ? WHERE id = ? AND status = 'pending'")
+				.bind(wrappedResult, id)
+				.run();
+			return (res.meta?.changes ?? 0) > 0;
+		},
+		async takeReadyPairing(id) {
+			await init();
+			const row = await db.prepare("SELECT * FROM mcp_pairings WHERE id = ? AND status = 'ready'").bind(id).first<McpPairingRow>();
+			if (!row) return null;
+			const del = await db.prepare("DELETE FROM mcp_pairings WHERE id = ? AND status = 'ready'").bind(id).run();
+			return (del.meta?.changes ?? 1) > 0 ? row : null;
 		},
 	};
 }
@@ -417,6 +517,106 @@ async function verifyCsrf(masterSecret: string, bound: string, token: string, no
 	return ctEq(expected, token);
 }
 
+function generatePairCode(): { formatted: string; normalized: string } {
+	const bytes = new Uint8Array(8);
+	crypto.getRandomValues(bytes);
+	let normalized = "";
+	for (const b of bytes) normalized += PAIR_ALPHABET[b & 31];
+	return { formatted: `${normalized.slice(0, 4)}-${normalized.slice(4)}`, normalized };
+}
+
+export function normalizePairCode(raw: string): string | null {
+	const cleaned = raw.toUpperCase().replace(/[\s-]+/g, "");
+	if (cleaned.length !== 8) return null;
+	for (const ch of cleaned) {
+		if (!PAIR_ALPHABET.includes(ch)) return null;
+	}
+	return cleaned;
+}
+
+function pairIdOf(normalizedCode: string): Promise<string> {
+	return sha256Hex(`omacloud-pair-id-v1:${normalizedCode}`);
+}
+
+async function derivePairWrapKey(masterSecret: string, normalizedCode: string, id: string): Promise<CryptoKey> {
+	const base = await crypto.subtle.importKey("raw", textEncoder.encode(masterSecret), "HKDF", false, ["deriveKey"]);
+	return crypto.subtle.deriveKey(
+		{
+			name: "HKDF",
+			hash: "SHA-256",
+			salt: textEncoder.encode(`omacloud-pair-salt-v1:${normalizedCode}`),
+			info: textEncoder.encode(`omacloud-pair-wrap-v1:${id}`),
+		},
+		base,
+		{ name: "AES-GCM", length: 256 },
+		false,
+		["encrypt", "decrypt"],
+	);
+}
+
+async function wrapPairResult(
+	masterSecret: string,
+	normalizedCode: string,
+	id: string,
+	data: Record<string, string>,
+): Promise<string> {
+	const key = await derivePairWrapKey(masterSecret, normalizedCode, id);
+	const iv = new Uint8Array(12);
+	crypto.getRandomValues(iv);
+	const ct = new Uint8Array(
+		await crypto.subtle.encrypt(
+			{ name: "AES-GCM", iv, additionalData: textEncoder.encode(`pair:${id}`) },
+			key,
+			textEncoder.encode(JSON.stringify(data)),
+		),
+	);
+	const combined = new Uint8Array(iv.length + ct.length);
+	combined.set(iv, 0);
+	combined.set(ct, iv.length);
+	return toBase64Url(combined);
+}
+
+async function unwrapPairResult(
+	masterSecret: string,
+	normalizedCode: string,
+	id: string,
+	wrapped: string,
+): Promise<Record<string, string> | null> {
+	try {
+		const key = await derivePairWrapKey(masterSecret, normalizedCode, id);
+		const combined = fromBase64Url(wrapped);
+		if (combined.length < 28) return null;
+		const plain = await crypto.subtle.decrypt(
+			{ name: "AES-GCM", iv: combined.subarray(0, 12), additionalData: textEncoder.encode(`pair:${id}`) },
+			key,
+			combined.subarray(12),
+		);
+		const parsed = JSON.parse(textDecoder.decode(plain)) as Record<string, string>;
+		return parsed && typeof parsed === "object" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+async function signManageSession(masterSecret: string, accountHash: string, exp: number): Promise<string> {
+	const key = await crypto.subtle.importKey("raw", textEncoder.encode(masterSecret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	const sig = new Uint8Array(
+		await crypto.subtle.sign("HMAC", key, textEncoder.encode(`omacloud-manage-session-v1:${exp}:${accountHash}`)),
+	);
+	return `${exp}.${accountHash}.${toBase64Url(sig)}`;
+}
+
+async function verifyManageSession(masterSecret: string, token: string, now: number): Promise<string | null> {
+	const parts = token.split(".");
+	if (parts.length !== 3) return null;
+	const exp = Number(parts[0]);
+	const accountHash = parts[1] ?? "";
+	if (!Number.isFinite(exp) || exp < now || exp > now + MANAGE_SESSION_TTL + 60) return null;
+	if (!/^[0-9a-f]{64}$/.test(accountHash)) return null;
+	const expected = await signManageSession(masterSecret, accountHash, exp);
+	return ctEq(expected, token) ? accountHash : null;
+}
+
 function corsHeaders(extra: Record<string, string> = {}): Record<string, string> {
 	return {
 		"access-control-allow-origin": "*",
@@ -509,7 +709,105 @@ function escapeHtml(s: string): string {
 	return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-function pageShell(title: string, body: string): Response {
+const PAGE_SCRIPT = `(function(){
+document.addEventListener("click",function(e){
+var b=e.target.closest("[data-copy]");
+if(b){
+navigator.clipboard.writeText(b.getAttribute("data-copy")).then(function(){
+var t=b.textContent;
+b.textContent="Copied";
+b.classList.add("copied");
+setTimeout(function(){b.textContent=t;b.classList.remove("copied")},1400);
+});
+return;
+}
+if(e.target.closest("[data-reload]")){location.reload();}
+});
+var fb=document.getElementById("fallback-details");
+if(fb){fb.addEventListener("toggle",function(){if(fb.open){var c=document.getElementById("cred");if(c)c.focus();}});}
+var box=document.getElementById("pair-box");
+if(!box)return;
+var code=box.getAttribute("data-code");
+var poll=box.getAttribute("data-poll");
+var client=box.getAttribute("data-client")||"your AI app";
+var purpose=box.getAttribute("data-purpose")||"authorize";
+var left=parseInt(box.getAttribute("data-ttl")||"600",10);
+var statusText=document.getElementById("pair-status-text");
+var dot=document.getElementById("pair-dot");
+var timer=document.getElementById("pair-timer");
+var reloadBtn=document.getElementById("pair-reload");
+var done=false;
+var inflight=false;
+function fmt(s){var m=Math.floor(s/60);var r=s%60;return m+":"+(r<10?"0":"")+r;}
+function expire(){
+if(done)return;
+done=true;
+clearInterval(tickId);
+clearInterval(pollId);
+if(dot)dot.className="dot expired";
+if(statusText)statusText.textContent="Code expired.";
+if(timer)timer.textContent="0:00";
+if(reloadBtn)reloadBtn.hidden=false;
+}
+var tickId=setInterval(function(){
+if(done)return;
+left=Math.max(0,left-1);
+if(timer)timer.textContent=fmt(left);
+if(left<=0)expire();
+},1000);
+function check(){
+if(done||inflight)return;
+inflight=true;
+fetch("/oauth/pair/status",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:code,poll_token:poll})})
+.then(function(r){return r.ok?r.json():null;})
+.then(function(d){
+inflight=false;
+if(!d||done)return;
+if(typeof d.expires_in==="number"){left=Math.max(0,d.expires_in);if(timer)timer.textContent=fmt(left);}
+if(d.status==="expired"){expire();return;}
+if(d.status==="ready"){
+done=true;
+clearInterval(tickId);
+clearInterval(pollId);
+if(dot)dot.className="dot ok";
+if(d.redirect){
+if(statusText)statusText.textContent="Approved. Returning to "+client+"…";
+window.location.replace(d.redirect);
+}else if(d.session){
+if(statusText)statusText.textContent="Approved. Loading connected apps…";
+var inp=document.getElementById("manage-session-input");
+var form=document.getElementById("manage-session-form");
+if(inp&&form){inp.value=d.session;form.submit();}
+}
+}
+})
+.catch(function(){inflight=false;});
+}
+var pollId=setInterval(function(){if(!document.hidden)check();},1500);
+document.addEventListener("visibilitychange",function(){if(!document.hidden&&!done)check();});
+var foldersInput=document.getElementById("folders");
+var roInput=document.getElementById("read_only");
+var prefTimer=null;
+function syncPrefs(){
+if(done||purpose!=="authorize")return;
+fetch("/oauth/pair/prefs",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:code,poll_token:poll,folders:foldersInput?foldersInput.value:"",read_only:roInput?roInput.checked:false})}).catch(function(){});
+}
+if(foldersInput)foldersInput.addEventListener("input",function(){clearTimeout(prefTimer);prefTimer=setTimeout(syncPrefs,300);});
+if(roInput)roInput.addEventListener("change",syncPrefs);
+})();`;
+
+let pageScriptHashPromise: Promise<string> | null = null;
+function pageScriptHash(): Promise<string> {
+	pageScriptHashPromise ??= crypto.subtle.digest("SHA-256", textEncoder.encode(PAGE_SCRIPT)).then((buf) => {
+		let bin = "";
+		for (const b of new Uint8Array(buf)) bin += String.fromCharCode(b);
+		return `sha256-${btoa(bin)}`;
+	});
+	return pageScriptHashPromise;
+}
+
+async function pageShell(title: string, body: string): Promise<Response> {
+	const scriptHash = await pageScriptHash();
 	const html = `<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -520,28 +818,58 @@ function pageShell(title: string, body: string): Response {
 <title>${escapeHtml(title)} · Omacloud</title>
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <style>
-:root{color-scheme:dark;--ground:#050609;--side:#0b0e16;--line:rgba(255,255,255,.09);--line-s:rgba(255,255,255,.18);--ink:#eef0f5;--soft:#9299ab;--accent:#7aa2f7;--err:#f7768e;--ok:#9ece6a;--mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,monospace}
+:root{color-scheme:dark;--ground:#050609;--side:#0b0e16;--well:#070a10;--line:rgba(255,255,255,.09);--line-s:rgba(255,255,255,.17);--ink:#eef0f5;--soft:#9299ab;--accent:#7aa2f7;--err:#f7768e;--ok:#9ece6a;--mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,monospace}
 *{box-sizing:border-box}
 body{margin:0;min-height:100dvh;display:flex;flex-direction:column;background:var(--ground);color:var(--ink);font:15px/1.6 Inter,"Adwaita Sans",-apple-system,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 header{display:flex;align-items:center;justify-content:space-between;padding:.75rem 1.5rem;border-bottom:1px solid var(--line)}
 header a{display:flex;align-items:center;gap:.5rem;color:var(--ink);text-decoration:none;font-weight:500}
 header svg{fill:var(--ink)}
-main{flex:1;width:100%;max-width:34rem;margin:0 auto;padding:2.5rem 1.25rem 3.5rem}
-h1{margin:0 0 .5rem;font-size:1.75rem;font-weight:500;letter-spacing:-.03em}
-p{margin:0 0 1rem;color:var(--soft)}
+main{flex:1;width:100%;max-width:34rem;margin:0 auto;padding:2.25rem 1.15rem 3rem}
+h1{margin:0 0 .4rem;font-size:1.65rem;font-weight:500;letter-spacing:-.03em}
+p{margin:0 0 1.1rem;color:var(--soft)}
 strong{color:var(--ink);font-weight:500}
 code{font:.875em var(--mono);color:var(--ink)}
-.card{background:var(--side);border:1px solid var(--line-s);border-radius:12px;padding:1.5rem}
-label{display:block;margin:1rem 0 .35rem;font-size:.875rem;font-weight:500;color:var(--ink)}
+.card{background:var(--side);border:1px solid var(--line-s);border-radius:14px;padding:1.5rem}
+.pair-box{margin:1.15rem 0 0;padding:1.1rem 1.15rem;border:1px solid var(--line-s);border-radius:11px;background:var(--well)}
+.pair-label{font-size:.8125rem;font-weight:500;color:var(--soft);margin-bottom:.55rem}
+.step{margin:1.25rem 0 0}
+.step-title{display:flex;align-items:center;gap:.55rem;margin:0 0 .5rem;font-size:.9375rem;font-weight:500;color:var(--ink)}
+.num{display:inline-flex;align-items:center;justify-content:center;width:1.4rem;height:1.4rem;border-radius:999px;background:rgba(122,162,247,.16);border:1px solid rgba(122,162,247,.42);color:var(--accent);font:600 .75rem var(--mono);flex:none}
+.cmd{display:flex;align-items:center;gap:.65rem;padding:.5rem .5rem .5rem .85rem;border:1px solid var(--line-s);border-radius:9px;background:var(--ground)}
+.cmd::before{content:"$";font:.8125rem var(--mono);color:var(--soft);flex:none}
+.cmd.plain::before{content:none}
+.cmd.plain{padding-left:.85rem}
+.cmd code{flex:1;min-width:0;overflow-x:auto;white-space:nowrap;font-size:.875rem;user-select:all}
+.cmd .dim{color:var(--soft)}
+.cmd .pair-code{color:var(--ink);font-weight:600;letter-spacing:.05em}
+.cmd button{height:2rem;padding:0 .9rem;font-size:.75rem;flex:none;background:rgba(255,255,255,.05)}
+.cmd button.copied{border-color:rgba(158,206,106,.55);color:var(--ok)}
+.alt-row{font-size:.8125rem;color:var(--soft);margin:.75rem 0 0}
+.status-row{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin-top:.95rem;padding-top:.8rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
+.status-left{display:flex;align-items:center;gap:.5rem;min-width:0}
+.dot{width:.5rem;height:.5rem;border-radius:999px;background:var(--accent);flex:none;animation:pulse 1.8s ease-in-out infinite}
+.dot.ok{background:var(--ok);animation:none}
+.dot.expired{background:var(--err);animation:none}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.85)}}
+.timer{font:500 .75rem var(--mono);color:var(--soft);font-variant-numeric:tabular-nums;flex:none}
+.link-btn{height:auto;padding:0;border:0;border-radius:0;background:none;color:var(--accent);font-size:.8125rem;font-weight:500}
+.link-btn:hover{text-decoration:underline}
+label{display:block;margin:.85rem 0 .35rem;font-size:.8125rem;font-weight:500;color:var(--ink)}
 textarea,input[type=text]{width:100%;padding:.65rem .75rem;border:1px solid var(--line-s);border-radius:8px;background:var(--ground);color:var(--ink);font:.875rem/1.45 var(--mono)}
 textarea:focus,input:focus{outline:2px solid var(--accent);outline-offset:1px}
-.check{display:flex;align-items:center;gap:.55rem;margin-top:1rem;font-size:.875rem;color:var(--ink);cursor:pointer}
+details{margin-top:.95rem;border-top:1px solid var(--line);padding-top:.85rem}
+summary{cursor:pointer;font-size:.875rem;color:var(--soft);user-select:none}
+summary:hover{color:var(--ink)}
+.check{display:flex;align-items:center;gap:.55rem;margin-top:.85rem;font-size:.875rem;color:var(--ink);cursor:pointer}
 .check input{width:1rem;height:1rem}
-.hint{font-size:.8125rem;color:var(--soft);margin-top:.35rem}
+.hint{font-size:.8125rem;color:var(--soft);margin:.45rem 0 0}
 .err{padding:.75rem 1rem;border-radius:8px;border:1px solid rgba(247,118,142,.45);background:rgba(247,118,142,.1);color:#ffd0d8;margin-bottom:1rem;font-size:.875rem}
 .ok{padding:.75rem 1rem;border-radius:8px;border:1px solid rgba(158,206,106,.45);background:rgba(158,206,106,.1);color:#dcf2c4;margin-bottom:1rem;font-size:.875rem}
-.actions{display:flex;gap:.75rem;margin-top:1.5rem;align-items:center}
-button{height:2.4rem;padding:0 1.25rem;border-radius:999px;border:1px solid var(--line-s);background:transparent;color:var(--ink);font:inherit;font-size:.875rem;font-weight:500;cursor:pointer}
+.actions{display:flex;gap:.75rem;margin-top:1.15rem;align-items:center}
+.footer-bar{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--line)}
+.footer-bar a{white-space:nowrap}
+.footer-bar .meta code{white-space:nowrap}
+button{height:2.3rem;padding:0 1.15rem;border-radius:999px;border:1px solid var(--line-s);background:transparent;color:var(--ink);font:inherit;font-size:.875rem;font-weight:500;cursor:pointer}
 button.primary{background:var(--ink);color:var(--ground);border-color:var(--ink)}
 button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 .list{display:flex;flex-direction:column;gap:.75rem;margin-top:1rem}
@@ -550,18 +878,45 @@ button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 a{color:var(--accent)}
 footer{text-align:center;padding:1.25rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
 footer a{color:var(--soft);text-decoration:none;margin:0 .75rem}
+@media(max-width:520px){
+.card{padding:1.2rem}
+.cmd{flex-wrap:wrap;gap:.5rem}
+.cmd code{white-space:normal;word-break:break-word}
+.footer-bar{flex-direction:column-reverse;align-items:flex-start}
+}
 </style>
 <header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a><a href="/mcp/manage" style="font-size:.8125rem;color:var(--soft)">Manage AI apps</a></header>
 <main>${body}</main>
 <footer><a href="/">Home</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
+<script>${PAGE_SCRIPT}</script>
 </html>`;
 	return secureDocument(
 		new Response(html, {
 			status: 200,
 			headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
 		}),
-		{ "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" },
+		{
+			"Content-Security-Policy": `default-src 'none'; script-src '${scriptHash}'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+		},
 	);
+}
+
+function renderPairBox(opts: {
+	formatted: string;
+	pollToken: string;
+	clientName: string;
+	purpose: "authorize" | "manage";
+}): string {
+	const cmdText = `omacloud mcp approve ${opts.formatted}`;
+	return `<div class="pair-box" id="pair-box" data-code="${escapeHtml(opts.formatted)}" data-poll="${escapeHtml(opts.pollToken)}" data-client="${escapeHtml(opts.clientName)}" data-ttl="${PAIR_TTL}" data-purpose="${opts.purpose}">
+<div class="pair-label">Run on your Omarchy computer</div>
+<div class="cmd"><code><span class="dim">omacloud mcp approve</span> <span class="pair-code">${escapeHtml(opts.formatted)}</span></code><button type="button" data-copy="${escapeHtml(cmdText)}">Copy</button></div>
+<div class="alt-row">Or open <strong>Omacloud</strong> &rarr; <strong>Connect AI&hellip;</strong> and enter <code>${escapeHtml(opts.formatted)}</code>.</div>
+<div class="status-row" role="status" aria-live="polite">
+<span class="status-left"><span id="pair-dot" class="dot" aria-hidden="true"></span><span id="pair-status-text">Waiting for approval&hellip;</span><button type="button" id="pair-reload" class="link-btn" data-reload="1" hidden>Get a new code</button></span>
+<span id="pair-timer" class="timer">10:00</span>
+</div>
+</div>`;
 }
 
 function parseFolderList(raw: string): string[] {
@@ -906,6 +1261,245 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		);
 	}
 
+	const createPairing = async (spec: {
+		purpose: "authorize" | "manage";
+		clientId: string;
+		clientName: string;
+		redirectUri: string;
+		codeChallenge: string;
+		state: string;
+		scope: string;
+		folders?: string[];
+		readOnly?: boolean;
+	}) => {
+		const ts = now();
+		const { formatted, normalized } = generatePairCode();
+		const pollToken = randomHex(32);
+		const id = await pairIdOf(normalized);
+		await deps.store.putPairing(
+			{
+				id,
+				poll_token_hash: await sha256Hex(pollToken),
+				purpose: spec.purpose,
+				client_id: spec.clientId,
+				client_name: spec.clientName,
+				redirect_uri: spec.redirectUri,
+				code_challenge: spec.codeChallenge,
+				state: spec.state,
+				scope: spec.scope,
+				folders: JSON.stringify(spec.folders ?? []),
+				read_only: spec.readOnly ? 1 : 0,
+				status: "pending",
+				wrapped_result: null,
+				expires_at: ts + PAIR_TTL,
+			},
+			ts,
+		);
+		return { formatted, pollToken };
+	};
+
+	const issueAuthCode = async (spec: {
+		clientId: string;
+		clientName: string;
+		redirectUri: string;
+		codeChallenge: string;
+		state: string;
+		scope: string;
+		creds: VaultCreds;
+		folders: string[];
+		readOnly: boolean;
+	}) => {
+		const accountHash = await accountIdentityHash(spec.creds);
+		const codeId = randomHex(12);
+		const serverHalf = randomHex(32);
+		const payload: SealedVaultPayload = {
+			v: 1,
+			creds: spec.creds,
+			folders: spec.folders,
+			readOnly: spec.readOnly,
+			accountHash,
+		};
+		const code = await sealTokenPayload("omc_cd", codeId, serverHalf, deps.tokenKey, payload);
+		await deps.store.putCode({
+			id: codeId,
+			code_hash: await sha256Hex(code),
+			client_id: spec.clientId,
+			client_name: spec.clientName,
+			redirect_uri: spec.redirectUri,
+			code_challenge: spec.codeChallenge,
+			scope: spec.scope,
+			account_hash: accountHash,
+			server_half: serverHalf,
+			folders: JSON.stringify(spec.folders),
+			read_only: spec.readOnly ? 1 : 0,
+			expires_at: now() + AUTH_CODE_TTL,
+		});
+		const dest = new URL(spec.redirectUri);
+		dest.searchParams.set("code", code);
+		if (spec.state) dest.searchParams.set("state", spec.state);
+		return dest.href;
+	};
+
+	// Browser updates optional folder / read-only limits for a pending pairing code.
+	if (path === "/oauth/pair/prefs" && req.method === "POST") {
+		const raw = await req.text();
+		if (raw.length > 8192) return oauthError("invalid_request", "Body too large");
+		let body: Record<string, unknown>;
+		try {
+			body = JSON.parse(raw) as Record<string, unknown>;
+		} catch {
+			return oauthError("invalid_request", "Invalid JSON");
+		}
+		const norm = normalizePairCode(typeof body.code === "string" ? body.code : "");
+		const pollToken = typeof body.poll_token === "string" ? body.poll_token : "";
+		if (!norm || !pollToken) return oauthError("invalid_request", "Missing code or poll_token");
+		const id = await pairIdOf(norm);
+		const row = await deps.store.getPairing(id);
+		const ts = now();
+		if (!row || row.expires_at < ts || row.status !== "pending") {
+			return jsonResponse({ ok: false, status: "expired" });
+		}
+		if (!ctEq(await sha256Hex(pollToken), row.poll_token_hash)) {
+			return oauthError("access_denied", "Invalid poll_token", 403);
+		}
+		const folders = parseFolderList(typeof body.folders === "string" ? body.folders : "");
+		const readOnly = body.read_only ? 1 : 0;
+		await deps.store.updatePairingPrefs(id, JSON.stringify(folders), readOnly);
+		return jsonResponse({ ok: true });
+	}
+
+	// Browser polls for CLI / desktop-app approval of a pending pairing code.
+	if (path === "/oauth/pair/status" && req.method === "POST") {
+		const raw = await req.text();
+		if (raw.length > 4096) return oauthError("invalid_request", "Body too large");
+		let body: Record<string, unknown>;
+		try {
+			body = JSON.parse(raw) as Record<string, unknown>;
+		} catch {
+			return oauthError("invalid_request", "Invalid JSON");
+		}
+		const norm = normalizePairCode(typeof body.code === "string" ? body.code : "");
+		const pollToken = typeof body.poll_token === "string" ? body.poll_token : "";
+		if (!norm || !pollToken) return oauthError("invalid_request", "Missing code or poll_token");
+		const id = await pairIdOf(norm);
+		const row = await deps.store.getPairing(id);
+		const ts = now();
+		if (!row) return jsonResponse({ status: "expired" });
+		if (!ctEq(await sha256Hex(pollToken), row.poll_token_hash)) {
+			return oauthError("access_denied", "Invalid poll_token", 403);
+		}
+		if (row.expires_at < ts) return jsonResponse({ status: "expired" });
+		if (row.status === "pending") {
+			return jsonResponse({ status: "pending", expires_in: Math.max(0, row.expires_at - ts) });
+		}
+		const taken = await deps.store.takeReadyPairing(id);
+		if (!taken?.wrapped_result) return jsonResponse({ status: "expired" });
+		const unwrapped = await unwrapPairResult(deps.tokenKey, norm, id, taken.wrapped_result);
+		if (!unwrapped) return jsonResponse({ status: "expired" });
+		return jsonResponse({ status: "ready", ...unwrapped });
+	}
+
+	// CLI (`omacloud mcp approve <CODE>`) or Omacloud desktop app approves a pending browser pairing.
+	if (path === "/oauth/pair" && req.method === "POST") {
+		const raw = await req.text();
+		if (raw.length > 65_536) return oauthError("invalid_request", "Body too large");
+		let body: Record<string, unknown>;
+		try {
+			body = JSON.parse(raw) as Record<string, unknown>;
+		} catch {
+			return oauthError("invalid_request", "Invalid JSON");
+		}
+		const norm = normalizePairCode(typeof body.code === "string" ? body.code : "");
+		if (!norm) {
+			return oauthError("invalid_code", "Enter the 8-character code shown in your browser (e.g. K7M4-P9X2).");
+		}
+		const credInput = typeof body.credential === "string" ? body.credential : "";
+		if (!credInput.trim()) {
+			return oauthError("invalid_request", "Missing Omacloud credential.");
+		}
+		const id = await pairIdOf(norm);
+		const row = await deps.store.getPairing(id);
+		const ts = now();
+		if (!row || row.expires_at < ts || row.status !== "pending") {
+			return oauthError("code_expired", "That code has expired or was already used. Refresh the browser page for a new one.", 404);
+		}
+		try {
+			const creds = await resolveUserCredential(credInput, {
+				paidApi: deps.paidApi,
+				createReader,
+				googleClientId: deps.googleClientId,
+				googleClientSecret: deps.googleClientSecret,
+				fetcher: deps.fetcher,
+				allowLoopback: deps.allowLoopback,
+			});
+			const browserFolders = JSON.parse(row.folders) as string[];
+			const cliFolders = Array.isArray(body.folders)
+				? parseFolderList(body.folders.filter((f): f is string => typeof f === "string").join(","))
+				: typeof body.folders === "string"
+					? parseFolderList(body.folders)
+					: [];
+			let folders: string[];
+			if (browserFolders.length && cliFolders.length) {
+				folders = cliFolders.filter((f) => browserFolders.includes(f));
+				if (!folders.length) {
+					return oauthError("invalid_request", "Folder filter here and in your browser have no overlap.");
+				}
+			} else {
+				folders = cliFolders.length ? cliFolders : browserFolders;
+			}
+			const readOnly = Boolean(row.read_only) || Boolean(body.read_only);
+			const storage = makeStorage(creds, {
+				googleClientId: deps.googleClientId,
+				googleClientSecret: deps.googleClientSecret,
+				allowLoopback: deps.allowLoopback,
+			});
+			const vault = new RemoteVault({ creds, storage, allowedFolders: folders, readOnly, createReader });
+			await vault.latest();
+
+			if (row.purpose === "manage") {
+				const accountHash = await accountIdentityHash(creds);
+				const session = await signManageSession(deps.tokenKey, accountHash, ts + MANAGE_SESSION_TTL);
+				const wrapped = await wrapPairResult(deps.tokenKey, norm, id, { session });
+				if (!(await deps.store.completePairing(id, wrapped))) {
+					return oauthError("code_used", "That code was already used.", 409);
+				}
+				return jsonResponse({ ok: true, purpose: "manage", client_name: "Manage AI apps" });
+			}
+
+			const redirect = await issueAuthCode({
+				clientId: row.client_id,
+				clientName: row.client_name,
+				redirectUri: row.redirect_uri,
+				codeChallenge: row.code_challenge,
+				state: row.state,
+				scope: row.scope,
+				creds,
+				folders,
+				readOnly,
+			});
+			const wrapped = await wrapPairResult(deps.tokenKey, norm, id, { redirect });
+			if (!(await deps.store.completePairing(id, wrapped))) {
+				return oauthError("code_used", "That code was already used.", 409);
+			}
+			let redirectHost = "";
+			try {
+				const u = new URL(row.redirect_uri);
+				redirectHost = u.hostname || u.protocol.replace(/:$/, "");
+			} catch {}
+			return jsonResponse({
+				ok: true,
+				purpose: "authorize",
+				client_name: row.client_name,
+				redirect_host: redirectHost,
+				read_only: readOnly || !creds.upload,
+				folders,
+			});
+		} catch (e) {
+			const msg = e instanceof Error ? e.message : "Could not open your Omacloud storage with that credential.";
+			return oauthError("invalid_grant", msg, 400);
+		}
+	}
+
 	// OAuth 2.1 Authorization Consent UI
 	if (path === "/oauth/authorize" && (req.method === "GET" || req.method === "POST")) {
 		const isPost = req.method === "POST";
@@ -926,14 +1520,32 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		}
 		const bound = `${clientId}\n${redirectUri}\n${codeChallenge}\n${state}`;
 
-		const renderForm = async (errorMsg = "", prevFolders = "", prevReadOnly = false) => {
+		const renderForm = async (errorMsg = "", prevFolders = "", prevReadOnly = false, openFallback = false) => {
 			const csrf = await signCsrf(deps.tokenKey, bound, now() + CSRF_TTL);
-			return pageShell(
+			const pair = await createPairing({
+				purpose: "authorize",
+				clientId: client.clientId,
+				clientName: client.clientName,
+				redirectUri,
+				codeChallenge,
+				state,
+				scope,
+				folders: parseFolderList(prevFolders),
+				readOnly: prevReadOnly,
+			});
+			const pairBox = renderPairBox({
+				formatted: pair.formatted,
+				pollToken: pair.pollToken,
+				clientName: client.clientName,
+				purpose: "authorize",
+			});
+			return await pageShell(
 				`Connect ${client.clientName}`,
 				`<div class="card">
 <h1>Connect ${escapeHtml(client.clientName)}</h1>
-<p>Give <strong>${escapeHtml(client.clientName)}</strong> remote access to your Omacloud files directly from your cloud storage (works even when your computers are offline).</p>
+<p>Access your synced files from <strong>${escapeHtml(client.clientName)}</strong>, even when your computers are offline.</p>
 ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
+${pairBox}
 <form method="POST" action="/oauth/authorize" autocomplete="off">
 <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
 <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
@@ -943,16 +1555,21 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 <input type="hidden" name="code_challenge_method" value="S256">
 <input type="hidden" name="scope" value="${escapeHtml(scope)}">
 <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
-<label for="cred">Omacloud code or recovery code</label>
-<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="Paste your 28-character recovery code, omacloud mcp code, omacloud web-code, or web link"></textarea>
-<p class="hint">Storage at Omacloud: your 28-char recovery code unlocks reads immediately. Run <code>omacloud mcp code</code> (or <code>omacloud web-link</code>) for read + write access, or for Google Drive, Dropbox, or custom S3.</p>
-<label for="folders">Limit to folders (optional)</label>
-<input id="folders" name="folders" type="text" value="${escapeHtml(prevFolders)}" placeholder="Leave blank for all synced folders, or e.g. Documents, Notes">
-<label class="check"><input type="checkbox" name="read_only" value="1"${prevReadOnly ? " checked" : ""}> Read-only (disable file writes, renames, and deletes)</label>
-<p class="hint" style="margin-top:1rem"><strong>Privacy:</strong> your vault key is encrypted inside this AI app's OAuth token and never stored at rest in our database. Revoke anytime at <a href="/mcp/manage">/mcp/manage</a>. Prefer zero server decryption even in memory? Run <code>omacloud mcp</code> locally on your computer instead.</p>
-<div class="actions">
-<button type="submit" name="decision" value="allow" class="primary">Approve access</button>
-<button type="submit" name="decision" value="deny">Cancel</button>
+<details${prevFolders || prevReadOnly ? " open" : ""}>
+<summary>Limit folders or read-only</summary>
+<label for="folders">Folders</label>
+<input id="folders" name="folders" type="text" value="${escapeHtml(prevFolders)}" placeholder="All synced folders, or e.g. Documents, Notes">
+<label class="check"><input id="read_only" type="checkbox" name="read_only" value="1"${prevReadOnly ? " checked" : ""}> Read-only</label>
+</details>
+<details id="fallback-details"${openFallback ? " open" : ""}>
+<summary>No computer nearby? Paste a code instead</summary>
+<label for="cred">Recovery code, web code, or web link</label>
+<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="XXXX-XXXX-... or omacloud-web-..."></textarea>
+<div class="actions"><button type="submit" name="decision" value="allow" class="primary">Approve</button></div>
+</details>
+<div class="footer-bar">
+<button type="submit" name="decision" value="deny" formnovalidate>Cancel</button>
+<span class="meta">Keys stay inside this app's token. Revoke anytime in <a href="/mcp/manage">Manage AI apps</a>.</span>
 </div>
 </form>
 </div>`,
@@ -963,7 +1580,7 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 
 		const csrf = form.get("csrf") ?? "";
 		if (!(await verifyCsrf(deps.tokenKey, bound, csrf, now()))) {
-			return renderForm("That approval form expired. Please try again.");
+			return renderForm("That approval form expired. Please try again.", "", false, true);
 		}
 		if (form.get("decision") === "deny") {
 			const dest = new URL(redirectUri);
@@ -994,32 +1611,21 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 			const vault = new RemoteVault({ creds, storage, allowedFolders: folders, readOnly, createReader });
 			await vault.latest();
 
-			const accountHash = await accountIdentityHash(creds);
-			const codeId = randomHex(12);
-			const serverHalf = randomHex(32);
-			const payload: SealedVaultPayload = { v: 1, creds, folders, readOnly, accountHash };
-			const code = await sealTokenPayload("omc_cd", codeId, serverHalf, deps.tokenKey, payload);
-			await deps.store.putCode({
-				id: codeId,
-				code_hash: await sha256Hex(code),
-				client_id: client.clientId,
-				client_name: client.clientName,
-				redirect_uri: redirectUri,
-				code_challenge: codeChallenge,
+			const redirect = await issueAuthCode({
+				clientId: client.clientId,
+				clientName: client.clientName,
+				redirectUri,
+				codeChallenge,
+				state,
 				scope,
-				account_hash: accountHash,
-				server_half: serverHalf,
-				folders: JSON.stringify(folders),
-				read_only: readOnly ? 1 : 0,
-				expires_at: now() + AUTH_CODE_TTL,
+				creds,
+				folders,
+				readOnly,
 			});
-			const dest = new URL(redirectUri);
-			dest.searchParams.set("code", code);
-			if (state) dest.searchParams.set("state", state);
-			return Response.redirect(dest.href, 302);
+			return Response.redirect(redirect, 302);
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : "Could not open your Omacloud storage with that code.";
-			return renderForm(msg, foldersRaw, readOnly);
+			return renderForm(msg, foldersRaw, readOnly, true);
 		}
 	}
 
@@ -1175,31 +1781,68 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 	// Self-serve Connected AI Apps Management & Instant Revocation Page
 	if (path === "/mcp/manage" && (req.method === "GET" || req.method === "POST")) {
 		const ts = now();
-		if (req.method === "GET") {
+		const renderManagePrompt = async (errorMsg = "", openFallback = false) => {
 			const csrf = await signCsrf(deps.tokenKey, "manage-lookup", ts + CSRF_TTL);
-			return pageShell(
-				"Manage connected AI apps",
+			const pair = await createPairing({
+				purpose: "manage",
+				clientId: "omacloud-manage",
+				clientName: "Manage AI apps",
+				redirectUri: `${site}/mcp/manage`,
+				codeChallenge: "",
+				state: "",
+				scope: MCP_SCOPE,
+			});
+			const pairBox = renderPairBox({
+				formatted: pair.formatted,
+				pollToken: pair.pollToken,
+				clientName: "Manage AI apps",
+				purpose: "manage",
+			});
+			return await pageShell(
+				"Manage AI apps",
 				`<div class="card">
-<h1>Manage connected AI apps</h1>
-<p>Paste your recovery code or web code to view and revoke Gemini, Claude, Codex, or ChatGPT connections using <code>${escapeHtml(site)}/mcp</code>. Your code is used only to verify your account and is never stored.</p>
+<h1>Manage AI apps</h1>
+<p>View and revoke connected Gemini, Claude, Codex, or ChatGPT sessions.</p>
+${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
+${pairBox}
+<form id="manage-session-form" method="POST" action="/mcp/manage" hidden>
+<input type="hidden" name="action" value="session">
+<input id="manage-session-input" type="hidden" name="session" value="">
+</form>
 <form method="POST" action="/mcp/manage" autocomplete="off">
 <input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
 <input type="hidden" name="action" value="list">
-<label for="cred">Omacloud recovery code or web code</label>
-<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="28-character recovery code, omacloud web-code, or omacloud mcp code"></textarea>
+<details id="fallback-details"${openFallback ? " open" : ""}>
+<summary>No computer nearby? Paste a code instead</summary>
+<label for="cred">Recovery code, web code, or web link</label>
+<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="XXXX-XXXX-... or omacloud-web-..."></textarea>
 <div class="actions"><button type="submit" class="primary">Show connected apps</button></div>
+</details>
 </form>
 </div>`,
 			);
-		}
+		};
+
+		if (req.method === "GET") return renderManagePrompt();
+
 		const form = new URLSearchParams(await req.text());
 		const action = form.get("action") ?? "list";
 		const csrf = form.get("csrf") ?? "";
 
+		if (action === "session") {
+			const accountHash = await verifyManageSession(deps.tokenKey, form.get("session") ?? "", ts);
+			if (!accountHash) {
+				return renderManagePrompt("That session expired. Approve a fresh code to continue.");
+			}
+			const rows = await deps.store.listTokensByAccount(accountHash);
+			const nextCsrf = await signCsrf(deps.tokenKey, `manage:${accountHash}`, ts + CSRF_TTL);
+			return await renderManageList(rows, accountHash, nextCsrf, "");
+		}
+
 		if (action === "revoke" || action === "revoke_all") {
 			const accountHash = form.get("account_hash") ?? "";
 			if (!/^[0-9a-f]{64}$/.test(accountHash) || !(await verifyCsrf(deps.tokenKey, `manage:${accountHash}`, csrf, ts))) {
-				return pageShell("Session expired", `<div class="card"><div class="err">Session expired. Go back and verify your code again.</div><a href="/mcp/manage">Back</a></div>`);
+				return await pageShell("Session expired", `<div class="card"><div class="err">Session expired. Verify again to continue.</div><a href="/mcp/manage">Back</a></div>`);
 			}
 			let notice = "";
 			if (action === "revoke_all") {
@@ -1215,11 +1858,11 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 			}
 			const rows = await deps.store.listTokensByAccount(accountHash);
 			const nextCsrf = await signCsrf(deps.tokenKey, `manage:${accountHash}`, ts + CSRF_TTL);
-			return renderManageList(rows, accountHash, nextCsrf, notice);
+			return await renderManageList(rows, accountHash, nextCsrf, notice);
 		}
 
 		if (!(await verifyCsrf(deps.tokenKey, "manage-lookup", csrf, ts))) {
-			return pageShell("Session expired", `<div class="card"><div class="err">Form expired. Please try again.</div><a href="/mcp/manage">Back</a></div>`);
+			return renderManagePrompt("That form expired. Please try again.", true);
 		}
 		try {
 			const creds = await resolveUserCredential(form.get("credential") ?? "", {
@@ -1233,24 +1876,10 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 			const accountHash = await accountIdentityHash(creds);
 			const rows = await deps.store.listTokensByAccount(accountHash);
 			const nextCsrf = await signCsrf(deps.tokenKey, `manage:${accountHash}`, ts + CSRF_TTL);
-			return renderManageList(rows, accountHash, nextCsrf, "");
+			return await renderManageList(rows, accountHash, nextCsrf, "");
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : "Could not verify that code.";
-			const nextCsrf = await signCsrf(deps.tokenKey, "manage-lookup", ts + CSRF_TTL);
-			return pageShell(
-				"Manage connected AI apps",
-				`<div class="card">
-<h1>Manage connected AI apps</h1>
-<div class="err">${escapeHtml(msg)}</div>
-<form method="POST" action="/mcp/manage" autocomplete="off">
-<input type="hidden" name="csrf" value="${escapeHtml(nextCsrf)}">
-<input type="hidden" name="action" value="list">
-<label for="cred">Omacloud recovery code or web code</label>
-<textarea id="cred" name="credential" rows="3" required spellcheck="false"></textarea>
-<div class="actions"><button type="submit" class="primary">Show connected apps</button></div>
-</form>
-</div>`,
-			);
+			return renderManagePrompt(msg, true);
 		}
 	}
 
@@ -1259,17 +1888,24 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 		if (req.method === "GET") {
 			const accept = req.headers.get("accept") ?? "";
 			if (accept.includes("text/html") && !req.headers.get("authorization")) {
-				return pageShell(
-					"Remote AI (MCP)",
+				return await pageShell(
+					"Connect AI",
 					`<div class="card">
-<h1>Chat with your Omacloud files</h1>
-<p>Add <code>${escapeHtml(site)}/mcp</code> as a custom MCP server in <strong>Gemini</strong> (web &amp; mobile), <strong>Claude</strong> (web &amp; mobile), <strong>Codex</strong>, or <strong>ChatGPT</strong>.</p>
-<p>Works directly against your encrypted R2, Dropbox, Google Drive, or S3 storage even when your computers are offline.</p>
-<p><strong>Setup:</strong><br>
-1. Add <code>${escapeHtml(site)}/mcp</code> in your AI app's Connectors / Connected Apps.<br>
-2. Approve with your 28-character recovery code (reads on Storage at Omacloud) or <code>omacloud mcp code</code> (read + write on R2, Dropbox, or S3).<br>
-3. Revoke anytime at <a href="/mcp/manage">/mcp/manage</a>.</p>
-<p class="hint">Prefer zero server-side decryption even in memory? Run <code>omacloud mcp init --enable</code> locally on your computer behind your own tunnel.</p>
+<h1>Connect AI to Omacloud</h1>
+<p>Chat with your synced files from <strong>Gemini</strong>, <strong>Claude</strong>, <strong>Codex</strong>, or <strong>ChatGPT</strong>, even when your computers are offline.</p>
+<div class="step">
+<div class="step-title"><span class="num">1</span>Add this URL in your AI app</div>
+<div class="cmd plain"><code>${escapeHtml(site)}/mcp</code><button type="button" data-copy="${escapeHtml(site)}/mcp">Copy</button></div>
+<p class="hint">Gemini: Settings &rarr; Connected Apps &rarr; Add a custom app. Claude: Settings &rarr; Connectors &rarr; Add custom connector.</p>
+</div>
+<div class="step">
+<div class="step-title"><span class="num">2</span>Approve with the 8-character code</div>
+<p class="hint" style="margin-top:0">When your AI app opens Omacloud, run the shown <code>omacloud mcp approve</code> command or open <strong>Omacloud</strong> &rarr; <strong>Connect AI&hellip;</strong>. Your app connects automatically.</p>
+</div>
+<div class="footer-bar">
+<a href="/mcp/manage">Manage AI apps</a>
+<span class="meta">Local-only: <code>omacloud mcp init --enable</code></span>
+</div>
 </div>`,
 				);
 			}
@@ -1383,7 +2019,7 @@ ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
 	return null;
 }
 
-function renderManageList(rows: McpTokenRow[], accountHash: string, csrf: string, notice: string): Response {
+async function renderManageList(rows: McpTokenRow[], accountHash: string, csrf: string, notice: string): Promise<Response> {
 	const items = rows
 		.map((r) => {
 			const folders = (JSON.parse(r.folders) as string[]).join(", ") || "All synced folders";
@@ -1406,7 +2042,7 @@ function renderManageList(rows: McpTokenRow[], accountHash: string, csrf: string
 		})
 		.join("");
 
-	return pageShell(
+	return await pageShell(
 		"Connected AI apps",
 		`<div class="card">
 <h1>Connected AI apps</h1>

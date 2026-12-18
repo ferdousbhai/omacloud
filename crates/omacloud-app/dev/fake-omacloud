@@ -361,6 +361,12 @@ match args:
         print('Paste it at https://omacloud.computer to open your files in a browser.', file=sys.stderr, flush=True)
         print('omacloud-web-' + 'pW7rN2kQ9vLm3xTz' * 4)
         sys.exit(0)
+    case ['mcp', 'approve', *rest]:
+        secret('approving an AI app')
+        mode = 'read-only' if '--read-only' in rest else 'read + write'
+        print(f'Approved Claude (claude.ai): {mode}, all synced folders.')
+        print('Return to Claude. Revoke anytime at https://omacloud.computer/mcp/manage.')
+        sys.exit(0)
     case ['versions', path]:
         data = [
             {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},

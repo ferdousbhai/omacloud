@@ -1379,8 +1379,9 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
 fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
     let h = Home::new();
 
-    // `mcp code`, `mcp init` (with static code), `mcp pair`, and `mcp token` all refuse piped stdout.
+    // `mcp approve`, `mcp code`, `mcp init` (with static code), `mcp pair`, and `mcp token` all refuse piped stdout.
     for args in [
+        &["mcp", "approve", "K7M4-P9X2"][..],
         &["mcp", "code"][..],
         &["mcp", "init"][..],
         &["mcp", "pair"][..],
@@ -1389,6 +1390,11 @@ fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
         let e = machine_error(&h.run("a", args), "terminal_required", "usage");
         assert!(!e["message"].as_str().unwrap().is_empty(), "{args:?}: {e}");
     }
+
+    // `mcp approve` on a TTY validates the 8-character code before contacting the server.
+    let (bad_out, bad_exit) = on_tty(h.cmd("a", &["mcp", "approve", "BAD"]));
+    assert_ne!(bad_exit, 0, "{bad_out}");
+    assert!(bad_out.contains("8-character code"), "{bad_out}");
 
     // `mcp status` before init reports initialized: false cleanly.
     let st0 = json(&h.run("a", &["mcp", "status"]));

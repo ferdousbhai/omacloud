@@ -734,6 +734,17 @@ enum SkillCmd {
 
 #[derive(Subcommand)]
 enum McpCmd {
+    /// Approve an 8-character code shown at omacloud.computer when connecting an AI app
+    Approve {
+        /// 8-character code shown in your browser (e.g. K7M4-P9X2); prompts if omitted
+        code: Option<String>,
+        /// Omit write access (read, search, and version history only)
+        #[arg(long)]
+        read_only: bool,
+        /// Limit access to specific synced folders (repeatable or comma-separated)
+        #[arg(long = "folder", value_delimiter = ',')]
+        folders: Vec<String>,
+    },
     /// Print a connect code for hosted remote MCP (`https://omacloud.computer/mcp`, works while computers are offline)
     Code {
         /// Omit write access (read, search, and version history only)
@@ -2528,10 +2539,110 @@ fn skill(action: Option<SkillCmd>) -> Out {
     Ok(Response::new(data, summary.clone()).human(if text.is_empty() { summary } else { text }))
 }
 
+fn normalize_mcp_pair_code(raw: &str) -> Option<String> {
+    const ALPHABET: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() != 8 || !cleaned.chars().all(|c| ALPHABET.contains(c)) {
+        return None;
+    }
+    Some(cleaned)
+}
+
 fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
     let omacloud_cfg = (!paths.is_default()).then(|| paths.config.clone());
     let mcp_paths = mcp::McpPaths::new(&paths.data, omacloud_cfg);
     match action {
+        McpCmd::Approve {
+            code,
+            read_only,
+            folders,
+        } => {
+            if !output::to_terminal(mode()) {
+                return Err(fail::terminal_required("approving an AI app (it opens your files)").into());
+            }
+            let raw_code = match code {
+                Some(c) => c,
+                None => {
+                    use std::io::Write as _;
+                    print!("Code from your browser (e.g. K7M4-P9X2): ");
+                    std::io::stdout().flush()?;
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line
+                }
+            };
+            let normalized = normalize_mcp_pair_code(&raw_code)
+                .ok_or_else(|| fail::usage("enter the 8-character code shown in your browser (e.g. K7M4-P9X2)"))?;
+            let repo = load(paths)?.repo;
+            let include_write = !read_only && repo.supports_web_link();
+            let (_, web_code) = if include_write {
+                WebCode::with_upload_for(paths, MCP_UPLOAD_KEY_VALID)?
+            } else {
+                WebCode::of(paths)?
+            };
+            let encoded = web_code.encode()?;
+            let site = plan::site();
+            let client = loopback::http_client(Duration::from_secs(30))?;
+            let body = serde_json::json!({
+                "code": normalized,
+                "credential": encoded,
+                "read_only": read_only,
+                "folders": folders,
+            })
+            .to_string();
+            let response = client
+                .post(format!("{site}/oauth/pair"))
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e}")))?;
+            let status = response.status();
+            let said: Value = response
+                .text()
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or(Value::Null);
+            if !status.is_success() {
+                let msg = said["error_description"]
+                    .as_str()
+                    .or_else(|| said["error"].as_str())
+                    .map_or_else(|| format!("omacloud.computer answered {status}"), str::to_string);
+                return Err(if status.is_client_error() {
+                    fail::usage(msg).into()
+                } else {
+                    fail::unavailable(msg).into()
+                });
+            }
+            let mut out = String::new();
+            if said["purpose"].as_str() == Some("manage") {
+                say!(out, "Opened Manage AI apps in your browser.");
+            } else {
+                let client_name = said["client_name"].as_str().unwrap_or("your AI app");
+                let host = said["redirect_host"].as_str().unwrap_or("");
+                let eff_ro = said["read_only"].as_bool().unwrap_or(!include_write);
+                let eff_folders: Vec<&str> = said["folders"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let access = if eff_ro { "read-only" } else { "read + write" };
+                let scope_note = if eff_folders.is_empty() {
+                    "all synced folders".to_string()
+                } else {
+                    eff_folders.join(", ")
+                };
+                if host.is_empty() {
+                    say!(out, "Approved {client_name}: {access}, {scope_note}.");
+                } else {
+                    say!(out, "Approved {client_name} ({host}): {access}, {scope_note}.");
+                }
+                say!(out, "Return to {client_name}. Revoke anytime at {site}/mcp/manage.");
+            }
+            Ok(Response::new(said, "approved AI app").human(out.trim_end()))
+        }
         McpCmd::Code { read_only } => {
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("a remote MCP connect code (it opens your files)").into());
