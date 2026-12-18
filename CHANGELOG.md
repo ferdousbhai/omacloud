@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.0.51 (2026-12-18)
 
-- Hosted remote MCP (`https://omacloud.computer/mcp`): connect Gemini, Claude, Codex, or ChatGPT directly to encrypted R2, Dropbox, Google Drive, or S3 storage in WASM even when all computers are offline, with split-key OAuth 2.1 tokens (zero vault keys stored at rest in D1), signed inbox writes, and self-serve revocation at `/mcp/manage`.
+- Hosted remote MCP (`https://omacloud.computer/mcp`): connect Claude (web, mobile, Claude Code), Gemini (web, mobile, Gemini CLI), and Codex / ChatGPT directly to encrypted R2, Dropbox, Google Drive, or S3 storage in WASM even when all computers are offline, with split-key OAuth 2.1 tokens (zero vault keys stored at rest in D1), signed inbox writes, and self-serve revocation at `/mcp/manage`.
+- First-class OAuth 2.1 compatibility for Claude, Gemini, and Codex across both hosted and local MCP servers: RFC 8252 §7.3 loopback ephemeral-port CIMD matching, RFC 8707 `resource` indicator validation, full path-inserted `.well-known` discovery, and `GET /mcp` 401 discovery challenges.
 - Short-code browser pairing (`omacloud mcp approve [CODE]` and desktop app **AI apps → Connect AI…**): `/oauth/authorize` and `/mcp/manage` display an ephemeral 8-character code and complete automatically in the browser once approved, with recovery code / `omacloud mcp code` paste fallback when away from your computer.
+- Pinned `install.sh` initial release fetch to `v0.0.51`.
 
 ## 0.0.50 (2026-12-18)
 

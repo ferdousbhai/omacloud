@@ -7,8 +7,10 @@ import {
 	type McpPairingRow,
 	type McpStore,
 	type McpTokenRow,
+	allowedResourceParam,
 	handleMcp,
 	normalizePairCode,
+	redirectUriMatches,
 } from "../src/mcp.ts";
 import { type WasmReader, isPublicHttpsUrl, normalizePath } from "../src/mcp-vault.ts";
 
@@ -735,4 +737,81 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 	} finally {
 		globalThis.fetch = origFetch;
 	}
+});
+
+test("First-class Claude, Gemini, and Codex compatibility: RFC 8252 loopback CIMD, RFC 8707 resource, and discovery", async () => {
+	assert.equal(redirectUriMatches("http://127.0.0.1/callback/d11", "http://127.0.0.1:45165/callback/d11"), true);
+	assert.equal(redirectUriMatches("http://localhost/callback", "http://localhost:9999/callback"), true);
+	assert.equal(redirectUriMatches("http://127.0.0.1/callback/d11", "http://127.0.0.1:45165/wrong"), false);
+	assert.equal(redirectUriMatches("http://127.0.0.1:8080/cb", "http://127.0.0.1:9090/cb"), false);
+	assert.equal(redirectUriMatches("https://claude.ai/cb", "https://claude.ai:8443/cb"), false);
+	assert.equal(allowedResourceParam(undefined, "https://omacloud.computer"), true);
+	assert.equal(allowedResourceParam("https://omacloud.computer/mcp", "https://omacloud.computer"), true);
+	assert.equal(allowedResourceParam("https://omacloud.computer/mcp/", "https://omacloud.computer"), true);
+	assert.equal(allowedResourceParam("https://evil.example/mcp", "https://omacloud.computer"), false);
+
+	const { store } = memoryMcpStore();
+	const cimdUrl = "https://chatgpt.com/oauth/codex/testclient/client.json";
+	const deps = {
+		store,
+		site: "https://omacloud.computer",
+		tokenKey: "test-master-token-key-at-least-32-bytes-long",
+		createReader: fakeReaderFactory({ "note.md": "hi\n" }),
+		now: () => 1_800_000_000,
+		fetcher: (async (input: string | URL | Request) => {
+			const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (u === cimdUrl) {
+				return new Response(
+					JSON.stringify({
+						client_id: cimdUrl,
+						client_name: "Codex",
+						redirect_uris: ["http://127.0.0.1/callback/testclient", "http://localhost/callback/testclient"],
+						token_endpoint_auth_method: "none",
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch,
+	};
+
+	// Path-inserted discovery endpoints all return OAuth 2.1 metadata.
+	for (const p of [
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/mcp",
+		"/mcp/.well-known/openid-configuration",
+	]) {
+		const res = await handleMcp(deps, new Request(`https://omacloud.computer${p}`));
+		assert.equal(res?.status, 200, p);
+		const meta = (await res!.json()) as { authorization_endpoint: string; client_id_metadata_document_supported: boolean };
+		assert.equal(meta.authorization_endpoint, "https://omacloud.computer/oauth/authorize", p);
+		assert.equal(meta.client_id_metadata_document_supported, true, p);
+	}
+
+	// Unauthenticated non-HTML GET /mcp returns 401 with WWW-Authenticate resource_metadata challenge.
+	const unauthGet = await handleMcp(deps, new Request("https://omacloud.computer/mcp", { headers: { accept: "text/event-stream" } }));
+	assert.equal(unauthGet?.status, 401);
+	assert.match(unauthGet?.headers.get("www-authenticate") ?? "", /resource_metadata=/);
+
+	// Codex CIMD with ephemeral loopback port + RFC 8707 resource parameter succeeds with "Connect Codex".
+	const { challenge } = await pkcePair();
+	const codexUrl = new URL("https://omacloud.computer/oauth/authorize");
+	codexUrl.searchParams.set("response_type", "code");
+	codexUrl.searchParams.set("client_id", cimdUrl);
+	codexUrl.searchParams.set("redirect_uri", "http://127.0.0.1:45165/callback/testclient");
+	codexUrl.searchParams.set("code_challenge", challenge);
+	codexUrl.searchParams.set("code_challenge_method", "S256");
+	codexUrl.searchParams.set("state", "st-codex");
+	codexUrl.searchParams.set("resource", "https://omacloud.computer/mcp");
+	const codexPage = await handleMcp(deps, new Request(codexUrl));
+	assert.equal(codexPage?.status, 200);
+	assert.match(await codexPage!.text(), /Connect Codex/);
+
+	// Foreign RFC 8707 resource parameter is rejected with invalid_target.
+	codexUrl.searchParams.set("resource", "https://evil.example/mcp");
+	const badResource = await handleMcp(deps, new Request(codexUrl));
+	assert.equal(badResource?.status, 400);
+	assert.equal(((await badResource!.json()) as { error: string }).error, "invalid_target");
 });

@@ -1065,7 +1065,8 @@ fn dispatch(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             "/.well-known/oauth-authorization-server"
             | "/.well-known/oauth-authorization-server/mcp"
             | "/.well-known/openid-configuration"
-            | "/.well-known/openid-configuration/mcp",
+            | "/.well-known/openid-configuration/mcp"
+            | "/mcp/.well-known/openid-configuration",
         ) => HttpResponse::json(
             200,
             &json!({
@@ -1083,11 +1084,26 @@ fn dispatch(req: &HttpRequest, state: &ServerState) -> HttpResponse {
             }),
         ),
         ("POST", "/oauth/register") => handle_register(req, state),
-        ("GET", "/oauth/authorize") => handle_authorize_get(req, state),
-        ("POST", "/oauth/authorize") => handle_authorize_post(req, state),
-        ("POST", "/oauth/token") => handle_token(req, state),
+        ("GET", "/oauth/authorize") => handle_authorize_get(req, state, &origin),
+        ("POST", "/oauth/authorize") => handle_authorize_post(req, state, &origin),
+        ("POST", "/oauth/token") => handle_token(req, state, &origin),
         ("POST", "/mcp") => handle_mcp_post(req, state, &origin),
         ("GET", "/mcp") => {
+            if req
+                .header("authorization")
+                .is_none_or(|a| !a.to_ascii_lowercase().starts_with("bearer "))
+            {
+                let mut r = HttpResponse::json(
+                    401,
+                    &json!({ "error": "unauthorized", "error_description": "OAuth Bearer token required." }),
+                )
+                .with_cors();
+                r.header(
+                    "www-authenticate",
+                    format!("Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource\", scope=\"{MCP_SCOPE}\""),
+                );
+                return r;
+            }
             let mut r = HttpResponse::text(405, "Use POST for Streamable HTTP MCP requests.\n").with_cors();
             r.header("allow", "POST, DELETE, OPTIONS");
             r
@@ -1101,12 +1117,45 @@ fn is_allowed_redirect_uri(uri: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(uri) else {
         return false;
     };
+    if u.fragment().is_some() {
+        return false;
+    }
     match u.scheme() {
         "https" => u.host_str().is_some_and(|h| !h.is_empty()),
         "http" => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
         "claude" | "cursor" | "antigravity" | "codex" | "gemini" => true,
         _ => false,
     }
+}
+
+/// RFC 8252 §7.3: loopback `http://127.0.0.1/...`, `http://localhost/...`, and `http://[::1]/...`
+/// redirect URIs registered without an explicit port match any ephemeral loopback port at runtime.
+fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(registered), reqwest::Url::parse(requested)) else {
+        return false;
+    };
+    let is_loopback =
+        |u: &reqwest::Url| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    is_loopback(&a)
+        && is_loopback(&b)
+        && a.host_str() == b.host_str()
+        && a.path() == b.path()
+        && a.query() == b.query()
+        && b.fragment().is_none()
+        && (a.port().is_none() || a.port() == b.port())
+}
+
+/// RFC 8707 Resource Indicators: optional `resource` must match this MCP server when provided.
+fn allowed_resource_param(raw: Option<&str>, origin: &str) -> bool {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let norm = raw.trim_end_matches('/');
+    let base = origin.trim_end_matches('/');
+    norm == format!("{base}/mcp") || norm == base
 }
 
 fn infer_client_name(redirect_uri: &str) -> String {
@@ -1368,6 +1417,7 @@ fn render_authorize_page(v: &AuthorizeView<'_>) -> String {
 fn validate_authorize_params(
     params: &HashMap<String, String>,
     state: &ServerState,
+    origin: &str,
 ) -> Result<(OAuthClient, String, String, String, String), HttpResponse> {
     let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
     let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
@@ -1384,11 +1434,18 @@ fn validate_authorize_params(
         .cloned()
         .unwrap_or_else(|| MCP_SCOPE.to_string());
 
+    if !allowed_resource_param(params.get("resource").map(String::as_str), origin) {
+        return Err(HttpResponse::text(400, "Unsupported resource indicator.\n"));
+    }
     let client = match resolve_oauth_client(state, client_id) {
         Ok(Some(c)) => c,
         _ => return Err(HttpResponse::text(400, "Unknown or invalid client_id.\n")),
     };
-    if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+    if !client
+        .redirect_uris
+        .iter()
+        .any(|u| redirect_uri_matches(u, redirect_uri))
+    {
         return Err(HttpResponse::text(
             400,
             "redirect_uri is not registered for this client.\n",
@@ -1409,12 +1466,12 @@ fn validate_authorize_params(
     ))
 }
 
-fn handle_authorize_get(req: &HttpRequest, state: &ServerState) -> HttpResponse {
-    let (client, redirect_uri, code_challenge, state_param, scope) = match validate_authorize_params(&req.query, state)
-    {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+fn handle_authorize_get(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpResponse {
+    let (client, redirect_uri, code_challenge, state_param, scope) =
+        match validate_authorize_params(&req.query, state, origin) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let csrf = state.issue_csrf();
     HttpResponse::html(
         200,
@@ -1447,12 +1504,13 @@ fn redirect_with_query(base: &str, params: &[(&str, &str)]) -> HttpResponse {
     r
 }
 
-fn handle_authorize_post(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+fn handle_authorize_post(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpResponse {
     let form = parse_form(&String::from_utf8_lossy(&req.body));
-    let (client, redirect_uri, code_challenge, state_param, scope) = match validate_authorize_params(&form, state) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (client, redirect_uri, code_challenge, state_param, scope) =
+        match validate_authorize_params(&form, state, origin) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let retry_page = |status: u16, msg: &str| {
         let next_csrf = state.issue_csrf();
         HttpResponse::html(
@@ -1529,7 +1587,7 @@ fn parse_basic_auth(req: &HttpRequest) -> Option<(String, String)> {
     Some((url_decode(id), url_decode(sec)))
 }
 
-fn handle_token(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpResponse {
     let params = if req
         .header("content-type")
         .is_some_and(|ct| ct.contains("application/json"))
@@ -1546,6 +1604,10 @@ fn handle_token(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     } else {
         parse_form(&String::from_utf8_lossy(&req.body))
     };
+
+    if !allowed_resource_param(params.get("resource").map(String::as_str), origin) {
+        return oauth_error(400, "invalid_target", "Unsupported resource indicator.");
+    }
 
     let basic = parse_basic_auth(req);
     let client_id = params
@@ -2573,5 +2635,35 @@ mod tests {
         assert!(out2.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(out2.contains("notes.md"));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn rfc8252_loopback_ports_and_rfc8707_resource_indicators() {
+        assert!(redirect_uri_matches(
+            "http://127.0.0.1/callback/codex",
+            "http://127.0.0.1:45165/callback/codex"
+        ));
+        assert!(redirect_uri_matches("http://localhost/cb", "http://localhost:8080/cb"));
+        assert!(!redirect_uri_matches(
+            "http://127.0.0.1/callback/codex",
+            "http://127.0.0.1:45165/other"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://127.0.0.1:9000/cb",
+            "http://127.0.0.1:9001/cb"
+        ));
+        assert!(!redirect_uri_matches(
+            "https://claude.ai/cb",
+            "https://claude.ai:8443/cb"
+        ));
+        assert!(allowed_resource_param(None, "https://example.ts.net"));
+        assert!(allowed_resource_param(
+            Some("https://example.ts.net/mcp"),
+            "https://example.ts.net"
+        ));
+        assert!(!allowed_resource_param(
+            Some("https://evil.example/mcp"),
+            "https://example.ts.net"
+        ));
     }
 }

@@ -657,6 +657,52 @@ function allowedRedirectUri(raw: string): boolean {
 	}
 }
 
+// RFC 8252 §7.3: native loopback clients (Codex, Claude Code, Gemini CLI) register
+// portless http://127.0.0.1/... or http://localhost/... URIs and bind an ephemeral port at runtime.
+export function redirectUriMatches(registered: string, requested: string): boolean {
+	if (registered === requested) return true;
+	try {
+		const a = new URL(registered);
+		const b = new URL(requested);
+		const isLoopback = (u: URL) =>
+			u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]");
+		if (isLoopback(a) && isLoopback(b)) {
+			return (
+				a.hostname === b.hostname &&
+				a.pathname === b.pathname &&
+				a.search === b.search &&
+				!b.hash &&
+				(!a.port || a.port === b.port)
+			);
+		}
+	} catch {}
+	return false;
+}
+
+// RFC 8707 Resource Indicators: optional `resource` must target this MCP server when supplied.
+export function allowedResourceParam(raw: string | null | undefined, site: string): boolean {
+	if (!raw || !raw.trim()) return true;
+	const norm = raw.trim().replace(/\/+$/, "");
+	const base = site.replace(/\/+$/, "");
+	return norm === `${base}/mcp` || norm === base;
+}
+
+function inferClientName(redirectUris: string[]): string {
+	for (const raw of redirectUris) {
+		try {
+			const u = new URL(raw);
+			const host = u.hostname.toLowerCase();
+			if (host.includes("claude") || host.includes("anthropic") || u.protocol === "claude:") return "Claude";
+			if (host.includes("gemini") || host.includes("google") || u.protocol === "gemini:") return "Gemini";
+			if (host.includes("codex") || u.protocol === "codex:") return "Codex";
+			if (host.includes("chatgpt") || host.includes("openai")) return "ChatGPT";
+			if (u.protocol === "cursor:") return "Cursor";
+			if (u.protocol === "antigravity:") return "Antigravity";
+		} catch {}
+	}
+	return "AI Client";
+}
+
 async function resolveClient(
 	deps: McpDeps,
 	clientId: string,
@@ -677,7 +723,9 @@ async function resolveClient(
 	if (clientId.startsWith("https://") && isPublicHttpsUrl(clientId, deps.allowLoopback)) {
 		const fetcher = deps.fetcher ?? fetch;
 		try {
-			const res = await fetcher(clientId, { headers: { Accept: "application/json" } });
+			const res = await fetcher(clientId, {
+				headers: { Accept: "application/json", "User-Agent": "Omacloud-MCP/1.0 (+https://omacloud.computer/mcp)" },
+			});
 			if (!res.ok) return null;
 			const raw = await res.text();
 			if (raw.length > 64 * 1024) return null;
@@ -690,7 +738,7 @@ async function resolveClient(
 			if (doc.client_id !== clientId) return null;
 			const uris = Array.isArray(doc.redirect_uris) ? doc.redirect_uris.filter((u): u is string => typeof u === "string" && allowedRedirectUri(u)) : [];
 			if (!uris.length) return null;
-			if (redirectUri && !uris.includes(redirectUri)) return null;
+			if (redirectUri && !uris.some((u) => redirectUriMatches(u, redirectUri))) return null;
 			return {
 				clientId,
 				clientName: typeof doc.client_name === "string" && doc.client_name.trim() ? doc.client_name.trim().slice(0, 80) : new URL(clientId).hostname,
@@ -874,6 +922,14 @@ button.primary{background:var(--ink);color:var(--ground);border-color:var(--ink)
 button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 .list{display:flex;flex-direction:column;gap:.75rem;margin-top:1rem}
 .row{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.9rem 1rem;border:1px solid var(--line);border-radius:10px;background:var(--ground)}
+.clients{display:flex;flex-direction:column;gap:.65rem;margin-top:.85rem}
+.client-row{padding:.85rem .95rem;border:1px solid var(--line);border-radius:10px;background:var(--well)}
+.client-head{display:flex;align-items:baseline;justify-content:space-between;gap:.75rem;margin-bottom:.45rem}
+.client-head strong{font-size:.9375rem}
+.client-head span{font-size:.75rem;color:var(--soft)}
+.client-row .hint{margin:.35rem 0 .5rem}
+.client-row .cmd{padding:.38rem .45rem .38rem .75rem}
+.client-row .cmd code{font-size:.8125rem}
 .meta{font-size:.8125rem;color:var(--soft)}
 a{color:var(--accent)}
 footer{text-align:center;padding:1.25rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
@@ -1188,15 +1244,23 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 	if ((path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") && req.method === "GET") {
 		return jsonResponse({
 			resource: `${site}/mcp`,
+			resource_name: "Omacloud",
 			authorization_servers: [site],
 			bearer_methods_supported: ["header"],
 			scopes_supported: [MCP_SCOPE],
-			resource_documentation: `${site}/`,
+			resource_documentation: `${site}/mcp`,
 		});
 	}
 
-	// RFC 8414 OAuth Authorization Server Metadata (+ OpenID alias for compatibility)
-	if ((path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration") && req.method === "GET") {
+	// RFC 8414 OAuth Authorization Server Metadata (+ path-inserted & OpenID aliases for Claude, Gemini, and Codex)
+	if (
+		(path === "/.well-known/oauth-authorization-server" ||
+			path === "/.well-known/oauth-authorization-server/mcp" ||
+			path === "/.well-known/openid-configuration" ||
+			path === "/.well-known/openid-configuration/mcp" ||
+			path === "/mcp/.well-known/openid-configuration") &&
+		req.method === "GET"
+	) {
 		return jsonResponse({
 			issuer: site,
 			authorization_endpoint: `${site}/oauth/authorize`,
@@ -1204,6 +1268,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			registration_endpoint: `${site}/oauth/register`,
 			revocation_endpoint: `${site}/oauth/revoke`,
 			response_types_supported: ["code"],
+			response_modes_supported: ["query"],
 			grant_types_supported: ["authorization_code", "refresh_token"],
 			code_challenge_methods_supported: ["S256"],
 			token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
@@ -1234,7 +1299,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		const clientName =
 			typeof body.client_name === "string" && body.client_name.trim()
 				? body.client_name.trim().slice(0, 80)
-				: "MCP Client";
+				: inferClientName(redirectUris);
 		const clientId = `omc_cli_${randomHex(12)}`;
 		const clientSecret = authMethod === "none" ? undefined : `omc_sec_${randomHex(24)}`;
 		const ts = now();
@@ -1511,11 +1576,13 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		const codeChallenge = form.get("code_challenge") ?? "";
 		const codeChallengeMethod = form.get("code_challenge_method") ?? "S256";
 		const scope = form.get("scope") || MCP_SCOPE;
+		const resource = form.get("resource");
 
 		if (responseType !== "code") return oauthError("unsupported_response_type", "Only response_type=code is supported");
 		if (!codeChallenge || codeChallengeMethod !== "S256") return oauthError("invalid_request", "PKCE S256 code_challenge is required");
+		if (!allowedResourceParam(resource, site)) return oauthError("invalid_target", "Unsupported resource indicator");
 		const client = await resolveClient(deps, clientId, redirectUri);
-		if (!client || !client.redirectUris.includes(redirectUri)) {
+		if (!client || !client.redirectUris.some((u) => redirectUriMatches(u, redirectUri))) {
 			return oauthError("invalid_client", "Unknown client_id or unauthorized redirect_uri");
 		}
 		const bound = `${clientId}\n${redirectUri}\n${codeChallenge}\n${state}`;
@@ -1638,6 +1705,9 @@ ${pairBox}
 			? new URLSearchParams(Object.entries(JSON.parse(raw) as Record<string, string>))
 			: new URLSearchParams(raw);
 		const grantType = params.get("grant_type") ?? "";
+		if (!allowedResourceParam(params.get("resource"), site)) {
+			return oauthError("invalid_target", "Unsupported resource indicator");
+		}
 
 		// Extract optional HTTP Basic client credentials.
 		let basicClientId = "";
@@ -1885,18 +1955,40 @@ ${pairBox}
 
 	// Streamable HTTP MCP Endpoint: `/mcp`
 	if (path === "/mcp") {
+		const challenge = `Bearer resource_metadata="${site}/.well-known/oauth-protected-resource", scope="${MCP_SCOPE}"`;
 		if (req.method === "GET") {
 			const accept = req.headers.get("accept") ?? "";
-			if (accept.includes("text/html") && !req.headers.get("authorization")) {
+			const hasAuth = (req.headers.get("authorization") ?? "").toLowerCase().startsWith("bearer ");
+			if (accept.includes("text/html") && !hasAuth) {
+				const mcpUrl = `${site}/mcp`;
+				const claudeCmd = `claude mcp add --transport http --scope user omacloud ${mcpUrl}`;
+				const geminiCmd = `gemini mcp add --transport http omacloud ${mcpUrl}`;
+				const codexCmd = `codex mcp add omacloud --url ${mcpUrl}`;
 				return await pageShell(
 					"Connect AI",
 					`<div class="card">
 <h1>Connect AI to Omacloud</h1>
-<p>Chat with your synced files from <strong>Gemini</strong>, <strong>Claude</strong>, <strong>Codex</strong>, or <strong>ChatGPT</strong>, even when your computers are offline.</p>
+<p>Chat with your synced files from <strong>Claude</strong>, <strong>Gemini</strong>, or <strong>Codex</strong>, even when your computers are offline.</p>
 <div class="step">
-<div class="step-title"><span class="num">1</span>Add this URL in your AI app</div>
-<div class="cmd plain"><code>${escapeHtml(site)}/mcp</code><button type="button" data-copy="${escapeHtml(site)}/mcp">Copy</button></div>
-<p class="hint">Gemini: Settings &rarr; Connected Apps &rarr; Add a custom app. Claude: Settings &rarr; Connectors &rarr; Add custom connector.</p>
+<div class="step-title"><span class="num">1</span>Add Omacloud in your AI app</div>
+<div class="cmd plain"><code>${escapeHtml(mcpUrl)}</code><button type="button" data-copy="${escapeHtml(mcpUrl)}">Copy URL</button></div>
+<div class="clients">
+<div class="client-row">
+<div class="client-head"><strong>Claude</strong><span>Web, iOS, Android &amp; Claude Code</span></div>
+<p class="hint">In <strong>claude.ai</strong>: Settings &rarr; Connectors &rarr; Add custom connector. Or in Claude Code:</p>
+<div class="cmd"><code>${escapeHtml(claudeCmd)}</code><button type="button" data-copy="${escapeHtml(claudeCmd)}">Copy</button></div>
+</div>
+<div class="client-row">
+<div class="client-head"><strong>Gemini</strong><span>Web, Android, iOS &amp; Gemini CLI</span></div>
+<p class="hint">In <strong>gemini.google.com</strong>: Settings &rarr; Connected Apps &rarr; Add a custom app. Or in Gemini CLI:</p>
+<div class="cmd"><code>${escapeHtml(geminiCmd)}</code><button type="button" data-copy="${escapeHtml(geminiCmd)}">Copy</button></div>
+</div>
+<div class="client-row">
+<div class="client-head"><strong>Codex</strong><span>Codex CLI &amp; ChatGPT</span></div>
+<p class="hint">Run once (Codex opens your browser automatically), or add the URL in ChatGPT Connectors:</p>
+<div class="cmd"><code>${escapeHtml(codexCmd)}</code><button type="button" data-copy="${escapeHtml(codexCmd)}">Copy</button></div>
+</div>
+</div>
 </div>
 <div class="step">
 <div class="step-title"><span class="num">2</span>Approve with the 8-character code</div>
@@ -1907,6 +1999,13 @@ ${pairBox}
 <span class="meta">Local-only: <code>omacloud mcp init --enable</code></span>
 </div>
 </div>`,
+				);
+			}
+			if (!hasAuth) {
+				return jsonResponse(
+					{ error: "unauthorized", error_description: "OAuth Bearer token required" },
+					401,
+					{ "www-authenticate": challenge },
 				);
 			}
 			return new Response("Method Not Allowed\n", {
@@ -1926,7 +2025,6 @@ ${pairBox}
 			});
 		}
 
-		const challenge = `Bearer resource_metadata="${site}/.well-known/oauth-protected-resource", scope="${MCP_SCOPE}"`;
 		const authz = req.headers.get("authorization") ?? "";
 		if (!authz.toLowerCase().startsWith("bearer ")) {
 			return jsonResponse(

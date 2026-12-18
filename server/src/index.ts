@@ -150,9 +150,11 @@ export default {
 			env.MCP_TOKEN_KEY &&
 			(url.pathname === "/mcp" ||
 				url.pathname === "/mcp/manage" ||
+				url.pathname === "/mcp/.well-known/openid-configuration" ||
 				url.pathname.startsWith("/oauth/") ||
 				url.pathname.startsWith("/.well-known/oauth-") ||
-				url.pathname === "/.well-known/openid-configuration")
+				url.pathname === "/.well-known/openid-configuration" ||
+				url.pathname === "/.well-known/openid-configuration/mcp")
 		) {
 			const mcpRes = await handleMcp(
 				{
