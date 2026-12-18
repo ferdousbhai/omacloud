@@ -1,12 +1,12 @@
 # Omacloud in a browser
 
-Static client served at `omacloud.computer` (`server/build-files.sh`). Fetches encrypted objects straight from S3, Dropbox, or Google Drive and decrypts them client-side in WebAssembly. No server sees keys or files; Lock or closing the tab clears all session memory.
+Static PWA served at `omacloud.computer` (`server/build-files.sh`). Fetches encrypted objects straight from S3, Dropbox, or Google Drive and decrypts them client-side in WebAssembly. No server sees keys or files; Lock or closing the tab clears tab memory (optional **Remember with PIN** stores credentials locally encrypted with PBKDF2 + AES-GCM until Sign Out / Forget).
 
 ## Files
 
-- `index.html`, `style.css`, `app.js`, `paste.js`: landing page, the **Open files** sheet (`<dialog id="unlock">`, which also comes up by itself with any status or error), and code parsing.
+- `index.html`, `manifest.json`, `style.css`, `app.js`, `paste.js`: landing page, installable PWA manifest, the **Open files** sheet (`<dialog id="unlock">`, which also comes up by itself with any status or error), and code parsing.
 - `ambient.js`: the landing page's cloud, a halftone of glyphs on a canvas. Redraws only the marks that change, stands still under `prefers-reduced-motion`, and stops when the vault opens.
-- `browser.js`, `vault.js`, `browser.css`: lazy-loaded post-unlock UI (Files, Photos, Recents, search/sort, inline preview/download) and pure snapshot/place helpers. Opens on the newest snapshot index first while remaining indexes load in the background.
+- `browser.js`, `vault.js`, `session.js`, `zip.js`, `browser.css`: lazy-loaded post-unlock UI (Files, Photos, Recents, Recently Deleted, 30-day version history, cross-folder search, multi-select ZIP download, uploads and folder/file actions), PIN-encrypted session storage, and pure snapshot/place helpers. Opens on the newest snapshot index first while remaining indexes load in the background.
 - `s3.js`, `dropbox.js`, `gdrive.js`: direct storage clients (`dropbox.js` and `gdrive.js` load on demand).
 - `reader.js`, `wasm.js`: preloads and drives `omacloud_web.wasm` built from `crates/omacloud-web`.
 

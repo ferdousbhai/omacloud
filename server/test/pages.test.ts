@@ -12,6 +12,7 @@ test("llms.txt follows llmstxt.org: a title, a summary, and sections of absolute
 	assert.match(text, /^> /m);
 	assert.match(text, /^## Docs$/m);
 	assert.match(text, /^- \[Privacy\]\(https:\/\/omacloud\.computer\/privacy\): /m);
+	assert.match(text, /omacloud mcp/);
 	for (const [, href] of text.matchAll(/^- \[[^\]]+\]\(([^)]+)\)/gm)) assert.match(href, /^https:\/\//);
 	assert.doesNotMatch(text, /computer\/\/privacy/);
 });

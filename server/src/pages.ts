@@ -4,7 +4,7 @@
 
 const PRIVACY = "privacy@omacloud.computer";
 const LEGAL = "legal@omacloud.computer";
-const UPDATED = "11 December 2026";
+const UPDATED = "18 December 2026";
 const DEFAULT_SITE = "https://omacloud.computer";
 const OG_IMAGE_ALT = "Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen";
 
@@ -118,10 +118,16 @@ storage that you chose. The keys stay on your computers and in your recovery cod
 read your data. If you use your own storage, the provider has its own terms and privacy policy, and you are its
 customer directly.</p>
 <h2>Omacloud in a browser</h2>
-<p><a href="/">Omacloud in a browser</a> is a page that runs in your browser. You give it a link or a code
-from one of your computers, or the key of your storage and your password. That data stays in the browser tab. The page uses it only in
-requests from your browser to your storage. When you close the tab, the data is gone. Your files go directly
-between your browser and your storage.</p>
+<p><a href="/">Omacloud in a browser</a> is a static app that runs locally in your browser. You give it a link or a code
+from one of your computers, or the key of your storage and your password. By default that data stays in tab memory only
+and disappears when you close the tab or press Lock. If you choose <strong>Remember with PIN</strong>, your browser encrypts
+your session locally with your PIN (PBKDF2 and AES-GCM) until you sign out or forget the device; neither the PIN nor your
+keys are ever sent to this site. Your files travel directly between your browser and your storage.</p>
+<h2>Remote AI access (omacloud mcp)</h2>
+<p>If you run <code>omacloud mcp</code> to connect Gemini, Claude, or ChatGPT from your phone or web browser, the MCP server
+runs locally on your own computer behind an HTTPS tunnel you control (such as Tailscale Funnel or Cloudflare Tunnel) using
+OAuth 2.1 with PKCE and one-time pairing codes. Access stays sandboxed to your synced folders; encryption keys, hidden files,
+and SSH/GPG secrets stay on your computer. This site is never in the path and receives no traffic from <code>omacloud mcp</code>.</p>
 <h2>Your Google Drive</h2>
 <p>If you choose Google Drive as your storage, Omacloud asks Google only for the <code>drive.file</code> permission:
 the <code>Omacloud</code> folder that Omacloud creates, and no other files in your Drive. Your computer encrypts every
@@ -154,11 +160,11 @@ no name, email address or card number. Stripe takes the payment and keeps those 
 <p>When the subscription ends, storage that holds 1&nbsp;GB or less stays, as free storage. If it holds more, the
 key is cancelled and the bucket, with everything in it, is deleted.</p>
 <h2>What this site no longer does</h2>
-<p>This site no longer runs connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
-for <code>omacloud agents connect</code>, which is gone too. It no longer keeps a passkey's data for your other
-devices, and the page no longer keeps you signed in: when you open the page, it deletes what Stay Signed In kept in
-your browser. A passkey made for this site stays in your device's password manager, where it opens nothing, until
-you delete it there. This site keeps no data for any of these.</p>
+<p>This site no longer runs hosted connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
+for <code>omacloud agents connect</code>, which is gone too (self-tunnelled remote AI access now runs directly on your own computer
+via <code>omacloud mcp</code>). It no longer keeps a passkey's data for your other devices: when you open the page, it deletes
+any old Stay Signed In data in your browser. A passkey made for this site stays in your device's password manager, where it
+opens nothing, until you delete it there. This site keeps no data for any of these.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${PRIVACY}">${PRIVACY}</a></p>`,
 	});
@@ -254,11 +260,12 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 
 ## Command line
 
-- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. When the output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\` and \`init\` (the recovery code of a new account). Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
+- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. Includes \`pause\` / \`resume\`, \`prefs\`, \`conflicts\`, \`compact\`, \`sign-out\`, \`versions\` / \`deleted\` / \`restore\`, and \`mcp\` (built-in Streamable HTTP + OAuth 2.1 MCP server). When output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\`, \`init\` (the recovery code of a new account), \`mcp init\` (without \`--pair-only\`), \`mcp pair\`, and \`mcp token\`. Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
+- [Remote AI access via MCP](${repo}/blob/master/README.md#versions-browser-access-remote-ai-mcp-and-leaving): run \`omacloud mcp init --pair-only --enable\` on an Omarchy computer and expose \`127.0.0.1:7432\` through your own HTTPS tunnel (\`tailscale funnel\` or \`cloudflared tunnel\`) to connect Gemini (web and Android/iOS mobile), Claude, or ChatGPT over OAuth 2.1 + PKCE + Dynamic Client Registration. Approve each client with a 10-minute one-time code from \`omacloud mcp pair\`. Access is strictly sandboxed to synced folders (symlinks, hidden files, \`.omacloud\`, excluded/held-off folders, and SSH/GPG keys are always blocked); pass \`--read-only\` to disable remote writes and revoke anytime with \`omacloud mcp revoke\`.
 
 ## Site
 
-- [Omacloud in a browser](${site}/): the first page of the site. It reads a person's files from their own storage and decrypts them in the browser. A person signs in with a link from one of their computers (\`omacloud web-link\`), and can then upload files too
+- [Omacloud in a browser](${site}/): an installable static PWA that reads a person's files straight from their own storage and decrypts them in WebAssembly (Files, Photos, Recents, Recently Deleted, 30-day version history, cross-folder search, multi-select ZIP download, optional PIN-encrypted session). A person signs in with a link from one of their computers (\`omacloud web-link\`) to upload, rename, organize, delete, or restore files too
 - [Privacy](${site}/privacy): a visit collects no data. The page lists the data that storage at Omacloud keeps
 - [Terms](${site}/terms): the terms of the software, of free storage and of the subscription
 

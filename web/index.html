@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: your files, settings, agents and keys, the same on every Omarchy computer</title>
-<meta name="description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
+<meta name="description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys — with browser/phone access, 30-day version history, and a built-in OAuth 2.1 MCP server for Gemini and Claude. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/logo.svg">
 <link rel="manifest" href="/manifest.json">
@@ -17,7 +17,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Omacloud">
 <meta property="og:title" content="Omacloud: encrypted sync for every Omarchy computer">
-<meta property="og:description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
+<meta property="og:description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys — with browser/phone access and a built-in MCP server for Gemini and Claude. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
 <meta property="og:url" content="https://omacloud.computer/">
 <meta property="og:image" content="https://omacloud.computer/og-card.png">
 <meta property="og:image:type" content="image/png">
@@ -26,10 +26,10 @@
 <meta property="og:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Omacloud: encrypted sync for every Omarchy computer">
-<meta name="twitter:description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
+<meta name="twitter:description" content="End-to-end encrypted sync for files, Omarchy settings, AI agents, and SSH/GPG keys — with browser/phone access and a built-in MCP server for Gemini and Claude. 1 GB free at Omacloud, or free with Google Drive or Dropbox.">
 <meta name="twitter:image" content="https://omacloud.computer/og-card.png">
 <meta name="twitter:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted. A new computer catches up in about 10 minutes. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end to end encrypted — with a zero-knowledge web/phone PWA, 30-day version history, and a built-in OAuth 2.1 MCP server for Gemini, Claude, and ChatGPT over your own tunnel. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -50,7 +50,12 @@
 <div><dt>500&nbsp;GB</dt><dd>$9.99/mo</dd></div>
 <div><dt>Your Google Drive, Dropbox or S3</dt><dd>Free</dd></div>
 </dl>
-<footer id="start-links"><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
+<dl id="highlights">
+<div><dt>Browser &amp; phone</dt><dd>Decrypt, upload, and restore 30-day versions right in any browser.</dd></div>
+<div><dt>Gemini &amp; Claude via MCP</dt><dd>Run <code>omacloud mcp</code> behind your own tunnel. Keys never leave your computer.</dd></div>
+<div><dt>Plain restic</dt><dd>No lock-in — export and restore everything with <code>restic</code> anytime.</dd></div>
+</dl>
+<footer id="start-links"><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud#versions-browser-access-remote-ai-mcp-and-leaving">Remote AI (MCP)</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 <dialog id="unlock" aria-labelledby="unlock-title">
 <form id="connect" autocomplete="off">
 <header><h2 id="unlock-title">Open your files</h2><button id="unlock-close" type="button" aria-label="Close"><svg class="line" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
