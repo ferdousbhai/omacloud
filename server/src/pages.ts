@@ -102,12 +102,13 @@ export const subscribed = (env?: Pick<Env, "PUBLIC_URL">) =>
 <p>To see the status of your subscription, run <code>omacloud subscription</code>.</p>`,
 	});
 
-export const privacy = (env?: Pick<Env, "PUBLIC_URL">) =>
-	layout({
+export const privacy = (env?: Pick<Env, "PUBLIC_URL">) => {
+	const site = siteOrigin(env);
+	return layout({
 		title: "Privacy · Omacloud",
 		description: "How Omacloud handles privacy: zero tracking, end-to-end encrypted files, and minimal data kept for hosted storage accounts.",
 		path: "/privacy",
-		site: siteOrigin(env),
+		site,
 		body: `<h1>Privacy</h1>
 <p class="lead">Updated ${UPDATED}.</p>
 <p>Summary: this site keeps no data about you unless you ask it to. It sets no cookies, keeps no logs and has no
@@ -123,11 +124,10 @@ from one of your computers, or the key of your storage and your password. By def
 and disappears when you close the tab or press Lock. If you choose <strong>Remember with PIN</strong>, your browser encrypts
 your session locally with your PIN (PBKDF2 and AES-GCM) until you sign out or forget the device; neither the PIN nor your
 keys are ever sent to this site. Your files travel directly between your browser and your storage.</p>
-<h2>Remote AI access (omacloud mcp)</h2>
-<p>If you run <code>omacloud mcp</code> to chat with your synced files from Gemini, Claude, Codex, or ChatGPT on your phone or in a browser, the MCP server
-runs locally on your own computer behind an HTTPS tunnel you control (such as Tailscale Funnel or Cloudflare Tunnel) using
-OAuth 2.1 with PKCE and one-time pairing codes. Access stays sandboxed to your synced folders; encryption keys, hidden files,
-and SSH/GPG secrets stay on your computer. This site is never in the path and receives no traffic from <code>omacloud mcp</code>.</p>
+<h2>Remote AI access (MCP)</h2>
+<p>Omacloud offers two opt-in ways to chat with your synced files from Gemini, Claude, Codex, or ChatGPT:</p>
+<p><strong>1. Hosted remote MCP (<a href="/mcp"><code>${site}/mcp</code></a>, works when your computers are offline):</strong> if you choose to connect an AI app through this site, your vault credentials and repository key are encrypted with a split key (one half in a Worker secret, one random per-token half in D1) and stored <em>only</em> inside the OAuth token held by your AI app, never at rest in our database. On each tool call, this Worker decrypts requested files in memory from your R2, Dropbox, Google Drive, or S3 storage and returns them to your AI app. Access stays restricted to the synced folders you allow (hidden files, <code>.omacloud</code>, and SSH/GPG keys are always blocked). Revoking at <a href="/mcp/manage">/mcp/manage</a> wipes the D1 half and immediately invalidates the token.</p>
+<p><strong>2. Local self-tunnelled MCP (<code>omacloud mcp</code>):</strong> if you want zero server-side decryption even in memory, run <code>omacloud mcp</code> locally on your own Omarchy computer behind an HTTPS tunnel you control (such as Tailscale Funnel or Cloudflare Tunnel). This site is never in the path and receives no traffic.</p>
 <h2>Your Google Drive</h2>
 <p>If you choose Google Drive as your storage, Omacloud asks Google only for the <code>drive.file</code> permission:
 the <code>Omacloud</code> folder that Omacloud creates, and no other files in your Drive. Your computer encrypts every
@@ -160,14 +160,14 @@ no name, email address or card number. Stripe takes the payment and keeps those 
 <p>When the subscription ends, storage that holds 1&nbsp;GB or less stays, as free storage. If it holds more, the
 key is cancelled and the bucket, with everything in it, is deleted.</p>
 <h2>What this site no longer does</h2>
-<p>This site no longer runs hosted connectors for agents, and no longer sends a Cloudflare sign-in on to your computer
-for <code>omacloud agents connect</code>, which is gone too (self-tunnelled remote AI access now runs directly on your own computer
-via <code>omacloud mcp</code>). It no longer keeps a passkey's data for your other devices: when you open the page, it deletes
+<p>This site no longer deploys per-user Workers into your Cloudflare account or sends a Cloudflare sign-in on to your computer
+for <code>omacloud agents connect</code>, which is gone. It no longer keeps a passkey's data for your other devices: when you open the page, it deletes
 any old Stay Signed In data in your browser. A passkey made for this site stays in your device's password manager, where it
 opens nothing, until you delete it there. This site keeps no data for any of these.</p>
 <h2>Contact</h2>
 <p><a href="mailto:${PRIVACY}">${PRIVACY}</a></p>`,
 	});
+};
 
 export const terms = (env?: Pick<Env, "PUBLIC_URL">) =>
 	layout({
@@ -182,7 +182,7 @@ export const terms = (env?: Pick<Env, "PUBLIC_URL">) =>
 data that you cannot afford to lose. To the extent that the law permits, Omacloud is not liable for lost data.</p>
 <h2>Your recovery code</h2>
 <p>Only your computers and your recovery code can decrypt your data. You can also give access yourself: to a
-browser in which you open your files. If you lose the recovery
+browser in which you open your files, or by opting in to remote MCP at <code>/mcp</code>. If you lose the recovery
 code and all your computers, no person can get your files back. That includes Omacloud. Keep the code offline, in
 a safe place.</p>
 <h2>Storage at Omacloud</h2>
@@ -260,8 +260,8 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 
 ## Command line
 
-- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. Includes \`pause\` / \`resume\`, \`prefs\`, \`conflicts\`, \`compact\`, \`sign-out\`, \`versions\` / \`deleted\` / \`restore\`, and \`mcp\` (built-in Streamable HTTP + OAuth 2.1 MCP server). When output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\`, \`init\` (the recovery code of a new account), \`mcp init\` (without \`--pair-only\`), \`mcp pair\`, and \`mcp token\`. Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
-- [Remote AI access via MCP](${repo}/blob/master/README.md#versions-browser-access-remote-ai-mcp-and-leaving): run \`omacloud mcp init --pair-only --enable\` on an Omarchy computer and expose \`127.0.0.1:7432\` through your own HTTPS tunnel (\`tailscale funnel\` or \`cloudflared tunnel\`) to chat with your synced files from Gemini (web and Android/iOS mobile), Claude (web and mobile), Codex, or ChatGPT over OAuth 2.1 + PKCE + Dynamic Client Registration. Approve each client with a 10-minute one-time code from \`omacloud mcp pair\`. Supports listing, reading, searching (including local Recall OCR/semantic search), writing, renaming, and restoring 30-day versions/deleted files, strictly sandboxed to synced folders (symlinks, hidden files, \`.omacloud\`, excluded/held-off folders, and SSH/GPG keys are always blocked); pass \`--read-only\` to disable remote writes and revoke anytime with \`omacloud mcp revoke\`.
+- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. Includes \`pause\` / \`resume\`, \`prefs\`, \`conflicts\`, \`compact\`, \`sign-out\`, \`versions\` / \`deleted\` / \`restore\`, and \`mcp\` (\`mcp code\` for hosted remote MCP, plus local Streamable HTTP + OAuth 2.1 MCP server). When output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print a secret print only to a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\`, \`init\` (the recovery code of a new account), \`mcp code\`, \`mcp init\` (without \`--pair-only\`), \`mcp pair\`, and \`mcp token\`. Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
+- [Remote AI access via MCP](${site}/mcp): add \`${site}/mcp\` directly in Gemini (web and Android/iOS mobile), Claude (web and mobile), Codex, or ChatGPT over OAuth 2.1 + PKCE + Dynamic Client Registration + CIMD. Works 24/7 directly against R2, Dropbox, Google Drive, or S3 even when all computers are offline: approve with your 28-character recovery code (reads on Storage at Omacloud) or \`omacloud mcp code\` (read + signed inbox writes). Vault credentials are split-key encrypted inside the AI app's OAuth token and never stored at rest in D1; revoke anytime at \`${site}/mcp/manage\`. For strict zero-server-decryption (even in memory) plus local Recall OCR search, run \`omacloud mcp init --pair-only --enable\` locally behind your own HTTPS tunnel (\`tailscale funnel\` or \`cloudflared tunnel\`).
 
 ## Site
 

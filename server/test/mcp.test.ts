@@ -1,0 +1,478 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { type McpClientRow, type McpCodeRow, type McpStore, type McpTokenRow, handleMcp } from "../src/mcp.ts";
+import { type WasmReader, isPublicHttpsUrl, normalizePath } from "../src/mcp-vault.ts";
+
+function memoryMcpStore(): {
+	store: McpStore;
+	clients: Map<string, McpClientRow>;
+	codes: Map<string, McpCodeRow>;
+	tokens: Map<string, McpTokenRow>;
+} {
+	const clients = new Map<string, McpClientRow>();
+	const codes = new Map<string, McpCodeRow>();
+	const tokens = new Map<string, McpTokenRow>();
+	const store: McpStore = {
+		async getClient(id) {
+			return clients.get(id) ?? null;
+		},
+		async putClient(row) {
+			clients.set(row.client_id, { ...row });
+		},
+		async putCode(row) {
+			codes.set(row.id, { ...row });
+		},
+		async takeCode(id) {
+			const row = codes.get(id) ?? null;
+			codes.delete(id);
+			return row;
+		},
+		async putToken(row) {
+			tokens.set(row.id, { ...row });
+		},
+		async getToken(id) {
+			return tokens.get(id) ?? null;
+		},
+		async touchToken(id, now) {
+			const row = tokens.get(id);
+			if (row && !row.revoked) row.last_used_at = now;
+		},
+		async revokeToken(id) {
+			const row = tokens.get(id);
+			if (!row || row.revoked) return false;
+			row.revoked = 1;
+			row.server_half = "";
+			return true;
+		},
+		async listTokensByAccount(accountHash) {
+			return [...tokens.values()].filter((r) => r.account_hash === accountHash && !r.revoked);
+		},
+		async revokeAllByAccount(accountHash) {
+			let n = 0;
+			for (const row of tokens.values()) {
+				if (row.account_hash === accountHash && !row.revoked) {
+					row.revoked = 1;
+					row.server_half = "";
+					n++;
+				}
+			}
+			return n;
+		},
+	};
+	return { store, clients, codes, tokens };
+}
+
+async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
+	const verifier = "v".repeat(48);
+	const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+	const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/, "");
+	return { verifier, challenge };
+}
+
+function fakeReaderFactory(files: Record<string, string>, deletedFile?: { path: string; content: string }): () => Promise<WasmReader> {
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+	const blobs = new Map<string, Uint8Array>();
+
+	const putBlob = (id: string, data: Uint8Array) => {
+		blobs.set(id, data);
+	};
+
+	// Build two snapshots: snap-old (with optional deleted file + v1) and snap-new (current files)
+	const docsChildrenNew: Array<Record<string, unknown>> = [];
+	const docsChildrenOld: Array<Record<string, unknown>> = [];
+	for (const [name, text] of Object.entries(files)) {
+		const idNew = `blob-new-${name}`;
+		putBlob(idNew, enc.encode(text));
+		docsChildrenNew.push({ name, type: "file", size: text.length, mtime: "2026-12-18T10:00:00Z", content: [idNew] });
+		const idOld = `blob-old-${name}`;
+		const oldText = `${text}\n(v1)`;
+		putBlob(idOld, enc.encode(oldText));
+		docsChildrenOld.push({ name, type: "file", size: oldText.length, mtime: "2026-12-17T10:00:00Z", content: [idOld] });
+	}
+	if (deletedFile) {
+		const idDel = "blob-deleted";
+		putBlob(idDel, enc.encode(deletedFile.content));
+		docsChildrenOld.push({
+			name: deletedFile.path.split("/").pop(),
+			type: "file",
+			size: deletedFile.content.length,
+			mtime: "2026-12-16T10:00:00Z",
+			content: [idDel],
+		});
+	}
+
+	putBlob("tree-docs-new", enc.encode(JSON.stringify({ nodes: docsChildrenNew })));
+	putBlob("tree-docs-old", enc.encode(JSON.stringify({ nodes: docsChildrenOld })));
+	putBlob("tree-work", enc.encode(JSON.stringify({ nodes: [{ name: "secret.txt", type: "file", size: 6, mtime: "2026-12-18T10:00:00Z", content: ["blob-work"] }] })));
+	putBlob("blob-work", enc.encode("secret"));
+	putBlob(
+		"tree-root-new",
+		enc.encode(
+			JSON.stringify({
+				nodes: [
+					{ name: "Documents", type: "dir", subtree: "tree-docs-new" },
+					{ name: "Work", type: "dir", subtree: "tree-work" },
+					{ name: ".omacloud", type: "dir", subtree: "tree-work" },
+				],
+			}),
+		),
+	);
+	putBlob(
+		"tree-root-old",
+		enc.encode(
+			JSON.stringify({
+				nodes: [
+					{ name: "Documents", type: "dir", subtree: "tree-docs-old" },
+					{ name: "Work", type: "dir", subtree: "tree-work" },
+				],
+			}),
+		),
+	);
+
+	return async () => ({
+		open() {},
+		openKey() {},
+		file(stored) {
+			return JSON.parse(dec.decode(stored));
+		},
+		addIndex() {
+			return 1;
+		},
+		locate(id) {
+			const b = blobs.get(id);
+			if (!b) throw new Error(`missing blob ${id}`);
+			return { pack: `pack_${id}`, offset: 0, length: b.byteLength };
+		},
+		blob(id, stored) {
+			return blobs.get(id) ?? stored;
+		},
+		blobs(items, packBytes) {
+			return items.map(({ id, offset, length }) => blobs.get(id) ?? packBytes.subarray(offset, offset + length));
+		},
+		unseal(_seed, sealed) {
+			return JSON.parse(dec.decode(sealed));
+		},
+		upload(_seed, _endorsement, path, _mtime, _nonce, content) {
+			return enc.encode(JSON.stringify({ kind: "upload", path, bytes: content.byteLength }));
+		},
+		action(_seed, _endorsement, op, path, to) {
+			return enc.encode(JSON.stringify({ kind: "action", op, path, to }));
+		},
+		recoveryRoot() {
+			return "a".repeat(64);
+		},
+		recoveryOpen() {
+			return "{}";
+		},
+	});
+}
+
+function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>): typeof fetch {
+	const enc = new TextEncoder();
+	const listXml = (keys: string[]) =>
+		`<ListBucketResult>${keys.map((k) => `<Contents><Key>${k}</Key><LastModified>2026-12-18T10:00:00Z</LastModified></Contents>`).join("")}</ListBucketResult>`;
+	return (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+		const method = init?.method ?? "GET";
+		if (method === "PUT") {
+			const key = url.pathname.replace(/^\/test-bucket\//, "");
+			const raw = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
+			puts.push({ key, body: raw });
+			return new Response("", { status: 200 });
+		}
+		if (url.searchParams.get("list-type") === "2") {
+			const prefix = url.searchParams.get("prefix") ?? "";
+			if (prefix === "omacloud-coordination/heads/") return new Response(listXml(["omacloud-coordination/heads/2.json"]), { status: 200 });
+			if (prefix === "snapshots/") return new Response(listXml(["snapshots/snap-new", "snapshots/snap-old"]), { status: 200 });
+			if (prefix === "index/") return new Response(listXml(["index/idx1"]), { status: 200 });
+			return new Response(listXml([]), { status: 200 });
+		}
+		const key = url.pathname.replace(/^\/test-bucket\//, "");
+		if (key === "omacloud-coordination/heads/2.json") {
+			return new Response(JSON.stringify({ snapshot: "snap-new" }), { status: 200 });
+		}
+		if (key === "snapshots/snap-new") {
+			return new Response(JSON.stringify({ time: "2026-12-18T10:00:00Z", tree: "tree-root-new", hostname: "omarchy-laptop" }), { status: 200 });
+		}
+		if (key === "snapshots/snap-old") {
+			return new Response(JSON.stringify({ time: "2026-12-17T10:00:00Z", tree: "tree-root-old", hostname: "omarchy-laptop" }), { status: 200 });
+		}
+		return new Response(enc.encode("ok"), { status: 200 });
+	}) as typeof fetch;
+}
+
+function makeWebCode(withWrite: boolean): string {
+	const seed = new Uint8Array(32).fill(7);
+	const seedB64 = btoa(String.fromCharCode(...seed)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	const payload: Record<string, unknown> = {
+		v: 2,
+		endpoint: "https://acct.r2.cloudflarestorage.com",
+		bucket: "test-bucket",
+		root: "",
+		region: "auto",
+		key: "AKIA_TEST_KEY",
+		secret: "SUPER_SECRET_BUCKET_KEY",
+		master: { encrypt: "MASTER_ENC_KEY_SECRET", mac: { k: "k", r: "r" } },
+	};
+	if (withWrite) {
+		payload.upload = {
+			inbox: "omacloud-inbox",
+			seed: seedB64,
+			endorsement: { key: "pub", until: 2_000_000_000, device: "dev", sig: "sig" },
+		};
+	}
+	const b64 = btoa(JSON.stringify(payload)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	return `omacloud-web-${b64}`;
+}
+
+test("SSRF and path sandboxing guards reject private endpoints, hidden files, and traversal", () => {
+	assert.equal(isPublicHttpsUrl("https://acct.r2.cloudflarestorage.com")?.origin, "https://acct.r2.cloudflarestorage.com");
+	for (const bad of [
+		"http://acct.r2.cloudflarestorage.com",
+		"https://127.0.0.1/x",
+		"https://localhost/x",
+		"https://169.254.169.254/latest",
+		"https://10.0.0.1/bucket",
+		"https://[::1]/bucket",
+		"https://metadata.google.internal/x",
+		"https://user:pass@example.com/x",
+	]) {
+		assert.equal(isPublicHttpsUrl(bad), null, bad);
+	}
+	assert.equal(normalizePath("/Documents/Notes/a.md/"), "Documents/Notes/a.md");
+	for (const bad of ["../etc/passwd", "Documents/../Work/a", ".omacloud/settings", "Documents/.secret", "a\\b"]) {
+		assert.throws(() => normalizePath(bad), /not allowed/);
+	}
+	assert.throws(() => normalizePath("Documents", { requireInsideFolder: true }), /inside a synced folder/);
+});
+
+test("OAuth 2.1 split-key flow keeps zero vault secrets in D1 and executes remote R2 MCP tools + revocation", async () => {
+	const origFetch = globalThis.fetch;
+	const puts: Array<{ key: string; body: string }> = [];
+	globalThis.fetch = makeFakeS3Fetch(puts);
+	try {
+		const { store, codes, tokens } = memoryMcpStore();
+		const now = 1_800_000_000;
+		const deps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-worker-mcp-token-secret-32bytes!",
+			createReader: fakeReaderFactory({ "bali-trip.md": "# Bali\nFlight SQ938 on Dec 22\n" }, { path: "Documents/old-note.md", content: "gone" }),
+			now: () => now,
+		};
+
+		// 1. Discovery + unauthenticated 401 challenge
+		const prm = await handleMcp(deps, new Request("https://omacloud.computer/.well-known/oauth-protected-resource"));
+		assert.equal(prm?.status, 200);
+		assert.equal(((await prm!.json()) as { resource: string }).resource, "https://omacloud.computer/mcp");
+
+		const unauth = await handleMcp(deps, new Request("https://omacloud.computer/mcp", { method: "POST", body: "{}" }));
+		assert.equal(unauth?.status, 401);
+		assert.match(unauth!.headers.get("www-authenticate") ?? "", /oauth-protected-resource/);
+
+		// 2. Dynamic Client Registration
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					client_name: "Gemini Mobile",
+					redirect_uris: ["https://gemini.google.com/oauth/callback"],
+					token_endpoint_auth_method: "none",
+				}),
+			}),
+		);
+		assert.equal(regRes?.status, 201);
+		const reg = (await regRes!.json()) as { client_id: string };
+
+		// 3. GET /oauth/authorize consent page -> extract CSRF
+		const { verifier, challenge } = await pkcePair();
+		const authUrl = new URL("https://omacloud.computer/oauth/authorize");
+		authUrl.searchParams.set("client_id", reg.client_id);
+		authUrl.searchParams.set("redirect_uri", "https://gemini.google.com/oauth/callback");
+		authUrl.searchParams.set("response_type", "code");
+		authUrl.searchParams.set("state", "xyz");
+		authUrl.searchParams.set("code_challenge", challenge);
+		authUrl.searchParams.set("code_challenge_method", "S256");
+
+		const getConsent = await handleMcp(deps, new Request(authUrl));
+		assert.equal(getConsent?.status, 200);
+		const html = await getConsent!.text();
+		const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
+		assert.ok(csrf, "consent page includes CSRF token");
+
+		// 4. POST /oauth/authorize with read+write web code scoped to Documents only
+		const postConsent = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/authorize", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					client_id: reg.client_id,
+					redirect_uri: "https://gemini.google.com/oauth/callback",
+					response_type: "code",
+					state: "xyz",
+					code_challenge: challenge,
+					code_challenge_method: "S256",
+					scope: "omacloud",
+					csrf,
+					decision: "allow",
+					credential: makeWebCode(true),
+					folders: "Documents",
+				}).toString(),
+			}),
+		);
+		assert.equal(postConsent?.status, 302);
+		const loc = new URL(postConsent!.headers.get("location") ?? "");
+		assert.equal(loc.searchParams.get("state"), "xyz");
+		const authCode = loc.searchParams.get("code") ?? "";
+		assert.ok(authCode.startsWith("omc_cd_"));
+
+		// Verify ZERO vault secrets were written to D1 mcp_codes!
+		const codesDump = JSON.stringify([...codes.values()]);
+		for (const secret of ["SUPER_SECRET_BUCKET_KEY", "MASTER_ENC_KEY_SECRET", "AKIA_TEST_KEY"]) {
+			assert.ok(!codesDump.includes(secret), `D1 codes must never contain ${secret}`);
+		}
+
+		// 5. Exchange code with PKCE verifier
+		const tokRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					code: authCode,
+					redirect_uri: "https://gemini.google.com/oauth/callback",
+					client_id: reg.client_id,
+					code_verifier: verifier,
+				}).toString(),
+			}),
+		);
+		assert.equal(tokRes?.status, 200);
+		const tok = (await tokRes!.json()) as { access_token: string; refresh_token: string };
+		assert.ok(tok.access_token.startsWith("omc_at_"));
+		assert.ok(tok.refresh_token.startsWith("omc_rt_"));
+
+		// Verify ZERO vault secrets were written to D1 mcp_tokens!
+		const tokensDump = JSON.stringify([...tokens.values()]);
+		for (const secret of ["SUPER_SECRET_BUCKET_KEY", "MASTER_ENC_KEY_SECRET", "AKIA_TEST_KEY"]) {
+			assert.ok(!tokensDump.includes(secret), `D1 tokens must never contain ${secret}`);
+		}
+
+		// Replaying the single-use auth code must fail.
+		const replay = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					code: authCode,
+					client_id: reg.client_id,
+					code_verifier: verifier,
+				}).toString(),
+			}),
+		);
+		assert.equal(replay?.status, 400);
+
+		const callMcp = async (accessToken: string, method: string, params: Record<string, unknown> = {}) => {
+			const res = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/mcp", {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${accessToken}` },
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+				}),
+			);
+			return { status: res?.status ?? 0, body: (await res!.json()) as Record<string, unknown> };
+		};
+
+		// 6. tools/list exposes all 9 tools with annotations
+		const listedTools = await callMcp(tok.access_token, "tools/list");
+		assert.equal(listedTools.status, 200);
+		const toolNames = ((listedTools.body.result as { tools: Array<{ name: string }> }).tools ?? []).map((t) => t.name);
+		assert.deepEqual(toolNames, [
+			"omacloud_status",
+			"list_files",
+			"read_file",
+			"search_files",
+			"file_versions",
+			"recently_deleted",
+			"write_file",
+			"manage_path",
+			"restore_file",
+		]);
+
+		// 7. Folder allowlist enforcement: Documents works, Work is blocked
+		const rootList = await callMcp(tok.access_token, "tools/call", { name: "list_files", arguments: { path: "" } });
+		const rootText = ((rootList.body.result as { content: Array<{ text: string }> }).content[0]).text;
+		assert.match(rootText, /Documents/);
+		assert.doesNotMatch(rootText, /Work/);
+
+		const blocked = await callMcp(tok.access_token, "tools/call", { name: "read_file", arguments: { path: "Work/secret.txt" } });
+		assert.equal((blocked.body.result as { isError: boolean }).isError, true);
+
+		// 8. read_file, search_files, file_versions, recently_deleted
+		const read = await callMcp(tok.access_token, "tools/call", { name: "read_file", arguments: { path: "Documents/bali-trip.md" } });
+		assert.match(((read.body.result as { content: Array<{ text: string }> }).content[0]).text, /SQ938/);
+
+		const search = await callMcp(tok.access_token, "tools/call", { name: "search_files", arguments: { query: "SQ938" } });
+		assert.match(((search.body.result as { content: Array<{ text: string }> }).content[0]).text, /bali-trip\.md/);
+
+		const vers = await callMcp(tok.access_token, "tools/call", { name: "file_versions", arguments: { path: "Documents/bali-trip.md" } });
+		assert.equal((JSON.parse(((vers.body.result as { content: Array<{ text: string }> }).content[0]).text) as unknown[]).length, 2);
+
+		const del = await callMcp(tok.access_token, "tools/call", { name: "recently_deleted", arguments: { days: 30 } });
+		assert.match(((del.body.result as { content: Array<{ text: string }> }).content[0]).text, /old-note\.md/);
+
+		// 9. write_file queues signed inbox item and bumps changed markers
+		const wr = await callMcp(tok.access_token, "tools/call", {
+			name: "write_file",
+			arguments: { path: "Documents/from-phone.md", content: "hello from Gemini\n" },
+		});
+		assert.equal((wr.body.result as { isError: boolean }).isError, false);
+		assert.ok(puts.some((p) => p.key.startsWith("omacloud-inbox/") && p.key !== "omacloud-inbox/changed"));
+		assert.ok(puts.some((p) => p.key === "omacloud-inbox/changed"));
+
+		// 10. Refresh token rotates and revokes old access token
+		const refRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					refresh_token: tok.refresh_token,
+					client_id: reg.client_id,
+				}).toString(),
+			}),
+		);
+		assert.equal(refRes?.status, 200);
+		const tok2 = (await refRes!.json()) as { access_token: string };
+		assert.notEqual(tok2.access_token, tok.access_token);
+		assert.equal((await callMcp(tok.access_token, "ping")).status, 401);
+		assert.equal((await callMcp(tok2.access_token, "ping")).status, 200);
+
+		// 11. RFC 7009 Revocation immediately invalidates the rotated token and wipes server_half
+		const revRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/revoke", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ token: tok2.access_token }).toString(),
+			}),
+		);
+		assert.equal(revRes?.status, 200);
+		assert.equal((await callMcp(tok2.access_token, "ping")).status, 401);
+		for (const row of tokens.values()) assert.equal(row.server_half, "");
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});

@@ -734,7 +734,13 @@ enum SkillCmd {
 
 #[derive(Subcommand)]
 enum McpCmd {
-    /// Initialize MCP access on this computer and print a one-time access code
+    /// Print a connect code for hosted remote MCP (`https://omacloud.computer/mcp`, works while computers are offline)
+    Code {
+        /// Omit write access (read, search, and version history only)
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Initialize local MCP server on this computer and print a one-time access code
     Init {
         /// Local address to listen on [default: 127.0.0.1:7432]
         #[arg(long)]
@@ -1578,6 +1584,7 @@ struct UploadKey {
 
 /// How long a web link's session may upload: a working day.
 const UPLOAD_KEY_VALID: Duration = Duration::from_secs(12 * 3600);
+const MCP_UPLOAD_KEY_VALID: Duration = Duration::from_secs(365 * 86400);
 
 impl WebCode {
     const PREFIX: &str = "omacloud-web-";
@@ -1585,10 +1592,14 @@ impl WebCode {
     /// This account's, with the configuration it was read from.
     /// With what lets the page upload too, vouched for by this computer.
     fn with_upload(paths: &Paths) -> Result<(Config, Self)> {
+        Self::with_upload_for(paths, UPLOAD_KEY_VALID)
+    }
+
+    fn with_upload_for(paths: &Paths, valid: Duration) -> Result<(Config, Self)> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let (config, engine, mut code) = Self::read(paths)?;
         let (seed, public) = omacloud_core::inbox::session_key();
-        let until = (std::time::SystemTime::now() + UPLOAD_KEY_VALID)
+        let until = (std::time::SystemTime::now() + valid)
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         code.upload = Some(UploadKey {
@@ -2521,6 +2532,38 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
     let omacloud_cfg = (!paths.is_default()).then(|| paths.config.clone());
     let mcp_paths = mcp::McpPaths::new(&paths.data, omacloud_cfg);
     match action {
+        McpCmd::Code { read_only } => {
+            if !output::to_terminal(mode()) {
+                return Err(fail::terminal_required("a remote MCP connect code (it opens your files)").into());
+            }
+            let repo = load(paths)?.repo;
+            let include_write = !read_only && repo.supports_web_link();
+            let (_, code) = if include_write {
+                WebCode::with_upload_for(paths, MCP_UPLOAD_KEY_VALID)?
+            } else {
+                WebCode::of(paths)?
+            };
+            let encoded = code.encode()?;
+            let mut out = String::new();
+            let mode_note = if include_write {
+                "read + write (inbox write key valid 1 year)"
+            } else {
+                "read-only"
+            };
+            say!(out, "{encoded}");
+            say!(out);
+            say!(
+                out,
+                "Add {}mcp in Gemini, Claude, Codex, or ChatGPT, then paste this code to approve ({mode_note}).",
+                web_page()
+            );
+            say!(
+                out,
+                "Works even when your computers are offline. Revoke anytime at {}mcp/manage.",
+                web_page()
+            );
+            Ok(Response::new(Value::Null, "remote MCP code").human(out.trim_end()))
+        }
         McpCmd::Init {
             bind,
             public_url,

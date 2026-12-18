@@ -9,7 +9,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="referrer" content="no-referrer">
 <title>Omacloud: your files, settings, agents and keys, the same on every Omarchy computer</title>
-<meta name="description" content="End-to-end encrypted Omarchy sync for files, settings and keys, plus built-in MCP to chat with your files from Gemini, Claude or Codex on your phone.">
+<meta name="description" content="End-to-end encrypted Omarchy sync for files, settings and keys, plus remote MCP to chat with your files from Gemini, Claude or Codex on your phone, even when your PC is off.">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/logo.svg">
 <link rel="manifest" href="/manifest.json">
@@ -17,7 +17,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Omacloud">
 <meta property="og:title" content="Omacloud: encrypted sync for every Omarchy computer">
-<meta property="og:description" content="End-to-end encrypted sync for Omarchy files, settings, agents and keys, plus built-in MCP to chat with your files from Gemini, Claude or Codex on your phone. 1 GB free or use your own Drive.">
+<meta property="og:description" content="End-to-end encrypted sync for Omarchy files, settings, agents and keys, plus remote MCP at omacloud.computer/mcp to chat with your files from Gemini, Claude or Codex on your phone.">
 <meta property="og:url" content="https://omacloud.computer/">
 <meta property="og:image" content="https://omacloud.computer/og-card.png">
 <meta property="og:image:type" content="image/png">
@@ -26,10 +26,10 @@
 <meta property="og:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Omacloud: encrypted sync for every Omarchy computer">
-<meta name="twitter:description" content="End-to-end encrypted sync for Omarchy files, settings, agents and keys, plus built-in MCP to chat with your files from Gemini, Claude or Codex on your phone. 1 GB free or use your own Drive.">
+<meta name="twitter:description" content="End-to-end encrypted sync for Omarchy files, settings, agents and keys, plus remote MCP at omacloud.computer/mcp to chat with your files from Gemini, Claude or Codex on your phone.">
 <meta name="twitter:image" content="https://omacloud.computer/og-card.png">
 <meta name="twitter:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted. Includes a zero-knowledge browser PWA, 30-day version history, and a built-in OAuth 2.1 MCP server to chat with your files from Gemini, Claude, Codex or ChatGPT on your phone over your own tunnel. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted. Includes a zero-knowledge browser PWA, 30-day version history, and a remote OAuth 2.1 MCP server at omacloud.computer/mcp so you can chat with your synced files from Gemini, Claude, Codex or ChatGPT on your phone even when your computers are offline. 1 GB free at Omacloud, or free with your own Google Drive or Dropbox.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -51,11 +51,11 @@
 <div><dt>Your Google Drive, Dropbox or S3</dt><dd>Free</dd></div>
 </dl>
 <dl id="highlights">
-<div><dt>Chat with your files on your phone</dt><dd>Connect Gemini, Claude or Codex via <code>omacloud mcp</code> over your own tunnel. Read, search, edit and restore synced files; keys stay on your computer.</dd></div>
+<div><dt>Chat with your files on your phone</dt><dd>Add <code>omacloud.computer/mcp</code> in Gemini, Claude or Codex. Reads your cloud storage directly, even when your computers are offline, or run <code>omacloud mcp</code> locally.</dd></div>
 <div><dt>Open in any browser</dt><dd>Decrypt, upload and restore 30-day versions right in a tab or mobile PWA.</dd></div>
 <div><dt>Plain restic</dt><dd>MIT open source. Export and restore everything with <code>restic</code> any time.</dd></div>
 </dl>
-<footer id="start-links"><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud#versions-browser-access-remote-ai-mcp-and-leaving">Remote AI (MCP)</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
+<footer id="start-links"><a href="/mcp">Remote AI (MCP)</a><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 <dialog id="unlock" aria-labelledby="unlock-title">
 <form id="connect" autocomplete="off">
 <header><h2 id="unlock-title">Open your files</h2><button id="unlock-close" type="button" aria-label="Close"><svg class="line" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>

@@ -1,5 +1,6 @@
 // omacloud.computer: Omacloud in a browser, what the site keeps for accounts that ask (paid.ts), and the public pages.
 
+import { d1McpStore, handleMcp } from "./mcp.ts";
 import { type Paid, type UsageEntry, d1Store, daily, paid } from "./paid.ts";
 import * as pages from "./pages.ts";
 import { filesCsp, secureAsset, secureDocument } from "./security-headers.ts";
@@ -143,6 +144,29 @@ export default {
 		const url = new URL(req.url);
 		if (url.pathname === "/google/token" && req.method === "POST") {
 			return googleToken(req, env);
+		}
+		if (
+			env.DB &&
+			env.MCP_TOKEN_KEY &&
+			(url.pathname === "/mcp" ||
+				url.pathname === "/mcp/manage" ||
+				url.pathname.startsWith("/oauth/") ||
+				url.pathname.startsWith("/.well-known/oauth-") ||
+				url.pathname === "/.well-known/openid-configuration")
+		) {
+			const mcpRes = await handleMcp(
+				{
+					store: d1McpStore(env.DB),
+					site: env.PUBLIC_URL,
+					tokenKey: env.MCP_TOKEN_KEY,
+					paidApi: accounts(env, ctx),
+					googleClientId: env.GOOGLE_DRIVE_CLIENT_ID,
+					googleClientSecret: env.GOOGLE_DRIVE_CLIENT_SECRET,
+					waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
+				},
+				req,
+			);
+			if (mcpRes) return mcpRes;
 		}
 		if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/subscribe/")) {
 			const tier = accounts(env, ctx);

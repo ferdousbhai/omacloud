@@ -41,6 +41,9 @@ export default defineConfig({
 			// public source repository stays secret-free and reproducible.
 			GOOGLE_DRIVE_CLIENT_ID: bindings.text("637980067855-9t48n60218p3f1pgb6jcb76u0a540rgo.apps.googleusercontent.com"),
 			GOOGLE_DRIVE_CLIENT_SECRET: bindings.secret(),
+			// Secret key used with per-token D1 server_half (HKDF) to seal remote MCP OAuth tokens.
+			// Vault keys are never stored at rest in D1.
+			MCP_TOKEN_KEY: bindings.secret(),
 		},
 	},
 });

@@ -8,7 +8,7 @@
 // - fetches omacloud_web.wasm as ?v=<hash> (wasm.js), for immutable caching.
 
 import { createHash } from "node:crypto";
-import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { build } from "vite";
 
@@ -94,6 +94,8 @@ await build({
 });
 
 copyFileSync(wasmSrc, path.join(outDir, "omacloud_web.wasm"));
+mkdirSync(path.resolve(serverDir, ".generated"), { recursive: true });
+copyFileSync(wasmSrc, path.resolve(serverDir, ".generated/omacloud_web.wasm"));
 copyFileSync(path.resolve(webDir, "manifest.json"), path.join(outDir, "manifest.json"));
 copyFileSync(path.resolve(serverDir, "../docs/overview.png"), path.join(outDir, "overview.png"));
 copyFileSync(path.resolve(serverDir, "../docs/og-card.png"), path.join(outDir, "og-card.png"));

@@ -1379,8 +1379,13 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
 fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
     let h = Home::new();
 
-    // `mcp init` (with static code), `mcp pair`, and `mcp token` all refuse piped stdout.
-    for args in [&["mcp", "init"][..], &["mcp", "pair"][..], &["mcp", "token"][..]] {
+    // `mcp code`, `mcp init` (with static code), `mcp pair`, and `mcp token` all refuse piped stdout.
+    for args in [
+        &["mcp", "code"][..],
+        &["mcp", "init"][..],
+        &["mcp", "pair"][..],
+        &["mcp", "token"][..],
+    ] {
         let e = machine_error(&h.run("a", args), "terminal_required", "usage");
         assert!(!e["message"].as_str().unwrap().is_empty(), "{args:?}: {e}");
     }

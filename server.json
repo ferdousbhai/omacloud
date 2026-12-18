@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "computer.omacloud/mcp",
+  "title": "Omacloud",
+  "description": "Chat with your encrypted Omacloud files from Gemini, Claude, or Codex, even when your PC is off.",
+  "websiteUrl": "https://omacloud.computer",
+  "repository": {
+    "url": "https://github.com/ferdousbhai/omacloud",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://omacloud.computer/mcp"
+    }
+  ]
+}
