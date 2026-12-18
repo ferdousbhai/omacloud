@@ -6,7 +6,19 @@ import { account } from "./paste.js";
 import * as reader from "./reader.js";
 import { Bucket } from "./s3.js";
 import { clearSavedSession, hasSavedSession, saveSessionWithPin } from "./session.js";
-import { allSnapshots, each, ending, fileVersions, kindOf, newestSnapshot, placeFiles, recentlyDeleted, ts } from "./vault.js";
+import {
+	allSnapshots,
+	coalesceRanges,
+	each,
+	ending,
+	fileVersions,
+	kindOf,
+	newestSnapshot,
+	placeFiles,
+	recentlyDeleted,
+	ts,
+} from "./vault.js";
+import { gridLayout, scrollTopForIndex, virtualWindow } from "./virtual.js";
 import { buildZip } from "./zip.js";
 
 const BROWSER_CSS_URL = "browser.css";
@@ -171,7 +183,7 @@ async function readIndexes(opened) {
 		try {
 			const stored = await bucket.read(`index/${name}`);
 			await opened;
-			reader.addIndex(stored);
+			await reader.addIndex(stored);
 			these.arrived();
 		} catch (e) {
 			these.seen.delete(name);
@@ -183,7 +195,7 @@ async function readIndexes(opened) {
 async function locate(id) {
 	for (;;) {
 		try {
-			return reader.locate(id);
+			return await reader.locate(id);
 		} catch (e) {
 			if (!indexes.coming) throw indexes.failed ?? e;
 		}
@@ -230,16 +242,32 @@ async function readTree(id) {
 
 async function readParts(node, progress) {
 	const ids = node.content || [];
+	if (!ids.length) return [];
+	if (ids.length === 1) {
+		const bytes = await readBlob(ids[0]);
+		progress?.(1);
+		return [bytes];
+	}
+	const locs = await Promise.all(ids.map(async (id, i) => ({ i, id, ...(await locate(id)) })));
+	const runs = coalesceRanges(locs);
+	const out = new Array(ids.length);
 	let done = 0;
-	return each(
-		ids,
-		async (id) => {
-			const bytes = await readBlob(id);
-			progress?.(++done / ids.length);
-			return bytes;
+	await each(
+		runs,
+		async (run) => {
+			const packBytes = await bucket.read(`data/${run.pack.slice(0, 2)}/${run.pack}`, run.offset, run.length);
+			if (run.items.length === 1) {
+				out[run.items[0].i] = await reader.blob(run.items[0].id, packBytes);
+			} else {
+				const decrypted = await reader.blobs(run.items, packBytes);
+				for (let k = 0; k < run.items.length; k++) out[run.items[k].i] = decrypted[k];
+			}
+			done += run.items.length;
+			progress?.(done / ids.length);
 		},
 		4,
 	);
+	return out;
 }
 
 async function readFileBytes(node, progress) {
@@ -277,10 +305,9 @@ async function makeBucket(found) {
 async function unlock(found) {
 	if (found.master) {
 		await reader.load();
-		reader.openKey(found.master);
+		await reader.openKey(found.master);
 		return;
 	}
-	await new Promise((shown) => setTimeout(shown, 20));
 	const [, keys] = await Promise.all([reader.load(), bucket.list("keys")]);
 	if (!keys.length) {
 		const where = found.dropbox ? "this Dropbox" : found.gdrive ? "this Google Drive" : "";
@@ -289,7 +316,7 @@ async function unlock(found) {
 	let opened = false;
 	for (const key of keys) {
 		try {
-			reader.open(found.password, await bucket.read(`keys/${key}`));
+			await reader.open(found.password, await bucket.read(`keys/${key}`));
 			opened = true;
 			break;
 		} catch {}
@@ -304,7 +331,7 @@ export async function openRecoveryCode(code) {
 	const status = (words) => ($("signin-status").textContent = words);
 	status("Checking recovery code…");
 	await reader.load();
-	const rootHex = reader.recoveryRoot(code);
+	const rootHex = await reader.recoveryRoot(code);
 	let recRes;
 	try {
 		recRes = await fetch(`/api/recovery/${rootHex}`, { cache: "no-store" });
@@ -318,7 +345,7 @@ export async function openRecoveryCode(code) {
 	}
 	if (!recRes.ok) throw new Error(`omacloud.computer answered ${recRes.status}.`);
 	const { sealed } = await recRes.json();
-	const planKey = JSON.parse(reader.recoveryOpen(code, sealed));
+	const planKey = JSON.parse(await reader.recoveryOpen(code, sealed));
 
 	status("Finding your storage…");
 	const stRes = await fetch("/api/storage?usage=0", {
@@ -334,7 +361,7 @@ export async function openRecoveryCode(code) {
 	const keyRecord = JSON.parse(st.record);
 	const sealedCreds = keyRecord?.keys?.[rootHex];
 	if (!sealedCreds) throw new Error("This recovery code cannot open the hosted storage key.");
-	const { access_key_id: accessKeyId, secret_access_key: secretAccessKey } = JSON.parse(reader.recoveryOpen(code, sealedCreds)) ?? {};
+	const { access_key_id: accessKeyId, secret_access_key: secretAccessKey } = JSON.parse(await reader.recoveryOpen(code, sealedCreds)) ?? {};
 	if (!accessKeyId || !secretAccessKey) throw new Error("Hosted storage key record is not an S3 key.");
 
 	status("Opening repository key…");
@@ -350,7 +377,7 @@ export async function openRecoveryCode(code) {
 	const epochRec = JSON.parse(textDecoder.decode(await probe.readRaw(`omacloud-coordination/epochs/${bestEpoch}`)));
 	const sealedEpoch = epochRec?.keys?.[rootHex];
 	if (!sealedEpoch) throw new Error("This recovery code cannot open the repository key.");
-	const epochSecret = JSON.parse(reader.recoveryOpen(code, sealedEpoch));
+	const epochSecret = JSON.parse(await reader.recoveryOpen(code, sealedEpoch));
 	const repoRoot = epochRec.epoch > 0 ? `omacloud-e${epochRec.epoch}` : "";
 	await connectAccount({
 		endpoint: st.endpoint,
@@ -516,7 +543,7 @@ async function send(files, where = folderPath()) {
 		for (const file of files) {
 			say(`Uploading ${file.name}…`);
 			const content = new Uint8Array(await file.arrayBuffer());
-			const sealed = reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, randomBytes(16), content);
+			const sealed = await reader.upload(uploader.seed, uploader.endorsement, `${where}/${file.name}`, file.lastModified, randomBytes(16), content);
 			await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
 			pending.push(
 				prepareNode({
@@ -540,7 +567,7 @@ async function send(files, where = folderPath()) {
 
 async function sendAction(op, path, to = "", notify = true) {
 	if (!uploader) throw new Error("File edits require opening via Open on a Phone (web link).");
-	const sealed = reader.action(uploader.seed, uploader.endorsement, op, path, to, randomBytes(16));
+	const sealed = await reader.action(uploader.seed, uploader.endorsement, op, path, to, randomBytes(16));
 	await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
 	if (notify) {
 		await touchInbox();
@@ -632,6 +659,7 @@ async function openPlace(name) {
 	say(name === "deleted" ? "Scanning 30-day history…" : "Loading…");
 	mark(`place:${name}`);
 	$("path").replaceChildren(el("span", { textContent: PLACES[name].title }));
+	resetVirtualList();
 	$("items").replaceChildren();
 	const files = await PLACES[name].files();
 	if (navGen !== mine || place !== name) return;
@@ -798,6 +826,181 @@ function updateToolbarSelection() {
 }
 
 let searchGen = 0;
+let virtualMode = "grid";
+let showFromContext = false;
+let lastWindow = null;
+let renderRaf = 0;
+const renderedRows = new Map();
+const measuredHeights = { grid: 0, list: 0 };
+const topSpacerEl = el("div", { className: "v-spacer" });
+topSpacerEl.setAttribute("aria-hidden", "true");
+const bottomSpacerEl = el("div", { className: "v-spacer" });
+bottomSpacerEl.setAttribute("aria-hidden", "true");
+
+function resetVirtualList() {
+	for (const row of renderedRows.values()) {
+		const art = row.firstElementChild;
+		if (art?.node) seen.unobserve(art);
+	}
+	renderedRows.clear();
+	lastWindow = null;
+	waiting.length = 0;
+	waitingHead = 0;
+	seen.disconnect();
+	selectedRow = null;
+}
+
+function buildItemRow(node, index) {
+	const art = el("div", { className: "art" });
+	const folder = node.type === "dir";
+	if (folder) art.append(folderTpl.content.cloneNode(true));
+	else art.append(sheetNode(node._end ?? ending(node.name).slice(0, 4).toUpperCase()));
+	if (!folder && node.type !== "symlink" && (node._kind ?? kindOf(node.name).kind) === "image" && (node.size || 0) <= THUMB_LIMIT && node.content?.length) {
+		const key = node.content.join();
+		const cachedUrl = thumbGet(key);
+		if (cachedUrl) {
+			art.replaceChildren(el("img", { src: cachedUrl, alt: "", loading: "lazy", decoding: "async" }));
+		} else {
+			art.node = node;
+			seen.observe(art);
+		}
+	}
+	const detail = folder
+		? ""
+		: node.type === "symlink"
+			? `→ ${node.linktarget || ""}`
+			: node.pending
+				? "Waiting for a computer"
+				: human(node.size || 0);
+	const from = showFromContext ? node.where || "Files" : "";
+	const row = el(
+		"div",
+		{ className: "item", role: "option" },
+		art,
+		el("div", { className: "name", textContent: node.name, title: from ? `${from}/${node.name}` : node.name }),
+	);
+	const date = when(node);
+	if (virtualMode === "list") {
+		row.append(el("div", { className: "detail when", textContent: date }));
+		row.append(el("div", { className: "detail", textContent: from || detail, title: from || detail }));
+	} else {
+		row.append(el("div", { className: "detail", textContent: from || detail || date }));
+	}
+	const isSelected = multiSelected.has(node) || node === selected;
+	row.setAttribute("aria-selected", isSelected);
+	if (node === selected) selectedRow = row;
+	if (node.pending) row.classList.add("pending");
+	else row.dataset.index = String(index);
+	return row;
+}
+
+function currentLayout(items) {
+	const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+	const measuredRowHeight = virtualMode === "photos" ? 0 : measuredHeights[virtualMode] || 0;
+	return gridLayout({
+		containerWidth: items.clientWidth || window.innerWidth,
+		mode: virtualMode,
+		rootFontPx,
+		measuredRowHeight,
+	});
+}
+
+function renderVirtualWindow(force = false) {
+	const items = $("items");
+	if (!shownNodes.length) return;
+	const layout = currentLayout(items);
+	const win = virtualWindow({
+		total: shownNodes.length,
+		scrollTop: items.scrollTop,
+		viewportHeight: items.clientHeight || window.innerHeight,
+		cols: layout.cols,
+		rowHeight: layout.rowHeight,
+		gap: layout.gap,
+		padTop: layout.padTop,
+	});
+	if (
+		!force &&
+		lastWindow &&
+		lastWindow.startIndex === win.startIndex &&
+		lastWindow.endIndex === win.endIndex &&
+		lastWindow.topSpacer === win.topSpacer &&
+		lastWindow.bottomSpacer === win.bottomSpacer
+	) {
+		return;
+	}
+	lastWindow = win;
+	for (const [idx, row] of renderedRows) {
+		if (idx < win.startIndex || idx >= win.endIndex) {
+			const art = row.firstElementChild;
+			if (art?.node) seen.unobserve(art);
+			renderedRows.delete(idx);
+		}
+	}
+	const children = [];
+	if (win.topSpacer > 0) {
+		topSpacerEl.style.height = `${win.topSpacer}px`;
+		children.push(topSpacerEl);
+	}
+	selectedRow = null;
+	for (let i = win.startIndex; i < win.endIndex; i++) {
+		const node = shownNodes[i];
+		let row = renderedRows.get(i);
+		if (!row) {
+			row = buildItemRow(node, i);
+			renderedRows.set(i, row);
+		} else {
+			const isSelected = multiSelected.has(node) || node === selected;
+			row.setAttribute("aria-selected", isSelected);
+			if (node === selected) selectedRow = row;
+		}
+		children.push(row);
+	}
+	if (win.bottomSpacer > 0) {
+		bottomSpacerEl.style.height = `${win.bottomSpacer}px`;
+		children.push(bottomSpacerEl);
+	}
+	items.replaceChildren(...children);
+	if (virtualMode !== "photos" && !measuredHeights[virtualMode]) {
+		const sample = renderedRows.get(win.startIndex);
+		const h = sample?.getBoundingClientRect().height || 0;
+		if (h > 20) measuredHeights[virtualMode] = h;
+	}
+}
+
+function scheduleVirtualRender() {
+	if (renderRaf || !shownNodes.length) return;
+	renderRaf = requestAnimationFrame(() => {
+		renderRaf = 0;
+		renderVirtualWindow(false);
+	});
+}
+
+function ensureIndexMounted(index) {
+	const items = $("items");
+	const layout = currentLayout(items);
+	const nextTop = scrollTopForIndex({
+		index,
+		cols: layout.cols,
+		rowHeight: layout.rowHeight,
+		gap: layout.gap,
+		padTop: layout.padTop,
+		scrollTop: items.scrollTop,
+		viewportHeight: items.clientHeight || window.innerHeight,
+	});
+	if (nextTop !== items.scrollTop) items.scrollTop = nextTop;
+	renderVirtualWindow(true);
+	return renderedRows.get(index) || items.querySelector(`[data-index="${index}"]`);
+}
+
+$("items").addEventListener("scroll", scheduleVirtualRender, { passive: true });
+if (typeof ResizeObserver === "function") {
+	new ResizeObserver(() => {
+		measuredHeights.grid = 0;
+		measuredHeights.list = 0;
+		scheduleVirtualRender();
+	}).observe($("items"));
+}
+
 async function show() {
 	const find = $("filter").value.trim().toLowerCase();
 	const globalSearch = searchAll && Boolean(find) && !place;
@@ -818,62 +1021,25 @@ async function show() {
 	if (place || globalSearch) shown.sort(orders[placeSort]);
 	else shown.sort((a, b) => (b.type === "dir") - (a.type === "dir") || orders[sort](a, b));
 	shownNodes = shown;
-	waiting.length = 0;
-	waitingHead = 0;
-	seen.disconnect();
-	selectedRow = null;
+	showFromContext = Boolean(place || globalSearch);
+	resetVirtualList();
 
 	const items = $("items");
 	const photos = place === "photos";
+	virtualMode = photos ? "photos" : view;
 	items.className = photos ? "grid photos" : view;
+	items.scrollTop = 0;
 	const toggle = $("as-grid").parentElement;
 	if (toggle) toggle.hidden = photos;
 	$("download").hidden = photos && !selectMode;
 	$("as-grid").setAttribute("aria-pressed", view === "grid");
 	$("as-list").setAttribute("aria-pressed", view === "list");
 	$("sort").value = place || globalSearch ? placeSort : sort;
-	items.replaceChildren(
-		...shown.map((node, index) => {
-			const art = el("div", { className: "art" });
-			const folder = node.type === "dir";
-			if (folder) art.append(folderTpl.content.cloneNode(true));
-			else art.append(sheetNode(node._end ?? ending(node.name).slice(0, 4).toUpperCase()));
-			if (!folder && node.type !== "symlink" && (node._kind ?? kindOf(node.name).kind) === "image" && (node.size || 0) <= THUMB_LIMIT && node.content?.length) {
-				art.node = node;
-				seen.observe(art);
-			}
-			const detail = folder
-				? ""
-				: node.type === "symlink"
-					? `→ ${node.linktarget || ""}`
-					: node.pending
-						? "Waiting for a computer"
-						: human(node.size || 0);
-			const from = place || globalSearch ? node.where || "Files" : "";
-			const row = el(
-				"div",
-				{ className: "item", role: "option" },
-				art,
-				el("div", { className: "name", textContent: node.name, title: from ? `${from}/${node.name}` : node.name }),
-			);
-			const date = when(node);
-			if (view === "list" && place !== "photos") {
-				row.append(el("div", { className: "detail when", textContent: date }));
-				row.append(el("div", { className: "detail", textContent: from || detail, title: from || detail }));
-			} else {
-				row.append(el("div", { className: "detail", textContent: from || detail || date }));
-			}
-			const isSelected = multiSelected.has(node) || node === selected;
-			row.setAttribute("aria-selected", isSelected);
-			if (node === selected) selectedRow = row;
-			if (node.pending) row.classList.add("pending");
-			else row.dataset.index = String(index);
-			return row;
-		}),
-	);
 	if (!shown.length) {
 		const nothing = place ? PLACES[place].empty : "This folder is empty.";
-		items.append(el("p", { className: "empty", textContent: find ? "No item has that name." : nothing }));
+		items.replaceChildren(el("p", { className: "empty", textContent: find ? "No item has that name." : nothing }));
+	} else {
+		renderVirtualWindow(true);
 	}
 	updateToolbarSelection();
 	say(`${shown.length} ${shown.length === 1 ? "item" : "items"}`);
@@ -967,7 +1133,7 @@ async function putBackDeleted() {
 			const target = node.path || nodeFullPath(node);
 			say(`Restoring ${node.name}…`);
 			const content = await readFileBytes(node);
-			const sealed = reader.upload(uploader.seed, uploader.endorsement, target, node._ts || Date.now(), randomBytes(16), content);
+			const sealed = await reader.upload(uploader.seed, uploader.endorsement, target, node._ts || Date.now(), randomBytes(16), content);
 			await bucket.put(`${uploader.inbox}/${toHex(randomBytes(12))}`, sealed);
 			count++;
 		}
@@ -1075,8 +1241,8 @@ function step(by) {
 	const next = at < 0 ? null : files[at + by];
 	if (!next) return;
 	const idx = shownNodes.indexOf(next);
-	const row = $("items").querySelector(`[data-index="${idx}"]`);
-	if (row) (choose(next, row, idx), row.scrollIntoView({ block: "nearest" }));
+	const row = idx >= 0 ? ensureIndexMounted(idx) : null;
+	if (row) choose(next, row, idx);
 	act(() => look(next));
 }
 
@@ -1244,7 +1410,7 @@ export async function follow({ seed, address }) {
 	if (!response.ok) throw new Error(`This link expired or was closed. ${again}`);
 	let found;
 	try {
-		found = account(reader.unseal(seed, new Uint8Array(await response.arrayBuffer())));
+		found = account(await reader.unseal(seed, new Uint8Array(await response.arrayBuffer())));
 	} catch {}
 	if (!found) throw new Error(`This link is damaged. ${again}`);
 	await connectAccount(found, found.upload);

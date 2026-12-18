@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    base_cache::{BaseTreeCache, CachedNode, walk_cached_dir},
     devices::{Action, DeviceChain, JoinRequest, public_hex, random_secret},
     epoch::{EpochChain, EpochError, EpochRecord, EpochSecret, Grant},
     head::{Coordinator, Head, HeadTracker, write_atomic, write_private},
@@ -224,7 +225,7 @@ pub const SECRETS: &str = ".omacloud/secrets";
 pub const CHOICES: &str = ".omacloud/choices";
 
 /// Settings sync on this device, as `omacloud settings` shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsStatus {
     pub on: bool,
     /// Why it stands down, if it does.
@@ -457,6 +458,181 @@ enum Local {
     Delete,
 }
 
+/// A racy or rejoining file whose size and mtime matched `base-tree.bin`,
+/// requiring content-blob verification against `repo`.
+struct UnsureFile {
+    path: PathBuf,
+    full: PathBuf,
+    node: Box<Node>,
+    mtime: SystemTime,
+}
+
+/// A warm opened repository held briefly across retries and burst pushes.
+struct OpenedRepo {
+    epoch: u64,
+    seq: Option<u64>,
+    repo: Repo,
+    last_used: Instant,
+}
+
+/// Read-only view shared across parallel top-level folder rescan threads.
+struct RescanCtx<'a> {
+    folder: &'a Path,
+    folders: Option<&'a Folders>,
+    held: &'a BTreeSet<String>,
+    ignores: &'a Ignores,
+    racy: &'a BTreeSet<PathBuf>,
+    held_settings: &'a BTreeMap<PathBuf, PathBuf>,
+    rejoining: &'a BTreeSet<String>,
+}
+
+impl RescanCtx<'_> {
+    fn on_disk(&self, path: &Path) -> PathBuf {
+        let mut parts = path.components();
+        let local = self.folders.and_then(|f| {
+            let first = parts.next()?.as_os_str().to_str()?;
+            f.local_names.get(first)
+        });
+        match local {
+            Some(name) => self.folder.join(name).join(parts.as_path()),
+            None => self.folder.join(path),
+        }
+    }
+
+    fn excluded_user_path(&self, path: &Path, is_dir: bool) -> bool {
+        self.folders
+            .is_some_and(|f| f.exclude.iter().any(|x| path.starts_with(x)))
+            || self.held.iter().any(|x| path.starts_with(x))
+            || self.ignores.is_ignored(path, is_dir)
+    }
+
+    fn queue_base_node(&self, path: &Path, node: &CachedNode, out: &mut BTreeSet<PathBuf>) {
+        if self.excluded_user_path(path, node.is_dir()) {
+            return;
+        }
+        if let Some(sub) = node.children() {
+            if walk_cached_dir(sub, path, &|p, d| self.excluded_user_path(p, d), out) {
+                _ = out.insert(path.to_path_buf());
+            }
+        } else {
+            _ = out.insert(path.to_path_buf());
+        }
+    }
+
+    fn rescan_dir(
+        &self,
+        disk_dir: &Path,
+        rel: &mut PathBuf,
+        base_nodes: Option<&BTreeMap<String, CachedNode>>,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let mut disk_children = 0usize;
+        let mut matched_in_base = 0usize;
+        let has_exclude = self.folders.is_some_and(|f| !f.exclude.is_empty());
+        let has_held = !self.held.is_empty();
+        let at_root = rel.as_os_str().is_empty();
+        for e in fs::read_dir(disk_dir)? {
+            let e = e?;
+            let file_name = e.file_name();
+            let ft = e.file_type()?;
+            let is_dir = ft.is_dir();
+            if at_root && file_name == OsStr::new(".omacloud") {
+                continue;
+            }
+            rel.push(&file_name);
+            let ignored = (has_exclude
+                && self
+                    .folders
+                    .is_some_and(|f| f.exclude.iter().any(|x| rel.starts_with(x))))
+                || (has_held && self.held.iter().any(|x| rel.starts_with(x)))
+                || self.ignores.is_entry_ignored(rel, &file_name, is_dir);
+            if ignored {
+                rel.pop();
+                continue;
+            }
+            disk_children += 1;
+            let (base_node, exact_utf8) = match (base_nodes, file_name.to_str()) {
+                (Some(bn), Some(s)) => (bn.get(s), true),
+                (Some(bn), None) => (bn.get(&*file_name.to_string_lossy()), false),
+                (None, _) => (None, true),
+            };
+            if base_node.is_some() && exact_utf8 {
+                matched_in_base += 1;
+            }
+            if is_dir {
+                let child_base = match base_node {
+                    Some(b) if b.is_dir() => b.children(),
+                    Some(_) => {
+                        _ = out.insert(rel.clone());
+                        None
+                    }
+                    None => None,
+                };
+                self.rescan_dir(&disk_dir.join(&file_name), rel, child_base, out)?;
+            } else if ft.is_file() {
+                let unchanged = if let Some(b) = base_node
+                    && b.is_file()
+                    && exact_utf8
+                    && !self.racy.contains(rel.as_path())
+                    && !self.held_settings.contains_key(rel.as_path())
+                    && (self.rejoining.is_empty() || !self.rejoining.iter().any(|n| rel.starts_with(n)))
+                {
+                    e.metadata().ok().is_some_and(|m| {
+                        m.is_file()
+                            && b.size == m.len()
+                            && m.modified().ok().and_then(|t| Timestamp::try_from(t).ok()) == b.mtime
+                    })
+                } else {
+                    false
+                };
+                if !unchanged {
+                    _ = out.insert(rel.clone());
+                }
+            } else if ft.is_symlink() {
+                let unchanged = if let Some(b) = base_node
+                    && let Some(base_target) = b.symlink_target()
+                    && exact_utf8
+                    && !self.held_settings.contains_key(rel.as_path())
+                    && (self.rejoining.is_empty() || !self.rejoining.iter().any(|n| rel.starts_with(n)))
+                {
+                    fs::read_link(disk_dir.join(&file_name))
+                        .ok()
+                        .is_some_and(|t| t.as_path() == base_target)
+                } else {
+                    false
+                };
+                if !unchanged {
+                    _ = out.insert(rel.clone());
+                }
+            } else {
+                _ = out.insert(rel.clone());
+            }
+            rel.pop();
+        }
+        if disk_children == 0 && !rel.as_os_str().is_empty() {
+            let base_empty = base_nodes.is_some_and(BTreeMap::is_empty);
+            if !base_empty {
+                _ = out.insert(rel.clone());
+            }
+        }
+        if let Some(bn) = base_nodes
+            && matched_in_base < bn.len()
+        {
+            for (name, bnode) in bn {
+                if rel.as_os_str().is_empty() && name == ".omacloud" {
+                    continue;
+                }
+                if fs::symlink_metadata(disk_dir.join(name)).is_err() {
+                    rel.push(name);
+                    self.queue_base_node(rel, bnode, out);
+                    rel.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Asked to take out of the cloud a folder that isn't there.
 #[derive(Debug, thiserror::Error)]
 #[error("the cloud has no folder {0}")]
@@ -551,10 +727,12 @@ pub struct Engine {
     /// Folders another program keeps in sync here, so they stay on this
     /// computer: see [`HELD_MARKER`].
     held: BTreeSet<String>,
-    /// The repository [`Engine::load_folders`] opened, with its epoch and the
-    /// head this computer knew then: its index covers that head, so a sync
-    /// that finds the same one needn't open it again.
-    opened: Option<(u64, Option<u64>, Repo)>,
+    /// Warm repository handle kept briefly across retry rounds and burst pushes.
+    opened: Option<OpenedRepo>,
+    /// Disposable in-memory / `base-tree.bin` stat-cache keyed by `base.tree`.
+    base_cache: Option<Arc<BaseTreeCache>>,
+    /// Number of cold `open_repo()` calls on this `Engine` instance (for tests).
+    repo_opens: usize,
     /// Optional progress callback notified during scanning, pulling, and pushing.
     progress: Option<ProgressCallback>,
 }
@@ -670,6 +848,8 @@ impl Engine {
             folders,
             choices,
             opened: None,
+            base_cache: None,
+            repo_opens: 0,
             progress: None,
         })
     }
@@ -881,6 +1061,10 @@ impl Engine {
             {
                 let folders = folders.clone();
                 self.apply_synced(&folders);
+            } else if let Some(cache) = self.load_cached_base_tree(&base_tree_hex) {
+                let folders = cache.account_folders();
+                self.state.account_folders = Some((base_tree_hex, folders.clone()));
+                self.apply_synced(&folders);
             } else {
                 let repo = self.open_repo()?;
                 let base_id = self.base_tree()?;
@@ -888,26 +1072,61 @@ impl Engine {
                 let folders = account_folders_in(&trees, base_id)?;
                 self.state.account_folders = Some((base_tree_hex, folders.clone()));
                 self.apply_synced(&folders);
+                let epoch = self.secret()?.0;
                 let known = self.state.heads.known.as_ref().map(|h| h.seq);
-                self.opened = Some((self.secret()?.0, known, repo));
+                self.park_repo(epoch, known, repo);
             }
         }
         self.held = self.find_held();
         Ok(())
     }
 
-    /// Let go of the repository [`Engine::load_folders`] kept for a sync,
-    /// when none follows.
+    /// Release the warm repository handle (and drop the in-memory base-tree
+    /// cache when a `base-tree.bin` copy exists on disk) so idle RSS stays low.
     pub fn close_repo(&mut self) {
         self.opened = None;
+        if self.base_tree_cache_path().is_some() {
+            self.base_cache = None;
+        }
+    }
+
+    /// How long the warm repository handle has been idle, if one is open.
+    #[must_use]
+    pub fn repo_idle_for(&self) -> Option<Duration> {
+        self.opened.as_ref().map(|o| o.last_used.elapsed())
+    }
+
+    /// Drop the warm repository handle if it has been idle for at least
+    /// `max_idle`. Returns whether a warm handle was released.
+    pub fn trim_idle_repo(&mut self, max_idle: Duration) -> bool {
+        if self.opened.as_ref().is_some_and(|o| o.last_used.elapsed() >= max_idle) {
+            self.close_repo();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of cold `open_repo()` calls on this `Engine` instance.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn repo_opens(&self) -> usize {
+        self.repo_opens
+    }
+
+    /// Whether a warm repository handle is currently cached in memory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_open_repo(&self) -> bool {
+        self.opened.is_some()
     }
 
     /// What `base` has that's left out here: folders and subfolders this
     /// computer doesn't sync, and settings, when any are left out.
-    fn left_out(&self, trees: &Trees<'_>) -> Result<BTreeSet<String>> {
+    fn left_out_from_cache(&self, cache: &BaseTreeCache) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         if let Some(f) = &self.folders {
-            let folders = account_folders_in(trees, self.base_tree()?)?;
+            let folders = cache.account_folders();
             out.extend(folders.difference(&self.synced).cloned());
             out.extend(f.exclude.iter().cloned());
         }
@@ -924,20 +1143,18 @@ impl Engine {
             }
             None => out.extend([SETTINGS.to_string(), MERGED.to_string()]),
         }
-        Ok(out)
+        out
     }
 
-    fn note_away(&mut self, trees: &Trees<'_>) -> Result<()> {
-        self.state.away = self.left_out(trees)?;
-        Ok(())
+    fn note_away_from_cache(&mut self, cache: &BaseTreeCache) {
+        self.state.away = self.left_out_from_cache(cache);
     }
 
     /// What's back that `base` has: `base` moved on without it while it was
     /// away, so it says nothing about what's on disk. Look at everything, to
     /// find what differs.
-    fn find_rejoining(&mut self, trees: &Trees<'_>) -> Result<BTreeSet<String>> {
-        let now = self.left_out(trees)?;
-        let base = self.base_tree()?;
+    fn find_rejoining_from_cache(&mut self, cache: &BaseTreeCache) -> BTreeSet<String> {
+        let now = self.left_out_from_cache(cache);
         let mut back = BTreeSet::new();
         // what's back is looked for on disk too, in the cloud or not: a
         // folder another sync kept here may never have gone up
@@ -951,14 +1168,14 @@ impl Engine {
                 vec![name.as_str()]
             };
             for name in names {
-                if trees.with_lookup(base, Path::new(name), |n| n.is_some())? {
+                if cache.lookup(Path::new(name)).is_some() {
                     info!("{name} is back: taking in what changed while it was away");
                     _ = back.insert(name.to_string());
                 }
             }
         }
         self.rescan |= !back.is_empty();
-        Ok(back)
+        back
     }
 
     /// Take a folder of the account out of the cloud: it leaves the latest
@@ -992,14 +1209,24 @@ impl Engine {
     ) -> Result<Option<usize>> {
         for _ in 0..MAX_ROUNDS {
             self.sync()?;
-            let repo = self.open_repo()?;
+            let mut repo = self.latest_repo()?;
             let gone = pick(&repo, self.base_tree()?)?;
             if gone.is_empty() {
+                let epoch = self.secret()?.0;
+                let seq = self.state.heads.known.as_ref().map(|h| h.seq);
+                self.park_repo(epoch, seq, repo);
                 return Ok(None);
             }
             let n = gone.len();
-            let trees = Trees::new(&repo);
-            if self.push(&repo, &trees, gone)?.is_some() {
+            if self.push(&mut repo, gone)?.is_some() {
+                let new_base = self.base_tree()?;
+                {
+                    let trees = Trees::new(&repo);
+                    self.update_base_cache(&trees, new_base)?;
+                }
+                let epoch = self.secret()?.0;
+                let seq = self.state.heads.known.as_ref().map(|h| h.seq);
+                self.park_repo(epoch, seq, repo);
                 self.save_state()?;
                 return Ok(Some(n));
             }
@@ -1025,20 +1252,17 @@ impl Engine {
         &self.state.dropped
     }
 
-    /// Every folder in the account (in `tree`) and added here, less the
+    /// Every folder in the account (in `cache`) and added here, less the
     /// skipped ones.
-    fn refresh_synced(&mut self, trees: &Trees<'_>, tree: Option<TreeId>) -> Result<()> {
+    fn refresh_synced_from_cache(&mut self, cache: &BaseTreeCache) {
         if self.folders.is_none() {
-            return Ok(());
+            return;
         }
-        let folders = account_folders_in(trees, tree)?;
-        if let Some(id) = tree
-            && self.state.base.as_ref().is_some_and(|b| b.tree == hex(&id))
-        {
-            self.state.account_folders = Some((hex(&id), folders.clone()));
+        let folders = cache.account_folders();
+        if !cache.tree_id.is_empty() && self.state.base.as_ref().is_some_and(|b| b.tree == cache.tree_id) {
+            self.state.account_folders = Some((cache.tree_id.clone(), folders.clone()));
         }
         self.apply_synced(&folders);
-        Ok(())
     }
 
     fn apply_synced(&mut self, folders: &BTreeSet<String>) {
@@ -1471,20 +1695,30 @@ impl Engine {
         Ok((self.repo.for_epoch(epoch), secret, epoch))
     }
 
-    /// The repository [`Engine::load_folders`] opened, if no head came since:
-    /// a writer's index lands before its head, so one read since this head
-    /// was known covers it. Otherwise opened again.
+    /// The warm repository handle, if no head came since: a writer's index
+    /// lands before its head, so one read since this head was known covers it.
+    /// Otherwise opened again.
     fn latest_repo(&mut self) -> Result<Repo> {
         let latest = (self.secret()?.0, self.state.heads.known.as_ref().map(|h| h.seq));
         match self.opened.take() {
-            Some((epoch, seq, repo)) if (epoch, seq) == latest => Ok(repo),
+            Some(opened) if (opened.epoch, opened.seq) == latest => Ok(opened.repo),
             _ => self.open_repo(),
         }
+    }
+
+    fn park_repo(&mut self, epoch: u64, seq: Option<u64>, repo: Repo) {
+        self.opened = Some(OpenedRepo {
+            epoch,
+            seq,
+            repo,
+            last_used: Instant::now(),
+        });
     }
 
     /// Open the repository, with its config as kept from the last time if
     /// it's the same repository and key; one read afresh is kept.
     fn open_repo(&mut self) -> Result<Repo> {
+        self.repo_opens += 1;
         let (spec, secret, _) = self.repository()?;
         let mark = spec.mark(&secret.key)?;
         let kept = self.state.repo_config.as_ref().filter(|(m, _)| *m == mark);
@@ -1494,6 +1728,71 @@ impl Engine {
             self.state.repo_config = Some((mark, repo.config().clone()));
         }
         Ok(repo)
+    }
+
+    /// Where the disposable local `base-tree.bin` stat-cache lives beside `state.json`.
+    fn base_tree_cache_path(&self) -> Option<PathBuf> {
+        self.state_path.as_ref().map(|p| {
+            if p.file_name() == Some(OsStr::new("state.json")) {
+                p.with_file_name("base-tree.bin")
+            } else {
+                p.with_extension("base-tree.bin")
+            }
+        })
+    }
+
+    /// Try loading `base-tree.bin` for `base_tree_hex` without opening `repo`.
+    fn load_cached_base_tree(&mut self, base_tree_hex: &str) -> Option<Arc<BaseTreeCache>> {
+        if let Some(cached) = self.base_cache.as_ref().filter(|c| c.matches(base_tree_hex)) {
+            return Some(Arc::clone(cached));
+        }
+        let path = self.base_tree_cache_path()?;
+        let loaded = BaseTreeCache::load_file(&path, base_tree_hex)?;
+        let arc = Arc::new(loaded);
+        self.base_cache = Some(Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Return a `BaseTreeCache` matching `self.state.base`, opening `repo` into
+    /// `repo_slot` ONLY on cache miss / tree-ID mismatch / corruption.
+    fn ensure_base_cache(&mut self, repo_slot: &mut Option<Repo>) -> Result<Arc<BaseTreeCache>> {
+        let Some(base_tree_hex) = self.state.base.as_ref().map(|b| b.tree.clone()) else {
+            let empty = match self.base_cache.as_ref().filter(|c| c.matches("")) {
+                Some(c) => Arc::clone(c),
+                None => {
+                    let c = Arc::new(BaseTreeCache::empty());
+                    self.base_cache = Some(Arc::clone(&c));
+                    c
+                }
+            };
+            return Ok(empty);
+        };
+        if let Some(hit) = self.load_cached_base_tree(&base_tree_hex) {
+            return Ok(hit);
+        }
+        if repo_slot.is_none() {
+            *repo_slot = Some(self.latest_repo()?);
+        }
+        let base_id = self.base_tree()?;
+        let repo = repo_slot.as_ref().expect("opened above");
+        let trees = Trees::new(repo);
+        self.update_base_cache(&trees, base_id)?;
+        Ok(Arc::clone(self.base_cache.as_ref().expect("updated above")))
+    }
+
+    /// Incrementally update `self.base_cache` and persist `base-tree.bin` (`0600`)
+    /// from an already-open `Trees`, reusing unchanged subtrees in O(1).
+    fn update_base_cache(&mut self, trees: &Trees<'_>, new_tree_id: Option<TreeId>) -> Result<()> {
+        let new_hex = new_tree_id.as_ref().map_or_else(String::new, |id| hex(id));
+        let prev = self.base_cache.take().and_then(|a| Arc::try_unwrap(a).ok());
+        let updated = BaseTreeCache::update_from(prev, new_tree_id, new_hex, &|id| trees.nodes_opt(id))?;
+        if let Some(path) = self.base_tree_cache_path()
+            && let Err(e) = updated.save_file(&path)
+        {
+            debug!("saving {}: {e:#}", path.display());
+        }
+        self.base_cache = Some(Arc::new(updated));
+        Ok(())
     }
 
     /// Verify the epoch records and hold the latest epoch's key. On moving
@@ -1519,6 +1818,7 @@ impl Engine {
         }
         if from != epoch {
             info!("now syncing in repository epoch {epoch}");
+            self.opened = None;
         }
         self.state.secret = Some((epoch, secret));
         self.save_state()
@@ -1680,6 +1980,7 @@ impl Engine {
             }
         }
         self.state.secret = Some((epoch, secret.clone()));
+        self.opened = None;
         self.save_state()?;
 
         // the old repository goes only once the new one checks out
@@ -2730,8 +3031,10 @@ impl Engine {
             );
             self.state = state;
             self.state_stamp = disk_stamp;
-            // and the history that process kept with it
+            // and the history and warm handles that process may have superseded
             self.history.clear();
+            self.opened = None;
+            self.base_cache = None;
         }
         Ok(Some(lock))
     }
@@ -2822,12 +3125,23 @@ impl Engine {
                 // a rotation's head lands before its key record
                 bail!(EpochError::Pending { epoch: h.epoch });
             }
-            let repo = self.latest_repo()?;
-            let trees = Trees::new(&repo);
-            let base = self.base_tree()?;
-            self.refresh_synced(&trees, base)?;
+            let head_seq = head.as_ref().map(|h| h.seq);
+            let base_seq = self.state.base.as_ref().map(|b| b.seq);
+            let head_moved = head_seq != base_seq;
+            // Verify storage config once whenever location, credentials, or key changed.
+            let config_known = self
+                .repository()
+                .ok()
+                .and_then(|(spec, secret, _)| spec.mark(&secret.key).ok())
+                .is_some_and(|mark| self.state.repo_config.as_ref().is_some_and(|(m, _)| *m == mark));
+
+            // Serve rescans and local-change detection from `base-tree.bin` first,
+            // opening `repo` lazily only when there is actual work to do.
+            let mut lazy_repo: Option<Repo> = None;
+            let cache = self.ensure_base_cache(&mut lazy_repo)?;
+            self.refresh_synced_from_cache(&cache);
             self.held = self.find_held();
-            let rejoining = self.find_rejoining(&trees)?;
+            let rejoining = self.find_rejoining_from_cache(&cache);
             let scanning = self.rescan || !self.pending.is_empty();
             if scanning {
                 self.emit_progress(&SyncProgress {
@@ -2836,26 +3150,70 @@ impl Engine {
                 });
             }
             if std::mem::take(&mut self.rescan) {
-                self.queue_rescan(&trees, &rejoining)?;
+                self.queue_rescan_from_cache(&cache, &rejoining)?;
             }
             // a held noisy file is a local change all the same: a pull must
             // see it, or another computer's change would write over it
             for (path, _) in self.noisy.iter().filter(|(_, n)| n.waiting) {
                 _ = self.pending.insert(path.clone());
             }
-            let mut local = self.local_changes(&repo, &trees, &rejoining)?;
+            let (mut local, unsure) = self.local_changes_from_cache(&cache, &rejoining)?;
 
-            if head.as_ref().map(|h| h.seq) != self.state.base.as_ref().map(|b| b.seq) || !rejoining.is_empty() {
+            // When nothing moved remotely, storage config is already verified, and
+            // nothing needs content verification, hold back waiting noisy files right
+            // here so idle ticks never open `repo`.
+            if config_known && !head_moved && unsure.is_empty() && rejoining.is_empty() {
+                self.hold_noisy(&mut local);
+                if local.is_empty() {
+                    self.note_away_from_cache(&cache);
+                    drop(cache);
+                    self.short = false;
+                    self.pending.clear();
+                    self.state.synced_at = unix_now();
+                    // the device chain may have moved even when no files did
+                    self.save_state()?;
+                    if let Some(repo) = lazy_repo {
+                        self.park_repo(epoch, head_seq, repo);
+                    }
+                    return Ok((stats, false));
+                }
+            }
+
+            // Release our temporary Arc before any incremental `update_base_cache`
+            // so `Arc::try_unwrap` moves unchanged subtrees in O(1).
+            if !head_moved && rejoining.is_empty() {
+                self.note_away_from_cache(&cache);
+            }
+            drop(cache);
+
+            // Lazily open `repo` only now that we have remote changes, local changes,
+            // racy/rejoining verifications, or rejoining paths.
+            let mut repo = match lazy_repo {
+                Some(r) => r,
+                None => self.latest_repo()?,
+            };
+            if !unsure.is_empty() {
+                let trees = Trees::new(&repo);
+                self.resolve_unsure(&repo, &trees, unsure, &mut local)?;
+            }
+
+            if head_moved || !rejoining.is_empty() {
                 let head = head.ok_or_else(|| anyhow!("base without a head"))?;
                 // Only paths still local after the pull or newly queued by it
                 // need re-checking against the new base (not the whole rescan).
                 let old_pending = std::mem::take(&mut self.pending);
-                if let Err(e) = self.pull(&repo, &trees, &head, &mut local, &rejoining, &mut stats) {
-                    self.pending.extend(old_pending);
-                    return Err(e);
+                {
+                    let trees = Trees::new(&repo);
+                    if let Err(e) = self.pull(&repo, &trees, &head, &mut local, &rejoining, &mut stats) {
+                        self.pending.extend(old_pending);
+                        return Err(e);
+                    }
+                    let new_base = self.base_tree()?;
+                    self.update_base_cache(&trees, new_base)?;
                 }
+                let updated_cache = Arc::clone(self.base_cache.as_ref().expect("updated after pull"));
+                self.note_away_from_cache(&updated_cache);
                 self.pending.extend(local.into_keys());
-                self.note_away(&trees)?;
                 self.save_state()?;
                 // now, not only when the sync ends well: the version this
                 // computer stands on must be kept even if the rest fails
@@ -2863,10 +3221,15 @@ impl Engine {
                 local = if self.pending.is_empty() {
                     BTreeMap::new()
                 } else {
-                    self.local_changes(&repo, &trees, &BTreeSet::new())?
+                    let (mut post_local, post_unsure) =
+                        self.local_changes_from_cache(&updated_cache, &BTreeSet::new())?;
+                    if !post_unsure.is_empty() {
+                        let trees = Trees::new(&repo);
+                        self.resolve_unsure(&repo, &trees, post_unsure, &mut post_local)?;
+                    }
+                    post_local
                 };
-            } else {
-                self.note_away(&trees)?;
+                drop(updated_cache);
             }
             // only now: a pull must see every local change, a noisy file's
             // too, or it would write over it
@@ -2878,6 +3241,8 @@ impl Engine {
                 self.state.synced_at = unix_now();
                 // the device chain may have moved even when no files did
                 self.save_state()?;
+                let cur_seq = self.state.heads.known.as_ref().map(|h| h.seq);
+                self.park_repo(epoch, cur_seq, repo);
                 return Ok((stats, false));
             }
             // what goes up is about the files' own size: less once
@@ -2924,14 +3289,23 @@ impl Engine {
                     // nothing fits yet: wait for room
                     self.pending.extend(deferred.into_keys());
                     self.save_state()?;
+                    let cur_seq = self.state.heads.known.as_ref().map(|h| h.seq);
+                    self.park_repo(epoch, cur_seq, repo);
                     return Ok((stats, false));
                 }
             } else {
                 self.short = false;
             }
             let going: Vec<PathBuf> = local.keys().cloned().collect();
-            match self.push(&repo, &trees, local)? {
+            match self.push(&mut repo, local)? {
                 Some((pushed, moved)) => {
+                    let new_base = self.base_tree()?;
+                    {
+                        let trees = Trees::new(&repo);
+                        self.update_base_cache(&trees, new_base)?;
+                    }
+                    let new_seq = self.state.heads.known.as_ref().map(|h| h.seq);
+                    self.park_repo(epoch, new_seq, repo);
                     stats.pushed += pushed;
                     self.room = self.room.map(|room| room.saturating_sub(push_adding));
                     self.note_pushed(&going);
@@ -3016,6 +3390,7 @@ impl Engine {
                 Some((device.clone(), self.snapshot_now(heads.iter().find(|h| h.seq == seq)?)?))
             })
             .collect();
+        self.opened = None;
         let repo = self.open_repo()?;
         let snaps = repo.get_all_snapshots()?;
         let cutoff = Timestamp::now() - jiff::SignedDuration::try_from(keep)?;
@@ -3525,47 +3900,96 @@ impl Engine {
             .transpose()
     }
 
-    fn queue_rescan(&mut self, trees: &Trees<'_>, rejoining: &BTreeSet<String>) -> Result<()> {
-        let base_tree = self.base_tree()?;
-        let base_root = trees.nodes_opt(base_tree)?;
+    fn queue_rescan_from_cache(&mut self, cache: &BaseTreeCache, rejoining: &BTreeSet<String>) -> Result<()> {
+        let base_root = &cache.root;
+        let ctx = RescanCtx {
+            folder: &self.folder,
+            folders: self.folders.as_ref(),
+            held: &self.held,
+            ignores: &self.ignores,
+            racy: &self.state.racy,
+            held_settings: &self.state.held,
+            rejoining,
+        };
         let mut paths = BTreeSet::new();
         if self.folders.is_some() {
-            // Each synced folder, walked in lockstep with its base subtree so
-            // provably unchanged regular files aren't queued or re-stated.
+            // Walk top-level synced folders in parallel against `base-tree.bin` so
+            // provably unchanged regular files and symlinks aren't queued or hashed.
             let synced: Vec<String> = self.synced.iter().cloned().collect();
-            for name in synced {
-                let dir = self.on_disk(Path::new(&name));
-                let base_entry = base_root.get(&name);
+            let scan_one = |name: &str| -> Result<BTreeSet<PathBuf>> {
+                let mut local_out = BTreeSet::new();
+                let dir = ctx.on_disk(Path::new(name));
+                let base_entry = base_root.get(name);
                 if !dir.is_dir() {
                     if let Some(node) = base_entry {
-                        self.queue_base_node(trees, Path::new(&name), node, &mut paths)?;
+                        ctx.queue_base_node(Path::new(name), node, &mut local_out);
                     }
-                    continue;
+                    return Ok(local_out);
                 }
-                let mut rel = PathBuf::from(&name);
-                if self.excluded(&rel, true) {
-                    continue;
+                let mut rel = PathBuf::from(name);
+                if ctx.excluded_user_path(&rel, true) {
+                    return Ok(local_out);
                 }
                 let base_dir = match base_entry {
-                    Some(n) if n.is_dir() => Some(n.subtree),
+                    Some(n) if n.is_dir() => n.children(),
                     Some(_) => {
-                        _ = paths.insert(rel.clone());
+                        _ = local_out.insert(rel.clone());
                         None
                     }
                     None => None,
                 };
-                self.queue_rescan_dir(trees, &dir, &mut rel, base_dir, rejoining, &mut paths)?;
+                ctx.rescan_dir(&dir, &mut rel, base_dir, &mut local_out)?;
+                Ok(local_out)
+            };
+            let workers = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .min(8)
+                .min(synced.len());
+            if workers <= 1 {
+                for name in &synced {
+                    paths.extend(scan_one(name)?);
+                }
+            } else {
+                use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+                let next = AtomicUsize::new(0);
+                let results = std::thread::scope(|scope| -> Result<Vec<BTreeSet<PathBuf>>> {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            scope.spawn(|| -> Result<BTreeSet<PathBuf>> {
+                                let mut part = BTreeSet::new();
+                                loop {
+                                    let idx = next.fetch_add(1, Relaxed);
+                                    let Some(name) = synced.get(idx) else {
+                                        return Ok(part);
+                                    };
+                                    part.extend(scan_one(name)?);
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(workers);
+                    for h in handles {
+                        out.push(h.join().expect("rescan worker")?);
+                    }
+                    Ok(out)
+                })?;
+                for part in results {
+                    paths.extend(part);
+                }
             }
             if let Some(node) = base_root.get(".omacloud") {
-                self.queue_base_node(trees, Path::new(".omacloud"), node, &mut paths)?;
+                self.queue_base_node_from_cache(Path::new(".omacloud"), node, &mut paths);
             }
         } else {
-            let folder = self.folder.clone();
             let mut rel = PathBuf::new();
-            let base_dir = base_tree.map(Some);
-            self.queue_rescan_dir(trees, &folder, &mut rel, base_dir, rejoining, &mut paths)?;
+            let base_dir = if self.state.base.is_some() {
+                Some(base_root)
+            } else {
+                None
+            };
+            ctx.rescan_dir(&self.folder, &mut rel, base_dir, &mut paths)?;
             if let Some(node) = base_root.get(".omacloud") {
-                self.queue_base_node(trees, Path::new(".omacloud"), node, &mut paths)?;
+                self.queue_base_node_from_cache(Path::new(".omacloud"), node, &mut paths);
             }
         }
         if let Some(s) = self.settings_on() {
@@ -3588,147 +4012,33 @@ impl Engine {
         Ok(())
     }
 
-    fn queue_base_node(&self, trees: &Trees<'_>, path: &Path, node: &Node, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+    fn queue_base_node_from_cache(&self, path: &Path, node: &CachedNode, out: &mut BTreeSet<PathBuf>) {
         let skip = |p: &Path, d: bool| self.excluded(p, d);
         let settings_dir = node.is_dir()
             && [SETTINGS, PACKAGES, SECRETS, MERGED, MACHINES, CHOICES]
                 .iter()
                 .any(|p| Path::new(p).starts_with(path) || path.starts_with(p));
         if !settings_dir && skip(path, node.is_dir()) {
-            return Ok(());
+            return;
         }
-        if node.is_dir() {
-            let read = |id: Option<TreeId>| trees.nodes_opt(id);
-            if walk_tree_nodes(&read, node.subtree, path, &skip, out)? {
+        if let Some(sub) = node.children() {
+            if walk_cached_dir(sub, path, &skip, out) {
                 _ = out.insert(path.to_path_buf());
             }
         } else {
             _ = out.insert(path.to_path_buf());
         }
-        Ok(())
     }
 
-    /// Walk `disk_dir` in lockstep with `base_dir`, queueing only entries that
-    /// changed, are special/racy/rejoining, or went missing from `base_dir`.
-    fn queue_rescan_dir(
+    /// What changed here since `base`, computed purely against `BaseTreeCache`
+    /// without opening `repo`. Racy or rejoining files whose size and mtime
+    /// matched `base` are returned in `unsure` for lazy content-blob verification.
+    fn local_changes_from_cache(
         &self,
-        trees: &Trees<'_>,
-        disk_dir: &Path,
-        rel: &mut PathBuf,
-        base_dir: Option<Option<TreeId>>,
+        cache: &BaseTreeCache,
         rejoining: &BTreeSet<String>,
-        out: &mut BTreeSet<PathBuf>,
-    ) -> Result<()> {
-        let base_nodes = match base_dir {
-            Some(sub) => Some(trees.nodes_opt(sub)?),
-            None => None,
-        };
-        let mut disk_children = 0usize;
-        let mut matched_in_base = 0usize;
-        let has_exclude = self.folders.as_ref().is_some_and(|f| !f.exclude.is_empty());
-        let has_held = !self.held.is_empty();
-        let at_root = rel.as_os_str().is_empty();
-        for e in fs::read_dir(disk_dir)? {
-            let e = e?;
-            let file_name = e.file_name();
-            let ft = e.file_type()?;
-            let is_dir = ft.is_dir();
-            if at_root && file_name == OsStr::new(".omacloud") {
-                continue;
-            }
-            rel.push(&file_name);
-            let ignored = (has_exclude
-                && self
-                    .folders
-                    .as_ref()
-                    .is_some_and(|f| f.exclude.iter().any(|x| rel.starts_with(x))))
-                || (has_held && self.held.iter().any(|x| rel.starts_with(x)))
-                || self.ignores.is_entry_ignored(rel, &file_name, is_dir);
-            if ignored {
-                rel.pop();
-                continue;
-            }
-            disk_children += 1;
-            let (base_node, exact_utf8) = match (&base_nodes, file_name.to_str()) {
-                (Some(bn), Some(s)) => (bn.get(s), true),
-                (Some(bn), None) => (bn.get(&*file_name.to_string_lossy()), false),
-                (None, _) => (None, true),
-            };
-            if base_node.is_some() && exact_utf8 {
-                matched_in_base += 1;
-            }
-            if is_dir {
-                let child_base = match base_node {
-                    Some(b) if b.is_dir() => Some(b.subtree),
-                    Some(_) => {
-                        // a directory replacing a file/symlink
-                        _ = out.insert(rel.clone());
-                        None
-                    }
-                    None => None,
-                };
-                self.queue_rescan_dir(trees, &disk_dir.join(&file_name), rel, child_base, rejoining, out)?;
-            } else if ft.is_file() {
-                let unchanged = if let Some(b) = base_node
-                    && b.is_file()
-                    && exact_utf8
-                    && !self.state.racy.contains(rel.as_path())
-                    && !self.state.held.contains_key(rel.as_path())
-                    && (rejoining.is_empty() || !rejoining.iter().any(|n| rel.starts_with(n)))
-                {
-                    e.metadata().ok().is_some_and(|m| {
-                        m.is_file()
-                            && b.meta.size == m.len()
-                            && m.modified().ok().and_then(|t| Timestamp::try_from(t).ok()) == b.meta.mtime
-                    })
-                } else {
-                    false
-                };
-                if !unchanged {
-                    _ = out.insert(rel.clone());
-                }
-            } else {
-                _ = out.insert(rel.clone());
-            }
-            rel.pop();
-        }
-        if disk_children == 0 && !rel.as_os_str().is_empty() {
-            let base_empty = base_nodes.as_ref().is_some_and(|bn| bn.is_empty());
-            if !base_empty {
-                _ = out.insert(rel.clone());
-            }
-        }
-        if let Some(bn) = &base_nodes
-            && matched_in_base < bn.len()
-        {
-            for (name, bnode) in bn.iter() {
-                if rel.as_os_str().is_empty() && name == ".omacloud" {
-                    continue;
-                }
-                if fs::symlink_metadata(disk_dir.join(name)).is_err() {
-                    rel.push(name);
-                    self.queue_base_node(trees, rel, bnode, out)?;
-                    rel.pop();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// What changed here since the base. Files in `rejoining` (folders and
-    /// groups back from being left out) that look unchanged are compared by
-    /// content, as racy ones are: their base came from another computer, and
-    /// a size and mtime that happen to match it say nothing.
-    fn local_changes(
-        &mut self,
-        repo: &Repo,
-        trees: &Trees<'_>,
-        rejoining: &BTreeSet<String>,
-    ) -> Result<BTreeMap<PathBuf, Local>> {
-        let base_tree = self.base_tree()?;
+    ) -> Result<(BTreeMap<PathBuf, Local>, Vec<UnsureFile>)> {
         let mut out = BTreeMap::new();
-        // files that look unchanged but may not be, compared by content
-        // after the walk
         let mut unsure = Vec::new();
         let mut queue: Vec<PathBuf> = self.pending.iter().cloned().collect();
         let mut seen = HashSet::with_capacity(queue.len());
@@ -3749,8 +4059,7 @@ impl Engine {
                 Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
             };
             let Some(meta) = meta else {
-                let base_is_dir = trees.with_lookup(base_tree, &path, |b| b.map(Node::is_dir))?;
-                let Some(is_dir) = base_is_dir else {
+                let Some(is_dir) = cache.lookup(&path).map(CachedNode::is_dir) else {
                     continue;
                 };
                 if self.excluded(&path, is_dir) || self.is_folder_root(&path) {
@@ -3768,11 +4077,11 @@ impl Engine {
                 continue;
             }
             if is_dir {
-                let (was_non_dir, base_subtree) = trees.with_lookup(base_tree, &path, |b| match b {
-                    None => (false, None),
-                    Some(n) if !n.is_dir() => (true, None),
-                    Some(n) => (false, Some(n.subtree)),
-                })?;
+                let (was_non_dir, base_empty) = match cache.lookup(&path) {
+                    None => (false, false),
+                    Some(n) if !n.is_dir() => (true, false),
+                    Some(n) => (false, n.children().is_none_or(BTreeMap::is_empty)),
+                };
                 // a directory in place of a file or link replaces it
                 if was_non_dir {
                     _ = out.insert(path.clone(), Local::Delete);
@@ -3788,10 +4097,6 @@ impl Engine {
                 }
                 // an empty directory syncs as one, unless the base already
                 // has it empty
-                let base_empty = match base_subtree {
-                    Some(sub) => trees.is_empty(sub)?,
-                    None => false,
-                };
                 if children == 0 && !base_empty {
                     let name = path.file_name().ok_or_else(|| anyhow!("bad path"))?;
                     let mtime = Timestamp::try_from(meta.modified()?)?;
@@ -3812,11 +4117,10 @@ impl Engine {
             let mtime = Timestamp::try_from(meta.modified()?)?;
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&full)?;
-                let same = trees.with_lookup(base_tree, &path, |base| {
-                    base.is_some_and(|b| {
-                        matches!(b.node_type, NodeType::Symlink { .. }) && b.node_type.to_link() == target
-                    })
-                })?;
+                let same = cache
+                    .lookup(&path)
+                    .and_then(CachedNode::symlink_target)
+                    .is_some_and(|t| t == target.as_path());
                 if !same {
                     let node = Node::new_node(name, NodeType::from_link(&target), node_meta(&meta, mtime));
                     _ = out.insert(
@@ -3834,53 +4138,82 @@ impl Engine {
                 {
                     continue;
                 }
-                let matched_base = trees.with_lookup(base_tree, &path, |base| {
-                    base.filter(|b| b.is_file() && b.meta.size == meta.len() && b.meta.mtime == Some(mtime))
-                        .map(|b| {
-                            let need_check = self.state.racy.contains(&path)
-                                || (!rejoining.is_empty() && rejoining.iter().any(|n| path.starts_with(n)));
-                            need_check.then(|| b.clone())
-                        })
-                })?;
-                match matched_base {
-                    Some(Some(b)) => {
+                let matched_base = cache
+                    .lookup(&path)
+                    .is_some_and(|b| b.is_file() && b.size == meta.len() && b.mtime == Some(mtime));
+                if matched_base {
+                    let need_check = self.state.racy.contains(&path)
+                        || (!rejoining.is_empty() && rejoining.iter().any(|n| path.starts_with(n)));
+                    if need_check {
                         let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
-                        unsure.push((path, full, node, b, meta.modified()?));
-                    }
-                    Some(None) => {}
-                    None => {
-                        let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
-                        _ = out.insert(
+                        unsure.push(UnsureFile {
                             path,
-                            Local::Put {
-                                node,
-                                source: Some(full),
-                            },
-                        );
+                            full,
+                            node,
+                            mtime: meta.modified()?,
+                        });
                     }
+                } else {
+                    let node = Box::new(Node::new_node(name, NodeType::File, node_meta(&meta, mtime)));
+                    _ = out.insert(
+                        path,
+                        Local::Put {
+                            node,
+                            source: Some(full),
+                        },
+                    );
                 }
             }
             // sockets, fifos and devices are not synced
         }
+        Ok((out, unsure))
+    }
+
+    /// Compare `unsure` (racy / rejoining) files by content blob hashes against `repo`.
+    fn resolve_unsure(
+        &mut self,
+        repo: &Repo,
+        trees: &Trees<'_>,
+        unsure: Vec<UnsureFile>,
+        out: &mut BTreeMap<PathBuf, Local>,
+    ) -> Result<()> {
+        let base_tree = self.base_tree()?;
+        let mut to_check = Vec::with_capacity(unsure.len());
+        for u in unsure {
+            if let Some(base_node) = trees.lookup(base_tree, &u.path)? {
+                to_check.push((u, base_node));
+            } else {
+                _ = out.insert(
+                    u.path,
+                    Local::Put {
+                        node: u.node,
+                        source: Some(u.full),
+                    },
+                );
+            }
+        }
         // the time first: a write after the reads begin gets a later mtime,
         // once the mtime is a tick behind it
         let looked = SystemTime::now();
-        let same = each_at_once(&unsure, |(_, full, _, b, _)| file_matches(repo, full, b))?;
-        for ((path, full, node, _, mtime), same) in unsure.into_iter().zip(same) {
+        let same = each_at_once(&to_check, |(u, b)| file_matches(repo, &u.full, b))?;
+        for ((u, _), same) in to_check.into_iter().zip(same) {
             if !same {
                 _ = out.insert(
-                    path,
+                    u.path,
                     Local::Put {
-                        node,
-                        source: Some(full),
+                        node: u.node,
+                        source: Some(u.full),
                     },
                 );
-            } else if looked.duration_since(mtime).is_ok_and(|age| age > racy_window(mtime)) {
+            } else if looked
+                .duration_since(u.mtime)
+                .is_ok_and(|age| age > racy_window(u.mtime))
+            {
                 // any later write gets a later mtime: stat is enough again
-                _ = self.state.racy.remove(&path);
+                _ = self.state.racy.remove(&u.path);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn pull(
@@ -4256,12 +4589,7 @@ impl Engine {
 
     /// Returns the number of paths pushed and the files that changed while
     /// uploading, or `None` if another device took the next head first.
-    fn push(
-        &mut self,
-        repo: &Repo,
-        trees: &Trees<'_>,
-        local: BTreeMap<PathBuf, Local>,
-    ) -> Result<Option<(usize, BTreeSet<PathBuf>)>> {
+    fn push(&mut self, repo: &mut Repo, local: BTreeMap<PathBuf, Local>) -> Result<Option<(usize, BTreeSet<PathBuf>)>> {
         let count = local.len();
         for (path, change) in &local {
             let what = match change {
@@ -4280,7 +4608,8 @@ impl Engine {
         let mut kept = Vec::new();
         let mut next_folders: Option<BTreeSet<String>> = None;
         if self.folders.is_some() {
-            let mut folders = account_folders_in(trees, self.base_tree()?)?;
+            let trees = Trees::new(repo);
+            let mut folders = account_folders_in(&trees, self.base_tree()?)?;
             for (path, change) in &local {
                 let mut comps = path.components();
                 let Some(Component::Normal(first)) = comps.next() else {
@@ -4370,7 +4699,7 @@ impl Engine {
             .collect();
         // files are read from here on
         let reading = SystemTime::now();
-        let tree = repo.splice_tree(self.base_tree()?, edits)?;
+        let tree = repo.splice_tree_indexed(self.base_tree()?, edits)?;
         if let Some(prog) = &push_progress {
             prog.emit(None, true);
         }
@@ -5517,13 +5846,6 @@ impl<'r> Trees<'r> {
             Some(id) => self.nodes(id),
             None => Ok(self.empty.clone()),
         }
-    }
-
-    fn is_empty(&self, tree: Option<TreeId>) -> Result<bool> {
-        Ok(match tree {
-            Some(id) => self.nodes(id)?.is_empty(),
-            None => true,
-        })
     }
 
     /// Borrow the node at `path` under `root` without cloning intermediate

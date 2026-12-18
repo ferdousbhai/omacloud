@@ -32,7 +32,9 @@ export class Gdrive {
 		this.until = 0;
 		this.refreshing = null;
 		this.folders = new Map();
+		this.folderResolving = new Map();
 		this.files = new Map();
+		this.resolving = new Map();
 		this._changedId = null;
 	}
 
@@ -118,11 +120,22 @@ export class Gdrive {
 				parents = this.folders.get(prefix);
 				continue;
 			}
-			const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
-			const q = `(${clause}) and name = '${escapeQ(seg)}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
-			const found = (await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id")).map((f) => f.id);
-			if (!found.length) return null;
-			this.folders.set(prefix, found);
+			let inflight = this.folderResolving.get(prefix);
+			if (!inflight) {
+				const parentIds = parents;
+				const key = prefix;
+				inflight = (async () => {
+					const clause = parentIds.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
+					const q = `(${clause}) and name = '${escapeQ(seg)}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+					const found = (await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id")).map((f) => f.id);
+					if (!found.length) return null;
+					this.folders.set(key, found);
+					return found;
+				})().finally(() => this.folderResolving.delete(key));
+				this.folderResolving.set(key, inflight);
+			}
+			const found = await inflight;
+			if (!found) return null;
 			parents = found;
 		}
 		return parents;
@@ -153,17 +166,23 @@ export class Gdrive {
 	async resolveFile(rel) {
 		const clean = String(rel).replace(/^\/+/, "");
 		if (this.files.has(clean)) return this.files.get(clean);
-		const parts = clean.split("/");
-		const name = parts.pop();
-		const dir = [this.root, ...parts].filter(Boolean).join("/");
-		const parents = await this.folderIds(dir);
-		if (!parents) throw new Error(`Google Drive has no ${clean}.`);
-		const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
-		const q = `(${clause}) and name = '${escapeQ(name)}' and mimeType != '${FOLDER_MIME}' and trashed = false`;
-		const found = await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id");
-		if (!found.length) throw new Error(`Google Drive has no ${clean}.`);
-		this.files.set(clean, found[0].id);
-		return found[0].id;
+		const inflight = this.resolving.get(clean);
+		if (inflight) return inflight;
+		const req = (async () => {
+			const parts = clean.split("/");
+			const name = parts.pop();
+			const dir = [this.root, ...parts].filter(Boolean).join("/");
+			const parents = await this.folderIds(dir);
+			if (!parents) throw new Error(`Google Drive has no ${clean}.`);
+			const clause = parents.map((id) => `'${escapeQ(id)}' in parents`).join(" or ");
+			const q = `(${clause}) and name = '${escapeQ(name)}' and mimeType != '${FOLDER_MIME}' and trashed = false`;
+			const found = await this.listQuery(q, "nextPageToken,files(id)", "createdTime,id");
+			if (!found.length) throw new Error(`Google Drive has no ${clean}.`);
+			this.files.set(clean, found[0].id);
+			return found[0].id;
+		})().finally(() => this.resolving.delete(clean));
+		this.resolving.set(clean, req);
+		return req;
 	}
 
 	// a file of the repository, or `length` bytes of it from `offset`

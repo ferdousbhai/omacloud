@@ -40,6 +40,8 @@ where
     created: SystemTime,
     /// The set of indexed blob ids.
     indexed: Option<BTreeSet<BlobId>>,
+    /// Optionally records every non-deleted pack written across flushes.
+    written: Option<Vec<IndexPack>>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -59,7 +61,25 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             count: 0,
             created: SystemTime::now(),
             indexed: Some(BTreeSet::new()),
+            written: None,
         }
+    }
+
+    /// Creates a new `Indexer` that also records all non-deleted packs written.
+    pub(crate) fn new_recording(be: BE) -> Self {
+        Self {
+            be,
+            file: IndexFile::default(),
+            count: 0,
+            created: SystemTime::now(),
+            indexed: Some(BTreeSet::new()),
+            written: Some(Vec::new()),
+        }
+    }
+
+    /// Take all packs recorded by [`Self::new_recording`].
+    pub(crate) fn take_written(&mut self) -> Vec<IndexPack> {
+        self.written.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Creates a new `Indexer` without an index.
@@ -78,6 +98,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             count: 0,
             created: SystemTime::now(),
             indexed: None,
+            written: None,
         }
     }
 
@@ -161,6 +182,10 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             for blob in &pack.blobs {
                 _ = indexed.insert(blob.id);
             }
+        }
+
+        if !delete && let Some(written) = &mut self.written {
+            written.push(pack.clone());
         }
 
         self.file.add(pack, delete);

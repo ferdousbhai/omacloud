@@ -1421,3 +1421,95 @@ fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
     let rev = json(&h.run("a", &["mcp", "revoke", "--all"]));
     assert_eq!(rev["data"]["revoked"], 0, "{rev}");
 }
+
+#[test]
+fn status_scopes_and_daemon_cached_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = Home::new();
+    h.create();
+    std::fs::write(h.path("A/Documents/hello.txt"), "hi\n").unwrap();
+    let conflict = h.path("A/Documents/hello.sync-conflict-20261218-010203-other.txt");
+    std::fs::write(&conflict, "other\n").unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+
+    // Every --scope returns its section with `scope` tagged and omits unrelated sections.
+    let ov = json(&h.run("a", &["status", "--scope", "overview"]))["data"].clone();
+    assert_eq!(ov["scope"], "overview");
+    assert!(ov.get("folders").is_some());
+    assert_eq!(ov["file_conflicts"].as_array().unwrap().len(), 1);
+    assert!(ov.get("settings").is_none());
+    assert!(ov.get("secrets_preview").is_none());
+
+    let dev = json(&h.run("a", &["status", "--scope", "devices"]))["data"].clone();
+    assert_eq!(dev["scope"], "devices");
+    assert!(dev.get("devices").is_some());
+    assert!(dev.get("requests").is_some());
+    assert!(dev.get("folders").is_none());
+
+    let set = json(&h.run("a", &["status", "--scope", "settings"]))["data"].clone();
+    assert_eq!(set["scope"], "settings");
+    assert!(set.get("settings").is_some());
+    assert!(set.get("devices").is_none());
+
+    let sec = json(&h.run("a", &["status", "--scope", "secrets"]))["data"].clone();
+    assert_eq!(sec["scope"], "secrets");
+    assert!(sec.get("secrets").is_some());
+    assert!(sec.get("secrets_preview").is_some());
+    assert!(sec.get("folders").is_none());
+
+    // Start watch daemon and verify it publishes 0600 status-cache.json, used by `status`.
+    let child = h
+        .cmd("a", &["watch", "--poll", "1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            _ = self.0.kill();
+            _ = self.0.wait();
+        }
+    }
+    let cache_path = h.path("a.d/status-cache.json");
+    let mut guard = KillOnDrop(child);
+    let start = std::time::Instant::now();
+    while !cache_path.is_file() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(cache_path.is_file(), "daemon should publish status-cache.json");
+    assert_eq!(
+        std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let full = json(&h.run("a", &["status"]))["data"].clone();
+    assert_eq!(full["daemon"], true);
+    assert_eq!(full["file_conflicts"].as_array().unwrap().len(), 1);
+    assert!(full.get("settings").is_some());
+    assert!(full.get("devices").is_some());
+
+    // Resolving a conflict invalidates the cache immediately so status sees 0 conflicts.
+    assert_eq!(
+        code(&h.run(
+            "a",
+            &["conflicts", "resolve", conflict.to_str().unwrap(), "--keep", "mine"]
+        )),
+        0
+    );
+    let after = json(&h.run("a", &["status"]))["data"].clone();
+    assert_eq!(after["file_conflicts"].as_array().unwrap().len(), 0);
+
+    // Cleanly stop daemon via SIGTERM so StatusCacheGuard removes status-cache.json.
+    // SAFETY: valid PID of child we spawned and own.
+    unsafe {
+        libc::kill(guard.0.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status_exit = guard.0.wait().unwrap();
+    assert!(status_exit.success() || status_exit.code().is_none());
+    assert!(
+        !cache_path.exists(),
+        "status-cache.json should be removed on clean exit"
+    );
+}

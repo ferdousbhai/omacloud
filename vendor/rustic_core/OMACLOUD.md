@@ -12,7 +12,9 @@ Changes of Omacloud's own, not meant for upstream:
 
 - `repository.rs`: `Repository::open_with_config` opens with the master key
   and a config read before, which Omacloud keeps, so a sync doesn't list and
-  read the config file again.
+  read the config file again. `Repository::splice_tree_indexed` updates the
+  in-memory `GlobalIndex` with newly written packs so warm repo reuse across
+  burst pushes and retries needs no `LIST index/`.
 
 - `commands/dump.rs`: a dump reads 4 blobs at once with 8 buffered, not
   pariter's default of a thread per CPU with twice that buffered, which held

@@ -321,6 +321,10 @@
 	gap: 0.25rem;
 	align-content: start;
 }
+.v-spacer {
+	grid-column: 1 / -1;
+	pointer-events: none;
+}
 .item {
 	border-radius: 0.625rem;
 	text-align: center;

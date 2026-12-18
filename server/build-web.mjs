@@ -67,6 +67,9 @@ await build({
 			},
 		},
 	],
+	worker: {
+		format: "es",
+	},
 	build: {
 		outDir,
 		emptyOutDir: false,

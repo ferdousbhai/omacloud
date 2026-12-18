@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// A sorted entry in the index. This has a size of 48 bytes (32 bytes for the id, 4 bytes for the pack index and 12 bytes for the location)
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SortedEntry {
     /// The ID of the entry.
     id: BlobId,
@@ -32,7 +32,7 @@ pub enum IndexType {
 }
 
 // TODO: add documentation!
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) enum EntriesVariants {
     #[default]
     None,
@@ -57,17 +57,59 @@ pub struct PackIndexes {
     idx: BlobTypeMap<(u32, usize)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TypeIndex {
     packs: Vec<PackId>,
     entries: EntriesVariants,
     total_size: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Index(BlobTypeMap<TypeIndex>);
 
 impl Index {
+    /// Merge newly written packs into this in-memory index so subsequent reads
+    /// and splices see them without reloading every index file from storage.
+    pub(crate) fn extend_packs(&mut self, packs: Vec<IndexPack>) {
+        if packs.is_empty() {
+            return;
+        }
+        let mut dirty = BlobTypeMap::default();
+        for p in packs {
+            let blob_type = p.blob_type();
+            let size = p.pack_size();
+            let ti = &mut self.0[blob_type];
+            let idx = u32::try_from(ti.packs.len()).expect("pack count doesn't fit into u32");
+            ti.packs.push(p.id);
+            ti.total_size += u64::from(size);
+            match &mut ti.entries {
+                EntriesVariants::None => {}
+                EntriesVariants::Ids(ids) => {
+                    ids.extend(p.blobs.iter().map(|b| b.id));
+                    dirty[blob_type] = true;
+                }
+                EntriesVariants::FullEntries(entries) => {
+                    entries.extend(p.blobs.iter().map(|b| SortedEntry {
+                        id: b.id,
+                        pack_idx: idx,
+                        location: b.location,
+                    }));
+                    dirty[blob_type] = true;
+                }
+            }
+        }
+        for (blob_type, ti) in self.0.iter_mut() {
+            if !dirty[blob_type] {
+                continue;
+            }
+            match &mut ti.entries {
+                EntriesVariants::None => {}
+                EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
+                EntriesVariants::FullEntries(entries) => entries.par_sort_unstable_by_key(|e| e.id),
+            }
+        }
+    }
+
     /// drop all index entries related to data blobs
     pub(crate) fn drop_data(self) -> Self {
         Self(self.0.map(|blob_type, i| {

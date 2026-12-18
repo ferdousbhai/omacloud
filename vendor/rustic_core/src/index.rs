@@ -319,6 +319,13 @@ impl GlobalIndex {
             index: Arc::new(self.into_index().drop_data()),
         }
     }
+
+    /// Extend this global index in place with packs newly written by this repository.
+    pub(crate) fn extend_packs(&mut self, packs: Vec<crate::repofile::indexfile::IndexPack>) {
+        if !packs.is_empty() {
+            Arc::make_mut(&mut self.index).extend_packs(packs);
+        }
+    }
 }
 
 impl ReadGlobalIndex for GlobalIndex {}

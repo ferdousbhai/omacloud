@@ -168,8 +168,13 @@ enum Cmd {
     },
     /// Show how sync stands on this computer
     ///
-    /// Everything the Omacloud app shows, as JSON with --json or when piped
-    Status,
+    /// Everything the Omacloud app shows, as JSON with --json or when piped.
+    /// Pass `--scope` to query only one section without scanning the others.
+    Status {
+        /// Limit status output and work to a single section
+        #[arg(long, value_enum)]
+        scope: Option<StatusScope>,
+    },
     /// Sync once and exit
     Sync,
     /// Pause background syncing on this computer until resumed
@@ -418,6 +423,25 @@ enum Page {
     Devices,
     Settings,
     Secrets,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusScope {
+    Overview,
+    Devices,
+    Settings,
+    Secrets,
+}
+
+impl StatusScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Devices => "devices",
+            Self::Settings => "settings",
+            Self::Secrets => "secrets",
+        }
+    }
 }
 
 /// Where the window's program is: OMACLOUD_APP, else `lib/omacloud/omacloud-app` beside this program's
@@ -1328,6 +1352,13 @@ impl Paths {
     /// `status` (and so for the window and agents) to show.
     fn noisy(&self) -> PathBuf {
         self.data.join("noisy.json")
+    }
+    /// Lightweight runtime snapshot of settings status and file conflicts
+    /// published by the running daemon so `status` avoids repeating heavy scans.
+    fn status_cache(&self) -> PathBuf {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|_| self.default);
+        let dir = runtime.map_or_else(|| self.data.clone(), |r| PathBuf::from(r).join("omacloud"));
+        dir.join("status-cache.json")
     }
     /// Its being there pauses background sync on this computer until `omacloud resume`.
     fn paused(&self) -> PathBuf {
@@ -3002,6 +3033,7 @@ fn run(cli: Cli) -> Out {
                             fs::rename(&abs, &renamed)?;
                         }
                     }
+                    invalidate_status_cache(&paths);
                     Ok(Response::new(json!({ "resolved": abs }), "conflict resolved"))
                 }
             }
@@ -3028,12 +3060,13 @@ fn run(cli: Cli) -> Out {
             if paths.data.exists() {
                 _ = fs::remove_dir_all(&paths.data);
             }
+            invalidate_status_cache(&paths);
             Ok(Response::new(json!({ "signed_out": true }), "signed out"))
         }
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
         Cmd::Mcp { action } => run_mcp(&paths, action),
-        Cmd::Status => status(&paths),
+        Cmd::Status { scope } => status(&paths, scope),
         Cmd::Devices { action } => devices(&paths, action.unwrap_or(DevicesCmd::List)),
         Cmd::Subscribe {
             plan: plan_name,
@@ -4221,6 +4254,7 @@ fn settings(paths: &Paths, action: SettingsCmd) -> Out {
                 Keep::Each => "each",
             };
             e.sync()?;
+            invalidate_status_cache(paths);
             Ok(Response::new(
                 json!({ "resolved": format!("~/{}", rel.display()), "kept": kept }),
                 format!("resolved {}", rel.display()),
@@ -5051,9 +5085,251 @@ fn read_secret(var: &str, what: &str) -> Result<String> {
     Ok(secret)
 }
 
+const STATUS_CACHE_VERSION: u32 = 1;
+const STATUS_CACHE_TTL_SECS: u64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StatusFileStamp {
+    secs: u64,
+    nanos: u32,
+    len: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StatusCache {
+    version: u32,
+    at: u64,
+    config_stamp: Option<StatusFileStamp>,
+    state_stamp: Option<StatusFileStamp>,
+    synced_head: Option<u64>,
+    synced_folders: Vec<String>,
+    settings: omacloud_core::SettingsStatus,
+    held_diffs: BTreeMap<String, String>,
+    file_conflicts: Vec<Value>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn status_file_stamp(path: &Path) -> Option<StatusFileStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = fs::metadata(path).ok()?;
+    let modified = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(StatusFileStamp {
+        secs: modified.as_secs(),
+        nanos: modified.subsec_nanos(),
+        len: m.len(),
+        ino: m.ino(),
+    })
+}
+
+fn invalidate_status_cache(paths: &Paths) {
+    _ = fs::remove_file(paths.status_cache());
+}
+
+fn build_held_diffs(e: &Engine, held: &[PathBuf]) -> BTreeMap<String, String> {
+    held.iter()
+        .filter_map(|rel| e.held_diff(rel).map(|diff| (rel.display().to_string(), diff)))
+        .collect()
+}
+
+pub(crate) fn write_status_cache(paths: &Paths, config: &Config, e: &Engine) {
+    let synced = e.folder_list();
+    let settings = e.settings_status();
+    let held_diffs = build_held_diffs(e, &settings.held);
+    let file_conflicts = find_file_conflicts(&config.folder, &synced);
+    let cache = StatusCache {
+        version: STATUS_CACHE_VERSION,
+        at: unix_now_secs(),
+        config_stamp: status_file_stamp(&paths.config),
+        state_stamp: status_file_stamp(&paths.state()),
+        synced_head: e.state().base.as_ref().map(|b| b.seq),
+        synced_folders: synced.iter().map(|(name, _)| name.clone()).collect(),
+        settings,
+        held_diffs,
+        file_conflicts,
+    };
+    let path = paths.status_cache();
+    if let Some(parent) = path.parent() {
+        _ = create_private_dir(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&cache)
+        && let Err(err) = omacloud_core::head::write_private(&path, &bytes)
+    {
+        debug!("writing status cache {}: {err:#}", path.display());
+    }
+}
+
+fn read_fresh_status_cache(
+    paths: &Paths,
+    synced_head: Option<u64>,
+    synced_folders: Option<&[String]>,
+    now: u64,
+) -> Option<StatusCache> {
+    let bytes = fs::read(paths.status_cache()).ok()?;
+    let cache: StatusCache = serde_json::from_slice(&bytes).ok()?;
+    if cache.version != STATUS_CACHE_VERSION {
+        return None;
+    }
+    if cache.at > now.saturating_add(60) || now.saturating_sub(cache.at) > STATUS_CACHE_TTL_SECS {
+        return None;
+    }
+    if cache.config_stamp != status_file_stamp(&paths.config) {
+        return None;
+    }
+    if cache.state_stamp != status_file_stamp(&paths.state()) {
+        return None;
+    }
+    if cache.synced_head != synced_head {
+        return None;
+    }
+    if let Some(want) = synced_folders
+        && cache.synced_folders.as_slice() != want
+    {
+        return None;
+    }
+    if !cache
+        .file_conflicts
+        .iter()
+        .all(|c| c["path"].as_str().is_some_and(|p| Path::new(p).exists()))
+    {
+        return None;
+    }
+    Some(cache)
+}
+
+fn secrets_preview_list(paths: &Paths, folder: &Path) -> Vec<String> {
+    let list_file = paths.config.with_file_name("secrets");
+    let list = fs::read_to_string(&list_file).ok();
+    omacloud_core::secrets::paths(list.as_deref())
+        .ok()
+        .and_then(|spec| omacloud_core::secrets::list(folder, &spec).ok())
+        .map(|items| items.into_iter().map(|path| format!("~/{}", path.display())).collect())
+        .unwrap_or_default()
+}
+
+fn build_folders_json(config: &Config, e: &Engine, me: &str, synced: &[(String, PathBuf)]) -> Value {
+    let peer_counts = {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (dev_key, val) in e.choices() {
+            if dev_key == me {
+                continue;
+            }
+            if let Some(arr) = val["folders"].as_array() {
+                for name in arr.iter().filter_map(Value::as_str) {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+    };
+    let f = &config.folders;
+    let dirs = UserDirs::load(&config.folder);
+    let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
+    let others: Vec<_> = other_folders(&dirs, synced, &f.skip).into_iter().map(here).collect();
+    let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
+    let held: Vec<_> = held_folders(&config.folder, &dirs, synced, f)
+        .into_iter()
+        .map(|(name, path, syncing, parent_synced)| {
+            json!({
+                "name": name,
+                "path": path,
+                "syncing": syncing,
+                "parent_synced": parent_synced,
+            })
+        })
+        .collect();
+    json!({
+        "synced": synced.iter()
+            .map(|(name, path)| json!({
+                "name": name,
+                "path": path,
+                "peers": peer_counts.get(name).copied().unwrap_or(0),
+            }))
+            .collect::<Vec<_>>(),
+        "skipped": skipped,
+        "others": others,
+        "more": more_folders(&config.folder, &dirs, synced, &f.skip)
+            .iter()
+            .map(|n| here(n))
+            .collect::<Vec<_>>(),
+        "held": held,
+        "excluded": f.exclude,
+    })
+}
+
+fn build_limits_json(config: &Config) -> Value {
+    let skill_installed = agent_skill::home()
+        .map(|h| h.join(".agents/skills/omacloud/SKILL.md").is_file())
+        .unwrap_or(false);
+    json!({
+        "bandwidth": config.limits.bandwidth,
+        "pause_on_battery_below": config.limits.pause_on_battery_below,
+        "notifications": config.notifications,
+        "bar": bar::is_shown(&Paths::config_home()),
+        "skill": skill_installed,
+    })
+}
+
+fn device_role(members: &omacloud_core::devices::Members, me: &str) -> &'static str {
+    if members.valid.contains_key(me) {
+        "member"
+    } else if members.revoked.contains_key(me) {
+        "removed"
+    } else {
+        "waiting"
+    }
+}
+
+fn read_storage_standing(paths: &Paths) -> Option<Value> {
+    paths
+        .hosted()
+        .exists()
+        .then(|| fs::read(paths.storage_standing()).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+}
+
+fn read_noisy_files(paths: &Paths, daemon: bool) -> Vec<omacloud_core::Noisy> {
+    daemon
+        .then(|| fs::read(paths.noisy()).ok())
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn build_repo_json(repo: &RepoSpec) -> Value {
+    json!({
+        "kind": storage_kind(repo),
+        "repository": repo.repository,
+        "bucket": repo.options.get("bucket"),
+        "endpoint": repo.options.get("endpoint"),
+    })
+}
+
+fn build_settings_status_json(
+    settings: &omacloud_core::SettingsStatus,
+    held_diffs: &BTreeMap<String, String>,
+    config: &Config,
+) -> Value {
+    json!({
+        "on": settings.on,
+        "dormant": settings.dormant,
+        "held": settings.held,
+        "held_diffs": held_diffs,
+        "own": settings.own,
+        "skipped": config.settings_skip,
+        "groups": settings.groups,
+    })
+}
+
 /// `status`: what the Omacloud app shows. Reads only; no sync. A computer
 /// not set up yet is a state to show (`set_up: false`), not a failure.
-fn status(paths: &Paths) -> Out {
+fn status(paths: &Paths, scope: Option<StatusScope>) -> Out {
     if !paths.config.exists() {
         return Ok(Response::new(json!({ "set_up": false }), "this computer isn't set up")
             .human("this computer isn't set up: run `omacloud init`, or set it up in the Omacloud app"));
@@ -5083,6 +5359,173 @@ fn status(paths: &Paths) -> Out {
         );
     }
     let mut e = engine(paths, &config)?;
+    let daemon = daemon_running(paths);
+    let me = e.device_key();
+    let now = unix_now_secs();
+
+    // Scoped fast paths skip unrelated scans, subprocesses, and network calls.
+    if let Some(sc) = scope {
+        let st_head = e.state().base.as_ref().map(|b| b.seq);
+        match sc {
+            StatusScope::Secrets => {
+                let secrets_devices = e.secrets_devices();
+                let secrets_preview = secrets_preview_list(paths, &config.folder);
+                let mut out = String::new();
+                say!(out, "device   {}", config.device);
+                say!(out, "secrets  {} device(s) saved", secrets_devices.len());
+                let summary = format!("{} ({} secret bundles)", config.device, secrets_devices.len());
+                let data = json!({
+                    "set_up": true,
+                    "scope": sc.as_str(),
+                    "device": config.device,
+                    "secrets": secrets_devices,
+                    "secrets_preview": secrets_preview,
+                    "daemon": daemon,
+                });
+                return Ok(Response::new(data, summary).human(out.trim_end()));
+            }
+            StatusScope::Settings => {
+                let cached = daemon
+                    .then(|| read_fresh_status_cache(paths, st_head, None, now))
+                    .flatten();
+                let (settings, held_diffs) = match cached {
+                    Some(c) => (c.settings, c.held_diffs),
+                    None => {
+                        let s = e.settings_status();
+                        let diffs = build_held_diffs(&e, &s.held);
+                        (s, diffs)
+                    }
+                };
+                let mut out = String::new();
+                say!(out, "device   {}", config.device);
+                match (settings.on, &settings.dormant) {
+                    (false, _) => say!(out, "settings off"),
+                    (true, Some(why)) => say!(out, "settings standing down: {why}"),
+                    (true, None) => {
+                        say!(out, "settings");
+                        out.push_str(&groups_text(&settings.groups, "  "));
+                    }
+                }
+                let summary = if !settings.on {
+                    format!("{} (settings off)", config.device)
+                } else if settings.dormant.is_some() {
+                    format!("{} (settings standing down)", config.device)
+                } else {
+                    format!("{} ({} held settings)", config.device, settings.held.len())
+                };
+                let data = json!({
+                    "set_up": true,
+                    "scope": sc.as_str(),
+                    "device": config.device,
+                    "settings": build_settings_status_json(&settings, &held_diffs, &config),
+                    "limits": build_limits_json(&config),
+                    "daemon": daemon,
+                });
+                return Ok(Response::new(data, summary).human(out.trim_end()));
+            }
+            StatusScope::Devices => {
+                let offline = match e.refresh_devices() {
+                    Ok(_) => false,
+                    Err(err) if fail::classify(&err).kind == Kind::Unavailable => true,
+                    Err(err) => return Err(err),
+                };
+                let chain = e.state().devices.clone();
+                let members = chain.members();
+                let role = device_role(&members, &me);
+                let requests_raw = if offline {
+                    Vec::new()
+                } else {
+                    e.requests().unwrap_or_default()
+                };
+                let requests = request_list(&requests_raw);
+                let mut out = String::new();
+                say!(out, "device   {}", config.device);
+                say!(out, "account  {}", config.root);
+                say!(
+                    out,
+                    "device   {} ({}, {} devices)",
+                    fingerprint(&me),
+                    if role == "waiting" {
+                        "waiting for approval"
+                    } else {
+                        role
+                    },
+                    members.valid.len()
+                );
+                let summary = format!("{} ({role}), {}", config.device, counted(members.valid.len(), "device"));
+                let data = json!({
+                    "set_up": true,
+                    "scope": sc.as_str(),
+                    "device": config.device,
+                    "account": config.root,
+                    "account_fingerprint": fingerprint(&config.root),
+                    "this_device": { "fingerprint": fingerprint(&me), "role": role },
+                    "devices": device_list(&members.valid, &me),
+                    "removed": device_list(&members.revoked, &me),
+                    "requests": requests,
+                    "daemon": daemon,
+                    "offline": offline,
+                });
+                return Ok(Response::new(data, summary).human(out.trim_end()));
+            }
+            StatusScope::Overview => {
+                _ = e.load_folders();
+                let chain = e.state().devices.clone();
+                let members = chain.members();
+                let st = e.state();
+                let repo = e.repository().map_or_else(|_| config.repo.clone(), |r| r.0);
+                let role = device_role(&members, &me);
+                let synced = e.folder_list();
+                let synced_names: Vec<String> = synced.iter().map(|(n, _)| n.clone()).collect();
+                let cached = daemon
+                    .then(|| read_fresh_status_cache(paths, st.base.as_ref().map(|b| b.seq), Some(&synced_names), now))
+                    .flatten();
+                let file_conflicts = match cached {
+                    Some(c) => c.file_conflicts,
+                    None => find_file_conflicts(&config.folder, &synced),
+                };
+                let standing = read_storage_standing(paths);
+                let noisy = read_noisy_files(paths, daemon);
+                let folders = build_folders_json(&config, &e, &me, &synced);
+                let mut out = String::new();
+                say!(out, "device   {}", config.device);
+                say!(out, "account  {}", config.root);
+                say!(out, "daemon   {}", if daemon { "running" } else { "not running" });
+                let summary = format!(
+                    "{} ({role}), {}",
+                    config.device,
+                    st.base.as_ref().map_or_else(
+                        || "nothing synced yet".to_string(),
+                        |b| format!("synced head {}", b.seq)
+                    )
+                );
+                let data = json!({
+                    "set_up": true,
+                    "scope": sc.as_str(),
+                    "device": config.device,
+                    "account": config.root,
+                    "account_fingerprint": fingerprint(&config.root),
+                    "folder": config.folder,
+                    "folders": folders,
+                    "file_conflicts": file_conflicts,
+                    "repo": build_repo_json(&repo),
+                    "storage": standing,
+                    "synced_head": st.base.as_ref().map(|b| b.seq),
+                    "synced_at": (st.synced_at > 0).then_some(st.synced_at),
+                    "epoch": st.secret.as_ref().map(|s| s.0),
+                    "this_device": { "fingerprint": fingerprint(&me), "role": role },
+                    "limits": build_limits_json(&config),
+                    "noisy": noisy,
+                    "daemon": daemon,
+                    "paused": paths.paused().exists(),
+                    "daemon_says": bar::said(&paths.data, paths.is_default())
+                        .filter(|v| daemon || v["sticky"] == json!(true)),
+                });
+                return Ok(Response::new(data, summary).human(out.trim_end()));
+            }
+        }
+    }
+
     // storage out of reach (a laptop offline): what this computer last heard, said to be that, rather than nothing
     let offline = match e.refresh_devices() {
         Ok(_) => false,
@@ -5091,35 +5534,45 @@ fn status(paths: &Paths) -> Out {
     };
     let chain = e.state().devices.clone();
     let members = chain.members();
-    let me = e.device_key();
     if !offline || e.has_cached_folders() {
         _ = e.load_folders();
     }
     let st = e.state();
     let repo = e.repository().map_or_else(|_| config.repo.clone(), |r| r.0);
     let bucket_name = repo.options.get("bucket");
-    let kind = storage_kind(&repo);
-    let role = if members.valid.contains_key(&me) {
-        "member"
-    } else if members.revoked.contains_key(&me) {
-        "removed"
-    } else {
-        "waiting"
-    };
-    let daemon = daemon_running(paths);
-    let (requests_raw, settings) = std::thread::scope(|s| {
-        let reqs = s.spawn(|| {
-            if offline {
+    let role = device_role(&members, &me);
+    let synced = e.folder_list();
+    let synced_names: Vec<String> = synced.iter().map(|(n, _)| n.clone()).collect();
+    let cached = daemon
+        .then(|| read_fresh_status_cache(paths, st.base.as_ref().map(|b| b.seq), Some(&synced_names), now))
+        .flatten();
+    let (requests_raw, settings, held_diffs, file_conflicts) = match cached {
+        Some(c) => {
+            let reqs = if offline {
                 Vec::new()
             } else {
                 e.requests().unwrap_or_default()
-            }
-        });
-        let settings = e.settings_status();
-        (reqs.join().unwrap_or_default(), settings)
-    });
+            };
+            (reqs, c.settings, c.held_diffs, c.file_conflicts)
+        }
+        None => {
+            let (reqs, settings) = std::thread::scope(|s| {
+                let reqs = s.spawn(|| {
+                    if offline {
+                        Vec::new()
+                    } else {
+                        e.requests().unwrap_or_default()
+                    }
+                });
+                let settings = e.settings_status();
+                (reqs.join().unwrap_or_default(), settings)
+            });
+            let diffs = build_held_diffs(&e, &settings.held);
+            let conflicts = find_file_conflicts(&config.folder, &synced);
+            (reqs, settings, diffs, conflicts)
+        }
+    };
     let requests = request_list(&requests_raw);
-    let synced = e.folder_list();
 
     let mut out = String::new();
     say!(out, "device   {}", config.device);
@@ -5144,12 +5597,7 @@ fn status(paths: &Paths) -> Out {
         None => say!(out, "repo     {}", repo.repository),
     }
     // storage at Omacloud: how full, as the daemon last asked the site
-    let standing = paths
-        .hosted()
-        .exists()
-        .then(|| fs::read(paths.storage_standing()).ok())
-        .flatten()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let standing = read_storage_standing(paths);
     if let Some(s) = &standing {
         say!(
             out,
@@ -5197,11 +5645,7 @@ fn status(paths: &Paths) -> Out {
         }
     }
     // only while the daemon runs: it alone holds them back
-    let noisy: Vec<omacloud_core::Noisy> = daemon
-        .then(|| fs::read(paths.noisy()).ok())
-        .flatten()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let noisy = read_noisy_files(paths, daemon);
     for n in &noisy {
         say!(
             out,
@@ -5221,74 +5665,8 @@ fn status(paths: &Paths) -> Out {
             |b| format!("synced head {}", b.seq)
         )
     );
-    let peer_counts = {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (dev_key, val) in e.choices() {
-            if dev_key == me {
-                continue;
-            }
-            if let Some(arr) = val["folders"].as_array() {
-                for name in arr.iter().filter_map(Value::as_str) {
-                    *counts.entry(name.to_string()).or_insert(0) += 1;
-                }
-            }
-        }
-        counts
-    };
-    let file_conflicts = find_file_conflicts(&config.folder, &synced);
-    let held_diffs: BTreeMap<String, String> = settings
-        .held
-        .iter()
-        .filter_map(|rel| e.held_diff(rel).map(|diff| (rel.display().to_string(), diff)))
-        .collect();
-    let secrets_preview: Vec<String> = {
-        let list_file = paths.config.with_file_name("secrets");
-        let list = fs::read_to_string(&list_file).ok();
-        omacloud_core::secrets::paths(list.as_deref())
-            .ok()
-            .and_then(|spec| omacloud_core::secrets::list(&config.folder, &spec).ok())
-            .map(|paths| paths.into_iter().map(|path| format!("~/{}", path.display())).collect())
-            .unwrap_or_default()
-    };
-    let skill_installed = agent_skill::home()
-        .map(|h| h.join(".agents/skills/omacloud/SKILL.md").is_file())
-        .unwrap_or(false);
-    let folders = {
-        let f = &config.folders;
-        // the usual folders this computer doesn't sync, with where they'd be
-        let dirs = UserDirs::load(&config.folder);
-        let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
-        let others: Vec<_> = other_folders(&dirs, &synced, &f.skip).into_iter().map(here).collect();
-        let skipped: Vec<_> = f.skip.iter().map(|s| here(s)).collect();
-        let held: Vec<_> = held_folders(&config.folder, &dirs, &synced, f)
-            .into_iter()
-            .map(|(name, path, syncing, parent_synced)| {
-                json!({
-                    "name": name,
-                    "path": path,
-                    "syncing": syncing,
-                    "parent_synced": parent_synced,
-                })
-            })
-            .collect();
-        json!({
-            "synced": synced.iter()
-                .map(|(name, path)| json!({
-                    "name": name,
-                    "path": path,
-                    "peers": peer_counts.get(name).copied().unwrap_or(0),
-                }))
-                .collect::<Vec<_>>(),
-            "skipped": skipped,
-            "others": others,
-            "more": more_folders(&config.folder, &dirs, &synced, &f.skip)
-                .iter()
-                .map(|n| here(n))
-                .collect::<Vec<_>>(),
-            "held": held,
-            "excluded": f.exclude,
-        })
-    };
+    let secrets_preview = secrets_preview_list(paths, &config.folder);
+    let folders = build_folders_json(&config, &e, &me, &synced);
     let data = json!({
         "set_up": true,
         "device": config.device,
@@ -5297,12 +5675,7 @@ fn status(paths: &Paths) -> Out {
         "folder": config.folder,
         "folders": folders,
         "file_conflicts": file_conflicts,
-        "repo": {
-            "kind": kind,
-            "repository": repo.repository,
-            "bucket": bucket_name,
-            "endpoint": repo.options.get("endpoint"),
-        },
+        "repo": build_repo_json(&repo),
         // storage at Omacloud: `used` and `quota` in bytes, and the `plan`, as the daemon last heard
         "storage": standing,
         "synced_head": st.base.as_ref().map(|b| b.seq),
@@ -5312,22 +5685,8 @@ fn status(paths: &Paths) -> Out {
         "devices": device_list(&members.valid, &me),
         "removed": device_list(&members.revoked, &me),
         "requests": requests,
-        "settings": {
-            "on": settings.on,
-            "dormant": settings.dormant,
-            "held": settings.held,
-            "held_diffs": held_diffs,
-            "own": settings.own,
-            "skipped": config.settings_skip,
-            "groups": settings.groups,
-        },
-        "limits": {
-            "bandwidth": config.limits.bandwidth,
-            "pause_on_battery_below": config.limits.pause_on_battery_below,
-            "notifications": config.notifications,
-            "bar": bar::is_shown(&Paths::config_home()),
-            "skill": skill_installed,
-        },
+        "settings": build_settings_status_json(&settings, &held_diffs, &config),
+        "limits": build_limits_json(&config),
         "secrets": e.secrets_devices(),
         "secrets_preview": secrets_preview,
         "noisy": noisy,
@@ -6044,5 +6403,70 @@ mod tests {
             clean_both_path(&orig, "laptop"),
             tmp.path().join("notes (from laptop 1).md")
         );
+    }
+
+    #[test]
+    fn status_cache_freshness_ttl_stamps_and_conflict_invalidation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home)?;
+        let cfg_path = tmp.path().join("custom.toml");
+        fs::write(&cfg_path, "device = \"a\"\n")?;
+        let paths = Paths::resolve(Some(cfg_path.clone()), &home, None, None)?;
+        create_private_dir(&paths.data)?;
+        fs::write(paths.state(), "{}")?;
+        let conflict = home.join("note.sync-conflict-20261218-010203-other.txt");
+        fs::write(&conflict, "theirs")?;
+
+        let now = 1_750_000_000u64;
+        let cache = StatusCache {
+            version: STATUS_CACHE_VERSION,
+            at: now,
+            config_stamp: status_file_stamp(&paths.config),
+            state_stamp: status_file_stamp(&paths.state()),
+            synced_head: Some(5),
+            synced_folders: vec!["Documents".into()],
+            settings: omacloud_core::SettingsStatus {
+                on: false,
+                dormant: None,
+                held: Vec::new(),
+                own: Vec::new(),
+                groups: Vec::new(),
+            },
+            held_diffs: BTreeMap::new(),
+            file_conflicts: vec![json!({ "path": conflict })],
+        };
+        omacloud_core::head::write_private(&paths.status_cache(), &serde_json::to_vec(&cache)?)?;
+        let mode = fs::metadata(paths.status_cache())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Fresh exact match hits.
+        assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 30).is_some());
+        // Expired TTL misses.
+        assert!(
+            read_fresh_status_cache(
+                &paths,
+                Some(5),
+                Some(&["Documents".into()]),
+                now + STATUS_CACHE_TTL_SECS + 1
+            )
+            .is_none()
+        );
+        // Synced head or folder list change misses.
+        assert!(read_fresh_status_cache(&paths, Some(6), Some(&["Documents".into()]), now + 5).is_none());
+        assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Pictures".into()]), now + 5).is_none());
+
+        // Removing a cached conflict file on disk invalidates immediately.
+        fs::remove_file(&conflict)?;
+        assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 5).is_none());
+
+        // Re-create conflict, then mutate config.toml -> stamp mismatch invalidates.
+        fs::write(&conflict, "theirs")?;
+        assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 5).is_some());
+        fs::write(&cfg_path, "device = \"a\"\nnotifications = false\n")?;
+        assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 5).is_none());
+        Ok(())
     }
 }

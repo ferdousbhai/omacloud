@@ -615,19 +615,23 @@ fn field(line: &str) -> Option<(&str, String)> {
     Some((name, out))
 }
 
-/// A saved connection from `nmcli -s -t -e yes connection show` fields.
-#[must_use]
-pub fn parse(uuid: &str, text: &str) -> Saved {
-    let f: BTreeMap<&str, String> = text.lines().filter_map(field).collect();
-    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
-    let name = get("connection.id");
-    let ssid = get("802-11-wireless.ssid");
-    let mode = get("802-11-wireless.mode");
-    let mgmt = get("802-11-wireless-security.key-mgmt");
-    let psk = get("802-11-wireless-security.psk");
-    let kind = match mgmt.as_str() {
+/// Build a [`Saved`] connection from parsed NetworkManager fields (shared
+/// between D-Bus reads and the `nmcli` text fallback).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_saved(
+    uuid: &str,
+    name: &str,
+    ssid: &str,
+    mode: &str,
+    mgmt: &str,
+    psk: &str,
+    hidden: bool,
+    autoconnect: bool,
+    priority: i64,
+) -> Saved {
+    let kind = match mgmt {
         "" => "open",
-        "owe" | "wpa-psk" | "sae" => mgmt.as_str(),
+        "owe" | "wpa-psk" | "sae" => mgmt,
         "none" => "wep",
         _ => "enterprise",
     };
@@ -649,24 +653,54 @@ pub fn parse(uuid: &str, text: &str) -> Saved {
             return Err("its key isn't readable here (a keyring keeps it)".into());
         }
         Ok(Network {
-            ssid: ssid.clone(),
+            ssid: ssid.to_string(),
             security: security.into(),
-            psk: needs_key.then(|| psk.clone()),
-            hidden: get("802-11-wireless.hidden") == "yes",
-            autoconnect: get("connection.autoconnect") != "no",
-            priority: get("connection.autoconnect-priority").parse().unwrap_or(0),
+            psk: needs_key.then(|| psk.to_string()),
+            hidden,
+            autoconnect,
+            priority,
         })
     })();
     Saved {
         uuid: uuid.to_string(),
-        name: if name.is_empty() { ssid } else { name },
+        name: if name.is_empty() {
+            ssid.to_string()
+        } else {
+            name.to_string()
+        },
         key,
         network,
     }
 }
 
+/// A saved connection from `nmcli -s -t -e yes connection show` fields.
+#[must_use]
+pub fn parse(uuid: &str, text: &str) -> Saved {
+    let f: BTreeMap<&str, String> = text.lines().filter_map(field).collect();
+    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+    let name = get("connection.id");
+    let ssid = get("802-11-wireless.ssid");
+    let mode = get("802-11-wireless.mode");
+    let mgmt = get("802-11-wireless-security.key-mgmt");
+    let psk = get("802-11-wireless-security.psk");
+    build_saved(
+        uuid,
+        &name,
+        &ssid,
+        &mode,
+        &mgmt,
+        &psk,
+        get("802-11-wireless.hidden") == "yes",
+        get("connection.autoconnect") != "no",
+        get("connection.autoconnect-priority").parse().unwrap_or(0),
+    )
+}
+
 impl Manager for Nmcli {
     fn ready(&self) -> Result<(), String> {
+        if let Ok(result) = crate::nm_dbus::ready() {
+            return result;
+        }
         match Self::run(&["-t", "-f", "RUNNING", "general"], None) {
             Ok(out) if out.trim() == "running" => self.scope().map(|_| ()),
             _ => {
@@ -684,6 +718,9 @@ impl Manager for Nmcli {
     }
 
     fn saved(&self) -> Result<Vec<Saved>> {
+        if let Ok(saved) = crate::nm_dbus::saved() {
+            return Ok(saved);
+        }
         let list = Self::run(&["-t", "-e", "yes", "-f", "TYPE,UUID", "connection", "show"], None)?;
         let uuids: Vec<&str> = list
             .lines()
@@ -730,6 +767,9 @@ impl Manager for Nmcli {
     }
 
     fn active(&self) -> Vec<String> {
+        if let Ok(active) = crate::nm_dbus::active() {
+            return active;
+        }
         Self::run(&["-t", "-f", "UUID", "connection", "show", "--active"], None)
             .map(|o| o.lines().map(str::to_string).collect())
             .unwrap_or_default()

@@ -60,7 +60,7 @@ export async function newestSnapshot(storage, decode, cache, opened) {
 				}
 				const stored = await storage.read(`snapshots/${headId}`);
 				await opened;
-				const snap = { ...decode(stored), name: headId };
+				const snap = { ...(await decode(stored)), name: headId };
 				cache.set(headId, snap);
 				return snap;
 			}
@@ -74,7 +74,7 @@ export async function newestSnapshot(storage, decode, cache, opened) {
 	const unseen = [...present].filter((name) => !cache.has(name));
 	const stored = await each(unseen, (name) => storage.read(`snapshots/${name}`));
 	await opened;
-	const decoded = unseen.map((name, i) => ({ ...decode(stored[i]), name }));
+	const decoded = await Promise.all(unseen.map(async (name, i) => ({ ...(await decode(stored[i])), name })));
 	for (const snap of decoded) cache.set(snap.name, snap);
 	for (const name of cache.keys()) if (!present.has(name)) cache.delete(name);
 	let latest = null;
@@ -92,9 +92,8 @@ export async function allSnapshots(storage, decode, cache) {
 	const present = new Set(names);
 	const unseen = [...present].filter((name) => !cache.has(name));
 	const stored = await each(unseen, (name) => storage.read(`snapshots/${name}`));
-	for (let i = 0; i < unseen.length; i++) {
-		cache.set(unseen[i], { ...decode(stored[i]), name: unseen[i] });
-	}
+	const decoded = await Promise.all(unseen.map(async (name, i) => ({ ...(await decode(stored[i])), name })));
+	for (const snap of decoded) cache.set(snap.name, snap);
 	for (const name of cache.keys()) if (!present.has(name)) cache.delete(name);
 	const list = [...present].map((name) => cache.get(name));
 	list.sort((a, b) => (newer(a, b) ? -1 : newer(b, a) ? 1 : 0));
@@ -221,4 +220,50 @@ export async function recentlyDeleted(snaps, readTree, sinceMs = Date.now() - 30
 export function placeFiles(name, files) {
 	if (name === "photos") return files.filter((n) => !n.name.startsWith(".") && (n._kind ?? kindOf(n.name).kind) === "image");
 	return files;
+}
+
+// Coalesce adjacent/nearby blob locations within the same pack into bounded Range reads
+// so multi-blob files issue a handful of HTTP Range GETs instead of one per chunk.
+export function coalesceRanges(blobs, { maxGap = 64 * 1024, maxSpan = 8 * 1024 * 1024 } = {}) {
+	if (!blobs.length) return [];
+	const byPack = new Map();
+	for (const b of blobs) {
+		let list = byPack.get(b.pack);
+		if (!list) {
+			list = [];
+			byPack.set(b.pack, list);
+		}
+		list.push(b);
+	}
+	const runs = [];
+	for (const [pack, list] of byPack) {
+		list.sort((a, b) => a.offset - b.offset);
+		let start = list[0].offset;
+		let end = list[0].offset + list[0].length;
+		let group = [list[0]];
+		const flush = () => {
+			runs.push({
+				pack,
+				offset: start,
+				length: end - start,
+				items: group.map((b) => ({ i: b.i, id: b.id, offset: b.offset - start, length: b.length })),
+			});
+		};
+		for (let k = 1; k < list.length; k++) {
+			const cur = list[k];
+			const curEnd = cur.offset + cur.length;
+			const nextEnd = Math.max(end, curEnd);
+			if (cur.offset - end <= maxGap && nextEnd - start <= maxSpan) {
+				end = nextEnd;
+				group.push(cur);
+			} else {
+				flush();
+				start = cur.offset;
+				end = curEnd;
+				group = [cur];
+			}
+		}
+		flush();
+	}
+	return runs;
 }

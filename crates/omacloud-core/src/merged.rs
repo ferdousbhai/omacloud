@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use rustic_core::jiff::{Timestamp, tz::TimeZone};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Where merged documents live in the synced tree:
@@ -63,7 +63,7 @@ pub struct Merged {
 
 /// One state shown for a settings group, as `omacloud settings` and the app
 /// list them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     /// `shell`, `apps`, `chromium`, `wifi`.
     pub group: String,
@@ -77,10 +77,10 @@ pub struct Item {
     pub state: String,
     pub detail: String,
     /// Things to add here by hand, each with a page and a command.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub install: Vec<Install>,
     /// What stays on this computer, and why.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_synced: Vec<String>,
     /// The documents it covers, as a prefix under [`PREFIX`]
     /// (`chromium/Default/`), to find the conflicts settled in them.
@@ -89,7 +89,7 @@ pub struct Item {
 }
 
 /// Something to install by hand (a browser extension).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Install {
     pub id: String,
     pub name: String,

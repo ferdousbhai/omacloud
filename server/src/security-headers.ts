@@ -29,6 +29,7 @@ export function filesCsp(styleHash = ""): string {
 	return [
 		"default-src 'none'",
 		"script-src 'self' 'wasm-unsafe-eval'",
+		"worker-src 'self'",
 		styleSrc,
 		"img-src 'self' blob:",
 		"media-src blob:",

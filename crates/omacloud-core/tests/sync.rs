@@ -4093,3 +4093,150 @@ fn resumable_large_file_pull_reuses_intact_prefix_and_truncates_garbage() -> Res
     assert!(parts.is_empty(), "leftover partial files: {parts:?}");
     Ok(())
 }
+
+#[test]
+fn base_tree_cache_hit_invalidation_rebuild_and_idle_zero_repo_opens() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    write(&da, "Docs/readme.md", "hello\n");
+    write(&da, "Work/plan.txt", "step 1\n");
+    fs::create_dir_all(da.join("EmptyDir"))?;
+    std::os::unix::fs::symlink("readme.md", da.join("Docs/link.md"))?;
+    // Wait past RACY_WINDOW_FINE (20ms) so pushed mtimes are safely in the past.
+    std::thread::sleep(Duration::from_millis(30));
+    a.sync()?;
+    assert!(
+        a.state().racy.is_empty(),
+        "files older than racy window shouldn't be racy"
+    );
+
+    let cache_path = w.tmp.path().join("a.state.base-tree.bin");
+    assert!(cache_path.is_file(), "base-tree.bin should be persisted beside state");
+    let mode = fs::metadata(&cache_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "base-tree.bin must be mode 0600");
+    assert_eq!(a.repo_opens(), 1);
+    assert!(a.has_open_repo());
+
+    // Drop the warm repo handle, then run an idle rescan: zero repo opens!
+    a.close_repo();
+    assert!(!a.has_open_repo());
+    a.request_rescan();
+    let st = a.sync()?;
+    assert_eq!(st, Stats::default());
+    assert_eq!(
+        a.repo_opens(),
+        1,
+        "idle rescan must hit base-tree.bin without opening repo"
+    );
+    assert!(!a.has_open_repo());
+
+    // Cold restart into a fresh Engine: full idle rescan opens repo 0 times!
+    drop(a);
+    let mut a = w.engine("a")?;
+    a.request_rescan();
+    let st = a.sync()?;
+    assert_eq!(st, Stats::default());
+    assert_eq!(a.repo_opens(), 0, "cold idle rescan must use persisted base-tree.bin");
+
+    // Corrupt base-tree.bin -> transparently detected, opens repo once, rebuilds 0600 cache.
+    drop(a);
+    let mut corrupt = fs::read(&cache_path)?;
+    corrupt[16] ^= 0xff;
+    fs::write(&cache_path, &corrupt)?;
+    let mut a = w.engine("a")?;
+    a.request_rescan();
+    a.sync()?;
+    assert_eq!(
+        a.repo_opens(),
+        1,
+        "corrupt base-tree.bin must trigger rebuild from repo"
+    );
+    assert_eq!(fs::metadata(&cache_path)?.permissions().mode() & 0o777, 0o600);
+
+    // After rebuild, a fresh engine hits the repaired cache with 0 repo opens.
+    drop(a);
+    let mut a = w.engine("a")?;
+    a.request_rescan();
+    a.sync()?;
+    assert_eq!(a.repo_opens(), 0);
+
+    // Tree-ID mismatch (save older cache, push new head from B, pull on A, restore older cache):
+    let old_cache = fs::read(&cache_path)?;
+    b.sync()?;
+    write(&db, "Work/from-b.txt", "remote\n");
+    b.notice([db.join("Work/from-b.txt")]);
+    b.sync()?;
+    a.sync()?;
+    assert_eq!(fs::read_to_string(da.join("Work/from-b.txt"))?, "remote\n");
+
+    drop(a);
+    fs::write(&cache_path, &old_cache)?;
+    let mut a = w.engine("a")?;
+    a.request_rescan();
+    a.sync()?;
+    assert_eq!(a.repo_opens(), 1, "tree-ID mismatch must trigger transparent rebuild");
+    assert_ne!(fs::read(&cache_path)?, old_cache);
+    Ok(())
+}
+
+#[test]
+fn warm_repo_reused_across_burst_pushes_and_trimmed_when_idle() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+
+    // Burst push 1: opens repo once and keeps it warm.
+    let f1 = write(&da, "burst/one.txt", "1\n");
+    a.notice([f1]);
+    assert_eq!(a.sync()?.pushed, 1);
+    assert_eq!(a.repo_opens(), 1);
+    assert!(a.has_open_repo());
+
+    // Burst push 2 & 3: reuse the warm indexed repo with zero reopens!
+    let f2 = write(&da, "burst/two.txt", "2\n");
+    a.notice([f2]);
+    assert_eq!(a.sync()?.pushed, 1);
+    assert_eq!(a.repo_opens(), 1, "burst push #2 must reuse warm repo");
+
+    let f3 = write(&da, "burst/three.txt", "3\n");
+    a.notice([f3]);
+    assert_eq!(a.sync()?.pushed, 1);
+    assert_eq!(a.repo_opens(), 1, "burst push #3 must reuse warm repo");
+
+    // Idle trim respects threshold and releases warm handle when elapsed.
+    assert!(!a.trim_idle_repo(Duration::from_secs(60)));
+    assert!(a.has_open_repo());
+    assert!(a.trim_idle_repo(Duration::ZERO));
+    assert!(!a.has_open_repo());
+    assert!(!a.trim_idle_repo(Duration::ZERO));
+
+    // Device B pulls all three burst commits cleanly.
+    b.sync()?;
+    assert_eq!(fs::read_to_string(db.join("burst/one.txt"))?, "1\n");
+    assert_eq!(fs::read_to_string(db.join("burst/two.txt"))?, "2\n");
+    assert_eq!(fs::read_to_string(db.join("burst/three.txt"))?, "3\n");
+
+    // Remote head advancement invalidates A's warm repo so A opens fresh index for B's push.
+    let f4 = write(&da, "burst/four.txt", "4\n");
+    a.notice([f4]);
+    a.sync()?;
+    assert!(a.has_open_repo());
+    let opens_before_remote = a.repo_opens();
+
+    b.sync()?;
+    let f5 = write(&db, "burst/five.txt", "5\n");
+    b.notice([f5]);
+    b.sync()?;
+
+    a.sync()?;
+    assert_eq!(
+        a.repo_opens(),
+        opens_before_remote + 1,
+        "remote head advance must reopen repo"
+    );
+    assert_eq!(fs::read_to_string(da.join("burst/five.txt"))?, "5\n");
+    Ok(())
+}

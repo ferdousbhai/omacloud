@@ -1819,6 +1819,23 @@ impl<S: IndexedFull> Repository<S> {
     }
 }
 
+impl Repository<IndexedFullStatus> {
+    /// Like [`Self::splice_tree`], also extending this repository's in-memory index
+    /// with the newly written packs so subsequent pushes/reads reuse it without
+    /// reloading `index/` from storage.
+    pub fn splice_tree_indexed<P: AsRef<Path>>(
+        &mut self,
+        root: Option<TreeId>,
+        edits: impl IntoIterator<Item = (P, TreeEdit)>,
+    ) -> RusticResult<TreeId> {
+        let (tree, packs) =
+            TreeSplicer::new_recording(self.dbe(), self.index(), self.config())?
+                .splice_with_packs(root, edits)?;
+        self.status.index.extend_packs(packs);
+        Ok(tree)
+    }
+}
+
 impl<S: IndexedFull> Repository<S> {
     /// Read a raw blob
     ///

@@ -8,6 +8,22 @@ use super::*;
 /// come back, but it isn't worth a request every poll.
 const REFUSED_WAIT: Duration = Duration::from_secs(300);
 
+/// How long to keep an opened repository index warm across burst pushes
+/// before dropping it and trimming idle allocator arenas.
+const REPO_IDLE_TRIM: Duration = Duration::from_secs(90);
+
+/// How often the daemon refreshes its runtime `status-cache.json` snapshot
+/// when nothing else moved (piggybacking on existing 30s bar-beat wakeups).
+const STATUS_CACHE_REFRESH: Duration = Duration::from_secs(45);
+
+struct StatusCacheGuard(PathBuf);
+
+impl Drop for StatusCacheGuard {
+    fn drop(&mut self) {
+        _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Why the daemon stopped.
 pub(super) enum Ended {
     /// Stopped cleanly on SIGINT/SIGTERM (e.g. `systemctl --user stop`).
@@ -179,6 +195,9 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         .then(|| alerts::Alerts::new((!paths.is_default()).then_some(paths.config.as_path())));
     let mut uploads = uploads::Uploads::new(&config.repo, poll);
     let mut bar = bar::Bar::new(&paths.data, paths.is_default());
+    let _status_cache_guard = StatusCacheGuard(paths.status_cache());
+    let mut status_cache_at: Option<Instant> = None;
+    let mut status_cache_dirty = true;
     engine.set_progress(Some(bar.progress_callback()));
     let mut storage_info: Option<bar::BarStorage> = paths
         .hosted()
@@ -271,6 +290,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     let choice = c.folders;
                     engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
                     folders_changed = true;
+                    status_cache_dirty = true;
                 }
             }
         }
@@ -532,6 +552,9 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             if moved != omacloud_core::Stats::default() || marker != seen_marker {
                 active_at = Instant::now();
             }
+            if moved != omacloud_core::Stats::default() || chosen {
+                status_cache_dirty = true;
+            }
             if moved.pushed > 0 {
                 if !chosen {
                     pace.spend(Instant::now());
@@ -656,6 +679,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                         if let Err(e) = engine.tidy(omacloud_core::VERSIONS_KEPT) {
                             warn!("letting old versions go: {e:#}");
                         }
+                        give_back_memory();
                     }
                 }
                 Synced::Incomplete | Synced::Failed => seen_marker = None,
@@ -691,10 +715,16 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     Err(e) => warn!("checking for a new bucket key: {e:#}"),
                 }
             }
+            // Keep `repo` warm briefly across burst pushes; only trim once idle.
+        }
+        if any_paused || refused {
+            if engine.repo_idle_for().is_some() {
+                engine.close_repo();
+                give_back_memory();
+            }
+        } else if engine.trim_idle_repo(REPO_IDLE_TRIM) {
             give_back_memory();
         }
-        // kept open by the hourly look at what syncs here, for a sync that didn't come
-        engine.close_repo();
         // check join requests on `changed` movement or periodic full sync (and held settings locally)
         if !any_paused && !refused {
             let requests_every = if marker.is_none() && !config.repo.is_remote() {
@@ -797,6 +827,13 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             synced_at: (synced_at > 0).then_some(synced_at),
             recent: recent.iter().cloned().collect(),
         });
+        // publish lightweight runtime status snapshot so `omacloud status --json`
+        // skips 15k-entry conflict walks & Chromium/Wi-Fi scans while the daemon runs
+        if status_cache_dirty || status_cache_at.is_none_or(|t| t.elapsed() >= STATUS_CACHE_REFRESH) {
+            write_status_cache(paths, config, &engine);
+            status_cache_at = Some(Instant::now());
+            status_cache_dirty = false;
+        }
         // a folder made in home: offer to sync it, once
         if let Some(a) = alerts.as_mut() {
             let synced: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
@@ -806,6 +843,12 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         let until = engine
             .next_noisy_due()
             .map_or(until, |due| due.max(Duration::from_secs(1)).min(until));
+        let until = engine.repo_idle_for().map_or(until, |idle| {
+            REPO_IDLE_TRIM
+                .saturating_sub(idle)
+                .max(Duration::from_secs(1))
+                .min(until)
+        });
         // wake at least once a bar beat, for the beat itself and the rest the loop looks at
         // (uploads, new folders, config and ignore reloads, the battery, an upgrade)
         let until = until.min(bar::AGAIN);

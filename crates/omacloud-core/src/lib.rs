@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod agents;
+pub(crate) mod base_cache;
 pub mod bucket;
 pub mod bucket_key;
 pub mod chromium;
@@ -18,6 +19,7 @@ pub mod ignore;
 pub mod inbox;
 pub mod merged;
 pub mod net;
+pub(crate) mod nm_dbus;
 pub mod repo;
 pub mod secrets;
 pub mod settings;

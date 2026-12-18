@@ -66,7 +66,7 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const page = await get("/");
 	assert.equal(page.status, 200);
 	const csp = page.headers.get("content-security-policy") ?? "";
-	for (const part of ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "manifest-src 'self'", "connect-src 'self' https:", "frame-ancestors 'none'"]) {
+	for (const part of ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "manifest-src 'self'", "connect-src 'self' https:", "frame-ancestors 'none'"]) {
 		assert.ok(csp.includes(part), part);
 	}
 	assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'|\*/);

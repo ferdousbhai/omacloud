@@ -127,7 +127,20 @@ pub(crate) struct TreeSplicer<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> {
 
 impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeSplicer<'a, BE, I> {
     pub(crate) fn new(be: &'a BE, index: &'a I, config: &'a ConfigFile) -> RusticResult<Self> {
-        let indexer = Indexer::new(be.clone()).into_shared();
+        Self::with_indexer(be, index, config, Indexer::new(be.clone()))
+    }
+
+    pub(crate) fn new_recording(be: &'a BE, index: &'a I, config: &'a ConfigFile) -> RusticResult<Self> {
+        Self::with_indexer(be, index, config, Indexer::new_recording(be.clone()))
+    }
+
+    fn with_indexer(
+        be: &'a BE,
+        index: &'a I,
+        config: &'a ConfigFile,
+        indexer: Indexer<BE>,
+    ) -> RusticResult<Self> {
+        let indexer = indexer.into_shared();
         let sizer = |tpe| PackSizer::from_config(config, tpe, index.total_size(tpe));
         let data = Packer::new(
             be.clone(),
@@ -158,6 +171,15 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeSplicer<'a, BE, I> {
         root: Option<TreeId>,
         edits: impl IntoIterator<Item = (impl AsRef<Path>, TreeEdit)>,
     ) -> RusticResult<TreeId> {
+        Ok(self.splice_with_packs(root, edits)?.0)
+    }
+
+    /// Like [`Self::splice`], also returning all index packs written during the splice.
+    pub(crate) fn splice_with_packs(
+        self,
+        root: Option<TreeId>,
+        edits: impl IntoIterator<Item = (impl AsRef<Path>, TreeEdit)>,
+    ) -> RusticResult<(TreeId, Vec<crate::repofile::indexfile::IndexPack>)> {
         // chunk and store file contents in parallel; the trees are built
         // sequentially afterwards
         let edits: Vec<(PathBuf, TreeEdit)> = edits
@@ -184,8 +206,10 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeSplicer<'a, BE, I> {
         };
         _ = self.data.finalize()?;
         _ = self.trees.finalize()?;
-        self.indexer.write().unwrap().finalize()?;
-        Ok(new_root)
+        let mut indexer = self.indexer.write().unwrap();
+        indexer.finalize()?;
+        let written = indexer.take_written();
+        Ok((new_root, written))
     }
 
     /// Returns `None` when the resulting directory is empty.
