@@ -14,7 +14,7 @@
 //! both stable strings a script branches on.
 //!
 //! Vendored from icloud-for-omarchy's `session/src/output.rs` (the generic
-//! parts), which mirrors cloud-mail's; keep them alike.
+//! parts), which mirrors cloudmail's; keep them alike.
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
