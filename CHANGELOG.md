@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.50 (2026-12-18)
+
+- Built-in OAuth 2.1 Streamable HTTP MCP server (`omacloud mcp`): bind loopback (`127.0.0.1:7432`) behind your own HTTPS tunnel (`tailscale funnel` or `cloudflared tunnel`) to chat directly with synced files from Gemini, Claude, Codex, or ChatGPT on your phone. Supports PKCE + DCR + CIMD, 10-minute one-time pairing codes (`omacloud mcp pair`), `--pair-only` / `--read-only` modes, instant revocation (`omacloud mcp revoke`), strict sandboxing to synced folders, and local Recall semantic/OCR search when installed.
+- Desktop app parity and UX polish: live sync progress, pause/resume, bar widget popover, tab indicators, zero-CLI conflict resolution, version history, preferences, and recovery flows.
+- Browser PWA (`omacloud.computer`): head-first fast open, 30-day version history, optional PIN-encrypted session unlock, file actions (rename/mkdir/delete/restore), and background WASM worker decoding with virtualized file lists.
+- Sync engine and efficiency upgrades: base-tree stat-cache, warm repo reuse, native D-Bus NetworkManager Wi-Fi reads, cached status, resumable pulls, compact, smoother moves/quotas, HTTP/2 + gzip, and reduced idle storage requests.
+- Pinned `install.sh` initial release fetch to `v0.0.50`.
+
 ## 0.0.49 (2026-12-15)
 
 - Automatic upgrade refreshes of `~/.agents/skills/omacloud/SKILL.md` now require an explicit opt-in

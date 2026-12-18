@@ -12,8 +12,8 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.49/install.sh &&
-  echo "5889348e76fb96bc0d091914bd2a534e8ce0f605bbb918bb0c49a35406f606d7  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.50/install.sh &&
+  echo "577cf519906f1475fe9a9e8842e3819498eb88377b4a88410fd4e4802463cc13  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer into its own temp file, verifies its SHA-256, and executes that same file. Pass `--with-skill` (or run `omacloud skill install` later) to register the coding-agent skill. Then open Omacloud (`Super+Space`, type Omacloud) or use the CLI.
