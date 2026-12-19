@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.53 (2026-12-19)
+
+- Revalidated every entry of local subtrees on browser and MCP delete and rename against folder excludes, `.omacloudignore`, hidden/symlink guards, and the synced base snapshot, preserving excluded, ignored, local-only, and locally modified files without moving excluded files into sync scope.
+- Replaced the OpenDAL, reqwest, and tokio networking stack with native `libcurl` HTTP and direct S3, Dropbox, and local storage backends, cutting dependency count and binary bloat.
+- Pinned `install.sh` initial release fetch to `v0.0.53`.
+
 ## 0.0.52 (2026-12-19)
 
 - Consolidated both hosted (`https://omacloud.computer/mcp`) and local (`omacloud mcp`) MCP servers from 9 tools to 6 (`list_files`, `read_file`, `search_files`, `file_history`, `write_file`, `manage_files`).
