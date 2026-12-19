@@ -149,12 +149,14 @@ export class Bucket {
 	}
 
 	// List objects under any raw prefix in the bucket (relative to bucket root).
-	async listRaw(prefix) {
+	async listRaw(prefix, startAfter, maxPages = Infinity) {
 		const clean = prefix ? `${prefix.replace(/^\/+|\/+$/g, "")}/` : "";
 		const names = [];
 		let token;
+		let pages = 0;
 		do {
 			const query = { "list-type": "2", prefix: clean };
+			if (startAfter && !token) query["start-after"] = startAfter;
 			if (token) query["continuation-token"] = token;
 			const response = await this.fetch(await this.url("", query));
 			const xml = await response.text();
@@ -164,7 +166,8 @@ export class Bucket {
 				if (name && !name.endsWith("/")) names.push({ name, modified });
 			}
 			token = said(xml.replace(/<Contents>[\s\S]*?<\/Contents>/g, ""), "NextContinuationToken") || undefined;
-		} while (token);
+			pages++;
+		} while (token && pages < maxPages);
 		return names;
 	}
 
@@ -190,12 +193,39 @@ export class Bucket {
 		}
 	}
 
-	// Fast head-first lookup: read only the highest signed head record to learn the latest snapshot id.
+	// Fast head-first lookup: jump straight to the latest head using `synced/<device>.json` +
+	// S3 `start-after` so accounts with tens of thousands of heads open in ~3 subrequests.
 	async latestHeadSnapshot() {
 		try {
-			const prefix = `${this.coordPrefix()}/heads`;
-			const entries = await this.listRaw(prefix);
-			const latest = highestSeqFile(entries.map((e) => e.name));
+			const coord = this.coordPrefix();
+			const prefix = `${coord}/heads`;
+			let maxSynced = 0;
+			try {
+				const syncedEntries = (await this.listRaw(`${coord}/synced`, undefined, 1))
+					.filter((e) => e.name.endsWith(".json"))
+					.slice(0, 16);
+				const seqs = await Promise.all(
+					syncedEntries.map(async (e) => {
+						try {
+							const v = JSON.parse(textDecoder.decode(await this.readRaw(`${coord}/synced/${e.name}`)));
+							return typeof v === "number" && Number.isFinite(v) ? v : 0;
+						} catch {
+							return 0;
+						}
+					}),
+				);
+				for (const s of seqs) if (s > maxSynced) maxSynced = s;
+			} catch {}
+
+			let latest = null;
+			if (maxSynced > 0) {
+				const startName = `${String(maxSynced).padStart(20, "0")}.json`;
+				const newer = await this.listRaw(prefix, `${prefix}/${startName}`, 2);
+				latest = highestSeqFile(newer.map((e) => e.name)) || startName;
+			} else {
+				const entries = await this.listRaw(prefix, undefined, 2);
+				latest = highestSeqFile(entries.map((e) => e.name));
+			}
 			if (!latest) return null;
 			const head = JSON.parse(textDecoder.decode(await this.readRaw(`${prefix}/${latest}`)));
 			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;

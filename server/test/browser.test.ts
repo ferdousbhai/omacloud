@@ -291,6 +291,47 @@ test("Bucket.changedMarker reads 32-byte coordination marker and returns null wh
 	}
 });
 
+test("Bucket.latestHeadSnapshot jumps past thousands of heads via synced/ + start-after", async () => {
+	const origFetch = globalThis.fetch;
+	const seenUrls: string[] = [];
+	const xml = (keys: string[]) =>
+		`<ListBucketResult>${keys.map((k) => `<Contents><Key>${k}</Key><LastModified>2026-12-19T00:00:00Z</LastModified></Contents>`).join("")}</ListBucketResult>`;
+	globalThis.fetch = (async (input: string | URL | Request) => {
+		const u = new URL(String(input));
+		seenUrls.push(u.href);
+		if (u.searchParams.get("list-type") === "2") {
+			const prefix = u.searchParams.get("prefix") ?? "";
+			if (prefix === "omacloud-coordination/synced/") {
+				return new Response(xml(["omacloud-coordination/synced/alarm.json", "omacloud-coordination/synced/thinkpad.json"]), { status: 200 });
+			}
+			if (prefix === "omacloud-coordination/heads/") {
+				assert.equal(u.searchParams.get("start-after"), "omacloud-coordination/heads/00000000000000023970.json");
+				return new Response(xml(["omacloud-coordination/heads/00000000000000023971.json"]), { status: 200 });
+			}
+		}
+		if (u.pathname.endsWith("/synced/alarm.json")) return new Response("23970", { status: 200 });
+		if (u.pathname.endsWith("/synced/thinkpad.json")) return new Response("23965", { status: 200 });
+		if (u.pathname.endsWith("/heads/00000000000000023971.json")) {
+			return new Response(JSON.stringify({ seq: 23971, snapshot: "snap-23971" }), { status: 200 });
+		}
+		return new Response("NotFound", { status: 404 });
+	}) as typeof fetch;
+	try {
+		const b = new Bucket({
+			endpoint: "https://example.r2.cloudflarestorage.com",
+			bucket: "my-bucket",
+			root: "",
+			region: "auto",
+			accessKeyId: "AKIA",
+			secretAccessKey: "secret",
+		});
+		assert.equal(await b.latestHeadSnapshot(), "snap-23971");
+		assert.equal(seenUrls.length, 5, "should only take 5 subrequests regardless of head count");
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
 test("PIN-wrapped session encrypts credentials cleanly and rejects wrong PIN", async () => {
 	const seed = new Uint8Array(32).map((_, i) => i + 1);
 	const found = { endpoint: "https://example.r2.cloudflarestorage.com", bucket: "b", key: "AKIA", secret: "super-secret-value", master: "{}" };

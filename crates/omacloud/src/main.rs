@@ -1607,8 +1607,16 @@ impl WebCode {
     }
 
     fn with_upload_for(paths: &Paths, valid: Duration) -> Result<(Config, Self)> {
+        Self::with_upload_opts(paths, valid, true)
+    }
+
+    fn with_upload_fast(paths: &Paths, valid: Duration) -> Result<(Config, Self)> {
+        Self::with_upload_opts(paths, valid, false)
+    }
+
+    fn with_upload_opts(paths: &Paths, valid: Duration, sync_first: bool) -> Result<(Config, Self)> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let (config, engine, mut code) = Self::read(paths)?;
+        let (config, engine, mut code) = Self::read_opts(paths, sync_first)?;
         let (seed, public) = omacloud_core::inbox::session_key();
         let until = (std::time::SystemTime::now() + valid)
             .duration_since(std::time::UNIX_EPOCH)
@@ -1622,14 +1630,21 @@ impl WebCode {
     }
 
     fn of(paths: &Paths) -> Result<(Config, Self)> {
-        let (config, _, code) = Self::read(paths)?;
+        let (config, _, code) = Self::read_opts(paths, true)?;
         Ok((config, code))
     }
 
-    fn read(paths: &Paths) -> Result<(Config, Engine, Self)> {
+    fn of_fast(paths: &Paths) -> Result<(Config, Self)> {
+        let (config, _, code) = Self::read_opts(paths, false)?;
+        Ok((config, code))
+    }
+
+    fn read_opts(paths: &Paths, sync_first: bool) -> Result<(Config, Engine, Self)> {
         let config = load(paths)?;
         let mut e = engine(paths, &config)?;
-        e.sync()?; // pick up any key rotation first
+        if sync_first {
+            e.sync()?; // pick up any key rotation first
+        }
         let (spec, secret, _) = e.repository()?;
         if !spec.supports_web_link() && !spec.is_gdrive() {
             return Err(not_in_a_browser(&spec).into());
@@ -2577,16 +2592,18 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
             };
             let normalized = normalize_mcp_pair_code(&raw_code)
                 .ok_or_else(|| fail::usage("enter the 8-character code shown in your browser (e.g. K7M4-P9X2)"))?;
+            let formatted = format!("{}-{}", &normalized[..4], &normalized[4..]);
+            eprintln!("Approving {formatted}…");
             let repo = load(paths)?.repo;
             let include_write = !read_only && repo.supports_web_link();
             let (_, web_code) = if include_write {
-                WebCode::with_upload_for(paths, MCP_UPLOAD_KEY_VALID)?
+                WebCode::with_upload_fast(paths, MCP_UPLOAD_KEY_VALID)?
             } else {
-                WebCode::of(paths)?
+                WebCode::of_fast(paths)?
             };
             let encoded = web_code.encode()?;
             let site = plan::site();
-            let client = loopback::http_client(Duration::from_secs(30))?;
+            let client = loopback::http_client(Duration::from_secs(45))?;
             let body = serde_json::json!({
                 "code": normalized,
                 "credential": encoded,
@@ -2599,7 +2616,7 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
                 .header("Content-Type", "application/json")
                 .body(body)
                 .send()
-                .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e}")))?;
+                .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e:#}")))?;
             let status = response.status();
             let said: Value = response
                 .text()

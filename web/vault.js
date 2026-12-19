@@ -69,7 +69,18 @@ export async function newestSnapshot(storage, decode, cache, opened) {
 			await opened;
 		}
 	}
-	const names = await storage.list("snapshots");
+	let names;
+	if (typeof storage.listed === "function") {
+		const listed = await storage.listed("snapshots");
+		if (listed.length > 20) {
+			listed.sort((a, b) => ts(b.modified) - ts(a.modified));
+			names = listed.slice(0, 20).map((f) => f.name);
+		} else {
+			names = listed.map((f) => f.name);
+		}
+	} else {
+		names = await storage.list("snapshots");
+	}
 	const present = new Set(names);
 	const unseen = [...present].filter((name) => !cache.has(name));
 	const stored = await each(unseen, (name) => storage.read(`snapshots/${name}`));
