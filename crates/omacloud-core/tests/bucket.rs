@@ -210,7 +210,12 @@ fn handle_conn(
             .split_once('/')
             .map(|(_, k)| percent_decode(k))
             .unwrap_or_default();
-        log.lock().unwrap().push((method.to_string(), key.clone()));
+        let logged = if key.is_empty() && !query_raw.is_empty() {
+            format!("?{query_raw}")
+        } else {
+            key.clone()
+        };
+        log.lock().unwrap().push((method.to_string(), logged));
         let ok = match method {
             "PUT" => {
                 let mut map = store.lock().unwrap();
@@ -620,5 +625,64 @@ fn deleted_heads_are_passed_over_but_not_after_a_known_one() -> Result<()> {
     // one joining takes the latest, and reads the rest as kept
     let mut fresh = omacloud_core::HeadTracker::default();
     assert_eq!(fresh.advance(c.as_ref(), &chain)?.map(|h| h.seq), Some(6));
+    Ok(())
+}
+
+/// A fresh BucketCoordinator uses `synced/` + S3 `start-after` to jump right
+/// to the tail of `heads/` instead of paginating from seq 1, and falls back
+/// cleanly if `synced/` points past existing heads.
+#[test]
+fn fresh_head_lookup_starts_after_synced_and_falls_back_if_stale() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let t = tmp.path();
+    let repo = repo_in(t);
+    let s3 = FakeS3::start()?;
+    let ka = key();
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    for n in 1..=5 {
+        fs::write(t.join(format!("A/{n}.txt")), "x")?;
+        a.notice([format!("{n}.txt").into()]);
+        a.sync()?;
+    }
+
+    // Fresh coordinator asking for head() starts after synced seq 5.
+    s3.requests.lock().unwrap().clear();
+    let fresh = s3.coordinator()?;
+    assert_eq!(fresh.head()?.map(|h| h.seq), Some(5));
+    let head_lists = || -> Vec<BTreeMap<String, String>> {
+        s3.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(m, k)| {
+                let q = (m == "GET").then(|| k.strip_prefix('?'))??;
+                let parsed = parse_query(q);
+                (parsed.get("prefix").map(String::as_str) == Some("coordination/heads/")).then_some(parsed)
+            })
+            .collect()
+    };
+    let lists = head_lists();
+    assert_eq!(lists.len(), 1, "expected single start-after heads list: {lists:?}");
+    assert_eq!(
+        lists[0].get("start-after").map(String::as_str),
+        Some("coordination/heads/00000000000000000005.json")
+    );
+
+    // Asking for since(3) on a fresh coordinator starts after seq 3 (never seq 1).
+    s3.requests.lock().unwrap().clear();
+    let seqs: Vec<u64> = s3.coordinator()?.since(3)?.into_iter().map(|h| h.seq).collect();
+    assert_eq!(seqs, [4, 5]);
+    let lists = head_lists();
+    assert!(
+        lists.iter().any(|q| {
+            q.get("start-after").map(String::as_str) == Some("coordination/heads/00000000000000000003.json")
+        }),
+        "expected start-after=3 in {lists:?}"
+    );
+
+    // A stale or forged synced pointer past the real tip falls back to full list.
+    s3.put_raw("synced/ghost.json", b"99999".to_vec());
+    assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(5));
     Ok(())
 }

@@ -547,17 +547,76 @@ impl BucketCoordinator {
             .collect())
     }
 
+    fn supports_start_after(&self) -> bool {
+        self.op.info().capability().list_with_start_after
+    }
+
     /// The entries a listing finds in a log, by seq: only names as entries
-    /// are written count.
-    fn listing(&self, kind: &'static str) -> Result<BTreeSet<u64>> {
-        Ok(self
-            .names(kind)?
-            .iter()
-            .filter_map(|n| {
+    /// are written count. When `after` is given and the backend supports
+    /// `start_after`, skip entries at or below `after`.
+    fn listing_after(&self, kind: &'static str, after: Option<u64>) -> Result<BTreeSet<u64>> {
+        let dir = format!("{kind}/");
+        let entries = match after {
+            Some(seq) if self.supports_start_after() => self.op.list_options(
+                &dir,
+                options::ListOptions {
+                    start_after: Some(Self::key(kind, seq)),
+                    ..Default::default()
+                },
+            ),
+            _ => self.op.list(&dir),
+        };
+        let entries = match entries {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(e) => return Err(e).with_context(|| format!("listing {kind}")),
+        };
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.metadata().is_file())
+            .filter_map(|e| {
+                let n = e.name();
                 let seq = n.strip_suffix(".json")?.parse::<u64>().ok()?;
-                (crate::head::seq_filename(seq) == *n).then_some(seq)
+                (crate::head::seq_filename(seq) == n).then_some(seq)
             })
             .collect())
+    }
+
+    fn listing(&self, kind: &'static str) -> Result<BTreeSet<u64>> {
+        self.listing_after(kind, None)
+    }
+
+    /// Find the newest head seq without paginating the entire `heads/` log:
+    /// read `synced/` (one tiny entry per device) and list `heads/` starting
+    /// after `max(synced)`. Falls back to a full listing if `start_after` is
+    /// unsupported or the synced hint is stale/empty.
+    fn last_head_seq(&self) -> Result<u64> {
+        if self.supports_start_after()
+            && let Some(hint) = self
+                .synced()
+                .ok()
+                .and_then(|m| m.values().copied().max())
+                .filter(|&h| h > 0)
+        {
+            let tail = self.listing_after(HEADS, Some(hint))?;
+            if let Some(&last) = tail.last() {
+                _ = self.heads_from.lock().unwrap().get_or_insert(last);
+                return Ok(last);
+            }
+            match self.op.stat(&Self::key(HEADS, hint)) {
+                Ok(_) => {
+                    _ = self.heads_from.lock().unwrap().get_or_insert(hint);
+                    return Ok(hint);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("checking synced head"),
+            }
+        }
+        let seqs = self.listing(HEADS)?;
+        let last = seqs.last().copied().unwrap_or(0);
+        _ = self.heads_from.lock().unwrap().get_or_insert(last);
+        *self.heads_listed.lock().unwrap() = Some(seqs);
+        Ok(last)
     }
 
     /// The last seq in a log: listed once, then probed forward. A log other
@@ -577,13 +636,11 @@ impl BucketCoordinator {
         }
         let mut seq = match known {
             Some(s) => s,
+            None if kind == HEADS => self.last_head_seq()?,
             None => {
                 let seqs = self.listing(kind)?;
                 let last = seqs.last().copied().unwrap_or(0);
-                if kind == HEADS {
-                    _ = self.heads_from.lock().unwrap().get_or_insert(last);
-                    *self.heads_listed.lock().unwrap() = Some(seqs);
-                } else if last > seqs.len() as u64 {
+                if last > seqs.len() as u64 {
                     bail!(
                         "the bucket's {kind} log has gaps: entry {last} among {} entries",
                         seqs.len()
@@ -621,7 +678,19 @@ impl BucketCoordinator {
         let end = self.last_seq(HEADS)?;
         let listed = after < self.heads_from.lock().unwrap().unwrap_or(end);
         let seqs: Vec<u64> = if listed {
-            self.heads_listing(end)?.range(after + 1..=end).copied().collect()
+            if after > 0 && self.supports_start_after() {
+                let cached = self.heads_listed.lock().unwrap().clone();
+                match cached.filter(|l| l.last() == Some(&end)) {
+                    Some(l) => l.range(after + 1..=end).copied().collect(),
+                    None => self
+                        .listing_after(HEADS, Some(after))?
+                        .into_iter()
+                        .filter(|&s| s <= end)
+                        .collect(),
+                }
+            } else {
+                self.heads_listing(end)?.range(after + 1..=end).copied().collect()
+            }
         } else {
             (after + 1..=end).collect()
         };

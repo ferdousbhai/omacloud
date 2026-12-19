@@ -8,7 +8,7 @@ An account stores a plain restic repository plus signed coordination records und
 
 Files are written via [rustic_core](https://github.com/rustic-rs/rustic_core) (`repo.rs`): AES-256-CTR + Poly1305-AES encryption of contents, names, and directory trees, deduplicated into snapshots. Two patches (`vendor/rustic_core/OMACLOUD.md`) keep repositories restic-compatible: Padmé pack padding (reduces size leakage) and `splice_tree` (rewrites one subtree without re-walking home). `omacloud export [--to <dir>]` enables full restore with plain `restic` or `rustic` (rclone for Drive/Dropbox).
 
-**Retention and tidying (`Engine::tidy`, `sync.rs`):** 30 days (all versions for 24h, hourly for 7d, daily to 30d). Once daily, the lowest-key member standing on a version from the last 30 days (or lowest overall if none is) forgets expired snapshots (always keeping every member's `synced` head and the window-opening snapshot), deletes forgotten heads below every member's `synced` floor, and runs rustic's lock-free two-phase prune (packs < 1 day old are untouched; packs marked for deletion wait 7 days).
+**Retention and tidying (`Engine::tidy`, `sync.rs`):** 30 days (all versions for 24h, hourly for 7d, daily to 30d). Once daily, the lowest-key member standing on a version from the last 48 hours (or lowest overall if none is, with a 72-hour overdue takeover if the elected tidier misses cleanup) forgets expired snapshots (always keeping every member's `synced` head and the window-opening snapshot), deletes forgotten heads below every member's `synced` floor (any member also clears large orphan backlogs >= 500 heads), and runs rustic's lock-free two-phase prune (packs < 1 day old are untouched; packs marked for deletion wait 7 days).
 
 ## Keys
 

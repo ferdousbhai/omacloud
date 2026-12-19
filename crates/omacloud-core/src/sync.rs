@@ -130,6 +130,21 @@ fn settled(dir: &Path) -> Vec<Settled> {
 /// pull replaced or deleted settings.
 const KEEP_BACKUPS: usize = 100;
 
+/// How recently a device must have synced to stay the elected tidier.
+/// Shorter than [`crate::VERSIONS_KEPT`] (30 days) so a powered-off computer
+/// stops blocking active ones from tidying.
+const TIDIER_ACTIVE: Duration = Duration::from_secs(48 * 3600);
+
+/// If un-thinned or expired non-standing snapshots older than this remain,
+/// another active member steps in even when the lowest-key member synced
+/// recently (e.g., woke briefly without finishing tidy, or runs an older binary).
+const TIDIER_OVERDUE: Duration = Duration::from_secs(72 * 3600);
+
+/// Orphaned heads (snapshot already gone, below every member's `synced`
+/// floor) threshold at which any member cleans them from coordination even
+/// when it isn't the elected tidier.
+const OVERDUE_ORPHAN_HEADS: usize = 500;
+
 /// Files larger than this come after all the smaller ones in a pull.
 const BIG_FILE: u64 = 1 << 20;
 /// Concurrent fetches during a pull; they wait on the network, not the CPU.
@@ -3393,28 +3408,17 @@ impl Engine {
         self.opened = None;
         let repo = self.open_repo()?;
         let snaps = repo.get_all_snapshots()?;
-        let cutoff = Timestamp::now() - jiff::SignedDuration::try_from(keep)?;
-        // the member with the lowest key among those that synced within the
-        // window tidies: one no longer used, but never removed, doesn't stop
-        // it for good
-        let synced_lately = |device: &String| {
-            standing_on
-                .get(device)
-                .and_then(|id| snaps.iter().find(|s| snapshot_hex(&s.id) == *id))
-                .is_some_and(|s| s.time.timestamp() >= cutoff)
-        };
-        let tidier = members
-            .keys()
-            .find(|d| synced_lately(d))
-            .or_else(|| members.keys().next());
-        if !force_here && tidier != Some(&me) {
-            // the tidier deletes the heads of versions gone; this history
-            // lets them go too
-            let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
-            let gone = self.heads_let_go(&self.history, &synced, &kept);
-            self.forget_history(&gone);
-            return Ok(None);
-        }
+        let now = Timestamp::now();
+        let cutoff = now - jiff::SignedDuration::try_from(keep)?;
+        let snap_times: BTreeMap<String, Timestamp> = snaps
+            .iter()
+            .map(|s| (snapshot_hex(&s.id), s.time.timestamp()))
+            .collect();
+        // the member with the lowest key among those that synced recently
+        // tidies: a computer powered off for days (or never removed) stops
+        // blocking active ones instead of stalling cleanup for the full window
+        let tidier_cutoff = now - jiff::SignedDuration::try_from(keep.min(TIDIER_ACTIVE))?;
+        let tidier = choose_tidier(&members, &standing_on, &snap_times, tidier_cutoff);
         // the versions the members stand on stay, so a computer away for
         // months picks up where it left off
         let mut standing: BTreeSet<String> = standing_on.into_values().collect();
@@ -3444,7 +3448,24 @@ impl Engine {
                 (id, s.time.timestamp().as_second(), at)
             })
             .collect();
-        let thin = thinned(&dated, Timestamp::now().as_second(), cutoff.as_second());
+        let thin = thinned(&dated, now.as_second(), cutoff.as_second());
+        let tidier_overdue = has_overdue_snapshots(&snap_times, &old, &thin, &standing, now, keep)?;
+        if !force_here && tidier != Some(&me) && !tidier_overdue {
+            // the tidier deletes the heads of versions gone; this history
+            // lets them go too, and clears a large orphan backlog left behind
+            // by an older tidier before `forget_heads`
+            let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
+            let gone = self.heads_let_go(&self.history, &synced, &kept);
+            if gone.len() >= OVERDUE_ORPHAN_HEADS {
+                match self.coord.forget_heads(&gone) {
+                    Ok(()) => self.forget_history(&gone),
+                    Err(e) => warn!("deleting the heads of versions let go: {e:#}"),
+                }
+            } else {
+                self.forget_history(&gone);
+            }
+            return Ok(None);
+        }
         let gone: Vec<_> = snaps
             .iter()
             .filter(|s| {
@@ -3736,6 +3757,18 @@ impl Engine {
     /// knows: those kept here, and what came after them, fetched. All of it
     /// is checked again, which costs no request.
     fn verified_history(&mut self) -> Result<Vec<Head>> {
+        if !self.state.logs.is_empty() {
+            let logs = self.coord.look_ahead(&self.state.logs)?;
+            if !logs.is_empty() {
+                self.state.logs = logs;
+            }
+        }
+        let res = self.verified_history_inner();
+        self.coord.look_again();
+        res
+    }
+
+    fn verified_history_inner(&mut self) -> Result<Vec<Head>> {
         self.state.devices.advance(self.coord.as_ref())?;
         self.ensure_key()?;
         let Some(known) = self.advance_heads()? else {
@@ -6145,9 +6178,128 @@ fn thinned(snaps: &[(String, i64, Option<usize>)], now: i64, cutoff: i64) -> BTr
         .collect()
 }
 
+/// Pick the tidier: lowest-pubkey member whose standing snapshot is at least
+/// `active_cutoff`, else lowest-pubkey member overall.
+fn choose_tidier<'a, V>(
+    members: &'a BTreeMap<String, V>,
+    standing_on: &BTreeMap<String, String>,
+    snap_times: &BTreeMap<String, Timestamp>,
+    active_cutoff: Timestamp,
+) -> Option<&'a String> {
+    let active = |device: &String| {
+        standing_on
+            .get(device)
+            .and_then(|id| snap_times.get(id))
+            .is_some_and(|&t| t >= active_cutoff)
+    };
+    members.keys().find(|d| active(d)).or_else(|| members.keys().next())
+}
+
+/// Whether un-thinned or expired non-standing snapshots older than
+/// [`TIDIER_OVERDUE`] remain, indicating the elected tidier missed cleanup.
+fn has_overdue_snapshots(
+    snap_times: &BTreeMap<String, Timestamp>,
+    old: &BTreeSet<String>,
+    thin: &BTreeSet<String>,
+    standing: &BTreeSet<String>,
+    now: Timestamp,
+    keep: Duration,
+) -> Result<bool> {
+    if keep < TIDIER_OVERDUE {
+        return Ok(false);
+    }
+    let overdue_cutoff = now - jiff::SignedDuration::try_from(TIDIER_OVERDUE)?;
+    Ok(snap_times
+        .iter()
+        .any(|(id, &t)| t < overdue_cutoff && (old.contains(id) || thin.contains(id)) && !standing.contains(id)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidier_hands_off_when_lowest_key_member_is_offline_past_active_window() -> Result<()> {
+        let now = Timestamp::from_second(1_800_000_000)?;
+        let hours_ago = |h: i64| Timestamp::from_second(now.as_second() - h * 3600).unwrap();
+        let members = BTreeMap::from([
+            ("022c".to_string(), ()),
+            ("33af".to_string(), ()),
+            ("6054".to_string(), ()),
+        ]);
+        let standing_on = BTreeMap::from([
+            ("022c".to_string(), "s-old".to_string()),
+            ("33af".to_string(), "s-old".to_string()),
+            ("6054".to_string(), "s-now".to_string()),
+        ]);
+        let active_cutoff = now - jiff::SignedDuration::try_from(TIDIER_ACTIVE)?;
+
+        // Lowest-key member synced 7 days ago (< 30d retention, > 48h active):
+        // active higher-key member takes over instead of stalling for 30 days.
+        let times = BTreeMap::from([
+            ("s-old".to_string(), hours_ago(7 * 24)),
+            ("s-now".to_string(), hours_ago(1)),
+        ]);
+        assert_eq!(
+            choose_tidier(&members, &standing_on, &times, active_cutoff).map(String::as_str),
+            Some("6054")
+        );
+
+        // Once lowest-key member is active within 48h, it stays tidier.
+        let both_active = BTreeMap::from([
+            ("s-old".to_string(), hours_ago(12)),
+            ("s-now".to_string(), hours_ago(1)),
+        ]);
+        assert_eq!(
+            choose_tidier(&members, &standing_on, &both_active, active_cutoff).map(String::as_str),
+            Some("022c")
+        );
+
+        // If nobody synced within 48h, fall back to lowest key overall.
+        let all_idle = BTreeMap::from([
+            ("s-old".to_string(), hours_ago(7 * 24)),
+            ("s-now".to_string(), hours_ago(5 * 24)),
+        ]);
+        assert_eq!(
+            choose_tidier(&members, &standing_on, &all_idle, active_cutoff).map(String::as_str),
+            Some("022c")
+        );
+
+        // Overdue takeover: triggers past 72h for non-standing thinned/old snaps only.
+        let old = BTreeSet::new();
+        let thin = BTreeSet::from(["s-71h".to_string(), "s-73h".to_string()]);
+        let snap_times = BTreeMap::from([
+            ("s-71h".to_string(), hours_ago(71)),
+            ("s-73h".to_string(), hours_ago(73)),
+        ]);
+        assert!(!has_overdue_snapshots(
+            &snap_times,
+            &old,
+            &thin,
+            &BTreeSet::new(),
+            now,
+            Duration::ZERO
+        )?);
+        assert!(has_overdue_snapshots(
+            &snap_times,
+            &old,
+            &thin,
+            &BTreeSet::new(),
+            now,
+            crate::VERSIONS_KEPT
+        )?);
+        // Standing snapshots never trigger overdue takeover.
+        let standing = BTreeSet::from(["s-73h".to_string()]);
+        assert!(!has_overdue_snapshots(
+            &snap_times,
+            &old,
+            &thin,
+            &standing,
+            now,
+            crate::VERSIONS_KEPT
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn older_versions_thin_to_one_an_hour_then_one_a_day() {
