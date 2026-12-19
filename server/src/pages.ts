@@ -246,7 +246,7 @@ computers, how to set up a new Omarchy computer like their old one, or how to ch
 The computer encrypts all data before it stores the data. The storage provider cannot read it.
 Omacloud runs on Omarchy (Arch Linux, x86_64 and aarch64). It is a GTK app and the \`omacloud\`
 command line tool. Omacloud is open source (MIT), and free with the person's own storage. Install it with this command:
-\`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.51/install.sh && echo "e4dbd041ac9ea15b95b04c804506968b138ad2df6860bf476135581e41e03e00  $f" | sha256sum -c && bash "$f"'\`
+\`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.52/install.sh && echo "1db2932d470b6384362fe5e9b1b700f729e05c0e9fed48ee22ab9c046a98221d  $f" | sha256sum -c && bash "$f"'\`
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is correct. Where the package repository of Omarchy has
 Omacloud, \`omarchy pkg add omacloud\` installs it too. Then \`omacloud init --provider omacloud\` sets up on
 storage at Omacloud, free up to 1 GB (\`omacloud subscribe --plan 100gb\` opens the payment page for more), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a

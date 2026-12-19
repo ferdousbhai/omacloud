@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.52 (2026-12-19)
+
+- Consolidated both hosted (`https://omacloud.computer/mcp`) and local (`omacloud mcp`) MCP servers from 9 tools to 6 (`list_files`, `read_file`, `search_files`, `file_history`, `write_file`, `manage_files`).
+- Bounded coordination `heads/` and `state.heads.jsonl` to kept snapshots (~200-270 objects in steady state instead of growing unboundedly behind dormant devices): tidier election hands off past 48h offline (with 72h overdue takeover and 500-head chunked orphan cleanup), and waking devices cross tidy gaps cleanly when the tip is signed by a current member while still refusing rollbacks, forks, contiguous hash mismatches, and gaps ending on removed devices.
+- Cut R2 Class A listing overhead on warm syncs, web reader opens, and remote MCP calls by carrying an untrusted `h=<seq>` tip hint in `changed` (0 Class A `ListObjectsV2` calls on steady-state syncs and MCP lookups; falls back cleanly to `synced/` + S3 `start-after`).
+- Fast `omacloud mcp approve`: skips full blocking `sync()` before posting the approval envelope and prints immediate progress.
+- Pinned `install.sh` initial release fetch to `v0.0.52`.
+
 ## 0.0.51 (2026-12-18)
 
 - Hosted remote MCP (`https://omacloud.computer/mcp`): connect Claude (web, mobile, Claude Code), Gemini (web, mobile, Gemini CLI), and Codex / ChatGPT directly to encrypted R2, Dropbox, Google Drive, or S3 storage in WASM even when all computers are offline, with split-key OAuth 2.1 tokens (zero vault keys stored at rest in D1), signed inbox writes, and self-serve revocation at `/mcp/manage`.
