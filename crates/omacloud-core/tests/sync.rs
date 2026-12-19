@@ -958,8 +958,9 @@ fn a_computer_away_keeps_the_version_it_stands_on() -> Result<()> {
     } else {
         assert_eq!(b.tidy_at_once(Duration::ZERO)?, Some(1));
     }
-    // its head stays: `b` takes every head after the one it stands on
-    assert_eq!(seqs(w.coord.as_ref())?, [1, 2, 3]);
+    // `v2` and its head both go even while `b` sleeps on head 1: `b`'s own
+    // standing snapshot/head stays and `b` crosses the tidy gap cleanly on wake
+    assert_eq!(seqs(w.coord.as_ref())?, [1, 3]);
     let mut b = w.engine("b")?;
     b.sync()?;
     assert_eq!(fs::read_to_string(w.dir("b").join(&f))?, "v3\n");

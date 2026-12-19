@@ -326,7 +326,38 @@ test("Bucket.latestHeadSnapshot jumps past thousands of heads via synced/ + star
 			secretAccessKey: "secret",
 		});
 		assert.equal(await b.latestHeadSnapshot(), "snap-23971");
-		assert.equal(seenUrls.length, 5, "should only take 5 subrequests regardless of head count");
+		assert.equal(seenUrls.length, 6, "changed probe + synced/ + start-after takes 6 subrequests");
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("Bucket.latestHeadSnapshot uses changed h=<seq> hint with zero ListObjectsV2 calls", async () => {
+	const origFetch = globalThis.fetch;
+	const seenUrls: string[] = [];
+	globalThis.fetch = (async (input: string | URL | Request) => {
+		const u = new URL(String(input));
+		seenUrls.push(u.href);
+		assert.notEqual(u.searchParams.get("list-type"), "2", "hinted changed should skip ListObjectsV2");
+		if (u.pathname.endsWith("/omacloud-coordination/changed")) {
+			return new Response("0123456789abcdef h=23972", { status: 200 });
+		}
+		if (u.pathname.endsWith("/heads/00000000000000023972.json")) {
+			return new Response(JSON.stringify({ seq: 23972, snapshot: "snap-23972" }), { status: 200 });
+		}
+		return new Response("NotFound", { status: 404 });
+	}) as typeof fetch;
+	try {
+		const b = new Bucket({
+			endpoint: "https://example.r2.cloudflarestorage.com",
+			bucket: "my-bucket",
+			root: "",
+			region: "auto",
+			accessKeyId: "AKIA",
+			secretAccessKey: "secret",
+		});
+		assert.equal(await b.latestHeadSnapshot(), "snap-23972");
+		assert.equal(seenUrls.length, 3, "changed + hinted head + next-head check = 3 Class B GETs");
 	} finally {
 		globalThis.fetch = origFetch;
 	}

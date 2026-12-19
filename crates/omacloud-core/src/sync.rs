@@ -140,10 +140,13 @@ const TIDIER_ACTIVE: Duration = Duration::from_secs(48 * 3600);
 /// recently (e.g., woke briefly without finishing tidy, or runs an older binary).
 const TIDIER_OVERDUE: Duration = Duration::from_secs(72 * 3600);
 
-/// Orphaned heads (snapshot already gone, below every member's `synced`
-/// floor) threshold at which any member cleans them from coordination even
-/// when it isn't the elected tidier.
+/// Orphaned heads (snapshot already gone, safe to drop) threshold at which
+/// any member cleans them from coordination even when it isn't the elected tidier.
 const OVERDUE_ORPHAN_HEADS: usize = 500;
+
+/// Maximum heads deleted per `forget_heads` batch so cleaning a large legacy
+/// backlog persists local history progress incrementally if interrupted.
+const FORGET_HEADS_CHUNK: usize = 500;
 
 /// Files larger than this come after all the smaller ones in a pull.
 const BIG_FILE: u64 = 1 << 20;
@@ -3457,10 +3460,7 @@ impl Engine {
             let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
             let gone = self.heads_let_go(&self.history, &synced, &kept);
             if gone.len() >= OVERDUE_ORPHAN_HEADS {
-                match self.coord.forget_heads(&gone) {
-                    Ok(()) => self.forget_history(&gone),
-                    Err(e) => warn!("deleting the heads of versions let go: {e:#}"),
-                }
+                self.forget_heads_chunked(&gone);
             } else {
                 self.forget_history(&gone);
             }
@@ -3489,11 +3489,7 @@ impl Engine {
             .collect();
         let forgotten = self.heads_let_go(&self.history, &synced, &kept);
         if !forgotten.is_empty() {
-            // best effort: the next tidy tries again
-            match self.coord.forget_heads(&forgotten) {
-                Ok(()) => self.forget_history(&forgotten),
-                Err(e) => warn!("deleting the heads of versions let go: {e:#}"),
-            }
+            self.forget_heads_chunked(&forgotten);
         }
         // packs written in the last day may be a push still underway; packs
         // marked for deletion wait a week, for a computer reusing their data
@@ -3513,23 +3509,33 @@ impl Engine {
     }
 
     /// The heads of `history` whose versions aren't `kept` (let go now, or
-    /// before), or that nothing vouches for ([`Self::vouched_for`]), below
-    /// where every member stands: a computer takes each head after the one
-    /// it knows, linked to the one before, and refuses one that's missing
-    /// (docs/design.md, Coordination).
+    /// before), or that nothing vouches for ([`Self::vouched_for`]).
+    ///
+    /// When the latest head is signed by a current member, waking devices can
+    /// cross tidy gaps (docs/design.md, Coordination), so any forgotten head
+    /// strictly below `latest` can go instead of accumulating behind dormant
+    /// devices. When the latest head was signed by a since-removed device,
+    /// keep everything at or above `min(synced)` until a current member pushes
+    /// next so active devices still verify a contiguous chain.
     fn heads_let_go(&self, history: &[Head], synced: &BTreeMap<String, u64>, kept: &BTreeSet<String>) -> Vec<u64> {
-        let latest = history.last().map_or(0, |h| h.seq);
-        // a member that never said where it stands keeps them all
-        let floor = self
-            .state
-            .devices
-            .members()
-            .valid
-            .keys()
-            .map(|d| synced.get(d).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0)
-            .min(latest);
+        let Some(tip) = history.last() else {
+            return Vec::new();
+        };
+        let latest = tip.seq;
+        let tip_is_member = self.state.devices.is_valid_at(&tip.device, self.state.devices.len());
+        let floor = if tip_is_member {
+            latest
+        } else {
+            self.state
+                .devices
+                .members()
+                .valid
+                .keys()
+                .map(|d| synced.get(d).copied().unwrap_or(0))
+                .min()
+                .unwrap_or(0)
+                .min(latest)
+        };
         let vouched: BTreeSet<u64> = self.vouched_for(history).iter().map(|h| h.seq).collect();
         history
             .iter()
@@ -3537,6 +3543,19 @@ impl Engine {
             .filter(|h| !vouched.contains(&h.seq) || self.snapshot_now(h).is_none_or(|id| !kept.contains(&id)))
             .map(|h| h.seq)
             .collect()
+    }
+
+    fn forget_heads_chunked(&mut self, seqs: &[u64]) {
+        // best effort: the next tidy tries any remaining chunks again
+        for chunk in seqs.chunks(FORGET_HEADS_CHUNK) {
+            match self.coord.forget_heads(chunk) {
+                Ok(()) => self.forget_history(chunk),
+                Err(e) => {
+                    warn!("deleting the heads of versions let go: {e:#}");
+                    break;
+                }
+            }
+        }
     }
 
     fn forget_history(&mut self, seqs: &[u64]) {

@@ -71,6 +71,18 @@ pub(crate) fn nonce() -> Vec<u8> {
     hex::encode(rand::random::<[u8; 16]>()).into_bytes()
 }
 
+/// Extract the optional `h=<seq>` head-tip hint from a `changed` marker.
+/// Older clients write a plain hex nonce without `h=`; this is an untrusted
+/// lookup hint only (every head is still cryptographically verified).
+fn parse_head_hint(marker: &str) -> Option<u64> {
+    marker
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("h="))?
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
 /// An OpenDAL operator for `scheme` with `options`, on Omacloud's HTTP
 /// client (`net.rs`) and with a deadline on every request.
 fn operator(scheme: &str, options: BTreeMap<String, String>, what: &str) -> Result<opendal::Operator> {
@@ -405,12 +417,9 @@ pub struct BucketCoordinator {
     /// Logs [`Coordinator::look_ahead`] found the end of and nothing read
     /// since: the next read takes that end instead of looking again.
     fresh: Mutex<HashSet<&'static str>>,
-    /// Where the heads ended when this first looked, or the last head it
-    /// deleted. Heads after it are read by number: a computer reads there
-    /// after the head it knows, which tidying never deletes. Before it,
-    /// tidying may have, so reading goes by a listing.
-    heads_from: Mutex<Option<u64>>,
-    /// The heads the last listing found.
+    /// The heads a `start_after` tail listing found: `(after, seqs)`.
+    heads_tail: Mutex<Option<(u64, BTreeSet<u64>)>>,
+    /// The heads the last full listing found.
     heads_listed: Mutex<Option<BTreeSet<u64>>>,
     /// The change marker as last written here, until asked for.
     touched: Mutex<Option<String>>,
@@ -432,7 +441,7 @@ impl BucketCoordinator {
             once: Operator::new(once)?,
             last: Mutex::new(HashMap::new()),
             fresh: Mutex::new(HashSet::new()),
-            heads_from: Mutex::new(None),
+            heads_tail: Mutex::new(None),
             heads_listed: Mutex::new(None),
             touched: Mutex::new(None),
         })
@@ -524,14 +533,38 @@ impl BucketCoordinator {
         Ok(())
     }
 
-    /// Something was written: rewrite `changed` so idle devices look. A
-    /// failure only delays them until their next full sync.
+    /// Something was written: rewrite `changed` so idle devices look. When
+    /// the latest head seq is known, carry `h=<seq>` as an untrusted lookup
+    /// hint so active peers avoid Class A `ListObjectsV2` calls on steady-state
+    /// syncs while still discovering tips past tidy gaps.
     fn touch(&self) {
-        let mark = nonce();
+        let head = self.last.lock().unwrap().get(HEADS).copied().filter(|&s| s > 0);
+        let mark = match head {
+            Some(seq) => format!("{} h={seq}", hex::encode(rand::random::<[u8; 16]>())).into_bytes(),
+            None => nonce(),
+        };
         match self.op.write(CHANGED, mark.clone()) {
             Ok(_) => *self.touched.lock().unwrap() = String::from_utf8(mark).ok(),
             Err(e) => log::warn!("marking a change: {e}"),
         }
+    }
+
+    fn head_hint_from_changed(&self) -> Option<u64> {
+        let marker = self.marker().ok().flatten()?;
+        parse_head_hint(&marker)
+    }
+
+    /// Walk forward from `start` via cheap Class B `HEAD` probes while
+    /// consecutive entries exist.
+    fn probe_forward(&self, kind: &'static str, mut seq: u64) -> Result<u64> {
+        while let Some(next) = seq.checked_add(1) {
+            match self.op.stat(&Self::key(kind, next)) {
+                Ok(_) => seq = next,
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e).context("looking for new entries"),
+            }
+        }
+        Ok(seq)
     }
 
     fn names(&self, dir: &str) -> Result<Vec<String>> {
@@ -586,35 +619,61 @@ impl BucketCoordinator {
         self.listing_after(kind, None)
     }
 
-    /// Find the newest head seq without paginating the entire `heads/` log:
-    /// read `synced/` (one tiny entry per device) and list `heads/` starting
-    /// after `max(synced)`. Falls back to a full listing if `start_after` is
-    /// unsupported or the synced hint is stale/empty.
-    fn last_head_seq(&self) -> Result<u64> {
-        if self.supports_start_after()
-            && let Some(hint) = self
-                .synced()
-                .ok()
-                .and_then(|m| m.values().copied().max())
-                .filter(|&h| h > 0)
-        {
-            let tail = self.listing_after(HEADS, Some(hint))?;
-            if let Some(&last) = tail.last() {
-                _ = self.heads_from.lock().unwrap().get_or_insert(last);
+    /// Find the newest head seq without assuming heads after `known` are
+    /// contiguous (tidying can delete thinned heads above a sleeping device's
+    /// last seen seq).
+    ///
+    /// On warm syncs (`known = Some(s)`), checks the `h=<seq>` hint carried in
+    /// `changed` first so steady-state syncs use cheap Class B `GET`/`HEAD`
+    /// instead of Class A `ListObjectsV2` (12.5x cheaper on R2), falling back
+    /// to S3 `start_after` (or Dropbox `list`) if `changed` lacks a valid hint.
+    /// On cold start (`known = None`), runs a single `start_after` tail list
+    /// from `changed`/`synced/` so stray entries far ahead are still caught.
+    fn last_head_seq(&self, known: Option<u64>) -> Result<u64> {
+        if let Some(s) = known {
+            if let Some(hint) = self.head_hint_from_changed() {
+                if hint <= s {
+                    return self.probe_forward(HEADS, s);
+                }
+                match self.op.stat(&Self::key(HEADS, hint)) {
+                    Ok(_) => return self.probe_forward(HEADS, hint),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("checking changed head hint"),
+                }
+            }
+            if self.supports_start_after() {
+                let tail = self.listing_after(HEADS, Some(s))?;
+                let last = tail.last().copied().unwrap_or(s);
+                *self.heads_tail.lock().unwrap() = Some((s, tail));
                 return Ok(last);
             }
-            match self.op.stat(&Self::key(HEADS, hint)) {
-                Ok(_) => {
-                    _ = self.heads_from.lock().unwrap().get_or_insert(hint);
-                    return Ok(hint);
+            let seqs = self.listing(HEADS)?;
+            let last = seqs.last().copied().unwrap_or(0);
+            *self.heads_listed.lock().unwrap() = Some(seqs);
+            return Ok(last);
+        }
+        if self.supports_start_after() {
+            let hint = self.head_hint_from_changed().or_else(|| {
+                self.synced()
+                    .ok()
+                    .and_then(|m| m.values().copied().max())
+                    .filter(|&h| h > 0)
+            });
+            if let Some(hint) = hint {
+                let tail = self.listing_after(HEADS, Some(hint))?;
+                if let Some(&last) = tail.last() {
+                    *self.heads_tail.lock().unwrap() = Some((hint, tail));
+                    return Ok(last);
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("checking synced head"),
+                match self.op.stat(&Self::key(HEADS, hint)) {
+                    Ok(_) => return Ok(hint),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("checking synced head"),
+                }
             }
         }
         let seqs = self.listing(HEADS)?;
         let last = seqs.last().copied().unwrap_or(0);
-        _ = self.heads_from.lock().unwrap().get_or_insert(last);
         *self.heads_listed.lock().unwrap() = Some(seqs);
         Ok(last)
     }
@@ -623,10 +682,9 @@ impl BucketCoordinator {
     /// than heads is numbered from 1 without gaps (appends only add at the
     /// end), so an entry listed past the count is stray: anyone with the
     /// bucket key can write one, and it mustn't send a device reading up to
-    /// it. Heads tidying deleted leave gaps, so there the listing's end is
-    /// taken, the heads before it are read as a listing finds them, never
-    /// by number (`heads_after`), and the last must hold its own seq
-    /// ([`Coordinator::head`]).
+    /// it. Heads tidying deleted leave gaps, so `heads/` finds its end via
+    /// `last_head_seq`, reads kept entries in `heads_after`, and verifies the
+    /// newest head holds its own seq ([`Coordinator::head`]).
     fn last_seq(&self, kind: &'static str) -> Result<u64> {
         let known = self.last.lock().unwrap().get(kind).copied();
         if let Some(seq) = known
@@ -634,34 +692,31 @@ impl BucketCoordinator {
         {
             return Ok(seq);
         }
-        let mut seq = match known {
-            Some(s) => s,
-            None if kind == HEADS => self.last_head_seq()?,
-            None => {
-                let seqs = self.listing(kind)?;
-                let last = seqs.last().copied().unwrap_or(0);
-                if last > seqs.len() as u64 {
-                    bail!(
-                        "the bucket's {kind} log has gaps: entry {last} among {} entries",
-                        seqs.len()
-                    );
+        let seq = if kind == HEADS {
+            self.last_head_seq(known)?
+        } else {
+            let start = match known {
+                Some(s) => s,
+                None => {
+                    let seqs = self.listing(kind)?;
+                    let last = seqs.last().copied().unwrap_or(0);
+                    if last > seqs.len() as u64 {
+                        bail!(
+                            "the bucket's {kind} log has gaps: entry {last} among {} entries",
+                            seqs.len()
+                        );
+                    }
+                    last
                 }
-                last
-            }
+            };
+            self.probe_forward(kind, start)?
         };
-        while let Some(next) = seq.checked_add(1) {
-            match self.op.stat(&Self::key(kind, next)) {
-                Ok(_) => seq = next,
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-                Err(e) => return Err(e).context("looking for new entries"),
-            }
-        }
         let mut guard = self.last.lock().unwrap();
         let entry = guard.entry(kind).or_insert(0);
         if seq > *entry {
             *entry = seq;
         }
-        Ok(*entry)
+        Ok(if kind == HEADS { seq } else { *entry })
     }
 
     /// Entries after `after`, in order, read in parallel.
@@ -673,12 +728,25 @@ impl BucketCoordinator {
         })
     }
 
-    /// Heads after `after`, in order, read in parallel (see `heads_from`).
+    /// Heads after `after`, in order, read in parallel. Fast-paths a single
+    /// next head (`end == after + 1`) with zero listing calls, otherwise uses
+    /// the cached tail listing or `start_after` so tidied gaps are passed over
+    /// without scanning older heads.
     fn heads_after(&self, after: u64) -> Result<Vec<Head>> {
         let end = self.last_seq(HEADS)?;
-        let listed = after < self.heads_from.lock().unwrap().unwrap_or(end);
-        let seqs: Vec<u64> = if listed {
-            if after > 0 && self.supports_start_after() {
+        if after >= end {
+            return Ok(Vec::new());
+        }
+        let seqs: Vec<u64> = if after.checked_add(1) == Some(end) {
+            vec![end]
+        } else {
+            let tail = self.heads_tail.lock().unwrap().clone();
+            if let Some((tail_after, seqs)) = tail
+                && tail_after <= after
+                && seqs.last().copied().unwrap_or(tail_after) == end
+            {
+                seqs.range(after + 1..=end).copied().collect()
+            } else if after > 0 && self.supports_start_after() {
                 let cached = self.heads_listed.lock().unwrap().clone();
                 match cached.filter(|l| l.last() == Some(&end)) {
                     Some(l) => l.range(after + 1..=end).copied().collect(),
@@ -691,8 +759,6 @@ impl BucketCoordinator {
             } else {
                 self.heads_listing(end)?.range(after + 1..=end).copied().collect()
             }
-        } else {
-            (after + 1..=end).collect()
         };
         let read = in_parallel(&seqs, |&seq| self.get::<Head>(&Self::key(HEADS, seq)))?;
         let mut out = Vec::with_capacity(read.len());
@@ -700,9 +766,8 @@ impl BucketCoordinator {
             match head {
                 Some(h) if h.seq == seq => out.push(h),
                 Some(h) => bail!("heads {seq} holds head {}", h.seq),
-                // deleted since it was listed
-                None if listed => {}
-                None => bail!("heads {seq} is missing"),
+                // deleted concurrently by tidy since it was listed
+                None => {}
             }
         }
         Ok(out)
@@ -744,13 +809,23 @@ impl BucketCoordinator {
         if known.and_then(|k| k.checked_add(1)) != Some(seq) && self.last_seq(kind)?.checked_add(1) != Some(seq) {
             return Ok(false);
         }
-        let ok = self.create(&Self::key(kind, seq), value)?;
+        let key = Self::key(kind, seq);
+        let ok = self
+            .write_new(&key, serde_json::to_vec(value)?)
+            .with_context(|| format!("writing {key}"))?;
         if ok {
-            let mut guard = self.last.lock().unwrap();
-            let entry = guard.entry(kind).or_insert(0);
-            if seq > *entry {
-                *entry = seq;
+            {
+                let mut guard = self.last.lock().unwrap();
+                let entry = guard.entry(kind).or_insert(0);
+                if seq > *entry {
+                    *entry = seq;
+                }
             }
+            if kind == HEADS {
+                *self.heads_tail.lock().unwrap() = None;
+                *self.heads_listed.lock().unwrap() = None;
+            }
+            self.touch();
         }
         Ok(ok)
     }
@@ -790,10 +865,6 @@ impl Coordinator for BucketCoordinator {
                 if let Some(&end) = ends.get(kind) {
                     let seen = last.entry(kind).or_insert(0);
                     *seen = (*seen).max(end);
-                    if kind == HEADS {
-                        // nothing is known of what's below where it ended
-                        _ = self.heads_from.lock().unwrap().get_or_insert(*seen);
-                    }
                 }
             }
         }
@@ -834,10 +905,7 @@ impl Coordinator for BucketCoordinator {
         self.append_seq(HEADS, head.seq, head)
     }
     fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
-        // below the highest deleted, heads are read by a listing from now on
-        if let (Some(&top), Some(from)) = (seqs.iter().max(), self.heads_from.lock().unwrap().as_mut()) {
-            *from = (*from).max(top);
-        }
+        *self.heads_tail.lock().unwrap() = None;
         *self.heads_listed.lock().unwrap() = None;
         in_parallel(seqs, |&seq| {
             self.op
@@ -968,6 +1036,14 @@ mod tests {
         assert!(unreachable(&anyhow::Error::new(gave_up).context("listing devices")));
         let other = opendal::Error::new(ErrorKind::Unexpected, "something else").set_persistent();
         assert!(!unreachable(&anyhow::Error::new(other)));
+    }
+
+    #[test]
+    fn parse_head_hint_accepts_hinted_markers_and_ignores_plain_nonces() {
+        assert_eq!(parse_head_hint("0123456789abcdef h=23972"), Some(23972));
+        assert_eq!(parse_head_hint("0123456789abcdef"), None);
+        assert_eq!(parse_head_hint("0123456789abcdef h=0"), None);
+        assert_eq!(parse_head_hint("0123456789abcdef h=abc"), None);
     }
 
     #[test]

@@ -193,12 +193,31 @@ export class Bucket {
 		}
 	}
 
-	// Fast head-first lookup: jump straight to the latest head using `synced/<device>.json` +
-	// S3 `start-after` so accounts with tens of thousands of heads open in ~3 subrequests.
+	// Fast head-first lookup: read the `h=<seq>` hint from `changed` (zero Class A
+	// listings), falling back to `synced/<device>.json` + S3 `start-after` for older
+	// buckets or racing pushes.
 	async latestHeadSnapshot() {
 		try {
 			const coord = this.coordPrefix();
 			const prefix = `${coord}/heads`;
+			const marker = await this.changedMarker();
+			const hintMatch = marker?.match(/(?:^|\s)h=(\d+)(?:\s|$)/);
+			const hinted = hintMatch ? Number(hintMatch[1]) : 0;
+			if (hinted > 0 && Number.isSafeInteger(hinted)) {
+				const hintName = `${String(hinted).padStart(20, "0")}.json`;
+				const nextName = `${String(hinted + 1).padStart(20, "0")}.json`;
+				const [curRes, nextRes] = await Promise.allSettled([
+					this.readRaw(`${prefix}/${hintName}`),
+					this.readRaw(`${prefix}/${nextName}`),
+				]);
+				if (curRes.status === "fulfilled" && nextRes.status === "rejected") {
+					const head = JSON.parse(textDecoder.decode(curRes.value));
+					if (head?.seq === hinted && typeof head.snapshot === "string" && head.snapshot) {
+						return head.snapshot;
+					}
+				}
+			}
+
 			let maxSynced = 0;
 			try {
 				const syncedEntries = (await this.listRaw(`${coord}/synced`, undefined, 1))

@@ -514,10 +514,7 @@ impl HeadTracker {
             }
             _ => {}
         }
-        // after a head it knows, a device takes every one, linked; joining,
-        // those tidying kept, each checked against the one before
         let fetched = coord.since(known_seq)?;
-        check_chain(self.known.as_ref(), &fetched, devices, self.known.is_some())?;
         let last = fetched.last().or(self.known.as_ref());
         // `since` may run ahead of `head` (a push landed in between), never behind
         if last.map_or(0, |l| l.seq) < served.as_ref().map_or(0, |s| s.seq) {
@@ -526,6 +523,14 @@ impl HeadTracker {
             }
             .into());
         }
+        // When a current member signed the tip, allow gaps left by tidying
+        // while still verifying every contiguous hash link, signature, and
+        // monotonic device/epoch progression (docs/design.md, Coordination).
+        // If a removed device signed the tip, keep requiring a contiguous
+        // chain after a known head.
+        let tip_is_member = last.is_some_and(|l| devices.is_valid_at(&l.device, devices.len()));
+        let contiguous = self.known.is_some() && !tip_is_member;
+        check_chain(self.known.as_ref(), &fetched, devices, contiguous)?;
         self.known = last.cloned();
         Ok(fetched)
     }
@@ -986,16 +991,32 @@ mod tests {
             err(knowing_h1(vec![h1.clone(), Head::next(&a, Some(&h1), "s2", 1)])),
             HeadError::StaleDevices { seq: 2 }
         );
-        // a head that skips its parent
+        // a head that skips its parent (contiguous seq, wrong prev hash)
         let other = Head::next(&a, None, "other", 2);
         assert_eq!(
             err(knowing_h1(vec![h1.clone(), Head::next(&a, Some(&other), "s2", 2)])),
             HeadError::Broken { seq: 2, after: 1 }
         );
-        // or comes after one that's gone
+        // a tidy gap whose tip is signed by a current member is accepted
         let h3 = Head::next(&a, Some(&h2), "s3", 2);
+        assert_eq!(knowing_h1(vec![h1.clone(), h3.clone()]).unwrap(), Some(h3));
+
+        // a gap whose tip is signed by a removed device is still refused
+        let mut revoked_devices = devices.clone();
+        revoked_devices
+            .push(DeviceEntry::next(
+                &a,
+                revoked_devices.last(),
+                Action::Revoke { device: public_hex(&b) },
+            ))
+            .unwrap();
+        let h3_by_b = Head::next(&b, Some(&h2), "s3-b", 2);
+        *evil.0.lock().unwrap() = vec![h1.clone(), h3_by_b];
         assert_eq!(
-            err(knowing_h1(vec![h1.clone(), h3])),
+            err(HeadTracker {
+                known: Some(h1.clone()),
+            }
+            .advance(&evil, &revoked_devices)),
             HeadError::Broken { seq: 3, after: 1 }
         );
     }

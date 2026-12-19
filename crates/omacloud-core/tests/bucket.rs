@@ -579,52 +579,73 @@ fn a_computer_joining_reads_the_latest_head_alone() -> Result<()> {
     Ok(())
 }
 
-/// Heads tidying deleted are passed over wherever they are, by a computer
-/// reading them all; one that knew a head still takes every head after it,
-/// so it refuses one missing there.
+/// Heads tidying deleted are passed over even after a known head when the tip
+/// is signed by a current member (including for a warm coordinator that cached
+/// an older seq before sleeping), but a gap ending on a removed device is
+/// still refused.
 #[test]
-fn deleted_heads_are_passed_over_but_not_after_a_known_one() -> Result<()> {
+fn deleted_heads_are_passed_over_when_tip_is_member_and_refused_for_removed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let t = tmp.path();
     let repo = repo_in(t);
     let s3 = FakeS3::start()?;
-    let ka = key();
+    let (ka, kb) = (key(), key());
     let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
     let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
-    let mut push = |n: u32| -> Result<()> {
-        fs::write(t.join("A/n.txt"), n.to_string())?;
-        a.notice(["n.txt".into()]);
-        a.sync().map(drop)
+    let push = |e: &mut Engine, dir: &str, n: u32| -> Result<()> {
+        fs::write(t.join(format!("{dir}/n.txt")), n.to_string())?;
+        e.notice(["n.txt".into()]);
+        e.sync().map(drop)
     };
     let seqs = |heads: Vec<Head>| heads.iter().map(|h| h.seq).collect::<Vec<_>>();
-    (1..=3).try_for_each(&mut push)?;
-    // one that looked when there were three, and reads on
-    let c = s3.coordinator()?;
-    let known = c.head()?.expect("head 3");
-    (4..=6).try_for_each(&mut push)?;
-    assert_eq!(seqs(c.since(3)?), [4, 5, 6]);
-    // another computer tidies
+    (1..=3).try_for_each(|n| push(&mut a, "A", n))?;
+    // A warm coordinator that already saw head 3 before going to sleep.
+    let warm = s3.coordinator()?;
+    let known = warm.head()?.expect("head 3");
+    (4..=6).try_for_each(|n| push(&mut a, "A", n))?;
+    // Another computer tidies heads 2 and 4 (including head 4 right after warm's cached seq 3).
     s3.coordinator()?.forget_heads(&[2, 4])?;
     assert!(s3.get_raw("heads/00000000000000000004.json").is_none());
-    // where heads may be gone they're read by a listing, and passed over
-    assert_eq!(seqs(s3.coordinator()?.since(0)?), [1, 3, 5, 6]);
-    assert_eq!(seqs(c.since(0)?), [1, 3, 5, 6]);
-    assert_eq!(c.head()?.map(|h| h.seq), Some(6));
 
-    // after a head known, one missing isn't
-    assert!(c.since(3).is_err());
+    // Both fresh and warm coordinators discover head 6 across deleted head 4 and skip gaps.
+    assert_eq!(warm.head()?.map(|h| h.seq), Some(6));
+    assert_eq!(seqs(warm.since(3)?), [5, 6]);
+    assert_eq!(seqs(s3.coordinator()?.since(0)?), [1, 3, 5, 6]);
+    assert_eq!(seqs(warm.since(0)?), [1, 3, 5, 6]);
+
+    // A returning device whose tip is signed by active member `a` crosses the tidy gap cleanly.
     let mut chain = omacloud_core::DeviceChain::new(&created.root);
-    chain.advance(c.as_ref())?;
-    let err = omacloud_core::HeadTracker { known: Some(known) }
+    chain.advance(warm.as_ref())?;
+    let mut returning = omacloud_core::HeadTracker {
+        known: Some(known.clone()),
+    };
+    assert_eq!(returning.advance(warm.as_ref(), &chain)?.map(|h| h.seq), Some(6));
+    // One joining also takes the latest cleanly.
+    let mut fresh = omacloud_core::HeadTracker::default();
+    assert_eq!(fresh.advance(warm.as_ref(), &chain)?.map(|h| h.seq), Some(6));
+
+    // Join `b`, let `b` push head 7, revoke `b`, then delete head 6:
+    // a returning device at head 5 must refuse jumping a gap whose tip is by removed `b`.
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+    let mut b = engine(s3.coordinator()?, &created.root, "b", &kb, &repo, &t.join("B"))?;
+    b.sync()?;
+    let head5 = s3
+        .coordinator()?
+        .since(3)?
+        .into_iter()
+        .find(|h| h.seq == 5)
+        .expect("head 5");
+    push(&mut b, "B", 7)?;
+    a.revoke(&omacloud_core::devices::public_hex(&kb))?;
+    s3.coordinator()?.forget_heads(&[6])?;
+    chain.advance(s3.coordinator()?.as_ref())?;
+    let err = omacloud_core::HeadTracker { known: Some(head5) }
         .advance(s3.coordinator()?.as_ref(), &chain)
         .unwrap_err();
     assert_eq!(
         err.downcast_ref::<omacloud_core::HeadError>(),
-        Some(&omacloud_core::HeadError::Broken { seq: 5, after: 3 })
+        Some(&omacloud_core::HeadError::Broken { seq: 7, after: 5 })
     );
-    // one joining takes the latest, and reads the rest as kept
-    let mut fresh = omacloud_core::HeadTracker::default();
-    assert_eq!(fresh.advance(c.as_ref(), &chain)?.map(|h| h.seq), Some(6));
     Ok(())
 }
 
@@ -669,6 +690,16 @@ fn fresh_head_lookup_starts_after_synced_and_falls_back_if_stale() -> Result<()>
         Some("coordination/heads/00000000000000000005.json")
     );
 
+    // Warm coordinator checks head() using the cheap `changed` hint + Class B HEAD
+    // (zero Class A ListObjectsV2 calls when steady-state!).
+    s3.requests.lock().unwrap().clear();
+    assert_eq!(fresh.head()?.map(|h| h.seq), Some(5));
+    assert!(
+        head_lists().is_empty(),
+        "expected zero ListObjectsV2 on warm steady-state head(), got: {:?}",
+        head_lists()
+    );
+
     // Asking for since(3) on a fresh coordinator starts after seq 3 (never seq 1).
     s3.requests.lock().unwrap().clear();
     let seqs: Vec<u64> = s3.coordinator()?.since(3)?.into_iter().map(|h| h.seq).collect();
@@ -681,8 +712,11 @@ fn fresh_head_lookup_starts_after_synced_and_falls_back_if_stale() -> Result<()>
         "expected start-after=3 in {lists:?}"
     );
 
-    // A stale or forged synced pointer past the real tip falls back to full list.
+    // A stale or forged changed hint or synced pointer past the real tip falls back to full list.
+    s3.put_raw("changed", b"deadbeef h=99999".to_vec());
     s3.put_raw("synced/ghost.json", b"99999".to_vec());
+    assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(5));
+    s3.remove_raw("changed");
     assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(5));
     Ok(())
 }
