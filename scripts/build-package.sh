@@ -63,7 +63,7 @@ docker run --rm --platform "$platform" \
     else
       pacman-key --populate archlinux
     fi
-    pacman -Syu --noconfirm --needed base-devel cargo git gtk4
+    pacman -Syu --noconfirm --needed base-devel cargo git gtk4 curl
     git config --global --add safe.directory /source
     git config --global --add safe.directory /source/.git
     git clone --no-hardlinks /source /build

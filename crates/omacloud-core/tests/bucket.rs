@@ -1,5 +1,5 @@
 //! The coordinator in the user's own bucket, on an in-process S3 stand-in
-//! (exercising OpenDAL's real S3 service, `If-None-Match: *` create-only PUTs,
+//! (exercising `S3Store` SigV4, `If-None-Match: *` create-only PUTs,
 //! ListObjectsV2, HEAD, GET and DELETE with no external process).
 
 use std::{

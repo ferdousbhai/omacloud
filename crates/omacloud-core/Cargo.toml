@@ -7,12 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-opendal.workspace = true
-tokio.workspace = true
-opendal-http-transport-reqwest.workspace = true
-http.workspace = true
 rustic_core.workspace = true
-rustic_backend.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -23,11 +18,9 @@ sha2.workspace = true
 crypto_box.workspace = true
 hex.workspace = true
 log.workspace = true
-reqwest.workspace = true
 bytes = "1"
 ignore.workspace = true
 libc.workspace = true
-diffy = "0.5.2"
 # rustic_core's pack size settings take its ByteSize
 bytesize = "2"
 # Chromium's search engines live in SQLite (`Web Data`); bundled, so no

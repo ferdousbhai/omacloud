@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use omacloud_core::http::{HttpClient, HttpResponse, Url, form_encode, parse_retry_after};
 use rand::Rng as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -18,29 +19,27 @@ use sha2::{Digest as _, Sha256};
 use crate::fail;
 
 /// Shared blocking HTTP client with Omacloud's User-Agent and timeout.
-pub fn http_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-        .timeout(timeout)
-        .build()?)
+pub fn http_client(timeout: Duration) -> Result<HttpClient> {
+    Ok(HttpClient::new(timeout))
 }
 
 /// POST a form to an OAuth token/revoke endpoint, retrying 429 and 5xx with
 /// exponential backoff (honoring `Retry-After` capped at 60 s).
-pub fn post_form_retry(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    form: &[(&str, &str)],
-    service: &str,
-) -> Result<reqwest::blocking::Response> {
+pub fn post_form_retry(client: &HttpClient, url: &str, form: &[(&str, &str)], service: &str) -> Result<HttpResponse> {
+    let body = form_encode(form);
     let mut pause = Duration::from_secs(1);
     loop {
         let response = client
-            .post(url)
-            .form(form)
-            .send()
+            .request(
+                "POST",
+                url,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                Some(body.as_bytes()),
+                None,
+                1024 * 1024,
+            )
             .with_context(|| format!("asking {service}'s token service"))?;
-        let status = response.status().as_u16();
+        let status = response.status;
         if status != 429 && status < 500 {
             return Ok(response);
         }
@@ -49,13 +48,7 @@ pub fn post_form_retry(
                 .hint("try again in a minute")
                 .into());
         }
-        let asked = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse().ok())
-            .map(|s: u64| Duration::from_secs(s.min(60)))
-            .unwrap_or_default();
+        let asked = parse_retry_after(&response.headers).unwrap_or_default();
         std::thread::sleep(asked.max(pause));
         pause *= 2;
     }
@@ -159,19 +152,15 @@ pub fn wait_for_code(
         let method = parts.next().unwrap_or_default();
         let target = parts.next().unwrap_or_default();
         let asked = (method == "GET" && target.starts_with('/'))
-            .then(|| reqwest::Url::parse(&format!("http://127.0.0.1{target}")).ok())
+            .then(|| Url::parse(&format!("http://127.0.0.1{target}")).ok())
             .flatten()
             .filter(|url| url.path() == path);
         let Some(asked) = asked else {
             reply(&stream, "404 Not Found", ("Not here", ""));
             continue;
         };
-        let said = |name: &str| {
-            asked
-                .query_pairs()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.into_owned())
-        };
+        let pairs = asked.query_pairs();
+        let said = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
         if said("state").as_deref() != Some(state) {
             reply(
                 &stream,

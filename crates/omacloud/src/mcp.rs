@@ -1114,7 +1114,7 @@ fn dispatch(req: &HttpRequest, state: &ServerState) -> HttpResponse {
 }
 
 fn is_allowed_redirect_uri(uri: &str) -> bool {
-    let Ok(u) = reqwest::Url::parse(uri) else {
+    let Ok(u) = omacloud_core::http::Url::parse(uri) else {
         return false;
     };
     if u.fragment().is_some() {
@@ -1134,11 +1134,15 @@ fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
     if registered == requested {
         return true;
     }
-    let (Ok(a), Ok(b)) = (reqwest::Url::parse(registered), reqwest::Url::parse(requested)) else {
+    let (Ok(a), Ok(b)) = (
+        omacloud_core::http::Url::parse(registered),
+        omacloud_core::http::Url::parse(requested),
+    ) else {
         return false;
     };
-    let is_loopback =
-        |u: &reqwest::Url| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let is_loopback = |u: &omacloud_core::http::Url| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    };
     is_loopback(&a)
         && is_loopback(&b)
         && a.host_str() == b.host_str()
@@ -1159,7 +1163,7 @@ fn allowed_resource_param(raw: Option<&str>, origin: &str) -> bool {
 }
 
 fn infer_client_name(redirect_uri: &str) -> String {
-    let Ok(u) = reqwest::Url::parse(redirect_uri) else {
+    let Ok(u) = omacloud_core::http::Url::parse(redirect_uri) else {
         return "AI Client".to_string();
     };
     let host = u.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -1260,7 +1264,7 @@ fn is_safe_cimd_url(raw: &str) -> bool {
     if !raw.starts_with("https://") || raw.len() > 512 {
         return false;
     }
-    let Ok(u) = reqwest::Url::parse(raw) else {
+    let Ok(u) = omacloud_core::http::Url::parse(raw) else {
         return false;
     };
     let Some(host) = u.host_str() else {
@@ -1292,8 +1296,8 @@ fn resolve_oauth_client(state: &ServerState, client_id: &str) -> Result<Option<O
         return Ok(None);
     }
     let client = loopback::http_client(Duration::from_secs(5))?;
-    let resp = client.get(client_id).send()?;
-    if !resp.status().is_success() {
+    let resp = client.send_stream("GET", client_id, &[], None, None)?;
+    if !resp.is_success() {
         return Ok(None);
     }
     let mut raw = Vec::new();
@@ -1367,7 +1371,7 @@ fn render_authorize_page(v: &AuthorizeView<'_>) -> String {
         .error_msg
         .map(|m| format!("<p class=\"err\">{}</p>", html_escape(m)))
         .unwrap_or_default();
-    let host = reqwest::Url::parse(v.redirect_uri)
+    let host = omacloud_core::http::Url::parse(v.redirect_uri)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_else(|| v.redirect_uri.to_string());

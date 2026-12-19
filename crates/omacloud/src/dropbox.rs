@@ -9,7 +9,8 @@
 use std::net::TcpListener;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use omacloud_core::http::{HttpClient, HttpResponse, Url};
 use serde::Deserialize;
 
 use crate::fail;
@@ -33,7 +34,7 @@ struct Token {
     refresh_token: Option<String>,
 }
 
-fn agent() -> Result<reqwest::blocking::Client> {
+fn agent() -> Result<HttpClient> {
     http_client(Duration::from_secs(60))
 }
 
@@ -44,7 +45,8 @@ fn authorize_url(params: &[(&str, &str)]) -> Result<String> {
         ("token_access_type", "offline"),
     ];
     all.extend_from_slice(params);
-    Ok(reqwest::Url::parse_with_params("https://www.dropbox.com/oauth2/authorize", all)?.into())
+    Url::parse_with_params("https://www.dropbox.com/oauth2/authorize", all)
+        .map_err(|e| anyhow!("building Dropbox authorization URL: {e}"))
 }
 
 /// Authorize Omacloud's app and get an offline refresh token.
@@ -109,7 +111,7 @@ pub fn authorize() -> Result<String> {
 /// A request to Dropbox's token service. One turned down as too fast wasn't
 /// used, so it can go again, and asking someone to allow Omacloud again is the
 /// worse way to wait.
-fn token_request(client: &reqwest::blocking::Client, form: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
+fn token_request(client: &HttpClient, form: &[(&str, &str)]) -> Result<HttpResponse> {
     post_form_retry(client, "https://api.dropboxapi.com/oauth2/token", form, "Dropbox")
 }
 
@@ -119,10 +121,10 @@ fn exchange(fields: &[(&str, &str)]) -> Result<String> {
     let mut form = vec![("grant_type", "authorization_code"), ("client_id", APP_KEY)];
     form.extend_from_slice(fields);
     let response = token_request(&client, &form)?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
+    let status = response.status;
+    if !response.is_success() {
         // what Dropbox says about a refused code: it never repeats the code
-        let why = response.text().unwrap_or_default();
+        let why = response.text_lossy();
         return Err(fail::setup(
             "dropbox_code_rejected",
             format!("Dropbox refused the authorization code ({status}): {why}"),
@@ -130,7 +132,7 @@ fn exchange(fields: &[(&str, &str)]) -> Result<String> {
         .hint("authorize again for a new code")
         .into());
     }
-    let token: Token = serde_json::from_str(&response.text()?).context("Dropbox token response")?;
+    let token: Token = serde_json::from_slice(&response.body).context("Dropbox token response")?;
     token.refresh_token.context("Dropbox returned no offline refresh token")
 }
 
@@ -148,26 +150,27 @@ pub fn temporary_link(refresh_token: &str, path: &str) -> Result<String> {
         ],
     )?;
     ensure!(
-        token.status().is_success(),
+        token.is_success(),
         "Dropbox refused this computer's sign-in ({})",
-        token.status().as_u16()
+        token.status
     );
-    let access = serde_json::from_str::<Token>(&token.text()?)
+    let access = serde_json::from_slice::<Token>(&token.body)
         .context("Dropbox token response")?
         .access_token;
+    let auth = format!("Bearer {access}");
+    let body = serde_json::json!({ "path": path }).to_string();
     let answer = client
-        .post("https://api.dropboxapi.com/2/files/get_temporary_link")
-        .bearer_auth(access)
-        .header("content-type", "application/json")
-        .body(serde_json::json!({ "path": path }).to_string())
-        .send()
+        .request(
+            "POST",
+            "https://api.dropboxapi.com/2/files/get_temporary_link",
+            &[("authorization", auth.as_str()), ("content-type", "application/json")],
+            Some(body.as_bytes()),
+            None,
+            1024 * 1024,
+        )
         .context("asking Dropbox for a link")?;
-    ensure!(
-        answer.status().is_success(),
-        "Dropbox gave no link ({})",
-        answer.status().as_u16()
-    );
-    let said: serde_json::Value = serde_json::from_str(&answer.text()?).context("Dropbox's link answer")?;
+    ensure!(answer.is_success(), "Dropbox gave no link ({})", answer.status);
+    let said: serde_json::Value = serde_json::from_slice(&answer.body).context("Dropbox's link answer")?;
     said["link"]
         .as_str()
         .map(str::to_string)
@@ -187,26 +190,30 @@ pub fn revoke(refresh_token: &str) -> Result<()> {
         ],
     )?;
     // refused: it's revoked already
-    if matches!(token.status().as_u16(), 400 | 401) {
+    if matches!(token.status, 400 | 401) {
         return Ok(());
     }
     ensure!(
-        token.status().is_success(),
+        token.is_success(),
         "the old Dropbox token could not be refreshed ({})",
-        token.status()
+        token.status
     );
-    let access: Token = serde_json::from_str(&token.text()?)?;
+    let access: Token = serde_json::from_slice(&token.body)?;
+    let auth = format!("Bearer {}", access.access_token);
     let response = client
-        .post("https://api.dropboxapi.com/2/auth/token/revoke")
-        .bearer_auth(&access.access_token)
-        .header("content-type", "application/json")
-        .body("null")
-        .send()
+        .request(
+            "POST",
+            "https://api.dropboxapi.com/2/auth/token/revoke",
+            &[("authorization", auth.as_str()), ("content-type", "application/json")],
+            Some(b"null"),
+            None,
+            1024 * 1024,
+        )
         .context("revoking the old Dropbox token")?;
     ensure!(
-        response.status().is_success(),
+        response.is_success(),
         "Dropbox did not revoke the old token ({})",
-        response.status()
+        response.status
     );
     Ok(())
 }

@@ -19,3 +19,6 @@ Changes of Omacloud's own, not meant for upstream:
 - `commands/dump.rs`: a dump reads 4 blobs at once with 8 buffered, not
   pariter's default of a thread per CPU with twice that buffered, which held
   about 110 MB per file while a pull wrote several big files at once.
+
+- `Cargo.toml`: `backon` uses `default-features = false, features = ["std-blocking-sleep"]`
+  since `rustic_core` only calls `BlockingRetryable` (keeps `tokio` and `gloo-timers` out).

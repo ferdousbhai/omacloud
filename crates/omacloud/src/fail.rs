@@ -190,8 +190,8 @@ pub fn is_unverified(e: &anyhow::Error) -> bool {
 /// as the HTTP client does when it gave up first (its connect timeout).
 fn network_failure(e: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind as K;
-    if e.downcast_ref::<reqwest::Error>()
-        .is_some_and(|e| e.is_connect() || e.is_timeout())
+    if e.downcast_ref::<omacloud_core::http::HttpError>()
+        .is_some_and(omacloud_core::http::HttpError::is_network)
     {
         return true;
     }

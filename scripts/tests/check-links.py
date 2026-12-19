@@ -40,22 +40,24 @@ with tempfile.TemporaryDirectory() as directory:
     (root / 'main.c').write_text('int main(void) { return 0; }\n')
     (root / 'library.c').write_text('int library(void) { return 0; }\n')
     (root / 'uses.c').write_text('int library(void); int main(void) { return library(); }\n')
-    # One made-up library under a name nothing allows, one under GTK's.
-    for soname in ('libssl.so.4', 'libgtk-4.so.1'):
+    # One made-up library under a name nothing allows, one under libcurl's, one under GTK's.
+    for soname in ('libssl.so.4', 'libcurl.so.4', 'libgtk-4.so.1'):
         folder = root / soname
         folder.mkdir()
         cc(root, '-shared', '-fPIC', f'-Wl,-soname,{soname}', '-o', folder / 'liblibrary.so', 'library.c')
-    for folder in ('cli', 'cli-ssl', 'cli-gtk', 'app-gtk', 'app-ssl'):
+    for folder in ('cli', 'cli-curl', 'cli-ssl', 'cli-gtk', 'app-gtk', 'app-ssl'):
         (root / folder).mkdir()
     cli, app = root / 'cli/omacloud', root / 'app-gtk/omacloud-app'
+    cli_curl = root / 'cli-curl/omacloud'
     cc(root, '-o', cli, 'main.c')
+    cc(root, '-o', cli_curl, 'uses.c', '-Llibcurl.so.4', '-llibrary')
     cc(root, '-o', root / 'cli-ssl/omacloud', 'uses.c', '-Llibssl.so.4', '-llibrary')
     cc(root, '-o', root / 'cli-gtk/omacloud', 'uses.c', '-Llibgtk-4.so.1', '-llibrary')
     cc(root, '-o', app, 'uses.c', '-Llibgtk-4.so.1', '-llibrary')
     cc(root, '-o', root / 'app-ssl/omacloud-app', 'uses.c', '-Llibssl.so.4', '-llibrary')
 
     passes('2.39', cli)
-    passes('2.39', cli, app)
+    passes('2.39', cli_curl, app)
     print('programs within their libraries and glibc: passed')
 
     refused(f'{root}/cli-ssl/omacloud links libssl.so.4, which', '2.39', root / 'cli-ssl/omacloud')

@@ -1,12 +1,10 @@
-//! The HTTP client of every request to storage through OpenDAL: the
-//! repository's (given to the vendored rustic_backend) and Omacloud's own.
-//! It is OpenDAL's reqwest client with two changes. A connection that isn't
-//! made in ten seconds is given up, where the system waits two minutes. And
-//! storage whose connections keep failing counts as out of reach for a while:
-//! its requests fail at once, without retries, so a command fails in seconds
-//! when the storage can't be reached (Wi-Fi with no internet behind it)
-//! instead of after each request's timeouts and retries. One connection made
-//! ends that.
+//! Shared HTTP client for every request to storage (S3, Dropbox, Google Drive).
+//!
+//! Gives up a connection not made in ten seconds, and marks storage whose
+//! connections keep failing as out of reach for a while: its requests fail at
+//! once, without retries, so a command fails in seconds when the storage can't
+//! be reached (Wi-Fi with no internet behind it) instead of waiting through
+//! each request's timeouts and retries. One connection made ends that.
 
 use std::{
     collections::HashMap,
@@ -14,9 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use http::{Request, Response};
-use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
-use opendal_http_transport_reqwest::ReqwestTransport;
+use crate::http::{HttpClient, HttpError, HttpResponse, StreamingResponse, Url};
 
 /// What a request to storage that's out of reach fails with, at once.
 pub const OUT_OF_REACH: &str = "the storage is out of reach: its connections have failed for a while";
@@ -24,37 +20,36 @@ pub const OUT_OF_REACH: &str = "the storage is out of reach: its connections hav
 /// How long a connection may take to be made.
 const CONNECT: Duration = Duration::from_secs(10);
 
-/// The client every OpenDAL operator of Omacloud's uses.
-pub fn transport() -> HttpTransporter {
-    static TRANSPORT: OnceLock<HttpTransporter> = OnceLock::new();
-    TRANSPORT
-        .get_or_init(|| {
-            let client = reqwest::Client::builder()
-                .connect_timeout(CONNECT)
-                .build()
-                .unwrap_or_default();
-            HttpTransporter::new(FailFast::new(
-                ReqwestTransport::new(client),
-                Duration::from_secs(10),
-                Duration::from_secs(30),
-            ))
-        })
-        .clone()
+/// Default per-request deadline when a caller does not override it.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Shared storage HTTP client used across all remote backends and coordinators.
+pub fn storage_client() -> &'static FailFastClient {
+    static CLIENT: OnceLock<FailFastClient> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        FailFastClient::new(
+            HttpClient::with_timeouts(CONNECT, DEFAULT_TIMEOUT),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        )
+    })
 }
 
 /// A host whose connections have failed for `failing_for`, with none made in
 /// between, is out of reach for `out_of_reach_for`: its requests fail at
 /// once, as not worth retrying. Then one is let through again.
-struct FailFast<T> {
-    inner: T,
+#[derive(Debug)]
+pub struct FailFastClient {
+    inner: HttpClient,
     failing_for: Duration,
     out_of_reach_for: Duration,
     /// by host: since when its connections fail, and until when it's out of reach
     hosts: Mutex<HashMap<String, (Instant, Option<Instant>)>>,
 }
 
-impl<T> FailFast<T> {
-    fn new(inner: T, failing_for: Duration, out_of_reach_for: Duration) -> Self {
+impl FailFastClient {
+    #[must_use]
+    pub fn new(inner: HttpClient, failing_for: Duration, out_of_reach_for: Duration) -> Self {
         Self {
             inner,
             failing_for,
@@ -83,28 +78,64 @@ impl<T> FailFast<T> {
             *until = Some(now + self.out_of_reach_for);
         }
     }
-}
 
-/// Whether a request failed for want of a connection.
-fn not_connected(e: &opendal::Error) -> bool {
-    std::error::Error::source(e)
-        .and_then(|source| source.downcast_ref::<reqwest::Error>())
-        .is_some_and(|e| e.is_connect() || e.is_timeout())
-}
-
-impl<T: HttpTransport> HttpTransport for FailFast<T> {
-    async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let host = req.uri().authority().map(ToString::to_string).unwrap_or_default();
-        if self.out_of_reach(&host) {
-            return Err(opendal::Error::new(opendal::ErrorKind::Unexpected, OUT_OF_REACH).with_context("host", host));
+    /// Send an HTTP request and return a streaming response, applying fail-fast host gating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::OutOfReach`] immediately if the host is currently marked unreachable,
+    /// or the underlying [`HttpError`].
+    pub fn send_stream(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<StreamingResponse, HttpError> {
+        let host = Url::parse(url).map(|u| u.host_header()).unwrap_or_default();
+        if !host.is_empty() && self.out_of_reach(&host) {
+            return Err(HttpError::OutOfReach {
+                host,
+                message: OUT_OF_REACH,
+            });
         }
-        let fetched = self.inner.fetch(req).await;
-        match &fetched {
-            Ok(_) => self.note(host, true),
-            Err(e) if not_connected(e) => self.note(host, false),
-            Err(_) => {}
+        let fetched = self.inner.send_stream(method, url, headers, body, timeout);
+        if !host.is_empty() {
+            match &fetched {
+                Ok(_) => self.note(host, true),
+                Err(e) if e.is_connect() || e.is_timeout() => self.note(host, false),
+                Err(_) => {}
+            }
         }
         fetched
+    }
+
+    /// Send an HTTP request and read the full response body up to `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::OutOfReach`] immediately if the host is currently marked unreachable,
+    /// or the underlying [`HttpError`].
+    pub fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+        max_bytes: u64,
+    ) -> Result<HttpResponse, HttpError> {
+        let host = Url::parse(url).map(|u| u.host_header()).unwrap_or_default();
+        let resp = self.send_stream(method, url, headers, body, timeout)?;
+        let out = resp.into_response(max_bytes);
+        if !host.is_empty()
+            && let Err(e) = &out
+            && e.is_timeout()
+        {
+            self.note(host, false);
+        }
+        out
     }
 }
 
@@ -112,16 +143,10 @@ impl<T: HttpTransport> HttpTransport for FailFast<T> {
 mod tests {
     use super::*;
 
-    fn get(port: u16) -> Request<Buffer> {
-        Request::get(format!("http://127.0.0.1:{port}/config"))
-            .body(Buffer::new())
-            .unwrap()
-    }
-
-    async fn refused(t: &FailFast<ReqwestTransport>, port: u16) -> opendal::Error {
-        match t.fetch(get(port)).await {
+    fn refused(client: &FailFastClient, port: u16) -> HttpError {
+        match client.request("GET", &format!("http://127.0.0.1:{port}/config"), &[], None, None, 1024) {
             Err(e) => e,
-            Ok(r) => panic!("answered {}", r.status()),
+            Ok(r) => panic!("answered {}", r.status),
         }
     }
 
@@ -129,51 +154,51 @@ mod tests {
     // failing at once then and called unreachable; one connection made ends it
     #[test]
     fn storage_that_keeps_refusing_connections_fails_at_once() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let t = FailFast::new(
-            ReqwestTransport::default(),
+        let t = FailFastClient::new(
+            HttpClient::with_timeouts(Duration::from_secs(2), Duration::from_secs(5)),
             Duration::from_millis(100),
             Duration::from_millis(500),
         );
-        runtime.block_on(async {
-            let first = refused(&t, port).await;
-            assert!(not_connected(&first), "{first}");
-            assert!(!t.out_of_reach(&format!("127.0.0.1:{port}")));
-            // not yet failing for long enough: still tried
-            let again = refused(&t, port).await;
-            assert!(not_connected(&again), "{again}");
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            assert!(not_connected(&refused(&t, port).await));
-            // now out of reach: at once, not retried, and said as unreachable
-            let at_once = refused(&t, port).await;
-            assert!(at_once.to_string().contains(OUT_OF_REACH), "{at_once}");
-            assert!(!at_once.is_temporary());
-            assert!(crate::bucket::unreachable(
-                &anyhow::Error::from(at_once).context("listing devices")
-            ));
-            // until the while is over; then a connection made ends it
-            tokio::time::sleep(Duration::from_millis(520)).await;
-            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-            let answer = std::thread::spawn(move || {
-                use std::io::{Read, Write};
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 1024];
-                _ = stream.read(&mut request).unwrap();
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .unwrap();
-            });
-            assert_eq!(t.fetch(get(port)).await.unwrap().status(), 200);
-            answer.join().unwrap();
-            assert!(t.hosts.lock().unwrap().is_empty());
+        let first = refused(&t, port);
+        assert!(first.is_connect() || first.is_timeout(), "{first}");
+        assert!(!t.out_of_reach(&format!("127.0.0.1:{port}")));
+        // not yet failing for long enough: still tried
+        let again = refused(&t, port);
+        assert!(again.is_connect() || again.is_timeout(), "{again}");
+        std::thread::sleep(Duration::from_millis(120));
+        let third = refused(&t, port);
+        assert!(third.is_connect() || third.is_timeout(), "{third}");
+        // now out of reach: at once, not retried, and said as unreachable
+        let at_once = refused(&t, port);
+        assert!(at_once.to_string().contains(OUT_OF_REACH), "{at_once}");
+        assert!(at_once.is_out_of_reach());
+        assert!(crate::bucket::unreachable(
+            &anyhow::Error::from(at_once).context("listing devices")
+        ));
+        // until the while is over; then a connection made ends it
+        std::thread::sleep(Duration::from_millis(520));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let answer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            _ = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
         });
+        assert_eq!(
+            t.request("GET", &format!("http://127.0.0.1:{port}/config"), &[], None, None, 1024)
+                .unwrap()
+                .status,
+            200
+        );
+        answer.join().unwrap();
+        assert!(t.hosts.lock().unwrap().is_empty());
     }
 }

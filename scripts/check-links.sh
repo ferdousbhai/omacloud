@@ -20,8 +20,9 @@
 # bin/check on the debug builds; tested by scripts/tests/check-links.py.
 set -euo pipefail
 
-# Every program: glibc and the compiler's runtime.
-everywhere='libc.so.6 libm.so.6 libgcc_s.so.1'
+# Every program: glibc, the compiler's runtime, and libcurl (libcurl.so.4 keeps
+# a stable SONAME across OpenSSL 3->4 upgrades; never link libssl/libcrypto directly).
+everywhere='libc.so.6 libm.so.6 libgcc_s.so.1 libcurl.so.4'
 # The window alone (a file named omacloud-app): GTK and what it is made of.
 window='libgtk-4.so.1 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0
 libpango-1.0.so.0 libpangocairo-1.0.so.0 libcairo.so.2 libcairo-gobject.so.2

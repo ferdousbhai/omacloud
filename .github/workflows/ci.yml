@@ -105,7 +105,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: deps-opt2-lld
-      - run: sudo apt-get -o Acquire::Languages=none update && sudo apt-get install -y --no-install-recommends libgtk-4-dev lld
+      - run: sudo apt-get -o Acquire::Languages=none update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libcurl4-openssl-dev lld
       - run: cargo test --locked --workspace
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld

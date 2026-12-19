@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use rustic_backend::BackendOptions;
 use rustic_core::{
     ALL_FILE_TYPES, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus, IndexedIdsStatus, KeyOptions,
     Repository, RepositoryBackends, RepositoryOptions,
@@ -101,10 +100,6 @@ impl RepoSpec {
     fn raw_backends(&self) -> Result<RepositoryBackends> {
         let mut options = self.options.clone();
         _ = options.remove("bandwidth");
-        if self.is_gdrive() {
-            let backend = crate::gdrive::GdriveBackend::new(&options)?;
-            return Ok(RepositoryBackends::new(Arc::new(backend), None));
-        }
         if self.is_dropbox() {
             // Dropbox is slow per request (a pull reads each file with at
             // least one), and limits writes more than reads: enough at once
@@ -115,11 +110,8 @@ impl RepoSpec {
         if !self.is_remote() {
             options.retain(|k, _| !LOCAL_OPTIONS.contains(&k.as_str()));
         }
-        rustic_backend::opendal::use_http_transport(crate::net::transport());
-        Ok(BackendOptions::default()
-            .repository(&self.repository)
-            .options(options)
-            .to_backends()?)
+        let backend = crate::storage::open_backend(&self.repository, &options)?;
+        Ok(RepositoryBackends::new(backend, None))
     }
 
     pub fn init(&self, password: &str) -> Result<MasterKey> {
@@ -165,8 +157,7 @@ impl RepoSpec {
     ///
     /// If listing fails.
     pub fn destroy(&self) -> Result<usize> {
-        // a protected object stays protected: retrying a refused delete only
-        // waits (OpenDAL takes R2's 409 for a temporary error and backs off)
+        // a protected object stays protected: retrying a refused delete only waits
         let mut spec = self.clone();
         if spec.is_remote() {
             _ = spec.options.insert("retry".into(), "off".into());

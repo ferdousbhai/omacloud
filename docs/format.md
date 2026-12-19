@@ -37,7 +37,7 @@ Plain restic repository format v2 (`vendor/rustic_core/src/commands/init.rs`, `C
 - **Pack padding:** `config` sets `"pack_padding": true` (ignored by upstream restic). Each pack appends one unreferenced indexed random data blob (ID = SHA-256 of plaintext) sized to a Padmé length (`vendor/upstream-patches/0001-pack-padding.patch`).
 - **`splice_tree`:** rewrites snapshot subtrees incrementally without changing snapshot format.
 
-Epoch `n` lives at `root` for `n = 0`, `<root>/omacloud-e<n>` in buckets/cloud, or `<path>.e<n>` locally (`RepoSpec::for_epoch`). After rotation, `RepoSpec::destroy` removes only restic paths (preserving `omacloud-*`); delete protection may leave an old epoch temporarily (`State::leftover`). Dropbox omits pre-creating the 256 `data/` subdirs (`vendor/rustic_backend/OMACLOUD.md`).
+Epoch `n` lives at `root` for `n = 0`, `<root>/omacloud-e<n>` in buckets/cloud, or `<path>.e<n>` locally (`RepoSpec::for_epoch`). After rotation, `RepoSpec::destroy` removes only restic paths (preserving `omacloud-*`); delete protection may leave an old epoch temporarily (`State::leftover`). S3 and Dropbox omit pre-creating the 256 `data/` subdirs (`storage/mod.rs`).
 
 **Snapshot tree (`sync.rs`, `Engine::push`):** `paths` names home; `hostname` is device name; top-level tree splices synced folders and `.omacloud/`:
 

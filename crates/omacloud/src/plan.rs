@@ -8,7 +8,7 @@
 use std::{fs, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
-use omacloud_core::head::write_private;
+use omacloud_core::{head::write_private, http::HttpClient};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -21,7 +21,7 @@ fn is_valid_key(key: &str) -> bool {
 pub struct Plan {
     key: String,
     site: String,
-    client: reqwest::blocking::Client,
+    client: HttpClient,
 }
 
 pub fn site() -> String {
@@ -123,7 +123,7 @@ impl Plan {
     ///
     /// If the plan has no storage, or the site refuses or can't be reached.
     pub fn storage(&self) -> Result<Value> {
-        self.call(reqwest::Method::POST, "/api/storage", None)
+        self.call("POST", "/api/storage", None)
     }
 
     /// Move the subscription to another plan: Stripe charges or credits the
@@ -140,7 +140,7 @@ impl Plan {
         } else {
             serde_json::json!({ "plan": plan }).to_string()
         };
-        self.call(reqwest::Method::POST, "/api/plan", Some(body))
+        self.call("POST", "/api/plan", Some(body))
     }
 
     /// How full the account's storage at the site is: `used` and `quota`
@@ -150,7 +150,7 @@ impl Plan {
     ///
     /// If the plan has no storage, or the site can't be reached.
     pub fn storage_standing(&self) -> Result<Value> {
-        self.call(reqwest::Method::GET, "/api/storage", None)
+        self.call("GET", "/api/storage", None)
     }
 
     /// Leave the storage's key `access_key_id` with the site, as `record`:
@@ -162,8 +162,7 @@ impl Plan {
     /// If it isn't the key in use, or the site can't be reached.
     pub fn leave_key(&self, access_key_id: &str, record: &str) -> Result<()> {
         let body = serde_json::json!({ "access_key_id": access_key_id, "record": record }).to_string();
-        self.call(reqwest::Method::PUT, "/api/storage/key", Some(body))
-            .map(|_| ())
+        self.call("PUT", "/api/storage/key", Some(body)).map(|_| ())
     }
 
     /// Leave this key with the site, `sealed` so only the recovery code of
@@ -175,7 +174,7 @@ impl Plan {
     /// If the site refuses or can't be reached.
     pub fn leave_for_recovery(&self, account: &str, sealed: &str) -> Result<()> {
         let body = serde_json::json!({ "account": account, "sealed": sealed }).to_string();
-        self.call(reqwest::Method::PUT, "/api/recovery", Some(body)).map(|_| ())
+        self.call("PUT", "/api/recovery", Some(body)).map(|_| ())
     }
 
     /// What [`Self::leave_for_recovery`] left for `account`, if anything.
@@ -186,48 +185,57 @@ impl Plan {
     pub fn left_for_recovery(account: &str) -> Result<Option<String>> {
         let client = http_client(Duration::from_secs(30))?;
         let response = client
-            .get(format!("{}/api/recovery/{account}", site()))
-            .send()
+            .request(
+                "GET",
+                &format!("{}/api/recovery/{account}", site()),
+                &[],
+                None,
+                None,
+                1024 * 1024,
+            )
             .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e}")))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        if response.status == 404 {
             return Ok(None);
         }
-        let said: Value = serde_json::from_str(&response.error_for_status()?.text()?)?;
+        anyhow::ensure!(response.is_success(), "omacloud.computer answered {}", response.status);
+        let said: Value = serde_json::from_slice(&response.body)?;
         Ok(said["sealed"].as_str().map(str::to_string))
     }
 
-    fn call(&self, method: reqwest::Method, path: &str, body: Option<String>) -> Result<Value> {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.site))
-            .bearer_auth(&self.key);
-        if let Some(body) = body {
-            request = request.header("Content-Type", "application/json").body(body);
+    fn call(&self, method: &str, path: &str, body: Option<String>) -> Result<Value> {
+        let auth = format!("Bearer {}", self.key);
+        let mut headers = vec![("authorization", auth.as_str())];
+        if body.is_some() {
+            headers.push(("content-type", "application/json"));
         }
-        let response = request
-            .send()
+        let response = self
+            .client
+            .request(
+                method,
+                &format!("{}{path}", self.site),
+                &headers,
+                body.as_deref().map(str::as_bytes),
+                None,
+                4 * 1024 * 1024,
+            )
             .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e}")))?;
-        let status = response.status();
-        let said: Value = response
-            .text()
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or(Value::Null);
-        if status.is_success() {
+        let status = response.status;
+        let said: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        if response.is_success() {
             return Ok(said);
         }
         let message = said["error"]["message"]
             .as_str()
             .map_or_else(|| format!("omacloud.computer answered {status}"), str::to_string);
         // in the site's words: it knows whether one ended or never was
-        Err(if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        Err(if status == 402 {
             let err = fail::setup("not_subscribed", message.clone());
             if message.contains("omacloud subscribe") {
                 err.into()
             } else {
                 err.hint("`omacloud subscribe` starts one").into()
             }
-        } else if status.is_client_error() {
+        } else if (400..500).contains(&status) {
             fail::usage(message).into()
         } else {
             fail::unavailable(message).into()
@@ -241,7 +249,7 @@ impl Plan {
     ///
     /// If the site can't be reached.
     pub fn status(&self) -> Result<Value> {
-        self.call(reqwest::Method::GET, "/api/subscription", None)
+        self.call("GET", "/api/subscription", None)
     }
 
     /// Stripe's page for changing the card or ending the subscription.
@@ -250,7 +258,7 @@ impl Plan {
     ///
     /// If there's no subscription, or the site can't be reached.
     pub fn portal(&self) -> Result<String> {
-        let said = self.call(reqwest::Method::POST, "/api/portal", None)?;
+        let said = self.call("POST", "/api/portal", None)?;
         said["url"]
             .as_str()
             .map(str::to_string)

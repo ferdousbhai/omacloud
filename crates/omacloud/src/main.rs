@@ -23,6 +23,7 @@ mod doorbell;
 mod dropbox;
 mod fail;
 mod gdrive;
+mod logger;
 mod loopback;
 mod mcp;
 mod output;
@@ -2456,16 +2457,13 @@ fn main() -> std::process::ExitCode {
     let mode = if daemon { cli.out.asked_mode() } else { cli.out.mode() };
     _ = MODE.set(mode);
     // a program reading the output gets warnings, not progress; the
-    // daemon's journal gets both. OpenDAL's retries are left out: one that
-    // finally fails is an error. So are its services' warnings, such as the
-    // missing config a new account is checked for: one that matters comes
-    // back as an error
+    // daemon's journal gets both.
     let filter = if mode.is_machine() && !daemon {
-        "warn,opendal::layers::retry=error,opendal::services=error,tracing=warn"
+        "warn"
     } else {
-        "info,rustic_core=warn,opendal::layers::retry=error,opendal::services=error,tracing=warn"
+        "info,rustic_core=warn"
     };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter)).init();
+    logger::init(filter);
     if let Some(home) = agent_skill::home()
         && skill_opted_in(&home)
     {
@@ -2612,23 +2610,23 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
             })
             .to_string();
             let response = client
-                .post(format!("{site}/oauth/pair"))
-                .header("Content-Type", "application/json")
-                .body(body)
-                .send()
+                .request(
+                    "POST",
+                    &format!("{site}/oauth/pair"),
+                    &[("content-type", "application/json")],
+                    Some(body.as_bytes()),
+                    None,
+                    1024 * 1024,
+                )
                 .map_err(|e| fail::unavailable(format!("omacloud.computer didn't answer: {e:#}")))?;
-            let status = response.status();
-            let said: Value = response
-                .text()
-                .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or(Value::Null);
-            if !status.is_success() {
+            let status = response.status;
+            let said: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+            if !response.is_success() {
                 let msg = said["error_description"]
                     .as_str()
                     .or_else(|| said["error"].as_str())
                     .map_or_else(|| format!("omacloud.computer answered {status}"), str::to_string);
-                return Err(if status.is_client_error() {
+                return Err(if (400..500).contains(&status) {
                     fail::usage(msg).into()
                 } else {
                     fail::unavailable(msg).into()

@@ -31,8 +31,10 @@
 {"do":"wait","focus":{"role":"switch","name":"Documents"}}
 {"do":"set","role":"switch","name":"Videos","checked":true}
 {"do":"wait","toasts":["Syncing"]}
+{"do":"wait","role":"button","name":"Open Videos","visible":true}
 {"do":"wait","role":"switch","name":"Videos","checked":true}
 {"do":"click","role":"list-item","name":"Add a folder from your home"}
+{"do":"wait","role":"switch","name":"Recipes","visible":true}
 {"do":"set","role":"switch","name":"Recipes","checked":true}
 {"do":"wait","role":"switch","name":"Recipes","checked":true}
 {"do":"set","role":"switch","name":"iCloud Drive","checked":true}

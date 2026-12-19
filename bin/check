@@ -75,6 +75,8 @@ step "the install commands check the installer (bin/check-install-command)"
 bin/check-install-command
 step "the bar widget as a plugin of its own (bin/check-plugin-listing)"
 bin/check-plugin-listing
+step "Cargo.lock external crate budget (bin/check-deps)"
+python3 bin/check-deps
 step "rustfmt (fix with: cargo fmt --all)"
 cargo fmt --all -- --check
 if want rust; then

@@ -14,7 +14,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/ferdousbhai/omacloud'
 license=('MIT' 'ISC')  # ISC: the Lucide icons compiled into omacloud-app (THIRD_PARTY_NOTICES.md)
 options=('!debug' '!lto')
-depends=('glibc' 'libgcc' 'gtk4')
+depends=('glibc' 'libgcc' 'gtk4' 'curl')
 makedepends=('cargo' 'git')
 optdepends=('restic: restore without omacloud (see `omacloud export`)')
 

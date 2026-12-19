@@ -1015,7 +1015,7 @@ fn expand_any(
 }
 
 /// Three way merge of text settings: `None` when the two sides changed the
-/// same lines, or a side isn't UTF-8 text.
+/// same or touching lines, or a side isn't UTF-8 text.
 #[must_use]
 pub fn merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     let (Ok(base), Ok(ours), Ok(theirs)) = (
@@ -1025,7 +1025,148 @@ pub fn merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     ) else {
         return None;
     };
-    diffy::merge(base, ours, theirs).ok().map(String::into_bytes)
+    merge_text(base, ours, theirs).map(String::into_bytes)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LineEdit<'a> {
+    base_start: usize,
+    base_end: usize,
+    replacement: &'a [&'a str],
+}
+
+fn split_lines(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split_inclusive('\n').collect()
+    }
+}
+
+/// Compute minimal contiguous edits turning `base` into `side` via LCS after
+/// trimming matching prefix and suffix. Returns `None` if the differing region
+/// exceeds a bounded DP budget (falling back safely to a conflict copy).
+fn diff_edits<'a>(base: &[&'a str], side: &'a [&'a str]) -> Option<Vec<LineEdit<'a>>> {
+    let mut prefix = 0;
+    while prefix < base.len() && prefix < side.len() && base[prefix] == side[prefix] {
+        prefix += 1;
+    }
+    let mut base_tail = base.len();
+    let mut side_tail = side.len();
+    while base_tail > prefix && side_tail > prefix && base[base_tail - 1] == side[side_tail - 1] {
+        base_tail -= 1;
+        side_tail -= 1;
+    }
+    if prefix == base_tail && prefix == side_tail {
+        return Some(Vec::new());
+    }
+
+    let b = &base[prefix..base_tail];
+    let s = &side[prefix..side_tail];
+    let m = b.len();
+    let n = s.len();
+    if (m + 1).checked_mul(n + 1)? > 4_000_000 {
+        return None;
+    }
+    let width = n + 1;
+    let mut dp = vec![0u32; (m + 1) * width];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * width + j] = if b[i] == s[j] {
+                dp[(i + 1) * width + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * width + j].max(dp[i * width + (j + 1)])
+            };
+        }
+    }
+
+    let mut edits = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < m || j < n {
+        if i < m && j < n && b[i] == s[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let b_start = i;
+        let s_start = j;
+        while i < m || j < n {
+            if i < m && j < n && b[i] == s[j] {
+                break;
+            }
+            if i < m && (j == n || dp[(i + 1) * width + j] >= dp[i * width + (j + 1)]) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        edits.push(LineEdit {
+            base_start: prefix + b_start,
+            base_end: prefix + i,
+            replacement: &side[prefix + s_start..prefix + j],
+        });
+    }
+    Some(edits)
+}
+
+fn merge_text(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    if ours == theirs || theirs == base {
+        return Some(ours.to_string());
+    }
+    if ours == base {
+        return Some(theirs.to_string());
+    }
+    let base_lines = split_lines(base);
+    let our_lines = split_lines(ours);
+    let their_lines = split_lines(theirs);
+
+    let our_edits = diff_edits(&base_lines, &our_lines)?;
+    let their_edits = diff_edits(&base_lines, &their_lines)?;
+
+    let mut out = String::with_capacity(ours.len().max(theirs.len()));
+    let mut base_pos = 0;
+    let (mut oi, mut ti) = (0, 0);
+    let mut apply = |edit: &LineEdit<'_>, pos: &mut usize| {
+        for line in &base_lines[*pos..edit.base_start] {
+            out.push_str(line);
+        }
+        for line in edit.replacement {
+            out.push_str(line);
+        }
+        *pos = edit.base_end;
+    };
+
+    while oi < our_edits.len() || ti < their_edits.len() {
+        match (our_edits.get(oi), their_edits.get(ti)) {
+            (Some(o), Some(t)) if o.base_end < t.base_start => {
+                apply(o, &mut base_pos);
+                oi += 1;
+            }
+            (Some(o), Some(t)) if t.base_end < o.base_start => {
+                apply(t, &mut base_pos);
+                ti += 1;
+            }
+            (Some(o), Some(t)) if o == t => {
+                apply(o, &mut base_pos);
+                oi += 1;
+                ti += 1;
+            }
+            (Some(_), Some(_)) => return None,
+            (Some(o), None) => {
+                apply(o, &mut base_pos);
+                oi += 1;
+            }
+            (None, Some(t)) => {
+                apply(t, &mut base_pos);
+                ti += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    for line in &base_lines[base_pos..] {
+        out.push_str(line);
+    }
+    Some(out)
 }
 
 /// Whether `big` holds every line of `small`, in the same order, perhaps
@@ -1165,7 +1306,21 @@ mod tests {
         let ours = b"a = 10\nb = 2\nc = 3\n";
         let theirs = b"a = 1\nb = 2\nc = 30\n";
         assert_eq!(merge(base, ours, theirs).unwrap(), b"a = 10\nb = 2\nc = 30\n");
+        // identical edits on both sides merge cleanly
+        assert_eq!(merge(base, ours, ours).unwrap(), ours);
+        // insertions and deletions at separate positions merge cleanly
+        assert_eq!(
+            merge(
+                b"a = 1\nb = 2\nc = 3\nd = 4\n",
+                b"x = 0\na = 1\nb = 2\nc = 3\nd = 4\n",
+                b"a = 1\nb = 2\nc = 3\n",
+            )
+            .unwrap(),
+            b"x = 0\na = 1\nb = 2\nc = 3\n"
+        );
+        // overlapping or adjacent differing edits conflict
         assert!(merge(base, b"a = 5\nb = 2\nc = 3\n", ours).is_none());
+        assert!(merge(b"a = 1\nb = 2\n", b"a = 10\nb = 2\n", b"a = 1\nb = 20\n").is_none());
         assert!(merge(b"\xff", b"x", b"y").is_none());
     }
 

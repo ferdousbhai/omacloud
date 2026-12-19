@@ -21,7 +21,6 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use reqwest::blocking::Client;
 use rustic_core::{
     ALL_FILE_TYPES, BytesList, ErrorKind as RusticErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult,
     WriteBackend,
@@ -34,7 +33,9 @@ use crate::{
     devices::{Anchor, DeviceEntry, JoinRequest},
     epoch::{EpochRecord, Grant},
     head::{Coordinator, seq_filename},
+    http::{HttpClient, StreamingResponse, Url, form_encode, parse_retry_after},
     repo::RepoSpec,
+    storage::MAX_OBJECT_BYTES,
 };
 
 /// Default Google Drive API base URL.
@@ -62,7 +63,7 @@ const CHECK: &str = "create-only-check";
 const COORDINATION: &str = "omacloud-coordination";
 
 /// Errors from Google Drive, typed so [`crate::bucket::key_refused`] and
-/// [`crate::bucket::unreachable`] classify them as they do OpenDAL's.
+/// [`crate::bucket::unreachable`] classify them consistently with S3/Dropbox.
 #[derive(Debug, thiserror::Error)]
 pub enum GdriveError {
     #[error("Google Drive refused this device's sign-in: {0}")]
@@ -143,16 +144,9 @@ fn escape_q(s: &str) -> String {
 
 type FolderCache = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
-fn shared_http() -> &'static Client {
-    static HTTP: OnceLock<Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        Client::builder()
-            .user_agent(concat!("omacloud/", env!("CARGO_PKG_VERSION")))
-            // as for every storage (net.rs)
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .expect("HTTP client for Google Drive")
-    })
+fn shared_http() -> &'static HttpClient {
+    static HTTP: OnceLock<HttpClient> = OnceLock::new();
+    HTTP.get_or_init(|| HttpClient::with_timeouts(Duration::from_secs(10), SHORT_TIMEOUT))
 }
 
 fn folder_cache(key: &TokenKey) -> FolderCache {
@@ -224,12 +218,8 @@ fn is_token_refused(status: u16, body: &str) -> bool {
         .is_some_and(|err| matches!(err.as_str(), "invalid_grant" | "invalid_client" | "unauthorized_client"))
 }
 
-fn retry_after(resp: &reqwest::blocking::Response) -> Option<Duration> {
-    resp.headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(|s| Duration::from_secs(s.min(60)))
+fn retry_after(headers: &[(String, String)]) -> Option<Duration> {
+    parse_retry_after(headers)
 }
 
 fn jitter(base: Duration) -> Duration {
@@ -256,8 +246,8 @@ fn parse_json_bytes<T: DeserializeOwned>(status: u16, bytes: &[u8], what: &str) 
     })
 }
 
-fn url_with_params(base: &str, params: &[(&str, &str)]) -> Result<reqwest::Url, GdriveError> {
-    reqwest::Url::parse_with_params(base, params).map_err(|e| GdriveError::Api {
+fn url_with_params(base: &str, params: &[(&str, &str)]) -> Result<String, GdriveError> {
+    Url::parse_with_params(base, params.iter().copied()).map_err(|e| GdriveError::Api {
         status: 0,
         body: format!("bad URL {base}: {e}"),
     })
@@ -275,7 +265,7 @@ fn normalize_segments(path: &str) -> Vec<String> {
 /// [`GdriveCoordinator`] and [`crate::bucket::Inbox`].
 #[derive(Clone, Debug)]
 pub(crate) struct GdriveClient {
-    http: Client,
+    http: HttpClient,
     api_url: String,
     token_url: String,
     client_id: String,
@@ -378,15 +368,17 @@ impl GdriveClient {
         if !self.client_secret.is_empty() {
             form.push(("client_secret", &self.client_secret));
         }
+        let form_body = form_encode(&form);
         let mut pause = Duration::from_millis(200);
         for attempt in 0..=self.retries {
-            let resp = match self
-                .http
-                .post(&self.token_url)
-                .timeout(SHORT_TIMEOUT)
-                .form(&form)
-                .send()
-            {
+            let resp = match self.http.request(
+                "POST",
+                &self.token_url,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                Some(form_body.as_bytes()),
+                Some(SHORT_TIMEOUT),
+                1024 * 1024,
+            ) {
                 Ok(r) => r,
                 Err(e) if attempt < self.retries => {
                     log::debug!("Google OAuth token request failed ({e}); retrying");
@@ -396,9 +388,9 @@ impl GdriveClient {
                 }
                 Err(e) => return Err(GdriveError::Unreachable(e.to_string())),
             };
-            let status = resp.status().as_u16();
-            let wait = retry_after(&resp);
-            let body = resp.text().unwrap_or_default();
+            let status = resp.status;
+            let wait = retry_after(&resp.headers);
+            let body = resp.text_lossy();
             if (status == 429 || status >= 500) && attempt < self.retries {
                 std::thread::sleep(wait.unwrap_or_else(|| jitter(pause)));
                 pause = (pause * 2).min(Duration::from_secs(30));
@@ -440,16 +432,24 @@ impl GdriveClient {
     /// on 401.
     fn send(
         &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Duration,
         retry_transient: bool,
-        mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
-    ) -> Result<reqwest::blocking::Response, GdriveError> {
+    ) -> Result<StreamingResponse, GdriveError> {
         let mut pause = Duration::from_millis(200);
         let mut refreshed = false;
         let max_attempts = self.retries;
         let mut attempt = 0usize;
         loop {
             let token = self.access_token()?;
-            let resp = match build(&token).send() {
+            let auth = format!("Bearer {token}");
+            let mut headers = Vec::with_capacity(extra_headers.len() + 1);
+            headers.push(("authorization", auth.as_str()));
+            headers.extend_from_slice(extra_headers);
+            let resp = match self.http.send_stream(method, url, &headers, body, Some(timeout)) {
                 Ok(r) => r,
                 Err(_e) if retry_transient && attempt < max_attempts => {
                     attempt += 1;
@@ -459,7 +459,7 @@ impl GdriveClient {
                 }
                 Err(e) => return Err(GdriveError::Unreachable(e.to_string())),
             };
-            let status = resp.status().as_u16();
+            let status = resp.status;
             if status == 401 && !refreshed {
                 self.invalidate_token(&token);
                 refreshed = true;
@@ -468,8 +468,11 @@ impl GdriveClient {
             if (200..300).contains(&status) {
                 return Ok(resp);
             }
-            let wait = retry_after(&resp);
-            let body = resp.text().unwrap_or_default();
+            let wait = retry_after(&resp.headers);
+            let body = resp
+                .into_bytes(1024 * 1024)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             if status == 404 {
                 return Err(GdriveError::NotFound(body));
             }
@@ -506,16 +509,20 @@ impl GdriveClient {
     /// read disconnects when `retry_transient` is enabled.
     fn send_bytes(
         &self,
+        method: &str,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Duration,
         retry_transient: bool,
-        mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
     ) -> Result<(u16, Bytes), GdriveError> {
         let mut pause = Duration::from_millis(200);
         let mut attempt = 0usize;
         loop {
-            let resp = self.send(retry_transient, &mut build)?;
-            let status = resp.status().as_u16();
-            match resp.bytes() {
-                Ok(b) => return Ok((status, b)),
+            let resp = self.send(method, url, extra_headers, body, timeout, retry_transient)?;
+            let status = resp.status;
+            match resp.into_bytes(MAX_OBJECT_BYTES) {
+                Ok(b) => return Ok((status, Bytes::from(b))),
                 Err(_) if retry_transient && attempt < self.retries => {
                     attempt += 1;
                     std::thread::sleep(jitter(pause));
@@ -530,10 +537,11 @@ impl GdriveClient {
     /// an exact matching `Content-Range` before streaming at most `length` bytes.
     fn send_range_bytes(
         &self,
+        url: &str,
+        range_header: &str,
         offset: u64,
         length: u64,
         end: u64,
-        mut build: impl FnMut(&str) -> reqwest::blocking::RequestBuilder,
     ) -> Result<Bytes, GdriveError> {
         use std::io::Read;
 
@@ -548,20 +556,16 @@ impl GdriveClient {
         let mut pause = Duration::from_millis(200);
         let mut attempt = 0usize;
         loop {
-            let resp = self.send(true, &mut build)?;
-            let status = resp.status().as_u16();
+            let resp = self.send("GET", url, &[("range", range_header)], None, IO_TIMEOUT, true)?;
+            let status = resp.status;
             if status != 206 {
                 return Err(GdriveError::Api {
                     status,
                     body: format!("expected 206 Partial Content for range bytes={offset}-{end}, got {status}"),
                 });
             }
-            validate_content_range(resp.headers().get(reqwest::header::CONTENT_RANGE), offset, end)?;
-            if let Some(cl) = resp.headers().get(reqwest::header::CONTENT_LENGTH) {
-                let cl_str = cl.to_str().map_err(|_| GdriveError::Api {
-                    status,
-                    body: "invalid Content-Length header on 206 response".into(),
-                })?;
+            validate_content_range(resp.header("content-range"), offset, end)?;
+            if let Some(cl_str) = resp.header("content-length") {
                 let cl_val = parse_strict_u64(cl_str.trim()).ok_or_else(|| GdriveError::Api {
                     status,
                     body: format!("invalid Content-Length header on 206 response: {cl_str:?}"),
@@ -629,9 +633,7 @@ impl GdriveClient {
                 params.push(("pageToken", pt.as_str()));
             }
             let url = url_with_params(&base, &params)?;
-            let (status, bytes) = self.send_bytes(true, |tok| {
-                self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
-            })?;
+            let (status, bytes) = self.send_bytes("GET", &url, &[], None, SHORT_TIMEOUT, true)?;
             let list: FileList = parse_json_bytes(status, &bytes, "files.list")?;
             all.extend(list.files);
             match list.next_page_token {
@@ -662,14 +664,15 @@ impl GdriveClient {
             "parents": [parent_id],
         });
         let url = url_with_params(&format!("{}/drive/v3/files", self.api_url), &[("fields", "id")])?;
-        let (status, bytes) = self.send_bytes(true, |tok| {
-            self.http
-                .post(url.clone())
-                .timeout(SHORT_TIMEOUT)
-                .bearer_auth(tok)
-                .header("content-type", "application/json")
-                .body(meta.to_string())
-        })?;
+        let payload = meta.to_string();
+        let (status, bytes) = self.send_bytes(
+            "POST",
+            &url,
+            &[("content-type", "application/json")],
+            Some(payload.as_bytes()),
+            SHORT_TIMEOUT,
+            true,
+        )?;
         let created: DriveFile = parse_json_bytes(status, &bytes, "folder create")?;
         Ok(created.id)
     }
@@ -816,9 +819,7 @@ impl GdriveClient {
             &format!("{}/drive/v3/files/{file_id}", self.api_url),
             &[("fields", "id,name,size,trashed,appProperties")],
         )?;
-        let (status, bytes) = self.send_bytes(true, |tok| {
-            self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
-        })?;
+        let (status, bytes) = self.send_bytes("GET", &url, &[], None, SHORT_TIMEOUT, true)?;
         parse_json_bytes(status, &bytes, "files.get")
     }
 
@@ -829,9 +830,7 @@ impl GdriveClient {
         )?;
         match range {
             None => {
-                let (_, bytes) = self.send_bytes(true, |tok| {
-                    self.http.get(url.clone()).timeout(IO_TIMEOUT).bearer_auth(tok)
-                })?;
+                let (_, bytes) = self.send_bytes("GET", &url, &[], None, IO_TIMEOUT, true)?;
                 Ok(bytes)
             }
             Some((_, 0)) => Ok(Bytes::new()),
@@ -841,13 +840,7 @@ impl GdriveClient {
                     body: format!("invalid byte range: offset {offset}, length {length}"),
                 })?;
                 let range_header = format!("bytes={offset}-{end}");
-                self.send_range_bytes(offset, length, end, |tok| {
-                    self.http
-                        .get(url.clone())
-                        .timeout(IO_TIMEOUT)
-                        .bearer_auth(tok)
-                        .header("range", range_header.as_str())
-                })
+                self.send_range_bytes(&url, &range_header, offset, length, end)
             }
         }
     }
@@ -858,9 +851,7 @@ impl GdriveClient {
             &format!("{}/drive/v3/files/generateIds", self.api_url),
             &[("count", count_str.as_str()), ("space", "drive")],
         )?;
-        let (status, bytes) = self.send_bytes(true, |tok| {
-            self.http.get(url.clone()).timeout(SHORT_TIMEOUT).bearer_auth(tok)
-        })?;
+        let (status, bytes) = self.send_bytes("GET", &url, &[], None, SHORT_TIMEOUT, true)?;
         let generated: GeneratedIds = parse_json_bytes(status, &bytes, "generateIds")?;
         if generated.ids.len() < count {
             return Err(GdriveError::Api {
@@ -900,52 +891,52 @@ impl GdriveClient {
                 &upload_base,
                 &[("uploadType", "multipart"), ("fields", "id,name,size,appProperties")],
             )?;
-            let (status, resp_bytes) = self.send_bytes(retry_transient, |tok| {
-                self.http
-                    .post(url.clone())
-                    .timeout(IO_TIMEOUT)
-                    .bearer_auth(tok)
-                    .header("content-type", content_type.as_str())
-                    .body(body.clone())
-            })?;
+            let (status, resp_bytes) = self.send_bytes(
+                "POST",
+                &url,
+                &[("content-type", content_type.as_str())],
+                Some(&body),
+                IO_TIMEOUT,
+                retry_transient,
+            )?;
             parse_json_bytes::<DriveFile>(status, &resp_bytes, "multipart create")?
         } else {
             let len_str = bytes.len().to_string();
-            let meta_bytes = Bytes::from(serde_json::to_vec(&meta).expect("json"));
-            let payload = Bytes::copy_from_slice(bytes);
+            let meta_bytes = serde_json::to_vec(&meta).expect("json");
             let url = url_with_params(
                 &upload_base,
                 &[("uploadType", "resumable"), ("fields", "id,name,size,appProperties")],
             )?;
             let mut session_attempt = 0usize;
             loop {
-                let init = self.send(retry_transient, |tok| {
-                    self.http
-                        .post(url.clone())
-                        .timeout(SHORT_TIMEOUT)
-                        .bearer_auth(tok)
-                        .header("content-type", "application/json; charset=UTF-8")
-                        .header("x-upload-content-type", "application/octet-stream")
-                        .header("x-upload-content-length", len_str.as_str())
-                        .body(meta_bytes.clone())
-                })?;
+                let init = self.send(
+                    "POST",
+                    &url,
+                    &[
+                        ("content-type", "application/json; charset=UTF-8"),
+                        ("x-upload-content-type", "application/octet-stream"),
+                        ("x-upload-content-length", len_str.as_str()),
+                    ],
+                    Some(&meta_bytes),
+                    SHORT_TIMEOUT,
+                    retry_transient,
+                )?;
                 let location = init
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
+                    .header("location")
                     .map(str::to_string)
                     .ok_or_else(|| GdriveError::Api {
                         status: 200,
                         body: "resumable upload returned no Location header".into(),
                     })?;
-                match self.send_bytes(retry_transient, |tok| {
-                    self.http
-                        .put(&location)
-                        .timeout(IO_TIMEOUT)
-                        .bearer_auth(tok)
-                        .header("content-type", "application/octet-stream")
-                        .body(payload.clone())
-                }) {
+                let _ = init.into_bytes(64 * 1024);
+                match self.send_bytes(
+                    "PUT",
+                    &location,
+                    &[("content-type", "application/octet-stream")],
+                    Some(bytes),
+                    IO_TIMEOUT,
+                    retry_transient,
+                ) {
                     Ok((status, resp_bytes)) => {
                         break parse_json_bytes::<DriveFile>(status, &resp_bytes, "resumable create")?;
                     }
@@ -971,26 +962,26 @@ impl GdriveClient {
             &format!("{}/upload/drive/v3/files/{file_id}", self.api_url),
             &[("uploadType", "media")],
         )?;
-        let payload = Bytes::copy_from_slice(bytes);
-        _ = self.send(true, |tok| {
-            self.http
-                .patch(url.clone())
-                .timeout(IO_TIMEOUT)
-                .bearer_auth(tok)
-                .header("content-type", "application/octet-stream")
-                .body(payload.clone())
-        })?;
+        let resp = self.send(
+            "PATCH",
+            &url,
+            &[("content-type", "application/octet-stream")],
+            Some(bytes),
+            IO_TIMEOUT,
+            true,
+        )?;
+        let _ = resp.into_bytes(64 * 1024);
         Ok(())
     }
 
     pub(crate) fn delete_file(&self, file_id: &str) -> Result<(), GdriveError> {
-        match self.send(true, |tok| {
-            self.http
-                .delete(format!("{}/drive/v3/files/{file_id}", self.api_url))
-                .timeout(SHORT_TIMEOUT)
-                .bearer_auth(tok)
-        }) {
-            Ok(_) | Err(GdriveError::NotFound(_)) => Ok(()),
+        let url = format!("{}/drive/v3/files/{file_id}", self.api_url);
+        match self.send("DELETE", &url, &[], None, SHORT_TIMEOUT, true) {
+            Ok(resp) => {
+                let _ = resp.into_bytes(64 * 1024);
+                Ok(())
+            }
+            Err(GdriveError::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -1969,20 +1960,11 @@ fn parse_strict_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-fn validate_content_range(
-    header: Option<&reqwest::header::HeaderValue>,
-    expected_start: u64,
-    expected_end: u64,
-) -> Result<(), GdriveError> {
+fn validate_content_range(header: Option<&str>, expected_start: u64, expected_end: u64) -> Result<(), GdriveError> {
     let raw = header
         .ok_or_else(|| GdriveError::Api {
             status: 206,
             body: format!("missing Content-Range header for range bytes={expected_start}-{expected_end}"),
-        })?
-        .to_str()
-        .map_err(|_| GdriveError::Api {
-            status: 206,
-            body: "non-UTF-8 Content-Range header on 206 response".into(),
         })?
         .trim();
     let rest = raw.strip_prefix("bytes ").ok_or_else(|| GdriveError::Api {
@@ -2069,18 +2051,17 @@ mod tests {
 
     #[test]
     fn content_range_validation_requires_exact_byte_range() {
-        let hv = |s: &str| reqwest::header::HeaderValue::from_str(s).unwrap();
-        assert!(validate_content_range(Some(&hv("bytes 10-19/100")), 10, 19).is_ok());
-        assert!(validate_content_range(Some(&hv("bytes 0-0/1")), 0, 0).is_ok());
+        assert!(validate_content_range(Some("bytes 10-19/100"), 10, 19).is_ok());
+        assert!(validate_content_range(Some("bytes 0-0/1"), 0, 0).is_ok());
         assert!(validate_content_range(None, 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes 0-19/100")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes 10-18/100")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes 10-20/100")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes 10-19/19")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes 10-19/*")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes */100")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("items 10-19/100")), 10, 19).is_err());
-        assert!(validate_content_range(Some(&hv("bytes +10-19/100")), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes 0-19/100"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes 10-18/100"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes 10-20/100"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes 10-19/19"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes 10-19/*"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes */100"), 10, 19).is_err());
+        assert!(validate_content_range(Some("items 10-19/100"), 10, 19).is_err());
+        assert!(validate_content_range(Some("bytes +10-19/100"), 10, 19).is_err());
     }
 
     fn spawn_once_http(response: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {

@@ -14,12 +14,6 @@ omacloud-web = { path = "crates/omacloud-web" }
 # a web link as a code a phone's camera reads; no image formats
 qrcode = { version = "0.15", default-features = false }
 rustic_core = "0.13"
-rustic_backend = { version = "0.7", default-features = false, features = ["opendal"] }
-opendal = { version = "0.58", default-features = false, features = ["blocking", "services-s3", "services-dropbox", "layers-retry", "layers-timeout"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
-# OpenDAL's HTTP client, given a connect timeout (crates/omacloud-core/src/net.rs)
-opendal-http-transport-reqwest = { version = "0.58", default-features = false, features = ["rustls"] }
-http = "1"
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -28,7 +22,6 @@ toml_edit = { version = "0.25", features = ["serde"] }
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 rand = "0.10"
 sha2 = { version = "0.11", default-features = false }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "gzip", "http2", "rustls"] }
 base64 = "0.23"
 crypto_box = { version = "0.9", features = ["seal"] }
 hex = "0.4"
@@ -37,15 +30,11 @@ ignore = "0.4"
 libc = "0.2"
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }
 log = "0.4"
-env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 tempfile = "3"
 
 # rustic_core 0.13 plus pack padding and splice_tree, see vendor/rustic_core/OMACLOUD.md
 [patch.crates-io]
 rustic_core = { path = "vendor/rustic_core" }
-rustic_backend = { path = "vendor/rustic_backend" }
-# create-only writes, and a refresh token without an app secret, see vendor/opendal-service-dropbox/OMACLOUD.md
-opendal-service-dropbox = { path = "vendor/opendal-service-dropbox" }
 
 # A debug build spends its time in other people's ciphers, hashing and
 # compression, which unoptimised run many times slower: a repository's key

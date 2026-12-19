@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Enforce the Cargo.lock external-crate ceiling and ban heavy HTTP/async/storage stacks."""
+from pathlib import Path
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_EXTERNAL_CRATES = 301
+BANNED_EXACT = {
+    'opendal',
+    'reqwest',
+    'tokio',
+    'hyper',
+    'ureq',
+    'rustic_backend',
+}
+BANNED_PREFIXES = (
+    'opendal-',
+    'reqwest-',
+    'tokio-',
+    'hyper-',
+)
+
+lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())
+external = [pkg['name'] for pkg in lock.get('package', []) if 'source' in pkg]
+
+failed = False
+if len(external) > MAX_EXTERNAL_CRATES:
+    print(
+        f'Cargo.lock has {len(external)} external crates, above the ceiling of {MAX_EXTERNAL_CRATES}',
+        file=sys.stderr,
+    )
+    failed = True
+
+banned_found = sorted({
+    name for name in external
+    if name in BANNED_EXACT or name.startswith(BANNED_PREFIXES)
+})
+if banned_found:
+    print(
+        f'Cargo.lock pulls banned crate(s): {", ".join(banned_found)}',
+        file=sys.stderr,
+    )
+    failed = True
+
+if failed:
+    sys.exit(1)
+
+print(f'Cargo.lock: {len(external)} external crates (ceiling {MAX_EXTERNAL_CRATES}), no banned crates')

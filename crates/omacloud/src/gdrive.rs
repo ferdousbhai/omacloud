@@ -12,7 +12,8 @@
 use std::net::TcpListener;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use omacloud_core::http::{HttpResponse, Url};
 use serde::Deserialize;
 
 use crate::fail;
@@ -109,7 +110,8 @@ pub fn authorize(client_id: &str, client_secret: &str, token_url: Option<&str>) 
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("listening for Google's answer")?;
     let port = listener.local_addr()?.port();
     let redirect = format!("http://127.0.0.1:{port}{REDIRECT_PATH}");
-    let url = reqwest::Url::parse_with_params(
+    let challenge_val = challenge(&verifier);
+    let url = Url::parse_with_params(
         &auth_url,
         [
             ("client_id", client_id),
@@ -119,14 +121,15 @@ pub fn authorize(client_id: &str, client_secret: &str, token_url: Option<&str>) 
             ("access_type", "offline"),
             // Google returns a refresh token on re-authorization only when consent is asked again.
             ("prompt", "consent"),
-            ("code_challenge", challenge(&verifier).as_str()),
+            ("code_challenge", challenge_val.as_str()),
             ("code_challenge_method", "S256"),
             ("state", state.as_str()),
         ],
-    )?;
+    )
+    .map_err(|e| anyhow!("building Google authorization URL: {e}"))?;
     eprintln!("Allow Omacloud in Google Drive in your browser. If it didn't open, go to:\n\n  {url}\n");
     if !stand_in && on_desktop() {
-        open_browser(url.as_str());
+        open_browser(&url);
     }
     let not_allowed = |what: &str, hint: &str| fail::setup("gdrive_not_allowed", what).hint(hint);
     let code = match wait_for_code(
@@ -160,7 +163,7 @@ pub fn authorize(client_id: &str, client_secret: &str, token_url: Option<&str>) 
     )
 }
 
-fn token_request(url: &str, form: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
+fn token_request(url: &str, form: &[(&str, &str)]) -> Result<HttpResponse> {
     let client = http_client(Duration::from_secs(60))?;
     post_form_retry(&client, url, form, "Google")
 }
@@ -172,9 +175,9 @@ fn exchange(token_url: &str, client_id: &str, client_secret: &str, fields: &[(&s
     }
     form.extend_from_slice(fields);
     let response = token_request(token_url, &form)?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        let why = response.text().unwrap_or_default();
+    let status = response.status;
+    if !response.is_success() {
+        let why = response.text_lossy();
         return Err(fail::setup(
             "gdrive_code_rejected",
             format!("Google refused the authorization code ({status}): {why}"),
@@ -182,7 +185,7 @@ fn exchange(token_url: &str, client_id: &str, client_secret: &str, fields: &[(&s
         .hint("authorize again for a new code")
         .into());
     }
-    let token: Token = serde_json::from_str(&response.text()?).context("Google token response")?;
+    let token: Token = serde_json::from_slice(&response.body).context("Google token response")?;
     token
         .refresh_token
         .filter(|s| !s.is_empty())
@@ -213,15 +216,12 @@ fn revoke_url_with(token_url: Option<&str>, override_base: Option<&str>) -> Stri
 pub fn revoke(refresh_token: &str, token_url: Option<&str>) -> Result<()> {
     let url = revoke_url(token_url);
     let response = token_request(&url, &[("token", refresh_token)])?;
-    let status = response.status().as_u16();
+    let status = response.status;
     // 400 invalid_token means already revoked
     if status == 400 {
         return Ok(());
     }
-    ensure!(
-        response.status().is_success(),
-        "Google did not revoke the old token ({status})"
-    );
+    ensure!(response.is_success(), "Google did not revoke the old token ({status})");
     Ok(())
 }
 

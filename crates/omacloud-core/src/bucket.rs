@@ -17,17 +17,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use opendal::{
-    ErrorKind,
-    blocking::Operator,
-    layers::{RetryLayer, TimeoutLayer},
-    options,
-};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
@@ -36,29 +30,8 @@ use crate::{
     epoch::{EpochRecord, Grant},
     head::Coordinator,
     repo::RepoSpec,
+    storage::{ObjectStore, StorageError, StorageErrorKind, open_store},
 };
-
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("a tokio runtime")
-    })
-}
-
-/// A deadline for every request: OpenDAL's HTTP client has none, so one on a
-/// connection that died (a laptop that changed networks, a router that
-/// dropped it) would be waited on forever, and the daemon with it. These
-/// records are small, so a minute is long. It goes under the retries, which
-/// then try a request that ran out of time again.
-fn deadline() -> TimeoutLayer {
-    TimeoutLayer::new()
-        .with_timeout(Duration::from_secs(60))
-        .with_io_timeout(Duration::from_secs(60))
-}
 
 /// Rewritten on every write others need; see the module docs.
 const CHANGED: &str = "changed";
@@ -83,18 +56,8 @@ fn parse_head_hint(marker: &str) -> Option<u64> {
         .filter(|&n| n > 0)
 }
 
-/// An OpenDAL operator for `scheme` with `options`, on Omacloud's HTTP
-/// client (`net.rs`) and with a deadline on every request.
-fn operator(scheme: &str, options: BTreeMap<String, String>, what: &str) -> Result<opendal::Operator> {
-    let _guard = runtime().enter();
-    Ok(opendal::Operator::via_iter(scheme, options)
-        .with_context(|| format!("opening the {scheme} location for {what}"))?
-        .with_context(opendal::OperationContext::new().with_http_transport(crate::net::transport()))
-        .layer(deadline()))
-}
-
-/// Open an OpenDAL operator under `dir` beside `repo`.
-fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -> Result<(opendal::Operator, String)> {
+/// Open a storage client under `dir` beside `repo`.
+fn store_beside(repo: &RepoSpec, dir: &str, err_ctx: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
     let scheme = repo
         .repository
         .strip_prefix("opendal:")
@@ -102,17 +65,14 @@ fn opendal_beside(repo: &RepoSpec, dir: &str, err_ctx: &str, with_retry: bool) -
     let mut options = repo.options.clone();
     let root = repo.under_root(dir);
     _ = options.insert("root".into(), root.clone());
-    let mut op = operator(scheme, options, dir)?;
-    if with_retry {
-        op = op.layer(RetryLayer::new().with_jitter());
-    }
-    Ok((op, root))
+    let store = open_store(scheme, &options, None)?;
+    Ok((store, root))
 }
 
-async fn clear_dir(op: &opendal::Operator, list_ctx: &str, del_ctx: &str) -> Result<()> {
-    for entry in op.list("/").await.with_context(|| list_ctx.to_string())? {
-        if !entry.path().ends_with('/') {
-            op.delete(entry.path()).await.with_context(|| del_ctx.to_string())?;
+fn clear_dir(store: &dyn ObjectStore, list_ctx: &str, del_ctx: &str) -> Result<()> {
+    for entry in store.list("/", false, None).with_context(|| list_ctx.to_string())? {
+        if !entry.is_dir {
+            store.delete(&entry.path).with_context(|| del_ctx.to_string())?;
         }
     }
     Ok(())
@@ -127,17 +87,17 @@ const LINKS: &str = "omacloud-links";
 /// can't read it) and reachable for a few minutes through an address that
 /// needs no key.
 pub struct Links {
-    op: opendal::Operator,
+    store: Arc<dyn ObjectStore>,
     root: String,
 }
 
 impl Links {
     /// # Errors
     ///
-    /// If `repo` isn't in a bucket, or its options don't make an operator.
+    /// If `repo` isn't in a bucket, or its options don't make a client.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
-        let (op, root) = opendal_beside(repo, LINKS, "a web link needs the repository in a bucket", true)?;
-        Ok(Self { op, root })
+        let (store, root) = store_beside(repo, LINKS, "a web link needs the repository in a bucket")?;
+        Ok(Self { store, root })
     }
 
     /// Where a link named `name` is in the storage, from its top.
@@ -153,9 +113,7 @@ impl Links {
     /// If the storage refuses the write.
     pub fn leave(&self, sealed: Vec<u8>) -> Result<String> {
         let name = hex::encode(rand::random::<[u8; 8]>());
-        _ = runtime()
-            .block_on(self.op.write(&name, sealed))
-            .context("leaving the web link")?;
+        self.store.write(&name, sealed).context("leaving the web link")?;
         Ok(name)
     }
 
@@ -166,10 +124,9 @@ impl Links {
     ///
     /// If this storage can't sign one.
     pub fn address(&self, name: &str, valid: Duration) -> Result<String> {
-        let signed = runtime()
-            .block_on(self.op.presign_read(name, valid))
-            .context("this storage can't make an address a browser reads without the key")?;
-        Ok(signed.uri().to_string())
+        self.store
+            .presign_read(name, valid)
+            .context("this storage can't make an address a browser reads without the key")
     }
 
     /// Take one back. One that's already gone is no error.
@@ -178,9 +135,7 @@ impl Links {
     ///
     /// If the storage can't be reached.
     pub fn remove(&self, name: &str) -> Result<()> {
-        runtime()
-            .block_on(self.op.delete(name))
-            .context("removing the web link")
+        self.store.delete(name).context("removing the web link")
     }
 
     /// Take back the links left here longer ago than `age`: none is meant to
@@ -192,26 +147,23 @@ impl Links {
     /// If the storage can't be reached.
     pub fn clear_older(&self, age: Duration) -> Result<()> {
         let now = std::time::SystemTime::now();
-        runtime().block_on(async {
-            for entry in self.op.list("/").await.context("listing web links")? {
-                if entry.path().ends_with('/') {
-                    continue;
-                }
-                let last_mod = match entry.metadata().last_modified() {
-                    Some(t) => Some(t),
-                    None => match self.op.stat(entry.path()).await {
-                        Ok(meta) => meta.last_modified(),
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e).context("looking at a web link"),
-                    },
-                };
-                let written: Option<std::time::SystemTime> = last_mod.map(Into::into);
-                if written.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d > age)) {
-                    self.op.delete(entry.path()).await.context("removing a web link")?;
-                }
+        for entry in self.store.list("/", false, None).context("listing web links")? {
+            if entry.is_dir {
+                continue;
             }
-            Ok(())
-        })
+            let written = match entry.last_modified {
+                Some(t) => Some(t),
+                None => match self.store.stat(&entry.path) {
+                    Ok(meta) => meta.last_modified,
+                    Err(e) if e.kind == StorageErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).context("looking at a web link"),
+                },
+            };
+            if written.is_none_or(|t| now.duration_since(t).is_ok_and(|d| d > age)) {
+                self.store.delete(&entry.path).context("removing a web link")?;
+            }
+        }
+        Ok(())
     }
 
     /// Take back every link left here: a command that was killed couldn't
@@ -221,7 +173,7 @@ impl Links {
     ///
     /// If the storage can't be reached.
     pub fn clear(&self) -> Result<()> {
-        runtime().block_on(clear_dir(&self.op, "listing web links", "removing a web link"))
+        clear_dir(self.store.as_ref(), "listing web links", "removing a web link")
     }
 }
 
@@ -234,7 +186,7 @@ const INBOX: &str = "omacloud-inbox";
 /// with a single read. Google Drive has none: a browser reads it, but
 /// doesn't upload there.
 pub struct Inbox {
-    op: opendal::Operator,
+    store: Arc<dyn ObjectStore>,
     prefix: String,
 }
 
@@ -243,8 +195,8 @@ impl Inbox {
     ///
     /// If `repo` isn't in a bucket or Dropbox, or its options don't make a client.
     pub fn beside(repo: &RepoSpec) -> Result<Self> {
-        let (op, prefix) = opendal_beside(repo, INBOX, "uploads need the repository in a bucket or Dropbox", true)?;
-        Ok(Self { op, prefix })
+        let (store, prefix) = store_beside(repo, INBOX, "uploads need the repository in a bucket or Dropbox")?;
+        Ok(Self { store, prefix })
     }
 
     /// The inbox's folder in the storage, as a browser writes to it.
@@ -259,9 +211,9 @@ impl Inbox {
     ///
     /// If the storage can't be reached.
     pub fn marker(&self) -> Result<Option<String>> {
-        match runtime().block_on(self.op.read(CHANGED)) {
-            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        match self.store.read(CHANGED) {
+            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf).into_owned())),
+            Err(e) if e.kind == StorageErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).context("reading the inbox's marker"),
         }
     }
@@ -274,46 +226,39 @@ impl Inbox {
     ///
     /// If the storage can't be reached.
     pub fn waiting(&self) -> Result<Vec<(String, u64)>> {
-        let op = &self.op;
-        runtime().block_on(async {
-            let mut found = Vec::new();
-            for entry in op.list("/").await.context("listing the inbox")? {
-                let name = entry.path().to_string();
-                if name.ends_with('/') || name == CHANGED {
-                    continue;
-                }
-                let last_mod = match entry.metadata().last_modified() {
-                    Some(t) => Some(t),
-                    None => match op.stat(&name).await {
-                        Ok(meta) => meta.last_modified(),
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e).context("looking at an upload"),
-                    },
-                };
-                let written = last_mod.map_or(u64::MAX, |t| {
-                    u64::try_from(t.into_inner().as_second()).unwrap_or(u64::MAX)
-                });
-                found.push((name, written));
+        let mut found = Vec::new();
+        for entry in self.store.list("/", false, None).context("listing the inbox")? {
+            if entry.is_dir || entry.name == CHANGED {
+                continue;
             }
-            Ok(found)
-        })
+            let last_mod = match entry.last_modified {
+                Some(t) => Some(t),
+                None => match self.store.stat(&entry.path) {
+                    Ok(meta) => meta.last_modified,
+                    Err(e) if e.kind == StorageErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).context("looking at an upload"),
+                },
+            };
+            let written = last_mod
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(u64::MAX, |d| d.as_secs());
+            found.push((entry.name, written));
+        }
+        Ok(found)
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached or the file is gone.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(runtime()
-            .block_on(self.op.read(name))
-            .context("reading an upload")?
-            .to_vec())
+        Ok(self.store.read(name).context("reading an upload")?.to_vec())
     }
 
     /// # Errors
     ///
     /// If the storage can't be reached.
     pub fn remove(&self, name: &str) -> Result<()> {
-        runtime().block_on(self.op.delete(name)).context("removing an upload")
+        self.store.delete(name).context("removing an upload")
     }
 }
 
@@ -346,12 +291,9 @@ pub fn key_refused(err: &anyhow::Error) -> bool {
             matches!(
                 e.downcast_ref::<crate::gdrive::GdriveError>(),
                 Some(crate::gdrive::GdriveError::KeyRefused(_))
-            ) || e.downcast_ref::<opendal::Error>().is_some_and(|e| {
-                // R2 answers a deleted key with a 401, which OpenDAL leaves
-                // unclassified; a 403 comes here as PermissionDenied
-                e.kind() == ErrorKind::PermissionDenied
-                    || (e.kind() == ErrorKind::Unexpected && e.to_string().contains("status: 401"))
-            })
+            ) || e
+                .downcast_ref::<StorageError>()
+                .is_some_and(|e| e.kind == StorageErrorKind::PermissionDenied || e.status == Some(401))
         })
 }
 
@@ -373,13 +315,15 @@ pub fn unreachable(err: &anyhow::Error) -> bool {
         matches!(
             e.downcast_ref::<crate::gdrive::GdriveError>(),
             Some(crate::gdrive::GdriveError::Unreachable(_))
-        ) || e.downcast_ref::<opendal::Error>().is_some_and(|e| {
-            e.is_temporary()
-                || e.kind() == ErrorKind::RateLimited
-                // a request that ran out of time ([`deadline`]), once the
-                // retries gave up on it: OpenDAL gives that no kind of its own
-                || e.to_string().contains("timeout reached")
-        }) || e.to_string().contains(crate::net::OUT_OF_REACH)
+        ) || e.downcast_ref::<StorageError>().is_some_and(|e| {
+            e.temporary
+                || e.kind == StorageErrorKind::RateLimited
+                || e.message.contains("timeout")
+                || e.message.contains("timed out")
+        }) || e
+            .downcast_ref::<crate::http::HttpError>()
+            .is_some_and(crate::http::HttpError::is_network)
+            || e.to_string().contains(crate::net::OUT_OF_REACH)
     })
 }
 
@@ -405,12 +349,9 @@ pub fn coordinator_beside(repo: &RepoSpec, bucket: Option<&str>) -> Result<Arc<d
 pub struct NoCreateOnly;
 
 pub struct BucketCoordinator {
-    /// Retries what the storage says to try again: reads, and writes that
-    /// mean the same however often they land.
-    op: Operator,
-    /// Tries once, for create-only writes: one that landed with its answer
-    /// lost would come back as taken, a race it didn't lose.
-    once: Operator,
+    /// Underlying S3 or Dropbox object store (handles idempotent retries and
+    /// create-only single-shot semantics internally).
+    store: Arc<dyn ObjectStore>,
     /// The last seq seen per log; appends only add at the end, so finding
     /// the latest is probing forward from here.
     last: Mutex<HashMap<&'static str, u64>>,
@@ -426,19 +367,16 @@ pub struct BucketCoordinator {
 }
 
 impl BucketCoordinator {
-    /// Coordinate in an OpenDAL location: `scheme` (`s3`, `fs`, ...) with
+    /// Coordinate in a remote location: `scheme` (`s3` or `dropbox`) with
     /// its options (`bucket`, `endpoint`, keys, `root`).
     ///
     /// # Errors
     ///
-    /// If the options don't make an operator.
+    /// If the options don't make a client.
     pub fn new(scheme: &str, options: &BTreeMap<String, String>) -> Result<Self> {
-        let once = operator(scheme, options.clone(), "coordination")?;
-        let _guard = runtime().enter();
-        let op = once.clone().layer(RetryLayer::new().with_jitter());
+        let store = open_store(scheme, options, None)?;
         Ok(Self {
-            op: Operator::new(op)?,
-            once: Operator::new(once)?,
+            store,
             last: Mutex::new(HashMap::new()),
             fresh: Mutex::new(HashSet::new()),
             heads_tail: Mutex::new(None),
@@ -452,7 +390,7 @@ impl BucketCoordinator {
     ///
     /// # Errors
     ///
-    /// If `repo` isn't in a bucket, or its options don't make an operator.
+    /// If `repo` isn't in a bucket, or its options don't make a client.
     pub fn beside(repo: &RepoSpec, bucket: Option<&str>) -> Result<Self> {
         let scheme = repo
             .repository
@@ -471,26 +409,8 @@ impl BucketCoordinator {
     }
 
     /// Write only if nothing is there: `Ok(false)` if something is.
-    fn write_new(&self, key: &str, bytes: Vec<u8>) -> opendal::Result<bool> {
-        let mut pause = Duration::from_secs(1);
-        loop {
-            let opts = options::WriteOptions {
-                if_not_exists: true,
-                ..Default::default()
-            };
-            match self.once.write_options(key, bytes.clone(), opts) {
-                Ok(_) => return Ok(true),
-                Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => {
-                    return Ok(false);
-                }
-                // turned down as too fast, so not written: safe to send again
-                Err(e) if e.kind() == ErrorKind::RateLimited && pause <= Duration::from_secs(30) => {
-                    std::thread::sleep(pause);
-                    pause *= 2;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    fn write_new(&self, key: &str, bytes: Vec<u8>) -> Result<bool, StorageError> {
+        self.store.write_if_not_exists(key, bytes)
     }
 
     fn key(kind: &str, seq: u64) -> String {
@@ -498,9 +418,9 @@ impl BucketCoordinator {
     }
 
     fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        match self.op.read(key) {
-            Ok(buf) => Ok(Some(serde_json::from_slice(&buf.to_vec())?)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        match self.store.read(key) {
+            Ok(buf) => Ok(Some(serde_json::from_slice(&buf)?)),
+            Err(e) if e.kind == StorageErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {key}")),
         }
     }
@@ -521,7 +441,7 @@ impl BucketCoordinator {
     /// stands is no news to the others, and moving the marker would have each
     /// sync wake the rest in turn.
     fn put_quietly<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        self.op
+        self.store
             .write(key, serde_json::to_vec(value)?)
             .with_context(|| format!("writing {key}"))?;
         Ok(())
@@ -543,8 +463,8 @@ impl BucketCoordinator {
             Some(seq) => format!("{} h={seq}", hex::encode(rand::random::<[u8; 16]>())).into_bytes(),
             None => nonce(),
         };
-        match self.op.write(CHANGED, mark.clone()) {
-            Ok(_) => *self.touched.lock().unwrap() = String::from_utf8(mark).ok(),
+        match self.store.write(CHANGED, mark.clone()) {
+            Ok(()) => *self.touched.lock().unwrap() = String::from_utf8(mark).ok(),
             Err(e) => log::warn!("marking a change: {e}"),
         }
     }
@@ -558,9 +478,9 @@ impl BucketCoordinator {
     /// consecutive entries exist.
     fn probe_forward(&self, kind: &'static str, mut seq: u64) -> Result<u64> {
         while let Some(next) = seq.checked_add(1) {
-            match self.op.stat(&Self::key(kind, next)) {
+            match self.store.stat(&Self::key(kind, next)) {
                 Ok(_) => seq = next,
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) if e.kind == StorageErrorKind::NotFound => break,
                 Err(e) => return Err(e).context("looking for new entries"),
             }
         }
@@ -568,49 +488,36 @@ impl BucketCoordinator {
     }
 
     fn names(&self, dir: &str) -> Result<Vec<String>> {
-        let entries = match self.op.list(&format!("{dir}/")) {
+        let entries = match self.store.list(dir, false, None) {
             Ok(e) => e,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind == StorageErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e).with_context(|| format!("listing {dir}")),
         };
-        Ok(entries
-            .into_iter()
-            .filter(|e| e.metadata().is_file())
-            .map(|e| e.name().to_string())
-            .collect())
+        Ok(entries.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect())
     }
 
     fn supports_start_after(&self) -> bool {
-        self.op.info().capability().list_with_start_after
+        self.store.supports_start_after()
     }
 
     /// The entries a listing finds in a log, by seq: only names as entries
     /// are written count. When `after` is given and the backend supports
     /// `start_after`, skip entries at or below `after`.
     fn listing_after(&self, kind: &'static str, after: Option<u64>) -> Result<BTreeSet<u64>> {
-        let dir = format!("{kind}/");
-        let entries = match after {
-            Some(seq) if self.supports_start_after() => self.op.list_options(
-                &dir,
-                options::ListOptions {
-                    start_after: Some(Self::key(kind, seq)),
-                    ..Default::default()
-                },
-            ),
-            _ => self.op.list(&dir),
-        };
-        let entries = match entries {
+        let start_after = after
+            .filter(|_| self.supports_start_after())
+            .map(|seq| Self::key(kind, seq));
+        let entries = match self.store.list(kind, false, start_after.as_deref()) {
             Ok(e) => e,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(e) if e.kind == StorageErrorKind::NotFound => return Ok(BTreeSet::new()),
             Err(e) => return Err(e).with_context(|| format!("listing {kind}")),
         };
         Ok(entries
             .into_iter()
-            .filter(|e| e.metadata().is_file())
+            .filter(|e| !e.is_dir)
             .filter_map(|e| {
-                let n = e.name();
-                let seq = n.strip_suffix(".json")?.parse::<u64>().ok()?;
-                (crate::head::seq_filename(seq) == n).then_some(seq)
+                let seq = e.name.strip_suffix(".json")?.parse::<u64>().ok()?;
+                (crate::head::seq_filename(seq) == e.name).then_some(seq)
             })
             .collect())
     }
@@ -635,9 +542,9 @@ impl BucketCoordinator {
                 if hint <= s {
                     return self.probe_forward(HEADS, s);
                 }
-                match self.op.stat(&Self::key(HEADS, hint)) {
+                match self.store.stat(&Self::key(HEADS, hint)) {
                     Ok(_) => return self.probe_forward(HEADS, hint),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind == StorageErrorKind::NotFound => {}
                     Err(e) => return Err(e).context("checking changed head hint"),
                 }
             }
@@ -665,9 +572,9 @@ impl BucketCoordinator {
                     *self.heads_tail.lock().unwrap() = Some((hint, tail));
                     return Ok(last);
                 }
-                match self.op.stat(&Self::key(HEADS, hint)) {
+                match self.store.stat(&Self::key(HEADS, hint)) {
                     Ok(_) => return Ok(hint),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind == StorageErrorKind::NotFound => {}
                     Err(e) => return Err(e).context("checking synced head"),
                 }
             }
@@ -845,14 +752,14 @@ impl Coordinator for BucketCoordinator {
     fn check(&self) -> Result<()> {
         // storage that can't do it says so as an error
         let write = || match self.write_new(CHECK, nonce()) {
-            Err(e) if e.kind() == ErrorKind::Unsupported => Err(anyhow::Error::new(NoCreateOnly)),
+            Err(e) if e.kind == StorageErrorKind::Unsupported => Err(anyhow::Error::new(NoCreateOnly)),
             other => other.context("writing to the storage"),
         };
         // one left by a try that stopped halfway would look like a refusal
-        self.op.delete(CHECK).context("reaching the storage")?;
+        self.store.delete(CHECK).context("reaching the storage")?;
         anyhow::ensure!(write()?, NoCreateOnly);
         let second = write();
-        let deleted = self.op.delete(CHECK);
+        let deleted = self.store.delete(CHECK);
         anyhow::ensure!(!second?, NoCreateOnly);
         deleted.context("deleting from the storage")?;
         Ok(())
@@ -908,7 +815,7 @@ impl Coordinator for BucketCoordinator {
         *self.heads_tail.lock().unwrap() = None;
         *self.heads_listed.lock().unwrap() = None;
         in_parallel(seqs, |&seq| {
-            self.op
+            self.store
                 .delete(&Self::key(HEADS, seq))
                 .with_context(|| format!("deleting head {seq}"))
         })?;
@@ -971,7 +878,7 @@ impl Coordinator for BucketCoordinator {
         self.names(&format!("key-acks/{seq}"))
     }
     fn remove_request(&self, device: &str) -> Result<()> {
-        self.op
+        self.store
             .delete(&format!("requests/{device}.json"))
             .context("removing a join request")?;
         self.touch();
@@ -997,10 +904,10 @@ impl Coordinator for BucketCoordinator {
     fn marker(&self) -> Result<Option<String>> {
         // its contents, random on every write: an ETag or a modification
         // time isn't there on every storage, or is too coarse
-        match self.op.read(CHANGED) {
-            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf.to_vec()).into_owned())),
+        match self.store.read(CHANGED) {
+            Ok(buf) => Ok(Some(String::from_utf8_lossy(&buf).into_owned())),
             // nothing written since devices started marking changes
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(String::new())),
+            Err(e) if e.kind == StorageErrorKind::NotFound => Ok(Some(String::new())),
             Err(e) => Err(e).context("checking for changes"),
         }
     }
@@ -1013,15 +920,16 @@ mod tests {
     #[test]
     fn a_wrong_clock_isnt_a_refused_key() {
         // as R2 answered a computer whose clock was a day behind, after waking
-        let skewed = anyhow::Error::new(
-            opendal::Error::new(ErrorKind::PermissionDenied, "S3Error { code: \"RequestTimeTooSkewed\", message: \"The difference between the request time and the server's time is too large.\" }"),
-        )
+        let skewed = anyhow::Error::new(StorageError::new(
+            StorageErrorKind::PermissionDenied,
+            "S3Error { code: \"RequestTimeTooSkewed\", message: \"The difference between the request time and the server's time is too large.\" }",
+        ))
         .context("listing devices");
         assert!(clock_wrong(&skewed));
         assert!(!key_refused(&skewed));
         // a deleted key is still that
-        let refused = anyhow::Error::new(opendal::Error::new(
-            ErrorKind::PermissionDenied,
+        let refused = anyhow::Error::new(StorageError::new(
+            StorageErrorKind::PermissionDenied,
             "S3Error { code: \"AccessDenied\" }",
         ));
         assert!(key_refused(&refused));
@@ -1032,9 +940,9 @@ mod tests {
     /// daemon and the CLI word it, even after the retries gave it up.
     #[test]
     fn a_request_out_of_time_is_the_storage_out_of_reach() {
-        let gave_up = opendal::Error::new(ErrorKind::Unexpected, "io operation timeout reached").set_persistent();
+        let gave_up = StorageError::new(StorageErrorKind::Unexpected, "io operation timeout reached");
         assert!(unreachable(&anyhow::Error::new(gave_up).context("listing devices")));
-        let other = opendal::Error::new(ErrorKind::Unexpected, "something else").set_persistent();
+        let other = StorageError::new(StorageErrorKind::Unexpected, "something else");
         assert!(!unreachable(&anyhow::Error::new(other)));
     }
 
@@ -1048,21 +956,20 @@ mod tests {
 
     #[test]
     fn refused_and_unreachable_by_kind() {
-        let err = |e: opendal::Error| anyhow::Error::new(e).context("reading the anchor");
-        let denied = err(opendal::Error::new(ErrorKind::PermissionDenied, "403"));
+        let err = |e: StorageError| anyhow::Error::new(e).context("reading the anchor");
+        let denied = err(StorageError::new(StorageErrorKind::PermissionDenied, "403"));
         assert!(key_refused(&denied) && !unreachable(&denied));
         // as R2 answers a key that was deleted
-        let unauthorized =
-            err(opendal::Error::new(ErrorKind::Unexpected, "").with_context("response", "Parts { status: 401, .. }"));
+        let unauthorized = err(StorageError::new(StorageErrorKind::Unexpected, "status: 401").with_status(401));
         assert!(key_refused(&unauthorized) && !unreachable(&unauthorized));
-        assert!(!key_refused(&err(opendal::Error::new(
-            ErrorKind::Unexpected,
+        assert!(!key_refused(&err(StorageError::new(
+            StorageErrorKind::Unexpected,
             "status: 500"
         ))));
-        let busy = err(opendal::Error::new(ErrorKind::RateLimited, "429"));
+        let busy = err(StorageError::new(StorageErrorKind::RateLimited, "429"));
         assert!(unreachable(&busy) && !key_refused(&busy));
-        let down = err(opendal::Error::new(ErrorKind::Unexpected, "503").set_temporary());
+        let down = err(StorageError::new(StorageErrorKind::Unexpected, "503").temporary());
         assert!(unreachable(&down));
-        assert!(!unreachable(&err(opendal::Error::new(ErrorKind::NotFound, "404"))));
+        assert!(!unreachable(&err(StorageError::new(StorageErrorKind::NotFound, "404"))));
     }
 }
