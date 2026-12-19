@@ -1821,7 +1821,7 @@ fn handle_rpc(msg: &Value, state: &ServerState, read_only: bool) -> Option<Value
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "omacloud", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Access the user's Omacloud synced folders on their Omarchy computer. Call list_files with an empty path to see synced folders, or omacloud_status for sync health and storage.",
+                    "instructions": "Access the user's Omacloud synced folders on their Omarchy computer. Call list_files with an empty path to see synced folders and sync status.",
                 }),
             )
         }
@@ -1849,18 +1849,12 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
     let ro = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
     let mut tools = vec![
         json!({
-            "name": "omacloud_status",
-            "description": "Show Omacloud sync status on this computer: device name, daemon health, last sync time, hosted storage usage, synced folders, and any active conflicts.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
-            "annotations": ro,
-        }),
-        json!({
             "name": "list_files",
-            "description": "List synced root folders (when path is empty) or entries inside a synced folder path such as 'Documents' or 'Documents/Notes'.",
+            "description": "List synced root folders and sync status (when path is empty), or entries inside a folder such as 'Documents' or 'Documents/Notes'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Folder path relative to Omacloud root, or empty string for top-level synced folders." }
+                    "path": { "type": "string", "description": "Folder path relative to Omacloud root, or omit for top-level synced folders and status." }
                 }
             },
             "annotations": ro,
@@ -1895,24 +1889,13 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
             "annotations": ro,
         }),
         json!({
-            "name": "file_versions",
-            "description": "List saved historical versions of a synced file (timestamps, devices, sizes, version numbers).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string", "description": "File path inside a synced folder." }
-                }
-            },
-            "annotations": ro,
-        }),
-        json!({
-            "name": "recently_deleted",
-            "description": "List files deleted from synced folders in the last N days (default 30) that can still be restored.",
+            "name": "file_history",
+            "description": "Inspect 30-day history: pass path to list saved versions of a file (with version numbers), or omit path to list recently deleted files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Days back to search (default 30)." }
+                    "path": { "type": "string", "description": "Optional file path for saved versions; omit to list recently deleted files." },
+                    "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Days back when listing recently deleted files (default 30)." }
                 }
             },
             "annotations": ro,
@@ -1936,32 +1919,20 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             }),
             json!({
-                "name": "manage_path",
-                "description": "Create a folder (mkdir), rename/move (rename), or delete a file/subfolder (delete) inside a synced Omacloud folder. Never touches top-level synced folder roots or hidden files.",
+                "name": "manage_files",
+                "description": "Create a folder (mkdir), rename/move (rename, needs to), delete (delete), or restore an earlier file version (restore, needs version from file_history; writes a copy unless replace=true). Never touches top-level synced roots or hidden files.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["op", "path"],
                     "properties": {
-                        "op": { "type": "string", "enum": ["mkdir", "rename", "delete"] },
+                        "op": { "type": "string", "enum": ["mkdir", "rename", "delete", "restore"] },
                         "path": { "type": "string", "description": "Target path inside a synced folder." },
-                        "to": { "type": "string", "description": "Destination path inside a synced folder (required for rename)." }
+                        "to": { "type": "string", "description": "Destination path inside a synced folder (required for rename)." },
+                        "version": { "type": "integer", "minimum": 1, "description": "Version number from file_history (required for restore)." },
+                        "replace": { "type": "boolean", "description": "For restore: overwrite existing file instead of restoring as a copy (default false)." }
                     }
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
-            }),
-            json!({
-                "name": "restore_file",
-                "description": "Restore an earlier version or recently deleted file by version number. Writes a non-destructive copy beside any existing file by default (set replace=true to overwrite).",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["path", "version"],
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative synced file path." },
-                        "version": { "type": "integer", "minimum": 1, "description": "Version number from file_versions or recently_deleted." },
-                        "replace": { "type": "boolean", "description": "Replace existing file on disk instead of restoring as a copy (default false)." }
-                    }
-                },
-                "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             }),
         ]);
     }
@@ -1970,58 +1941,37 @@ fn tool_definitions(read_only: bool) -> Vec<Value> {
 
 fn call_tool(name: &str, args: &Value, state: &ServerState, read_only: bool) -> Result<String> {
     match name {
-        "omacloud_status" => {
-            let data = state.run_self_json(&["status"])?;
-            let summary = json!({
-                "device": data["device"],
-                "role": data["this_device"]["role"],
-                "devices": data["devices"].as_array().map(|a| {
-                    a.iter().filter_map(|d| d["name"].as_str()).collect::<Vec<_>>()
-                }).unwrap_or_default(),
-                "daemon": data["daemon"],
-                "paused": data["paused"],
-                "offline": data["offline"],
-                "synced_at": data["synced_at"],
-                "storage": data["storage"],
-                "folders": data["folders"]["synced"].as_array().map(|a| {
-                    a.iter().filter_map(|f| f["name"].as_str()).collect::<Vec<_>>()
-                }).unwrap_or_default(),
-                "file_conflicts": data["file_conflicts"],
-                "settings_conflicts": data["settings"]["held"],
-            });
-            Ok(serde_json::to_string_pretty(&summary)?)
-        }
-        "list_files" => tool_list_files(args["path"].as_str().unwrap_or(""), state),
+        "list_files" => tool_list_files(args["path"].as_str().unwrap_or(""), state, read_only),
         "read_file" => tool_read_file(args, state),
         "search_files" => tool_search_files(args, state),
-        "file_versions" => {
-            let raw = args["path"].as_str().context("missing path")?;
-            let (_, _, disk) = state.resolve_path(raw, true)?;
-            let data = state.run_self_json(&["versions", "--", &disk.display().to_string()])?;
-            Ok(serde_json::to_string_pretty(&data)?)
-        }
-        "recently_deleted" => {
-            let days = args["days"].as_u64().unwrap_or(30).clamp(1, 365).to_string();
-            let data = state.run_self_json(&["deleted", "--days", &days])?;
-            Ok(serde_json::to_string_pretty(&data)?)
+        "file_history" => {
+            if let Some(raw) = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let (_, _, disk) = state.resolve_path(raw, true)?;
+                let data = state.run_self_json(&["versions", "--", &disk.display().to_string()])?;
+                Ok(serde_json::to_string_pretty(&data)?)
+            } else {
+                let days = args["days"].as_u64().unwrap_or(30).clamp(1, 365).to_string();
+                let data = state.run_self_json(&["deleted", "--days", &days])?;
+                Ok(serde_json::to_string_pretty(&data)?)
+            }
         }
         "write_file" => {
             ensure!(!read_only, "this MCP connection is read-only");
             tool_write_file(args, state)
         }
-        "manage_path" => {
+        "manage_files" => {
             ensure!(!read_only, "this MCP connection is read-only");
-            tool_manage_path(args, state)
-        }
-        "restore_file" => {
-            ensure!(!read_only, "this MCP connection is read-only");
-            tool_restore_file(args, state)
+            if args["op"].as_str() == Some("restore") {
+                tool_restore_file(args, state)
+            } else {
+                tool_manage_path(args, state)
+            }
         }
         other => bail!("unknown tool `{other}`"),
     }
 }
 
-fn tool_list_files(raw_path: &str, state: &ServerState) -> Result<String> {
+fn tool_list_files(raw_path: &str, state: &ServerState, read_only: bool) -> Result<String> {
     let trimmed = raw_path.trim().trim_matches('/');
     if trimmed.is_empty() {
         let (synced, _) = state.resolve_sandbox()?;
@@ -2029,7 +1979,19 @@ fn tool_list_files(raw_path: &str, state: &ServerState) -> Result<String> {
             .keys()
             .map(|name| json!({ "name": name, "type": "dir", "path": name }))
             .collect();
-        return Ok(serde_json::to_string_pretty(&json!({ "path": "", "items": items }))?);
+        let mut out = json!({
+            "path": "",
+            "access": if read_only { "read-only" } else { "read-write" },
+            "folders": items,
+        });
+        if let Ok(data) = state.run_self_json(&["status"]) {
+            out["device"] = data["device"].clone();
+            out["daemon"] = data["daemon"].clone();
+            out["synced_at"] = data["synced_at"].clone();
+            out["offline"] = data["offline"].clone();
+            out["storage"] = data["storage"].clone();
+        }
+        return Ok(serde_json::to_string_pretty(&out)?);
     }
     let (clean_rel, _, disk) = state.resolve_path(trimmed, false)?;
     ensure!(disk.is_dir(), "`{clean_rel}` is not a directory");
@@ -2551,7 +2513,7 @@ mod tests {
         }
         let del_root = mcp(json!({
             "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-            "params": { "name": "manage_path", "arguments": { "op": "delete", "path": "Documents" } }
+            "params": { "name": "manage_files", "arguments": { "op": "delete", "path": "Documents" } }
         }));
         assert_eq!(del_root["result"]["isError"], true);
 

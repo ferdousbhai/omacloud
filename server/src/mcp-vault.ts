@@ -611,23 +611,7 @@ export class RemoteVault {
 		return null;
 	}
 
-	async status(): Promise<Record<string, unknown>> {
-		const snap = await this.latest();
-		const roots = (await this.readTree(snap.tree))
-			.filter((n) => n.type === "dir" && isUnderOrAncestorOfAllowed(n.name, this.allowedFolders))
-			.map((n) => n.name);
-		return {
-			mode: "remote",
-			storage: this.storage.kind,
-			latest_snapshot: snap.name.slice(0, 12),
-			synced_at: snap.time,
-			last_device: snap.hostname || "",
-			folders: this.allowedFolders.length ? this.allowedFolders : roots,
-			access: this.writeStatus(),
-		};
-	}
-
-	async listFiles(rawPath?: string, snapshotId?: string): Promise<Array<Record<string, unknown>>> {
+	async listFiles(rawPath?: string, snapshotId?: string): Promise<Record<string, unknown>> {
 		const rel = normalizePath(rawPath, { allowEmpty: true });
 		if (rel && !isUnderOrAncestorOfAllowed(rel, this.allowedFolders)) {
 			throw new RefusedError(`Access to ${JSON.stringify(rel)} is outside the folders granted to this connection.`);
@@ -653,7 +637,16 @@ export class RemoteVault {
 			if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
 			return String(a.name).localeCompare(String(b.name));
 		});
-		return out;
+		if (!rel) {
+			return {
+				storage: this.storage.kind,
+				synced_at: snap.time,
+				last_device: snap.hostname || "",
+				access: this.writeStatus(),
+				folders: out,
+			};
+		}
+		return { path: rel, items: out };
 	}
 
 	async readFile(

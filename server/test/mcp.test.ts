@@ -435,50 +435,53 @@ test("OAuth 2.1 split-key flow keeps zero vault secrets in D1 and executes remot
 			return { status: res?.status ?? 0, body: (await res!.json()) as Record<string, unknown> };
 		};
 
-		// 6. tools/list exposes all 9 tools with annotations
+		// 6. tools/list exposes all 6 consolidated tools with annotations
 		const listedTools = await callMcp(tok.access_token, "tools/list");
 		assert.equal(listedTools.status, 200);
 		const toolNames = ((listedTools.body.result as { tools: Array<{ name: string }> }).tools ?? []).map((t) => t.name);
 		assert.deepEqual(toolNames, [
-			"omacloud_status",
 			"list_files",
 			"read_file",
 			"search_files",
-			"file_versions",
-			"recently_deleted",
+			"file_history",
 			"write_file",
-			"manage_path",
-			"restore_file",
+			"manage_files",
 		]);
 
-		// 7. Folder allowlist enforcement: Documents works, Work is blocked
+		// 7. Folder allowlist enforcement: root list_files includes status + Documents, hides Work
 		const rootList = await callMcp(tok.access_token, "tools/call", { name: "list_files", arguments: { path: "" } });
 		const rootText = ((rootList.body.result as { content: Array<{ text: string }> }).content[0]).text;
 		assert.match(rootText, /Documents/);
+		assert.match(rootText, /synced_at/);
 		assert.doesNotMatch(rootText, /Work/);
 
 		const blocked = await callMcp(tok.access_token, "tools/call", { name: "read_file", arguments: { path: "Work/secret.txt" } });
 		assert.equal((blocked.body.result as { isError: boolean }).isError, true);
 
-		// 8. read_file, search_files, file_versions, recently_deleted
+		// 8. read_file, search_files, file_history (versions + recently deleted)
 		const read = await callMcp(tok.access_token, "tools/call", { name: "read_file", arguments: { path: "Documents/bali-trip.md" } });
 		assert.match(((read.body.result as { content: Array<{ text: string }> }).content[0]).text, /SQ938/);
 
 		const search = await callMcp(tok.access_token, "tools/call", { name: "search_files", arguments: { query: "SQ938" } });
 		assert.match(((search.body.result as { content: Array<{ text: string }> }).content[0]).text, /bali-trip\.md/);
 
-		const vers = await callMcp(tok.access_token, "tools/call", { name: "file_versions", arguments: { path: "Documents/bali-trip.md" } });
+		const vers = await callMcp(tok.access_token, "tools/call", { name: "file_history", arguments: { path: "Documents/bali-trip.md" } });
 		assert.equal((JSON.parse(((vers.body.result as { content: Array<{ text: string }> }).content[0]).text) as unknown[]).length, 2);
 
-		const del = await callMcp(tok.access_token, "tools/call", { name: "recently_deleted", arguments: { days: 30 } });
+		const del = await callMcp(tok.access_token, "tools/call", { name: "file_history", arguments: { days: 30 } });
 		assert.match(((del.body.result as { content: Array<{ text: string }> }).content[0]).text, /old-note\.md/);
 
-		// 9. write_file queues signed inbox item and bumps changed markers
+		// 9. write_file & manage_files (restore) queue signed inbox items and bump changed markers
 		const wr = await callMcp(tok.access_token, "tools/call", {
 			name: "write_file",
 			arguments: { path: "Documents/from-phone.md", content: "hello from Gemini\n" },
 		});
 		assert.equal((wr.body.result as { isError: boolean }).isError, false);
+		const rst = await callMcp(tok.access_token, "tools/call", {
+			name: "manage_files",
+			arguments: { op: "restore", path: "Documents/bali-trip.md", version: 1 },
+		});
+		assert.equal((rst.body.result as { isError: boolean }).isError, false);
 		assert.ok(puts.some((p) => p.key.startsWith("omacloud-inbox/") && p.key !== "omacloud-inbox/changed"));
 		assert.ok(puts.some((p) => p.key === "omacloud-inbox/changed"));
 

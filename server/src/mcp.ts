@@ -987,29 +987,22 @@ function toolDefinitions(canWrite: boolean) {
 	const ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 	const tools: Array<Record<string, unknown>> = [
 		{
-			name: "omacloud_status",
-			title: "Omacloud status",
-			description: "Show Omacloud remote storage type, latest snapshot time, last syncing device, granted synced folders, and read/write access mode.",
-			inputSchema: { type: "object", properties: {}, additionalProperties: false },
-			annotations: ro,
-		},
-		{
 			name: "list_files",
 			title: "List synced files",
-			description: "List synced root folders (when path is empty) or entries inside a synced folder path such as 'Documents' or 'Documents/Notes'.",
+			description: "List synced root folders and sync status (when path is empty), or entries inside a folder such as 'Documents' or 'Documents/Notes'.",
 			inputSchema: {
 				type: "object",
 				properties: {
-					path: { type: "string", description: "Folder path relative to Omacloud root, or empty string for top-level synced folders." },
-					snapshot: { type: "string", description: "Optional snapshot ID from file_versions to inspect an earlier point in time." },
+					path: { type: "string", description: "Folder path relative to Omacloud root, or omit for top-level synced folders and status." },
+					snapshot: { type: "string", description: "Optional snapshot ID from file_history to inspect an earlier point in time." },
 				},
 			},
 			annotations: ro,
 		},
 		{
 			name: "read_file",
-			title: "Read synced text file",
-			description: "Read a UTF-8 text file inside a synced Omacloud folder directly from encrypted cloud storage (up to 512 KiB). Supports 1-based line slicing and optional historical snapshot ID.",
+			title: "Read synced file",
+			description: "Read a UTF-8 text file inside a synced Omacloud folder (up to 512 KiB). Supports 1-based line slicing and optional historical snapshot ID.",
 			inputSchema: {
 				type: "object",
 				required: ["path"],
@@ -1017,7 +1010,7 @@ function toolDefinitions(canWrite: boolean) {
 					path: { type: "string", description: "File path inside a synced folder, e.g. 'Documents/notes.md'." },
 					offset_lines: { type: "integer", minimum: 1, description: "1-based starting line number." },
 					limit_lines: { type: "integer", minimum: 1, maximum: 2000, description: "Maximum lines to return." },
-					snapshot: { type: "string", description: "Optional snapshot ID from file_versions." },
+					snapshot: { type: "string", description: "Optional snapshot ID from file_history." },
 				},
 			},
 			annotations: ro,
@@ -1025,7 +1018,7 @@ function toolDefinitions(canWrite: boolean) {
 		{
 			name: "search_files",
 			title: "Search synced files",
-			description: "Search filenames and UTF-8 text contents across synced Omacloud folders directly from encrypted cloud storage.",
+			description: "Search filenames and UTF-8 text contents across synced Omacloud folders.",
 			inputSchema: {
 				type: "object",
 				required: ["query"],
@@ -1038,26 +1031,14 @@ function toolDefinitions(canWrite: boolean) {
 			annotations: ro,
 		},
 		{
-			name: "file_versions",
-			title: "List file versions",
-			description: "List saved 30-day historical versions of a synced file (timestamps, devices, sizes, version numbers, snapshot IDs).",
-			inputSchema: {
-				type: "object",
-				required: ["path"],
-				properties: {
-					path: { type: "string", description: "File path inside a synced folder." },
-				},
-			},
-			annotations: ro,
-		},
-		{
-			name: "recently_deleted",
-			title: "List recently deleted files",
-			description: "List files deleted from synced folders in the last N days (default 30) that can still be restored.",
+			name: "file_history",
+			title: "File versions & recently deleted",
+			description: "Inspect 30-day history: pass path to list saved versions of a file (with version numbers and snapshot IDs), or omit path to list recently deleted files.",
 			inputSchema: {
 				type: "object",
 				properties: {
-					days: { type: "integer", minimum: 1, maximum: 365, description: "Days back to search (default 30)." },
+					path: { type: "string", description: "Optional file path for saved versions; omit to list recently deleted files." },
+					days: { type: "integer", minimum: 1, maximum: 365, description: "Days back when listing recently deleted files (default 30)." },
 				},
 			},
 			annotations: ro,
@@ -1068,7 +1049,7 @@ function toolDefinitions(canWrite: boolean) {
 			{
 				name: "write_file",
 				title: "Write synced file",
-				description: "Create or update a file inside a synced Omacloud folder via the encrypted storage inbox (syncs to your Omarchy computers within ~1 minute when online, or automatically when a computer wakes). Supports UTF-8 text or base64 up to 10 MiB.",
+				description: "Create or update a file inside a synced Omacloud folder via the encrypted inbox (syncs to Omarchy computers automatically). Supports UTF-8 text or base64 up to 10 MiB.",
 				inputSchema: {
 					type: "object",
 					required: ["path", "content"],
@@ -1081,34 +1062,21 @@ function toolDefinitions(canWrite: boolean) {
 				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 			},
 			{
-				name: "manage_path",
-				title: "Create folder, rename, or delete",
-				description: "Queue a mkdir, rename/move, or delete action inside a synced Omacloud folder via the encrypted storage inbox. Never touches top-level synced folder roots or hidden files.",
+				name: "manage_files",
+				title: "Create folder, rename, delete, or restore",
+				description: "Create a folder (mkdir), rename/move (rename, needs to), delete (delete), or restore an earlier file version (restore, needs version from file_history; writes a copy unless replace=true). Never touches top-level synced roots or hidden files.",
 				inputSchema: {
 					type: "object",
 					required: ["op", "path"],
 					properties: {
-						op: { type: "string", enum: ["mkdir", "rename", "delete"] },
+						op: { type: "string", enum: ["mkdir", "rename", "delete", "restore"] },
 						path: { type: "string", description: "Target path inside a synced folder." },
 						to: { type: "string", description: "Destination path inside a synced folder (required for rename)." },
+						version: { type: "integer", minimum: 1, description: "1-based version number from file_history (required for restore)." },
+						replace: { type: "boolean", description: "For restore: overwrite existing file instead of restoring as a copy (default false)." },
 					},
 				},
 				annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-			},
-			{
-				name: "restore_file",
-				title: "Restore file version",
-				description: "Restore an earlier version of a synced file by version number from file_versions. Writes a non-destructive copy beside any existing file by default (set replace=true to overwrite).",
-				inputSchema: {
-					type: "object",
-					required: ["path", "version"],
-					properties: {
-						path: { type: "string", description: "Relative synced file path." },
-						version: { type: "integer", minimum: 1, description: "1-based version number from file_versions." },
-						replace: { type: "boolean", description: "Overwrite existing file instead of restoring as a copy (default false)." },
-					},
-				},
-				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 			},
 		);
 	}
@@ -1154,9 +1122,6 @@ async function handleJsonRpc(
 			try {
 				let out: unknown;
 				switch (name) {
-					case "omacloud_status":
-						out = await vault.status();
-						break;
 					case "list_files":
 						out = await vault.listFiles(
 							typeof args.path === "string" ? args.path : undefined,
@@ -1176,28 +1141,27 @@ async function handleJsonRpc(
 							limit: typeof args.limit === "number" ? args.limit : undefined,
 						});
 						break;
-					case "file_versions":
-						out = await vault.versions(String(args.path ?? ""));
+					case "file_history": {
+						const p = typeof args.path === "string" ? args.path.trim() : "";
+						out = p ? await vault.versions(p) : await vault.deleted(typeof args.days === "number" ? args.days : 30);
 						break;
-					case "recently_deleted":
-						out = await vault.deleted(typeof args.days === "number" ? args.days : 30);
-						break;
+					}
 					case "write_file":
 						out = await vault.writeFile(String(args.path ?? ""), String(args.content ?? ""), {
 							base64: Boolean(args.base64),
 						});
 						break;
-					case "manage_path": {
+					case "manage_files": {
 						const op = String(args.op ?? "");
-						if (op !== "mkdir" && op !== "rename" && op !== "delete") {
-							throw new RefusedError("op must be mkdir, rename, or delete.");
+						if (op === "restore") {
+							out = await vault.restoreFile(String(args.path ?? ""), Number(args.version ?? 0), Boolean(args.replace));
+						} else if (op === "mkdir" || op === "rename" || op === "delete") {
+							out = await vault.managePath(op, String(args.path ?? ""), typeof args.to === "string" ? args.to : undefined);
+						} else {
+							throw new RefusedError("op must be mkdir, rename, delete, or restore.");
 						}
-						out = await vault.managePath(op, String(args.path ?? ""), typeof args.to === "string" ? args.to : undefined);
 						break;
 					}
-					case "restore_file":
-						out = await vault.restoreFile(String(args.path ?? ""), Number(args.version ?? 0), Boolean(args.replace));
-						break;
 					default:
 						return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${name}` } };
 				}
