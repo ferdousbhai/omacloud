@@ -1423,17 +1423,97 @@ impl Engine {
     }
 
     /// Whether a browser/agent upload at `path` should be taken in here (within
-    /// synced folders and neither excluded nor held by another sync).
+    /// synced folders, not a top-level folder root, no hidden component, and
+    /// neither excluded, held by another sync, nor ignored).
     #[must_use]
     pub fn accepts_upload(&self, path: &Path) -> bool {
-        is_plain_rel(path)
-            && !path.starts_with(".omacloud")
+        self.accepts_upload_path(path, false)
+    }
+
+    /// Like [`Self::accepts_upload`], taking whether `path` is a directory so
+    /// directory-only ignore rules (ending in `/`) are checked accurately.
+    #[must_use]
+    pub fn accepts_upload_path(&self, path: &Path, is_dir: bool) -> bool {
+        if !(is_plain_rel(path)
+            && !path
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+            && !self.is_folder_root(path)
             && self.syncs(path)
             && !self
                 .folders
                 .as_ref()
                 .is_some_and(|f| f.exclude.iter().any(|x| path.starts_with(x)))
             && !self.held.iter().any(|x| path.starts_with(x))
+            && !self.ignores.is_ignored(path, is_dir))
+        {
+            return false;
+        }
+        let disk = self.on_disk(path);
+        disk.strip_prefix(&self.folder)
+            .ok()
+            .filter(|rel| *rel != path)
+            .is_none_or(|rel| !self.ignores.is_ignored(rel, is_dir))
+    }
+
+    /// Refresh `.omacloudignore`, synced folder choices, held paths, and the
+    /// cached `base` snapshot tree before applying browser/agent inbox actions.
+    ///
+    /// # Errors
+    ///
+    /// If `.omacloudignore` cannot be read or the cached base tree cannot be loaded.
+    pub fn refresh_upload_policy(&mut self) -> Result<()> {
+        let ig_stamp = file_stamp(&self.folder.join(crate::ignore::FOLDER_FILE));
+        if self.ignores_stamp != Some(ig_stamp) {
+            self.ignores = Ignores::load(&self.folder, &self.ignore_rules)?;
+            self.ignores_stamp = Some(ig_stamp);
+        }
+        let mut lazy_repo: Option<Repo> = None;
+        let cache = self.ensure_base_cache(&mut lazy_repo)?;
+        self.refresh_synced_from_cache(&cache);
+        self.held = self.find_held();
+        Ok(())
+    }
+
+    /// Whether `path` was a directory in the last synced (`base`) snapshot, and
+    /// whether that directory had no children in `base`.
+    #[must_use]
+    pub fn base_dir_state(&self, path: &Path) -> Option<bool> {
+        let node = self.base_cache.as_ref()?.lookup(path)?;
+        node.is_dir().then(|| node.children().is_none_or(BTreeMap::is_empty))
+    }
+
+    /// Whether the on-disk regular file at `full` (account path `path`) was
+    /// present in the last synced (`base`) snapshot and has not changed locally.
+    ///
+    /// # Errors
+    ///
+    /// If a racy file cannot be verified against the repository.
+    pub fn base_file_unchanged(&mut self, path: &Path, full: &Path, meta: &fs::Metadata) -> Result<bool> {
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let Some(cache) = self.base_cache.as_ref() else {
+            return Ok(false);
+        };
+        let Some(base) = cache.lookup(path) else {
+            return Ok(false);
+        };
+        let mtime = meta.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
+        if !(base.is_file() && base.size == meta.len() && base.mtime == mtime) {
+            return Ok(false);
+        }
+        if !self.state.racy.contains(path) {
+            return Ok(true);
+        }
+        // Within the racy mtime window, confirm bytes against the base snapshot
+        // so a same-second local edit is never treated as unchanged.
+        let repo = self.latest_repo()?;
+        let trees = Trees::new(&repo);
+        let Some(base_node) = trees.lookup(self.base_tree()?, path)?.filter(Node::is_file) else {
+            return Ok(false);
+        };
+        file_matches(&repo, full, &base_node)
     }
 
     /// A synced folder itself (`Documents`), as opposed to what's in it.
