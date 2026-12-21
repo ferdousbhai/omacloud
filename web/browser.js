@@ -2,6 +2,18 @@
 // Reads files straight from the person's own storage and decrypts them here;
 // credentials stay in memory only unless the user opts into a PIN-encrypted session.
 
+import {
+	ByteBudget,
+	MAX_INDEX_BYTES,
+	MAX_INDEX_TOTAL_BYTES,
+	MAX_KEY_BYTES,
+	MAX_LINK_BYTES,
+	MAX_META_BYTES,
+	MAX_TREE_BYTES,
+	cancelBody,
+	readResponseBytes,
+	readResponseJson,
+} from "./bounded.js";
 import { account } from "./paste.js";
 import * as reader from "./reader.js";
 import { Bucket } from "./s3.js";
@@ -152,6 +164,7 @@ class Indexes {
 	seen = new Set();
 	coming = 0;
 	failed = null;
+	budget = new ByteBudget(MAX_INDEX_TOTAL_BYTES);
 	#next = null;
 	#wake = null;
 	arrived(error) {
@@ -170,7 +183,10 @@ async function readIndexes(opened) {
 	these.coming++;
 	let fresh;
 	try {
-		fresh = (await bucket.listed("index")).filter((file) => !these.seen.has(file.name));
+		[fresh] = await Promise.all([
+			bucket.listed("index").then((files) => files.filter((file) => !these.seen.has(file.name))),
+			opened,
+		]);
 	} catch (e) {
 		return these.arrived(e);
 	}
@@ -179,17 +195,24 @@ async function readIndexes(opened) {
 	for (const { name } of fresh) these.seen.add(name);
 	these.coming += fresh.length;
 	these.arrived();
-	await each(fresh, async ({ name }) => {
-		try {
-			const stored = await bucket.read(`index/${name}`);
-			await opened;
-			await reader.addIndex(stored);
-			these.arrived();
-		} catch (e) {
-			these.seen.delete(name);
-			these.arrived(e);
-		}
-	});
+	await each(
+		fresh,
+		async ({ name }) => {
+			try {
+				let stored = await bucket.read(`index/${name}`, undefined, undefined, {
+					maxBytes: MAX_INDEX_BYTES,
+					budget: these.budget,
+				});
+				await reader.addIndex(stored);
+				stored = null;
+				these.arrived();
+			} catch (e) {
+				these.seen.delete(name);
+				these.arrived(e);
+			}
+		},
+		4,
+	);
 }
 
 async function locate(id) {
@@ -203,9 +226,10 @@ async function locate(id) {
 	}
 }
 
-async function readBlob(id) {
+async function readBlob(id, maxBytes) {
 	const at = await locate(id);
-	return reader.blob(id, await bucket.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length));
+	const opts = maxBytes !== undefined ? { maxBytes } : undefined;
+	return reader.blob(id, await bucket.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length, opts));
 }
 
 function prepareNode(node) {
@@ -228,7 +252,7 @@ async function readTree(id) {
 	if (cached) return cached;
 	let loading = treeLoads.get(id);
 	if (!loading) {
-		loading = readBlob(id)
+		loading = readBlob(id, MAX_TREE_BYTES)
 			.then((bytes) => {
 				const list = JSON.parse(textDecoder.decode(bytes)).nodes.map(prepareNode);
 				trees.set(id, list);
@@ -316,7 +340,7 @@ async function unlock(found) {
 	let opened = false;
 	for (const key of keys) {
 		try {
-			await reader.open(found.password, await bucket.read(`keys/${key}`));
+			await reader.open(found.password, await bucket.read(`keys/${key}`, undefined, undefined, { maxBytes: MAX_KEY_BYTES }));
 			opened = true;
 			break;
 		} catch {}
@@ -339,12 +363,16 @@ export async function openRecoveryCode(code) {
 		throw new Error("Could not reach omacloud.computer.");
 	}
 	if (recRes.status === 404) {
+		await cancelBody(recRes);
 		throw new Error(
 			"No Storage at Omacloud account matches that recovery code. For Google Drive, Dropbox, or your own S3, use Open on a Phone or omacloud web-code.",
 		);
 	}
-	if (!recRes.ok) throw new Error(`omacloud.computer answered ${recRes.status}.`);
-	const { sealed } = await recRes.json();
+	if (!recRes.ok) {
+		await cancelBody(recRes);
+		throw new Error(`omacloud.computer answered ${recRes.status}.`);
+	}
+	const { sealed } = await readResponseJson(recRes, { maxBytes: MAX_LINK_BYTES, label: "Recovery record" });
 	const planKey = JSON.parse(await reader.recoveryOpen(code, sealed));
 
 	status("Finding your storage…");
@@ -352,8 +380,11 @@ export async function openRecoveryCode(code) {
 		headers: { Authorization: `Bearer ${planKey}` },
 		cache: "no-store",
 	});
-	if (!stRes.ok) throw new Error(`Could not read storage info (${stRes.status}).`);
-	const st = await stRes.json();
+	if (!stRes.ok) {
+		await cancelBody(stRes);
+		throw new Error(`Could not read storage info (${stRes.status}).`);
+	}
+	const st = await readResponseJson(stRes, { maxBytes: MAX_LINK_BYTES, label: "Storage record" });
 	if (!st.bucket || !st.endpoint) throw new Error("No hosted storage is set up on this account yet.");
 	if (!st.record) {
 		throw new Error("Your storage key has not synced from your computer yet. Wait a minute or use Open on a Phone.");
@@ -374,7 +405,9 @@ export async function openRecoveryCode(code) {
 		if (m && Number(m[1]) > bestNum) (bestNum = Number(m[1])), (bestEpoch = f.name);
 	}
 	if (!bestEpoch) throw new Error("No repository key record found in storage.");
-	const epochRec = JSON.parse(textDecoder.decode(await probe.readRaw(`omacloud-coordination/epochs/${bestEpoch}`)));
+	const epochRec = JSON.parse(
+		textDecoder.decode(await probe.readRaw(`omacloud-coordination/epochs/${bestEpoch}`, { maxBytes: MAX_META_BYTES })),
+	);
 	const sealedEpoch = epochRec?.keys?.[rootHex];
 	if (!sealedEpoch) throw new Error("This recovery code cannot open the repository key.");
 	const epochSecret = JSON.parse(await reader.recoveryOpen(code, sealedEpoch));
@@ -1407,10 +1440,14 @@ export async function follow({ seed, address }) {
 	} catch {
 		throw new Error("The bucket did not answer. Make sure that its CORS rule lets this site read it.");
 	}
-	if (!response.ok) throw new Error(`This link expired or was closed. ${again}`);
+	if (!response.ok) {
+		await cancelBody(response);
+		throw new Error(`This link expired or was closed. ${again}`);
+	}
 	let found;
 	try {
-		found = account(await reader.unseal(seed, new Uint8Array(await response.arrayBuffer())));
+		const sealed = await readResponseBytes(response, { maxBytes: MAX_LINK_BYTES, label: "Web link" });
+		found = account(await reader.unseal(seed, sealed));
 	} catch {}
 	if (!found) throw new Error(`This link is damaged. ${again}`);
 	await connectAccount(found, found.upload);

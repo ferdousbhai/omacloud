@@ -2,6 +2,8 @@
 // Instantiates a fresh omacloud_web.wasm Reader per request so decrypted keys and indexes
 // are strictly isolated in memory and never shared across users.
 
+// @ts-ignore: plain JS bounded response reader shared with the browser reader
+import { ByteBudget, ByteLimitError, MAX_INDEX_BYTES, MAX_INDEX_TOTAL_BYTES, MAX_KEY_BYTES, MAX_LINK_BYTES, MAX_META_BYTES, MAX_TREE_BYTES, cancelBody, readResponseBytes } from "../../web/bounded.js";
 // @ts-ignore: plain JS storage & vault modules shared with the browser reader
 import { Dropbox } from "../../web/dropbox.js";
 // @ts-ignore: plain JS storage & vault modules shared with the browser reader
@@ -96,11 +98,17 @@ export interface VaultCreds {
 	upload?: SerializedUpload;
 }
 
+export interface StorageReadOptions {
+	maxBytes?: number;
+	budget?: unknown;
+	signal?: AbortSignal;
+}
+
 export interface StorageBackend {
 	kind: string;
 	list(folder: string): Promise<string[]>;
 	listed(folder: string): Promise<Array<{ name: string; modified: string }>>;
-	read(name: string, offset?: number, length?: number): Promise<Uint8Array>;
+	read(name: string, offset?: number, length?: number, opts?: StorageReadOptions): Promise<Uint8Array>;
 	put?: (key: string, bytes: Uint8Array) => Promise<void>;
 	coordPrefix?: () => string;
 	latestHeadSnapshot?: () => Promise<string | null>;
@@ -240,11 +248,20 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 		const fetcher = deps.fetcher ?? fetch;
 		const res = await fetcher(linkInfo.address, { cache: "no-store" });
 		if (res.status === 404 || res.status === 403) {
+			await cancelBody(res);
 			throw new RefusedError("That web link has expired or been closed. Make a fresh one with `omacloud web-link`.");
 		}
-		if (!res.ok) throw new RefusedError(`Could not fetch web link (${res.status}).`);
-		const sealed = new Uint8Array(await res.arrayBuffer());
-		if (sealed.byteLength > 256 * 1024) throw new RefusedError("Sealed web link payload is too large.");
+		if (!res.ok) {
+			await cancelBody(res);
+			throw new RefusedError(`Could not fetch web link (${res.status}).`);
+		}
+		let sealed: Uint8Array;
+		try {
+			sealed = await readResponseBytes(res, { maxBytes: MAX_LINK_BYTES, label: "Sealed web link payload" });
+		} catch (err) {
+			if (err instanceof ByteLimitError) throw new RefusedError("Sealed web link payload is too large.");
+			throw err;
+		}
 		const reader = await deps.createReader();
 		const said = reader.unseal(linkInfo.seed, sealed);
 		const parsed = account(said);
@@ -310,7 +327,9 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 			}
 		}
 		if (!bestEpoch) throw new RefusedError("No repository key record found in hosted storage.");
-		const epochRec = JSON.parse(textDecoder.decode(await probe.readRaw(`omacloud-coordination/epochs/${bestEpoch}`))) as {
+		const epochRec = JSON.parse(
+			textDecoder.decode(await probe.readRaw(`omacloud-coordination/epochs/${bestEpoch}`, { maxBytes: MAX_META_BYTES })),
+		) as {
 			epoch?: number;
 			keys?: Record<string, string>;
 		};
@@ -483,7 +502,7 @@ export class RemoteVault {
 					let ok = false;
 					for (const name of keys) {
 						try {
-							reader.open(this.creds.password, await this.storage.read(`keys/${name}`));
+							reader.open(this.creds.password, await this.storage.read(`keys/${name}`, undefined, undefined, { maxBytes: MAX_KEY_BYTES }));
 							ok = true;
 							break;
 						} catch {}
@@ -504,13 +523,24 @@ export class RemoteVault {
 			this.indexesLoaded = (async () => {
 				const reader = await this.ensureOpen();
 				const names = await this.storage.list("index");
+				const budget = new ByteBudget(MAX_INDEX_TOTAL_BYTES);
+				const controller = new AbortController();
 				await each(
 					names,
 					async (name: string) => {
-						const stored = await this.storage.read(`index/${name}`);
-						reader.addIndex(stored);
+						try {
+							const stored = await this.storage.read(`index/${name}`, undefined, undefined, {
+								maxBytes: MAX_INDEX_BYTES,
+								budget,
+								signal: controller.signal,
+							});
+							reader.addIndex(stored);
+						} catch (err) {
+							controller.abort(err);
+							throw err;
+						}
 					},
-					6,
+					4,
 				);
 			})();
 		}
@@ -523,7 +553,9 @@ export class RemoteVault {
 		await this.ensureIndexes();
 		const reader = await this.ensureOpen();
 		const at = reader.locate(id);
-		const stored = await this.storage.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length);
+		const stored = await this.storage.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length, {
+			maxBytes: MAX_TREE_BYTES,
+		});
 		const parsed = JSON.parse(textDecoder.decode(reader.blob(id, stored))) as { nodes?: TreeNode[] };
 		const nodes = (parsed.nodes ?? []).filter((n) => !n.name.startsWith("."));
 		this.treeCache.set(id, nodes);

@@ -4,6 +4,19 @@
 // request is a presigned URL (the signature in the query), so it carries no
 // header a browser asks the bucket's permission for first.
 
+import {
+	MAX_CHANGED_BYTES,
+	MAX_HEAD_BYTES,
+	MAX_LISTING_BYTES,
+	MAX_META_BYTES,
+	MAX_SYNCED_BYTES,
+	abortError,
+	cancelBody,
+	effectiveReadLimit,
+	readResponseBytes,
+	readResponseText,
+} from "./bounded.js";
+
 const text = new TextEncoder();
 const textDecoder = new TextDecoder();
 const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -94,22 +107,32 @@ export class Bucket {
 	async fetch(url, init) {
 		let lastErr;
 		for (let attempt = 0; attempt < 3; attempt++) {
+			if (init?.signal?.aborted) throw abortError(init.signal);
 			if (attempt > 0) await wait(250 * 3 ** (attempt - 1) + Math.floor(Math.random() * 120));
+			if (init?.signal?.aborted) throw abortError(init.signal);
 			let response;
 			try {
 				response = await fetch(url, init);
 			} catch {
+				if (init?.signal?.aborted) throw abortError(init.signal);
 				lastErr = new Error(
 					"The bucket did not answer. Check the endpoint. Make sure that the CORS rule of the bucket lets this site read it.",
 				);
 				continue;
 			}
-			if (response.status === 401 || response.status === 403) throw new Error("The bucket refused this key.");
+			if (response.status === 401 || response.status === 403) {
+				await cancelBody(response);
+				throw new Error("The bucket refused this key.");
+			}
 			if (retryable(response.status) && attempt < 2) {
+				await cancelBody(response);
 				lastErr = new Error(`The bucket answered ${response.status}.`);
 				continue;
 			}
-			if (!response.ok) throw new Error(`The bucket answered ${response.status}.`);
+			if (!response.ok) {
+				await cancelBody(response);
+				throw new Error(`The bucket answered ${response.status}.`);
+			}
 			return response;
 		}
 		throw lastErr;
@@ -130,7 +153,7 @@ export class Bucket {
 			if (token) query["continuation-token"] = token;
 			const response = await this.fetch(await this.url("", query));
 			// read as text, not with the browser's XML reader: a Worker has none
-			const xml = await response.text();
+			const xml = await readResponseText(response, { maxBytes: MAX_LISTING_BYTES, label: "S3 listing" });
 			for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
 				// the folder's own marker comes back too
 				const name = said(entry, "Key").slice(prefix.length);
@@ -145,7 +168,7 @@ export class Bucket {
 	// write an object by its whole key in the bucket (not under the
 	// repository's folder): what the page uploads goes beside the repository
 	async put(key, bytes) {
-		await this.fetch(await this.url(key, {}, "PUT"), { method: "PUT", body: bytes });
+		await cancelBody(await this.fetch(await this.url(key, {}, "PUT"), { method: "PUT", body: bytes }));
 	}
 
 	// List objects under any raw prefix in the bucket (relative to bucket root).
@@ -159,7 +182,7 @@ export class Bucket {
 			if (startAfter && !token) query["start-after"] = startAfter;
 			if (token) query["continuation-token"] = token;
 			const response = await this.fetch(await this.url("", query));
-			const xml = await response.text();
+			const xml = await readResponseText(response, { maxBytes: MAX_LISTING_BYTES, label: "S3 listing" });
 			for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
 				const name = said(entry, "Key").slice(clean.length);
 				const modified = said(entry, "LastModified");
@@ -172,9 +195,13 @@ export class Bucket {
 	}
 
 	// Read any raw object key in the bucket (relative to bucket root).
-	async readRaw(key) {
-		const response = await this.fetch(await this.url(key.replace(/^\/+/, "")));
-		return new Uint8Array(await response.arrayBuffer());
+	async readRaw(key, opts) {
+		if (opts?.budget?.tripped) throw opts.budget.tripped;
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
+		const maxBytes = effectiveReadLimit(undefined, opts?.maxBytes, MAX_META_BYTES);
+		const init = opts?.signal ? { signal: opts.signal } : undefined;
+		const response = await this.fetch(await this.url(key.replace(/^\/+/, "")), init);
+		return readResponseBytes(response, { maxBytes, budget: opts?.budget, signal: opts?.signal, label: key });
 	}
 
 	// Coordination folder prefix beside this repository (handles `omacloud-e<N>` rotated epoch roots).
@@ -187,7 +214,7 @@ export class Bucket {
 	async changedMarker() {
 		try {
 			const response = await this.fetch(await this.url(`${this.coordPrefix()}/changed`));
-			return textDecoder.decode(new Uint8Array(await response.arrayBuffer()));
+			return await readResponseText(response, { maxBytes: MAX_CHANGED_BYTES, label: "changed marker" });
 		} catch {
 			return null;
 		}
@@ -207,8 +234,8 @@ export class Bucket {
 				const hintName = `${String(hinted).padStart(20, "0")}.json`;
 				const nextName = `${String(hinted + 1).padStart(20, "0")}.json`;
 				const [curRes, nextRes] = await Promise.allSettled([
-					this.readRaw(`${prefix}/${hintName}`),
-					this.readRaw(`${prefix}/${nextName}`),
+					this.readRaw(`${prefix}/${hintName}`, { maxBytes: MAX_HEAD_BYTES }),
+					this.readRaw(`${prefix}/${nextName}`, { maxBytes: MAX_HEAD_BYTES }),
 				]);
 				if (curRes.status === "fulfilled" && nextRes.status === "rejected") {
 					const head = JSON.parse(textDecoder.decode(curRes.value));
@@ -226,7 +253,7 @@ export class Bucket {
 				const seqs = await Promise.all(
 					syncedEntries.map(async (e) => {
 						try {
-							const v = JSON.parse(textDecoder.decode(await this.readRaw(`${coord}/synced/${e.name}`)));
+							const v = JSON.parse(textDecoder.decode(await this.readRaw(`${coord}/synced/${e.name}`, { maxBytes: MAX_SYNCED_BYTES })));
 							return typeof v === "number" && Number.isFinite(v) ? v : 0;
 						} catch {
 							return 0;
@@ -246,7 +273,7 @@ export class Bucket {
 				latest = highestSeqFile(entries.map((e) => e.name));
 			}
 			if (!latest) return null;
-			const head = JSON.parse(textDecoder.decode(await this.readRaw(`${prefix}/${latest}`)));
+			const head = JSON.parse(textDecoder.decode(await this.readRaw(`${prefix}/${latest}`, { maxBytes: MAX_HEAD_BYTES })));
 			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;
 		} catch {
 			return null;
@@ -254,10 +281,18 @@ export class Bucket {
 	}
 
 	// a file of the repository, or `length` bytes of it from `offset`
-	async read(name, offset, length) {
-		if (length === 0) return new Uint8Array(0);
-		const init = length !== undefined ? { headers: { Range: `bytes=${offset}-${offset + length - 1}` } } : undefined;
-		const response = await this.fetch(await this.url(this.root + name), init);
-		return new Uint8Array(await response.arrayBuffer());
+	async read(name, offset, length, opts) {
+		if (opts?.budget?.tripped) throw opts.budget.tripped;
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
+		if (length === 0) {
+			opts?.budget?.touch?.();
+			return new Uint8Array(0);
+		}
+		const maxBytes = effectiveReadLimit(length, opts?.maxBytes);
+		const init = {};
+		if (length !== undefined) init.headers = { Range: `bytes=${offset}-${offset + length - 1}` };
+		if (opts?.signal) init.signal = opts.signal;
+		const response = await this.fetch(await this.url(this.root + name), Object.keys(init).length ? init : undefined);
+		return readResponseBytes(response, { maxBytes, budget: opts?.budget, signal: opts?.signal, label: name });
 	}
 }

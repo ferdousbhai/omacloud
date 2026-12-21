@@ -3,9 +3,21 @@
 // for an upload. Omacloud's Dropbox app has no secret (it's allowed with
 // PKCE), so the token a computer holds works from a page as it does there.
 
+import {
+	MAX_CHANGED_BYTES,
+	MAX_HEAD_BYTES,
+	MAX_KEY_BYTES,
+	MAX_LISTING_BYTES,
+	abortError,
+	cancelBody,
+	effectiveReadLimit,
+	readResponseBytes,
+	readResponseJson,
+	readResponseText,
+} from "./bounded.js";
+
 // Dropbox takes a call's arguments in a header, which holds ASCII only.
 const header = (value) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-const textDecoder = new TextDecoder();
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const retryable = (status) => status === 408 || status === 429 || status >= 500;
 const highestSeqFile = (names) => {
@@ -34,12 +46,18 @@ export class Dropbox {
 	async fetch(url, init) {
 		let lastErr;
 		for (let attempt = 0; attempt < 3; attempt++) {
+			if (init?.signal?.aborted) throw abortError(init.signal);
 			if (attempt > 0) await wait(250 * 3 ** (attempt - 1) + Math.floor(Math.random() * 120));
+			if (init?.signal?.aborted) throw abortError(init.signal);
 			try {
 				const response = await fetch(url, init);
-				if (retryable(response.status) && attempt < 2) continue;
+				if (retryable(response.status) && attempt < 2) {
+					await cancelBody(response);
+					continue;
+				}
 				return response;
 			} catch {
+				if (init?.signal?.aborted) throw abortError(init.signal);
 				lastErr = new Error("Dropbox did not answer.");
 			}
 		}
@@ -55,8 +73,11 @@ export class Dropbox {
 					method: "POST",
 					body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: this.refreshToken, client_id: this.appKey }),
 				});
-				if (!response.ok) throw new Error("Dropbox refused this sign-in. Make a new link or code on your computer.");
-				const said = await response.json();
+				if (!response.ok) {
+					await cancelBody(response);
+					throw new Error("Dropbox refused this sign-in. Make a new link or code on your computer.");
+				}
+				const said = await readResponseJson(response, { maxBytes: MAX_KEY_BYTES, label: "Dropbox token" });
 				this.access = said.access_token;
 				this.until = Date.now() + ((said.expires_in ?? 3600) - 60) * 1000;
 				return this.access;
@@ -75,12 +96,15 @@ export class Dropbox {
 		});
 		// a folder that isn't there lists as empty; other 409 errors surface
 		if (response.status === 409) {
-			const err = await response.json().catch(() => null);
+			const err = await readResponseJson(response, { maxBytes: MAX_KEY_BYTES, label: "Dropbox error" }).catch(() => null);
 			if (err?.error_summary?.includes("path/not_found")) return null;
 			throw new Error(`Dropbox answered 409${err?.error_summary ? `: ${err.error_summary}` : "."}`);
 		}
-		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
-		return response.json();
+		if (!response.ok) {
+			await cancelBody(response);
+			throw new Error(`Dropbox answered ${response.status}.`);
+		}
+		return readResponseJson(response, { maxBytes: MAX_LISTING_BYTES, label: `Dropbox ${name}` });
 	}
 
 	async list(folder) {
@@ -102,16 +126,26 @@ export class Dropbox {
 	}
 
 	// a file of the repository, or `length` bytes of it from `offset`
-	async read(name, offset, length) {
-		if (length === 0) return new Uint8Array(0);
+	async read(name, offset, length, opts) {
+		if (opts?.budget?.tripped) throw opts.budget.tripped;
+		if (opts?.signal?.aborted) throw abortError(opts.signal);
+		if (length === 0) {
+			opts?.budget?.touch?.();
+			return new Uint8Array(0);
+		}
+		const maxBytes = effectiveReadLimit(length, opts?.maxBytes);
 		const headers = {
 			Authorization: `Bearer ${await this.token()}`,
 			"Dropbox-API-Arg": header({ path: `${this.root}/${name}` }),
 		};
 		if (length !== undefined) headers.Range = `bytes=${offset}-${offset + length - 1}`;
-		const response = await this.fetch("https://content.dropboxapi.com/2/files/download", { method: "POST", headers });
-		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
-		return new Uint8Array(await response.arrayBuffer());
+		const init = opts?.signal ? { method: "POST", headers, signal: opts.signal } : { method: "POST", headers };
+		const response = await this.fetch("https://content.dropboxapi.com/2/files/download", init);
+		if (!response.ok) {
+			await cancelBody(response);
+			throw new Error(`Dropbox answered ${response.status}.`);
+		}
+		return readResponseBytes(response, { maxBytes, budget: opts?.budget, signal: opts?.signal, label: name });
 	}
 
 	// write an object by its whole path in the app's folder (not under the
@@ -126,7 +160,11 @@ export class Dropbox {
 			},
 			body: bytes,
 		});
-		if (!response.ok) throw new Error(`Dropbox answered ${response.status}.`);
+		if (!response.ok) {
+			await cancelBody(response);
+			throw new Error(`Dropbox answered ${response.status}.`);
+		}
+		await cancelBody(response);
 	}
 
 	// Coordination folder prefix beside this repository (handles `omacloud-e<N>` rotated epoch roots).
@@ -145,8 +183,11 @@ export class Dropbox {
 					"Dropbox-API-Arg": header({ path: `/${this.coordPrefix()}/changed` }),
 				},
 			});
-			if (!response.ok) return null;
-			return textDecoder.decode(new Uint8Array(await response.arrayBuffer()));
+			if (!response.ok) {
+				await cancelBody(response);
+				return null;
+			}
+			return await readResponseText(response, { maxBytes: MAX_CHANGED_BYTES, label: "changed marker" });
 		} catch {
 			return null;
 		}
@@ -172,8 +213,11 @@ export class Dropbox {
 					"Dropbox-API-Arg": header({ path: `${dir}/${latest}` }),
 				},
 			});
-			if (!response.ok) return null;
-			const head = JSON.parse(textDecoder.decode(new Uint8Array(await response.arrayBuffer())));
+			if (!response.ok) {
+				await cancelBody(response);
+				return null;
+			}
+			const head = await readResponseJson(response, { maxBytes: MAX_HEAD_BYTES, label: "head" });
 			return typeof head?.snapshot === "string" && head.snapshot ? head.snapshot : null;
 		} catch {
 			return null;

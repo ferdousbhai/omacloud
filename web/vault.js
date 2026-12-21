@@ -1,6 +1,16 @@
 // Pure vault helpers shared by browser.js and Node tests: snapshot selection,
 // place filtering, file-kind lookup, and bounded parallel reads.
 
+import {
+	ByteBudget,
+	ByteLimitError,
+	MAX_SNAPSHOT_BYTES,
+	MAX_SNAPSHOT_TOTAL_BYTES,
+	SNAPSHOT_CONCURRENCY,
+} from "./bounded.js";
+
+export { ByteBudget, ByteLimitError, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, SNAPSHOT_CONCURRENCY };
+
 // how a file can be looked at here, by its name's ending
 const KINDS = {
 	image: { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml" },
@@ -45,47 +55,125 @@ export async function each(items, work, atOnce = 8) {
 	return results;
 }
 
+async function readBoundedSnapshot(storage, name, maxBytes, budget, signal) {
+	const lease = budget.lease();
+	const stored = await storage.read(`snapshots/${name}`, undefined, undefined, {
+		maxBytes,
+		budget: lease,
+		signal,
+	});
+	// Enforce per-snapshot and aggregate limits even for custom storage mocks
+	// that ignore read options and return raw typed arrays directly.
+	if (!lease.touched && ArrayBuffer.isView(stored)) {
+		const size = stored.byteLength;
+		if (size > maxBytes) {
+			throw new ByteLimitError(`Snapshot ${name} exceeds ${maxBytes}-byte limit (${size} bytes).`, {
+				scope: "response",
+				limit: maxBytes,
+				actual: size,
+			});
+		}
+		if (!lease.reserve(size)) {
+			throw budget.trip(
+				new ByteLimitError(`Snapshots exceed aggregate ${budget.limit}-byte limit.`, {
+					scope: "aggregate",
+					limit: budget.limit,
+					actual: budget.used + size,
+				}),
+			);
+		}
+	}
+	return stored;
+}
+
+function snapshotLimits(opts = {}) {
+	const maxTotalBytes = opts.maxTotalBytes ?? MAX_SNAPSHOT_TOTAL_BYTES;
+	const maxSnapshotBytes = Math.min(opts.maxSnapshotBytes ?? MAX_SNAPSHOT_BYTES, maxTotalBytes);
+	const concurrency = Math.max(1, opts.concurrency ?? SNAPSHOT_CONCURRENCY);
+	return { maxSnapshotBytes, maxTotalBytes, concurrency };
+}
+
+// Stream, decode, and immediately discard each unseen snapshot response under
+// strict per-snapshot and aggregate byte limits, aborting in-flight workers if
+// any read fails or exceeds the budget.
+async function loadSnapshots(storage, unseen, decode, { maxSnapshotBytes, maxTotalBytes, concurrency }) {
+	if (!unseen.length) return [];
+	const budget = new ByteBudget(maxTotalBytes);
+	const controller = new AbortController();
+	const results = new Array(unseen.length);
+	let next = 0;
+	let firstError = null;
+	const run = async () => {
+		while (next < unseen.length && !controller.signal.aborted) {
+			const i = next++;
+			const name = unseen[i];
+			try {
+				let stored = await readBoundedSnapshot(storage, name, maxSnapshotBytes, budget, controller.signal);
+				const snap = { ...(await decode(stored)), name };
+				stored = null;
+				results[i] = snap;
+			} catch (err) {
+				if (!firstError) firstError = err;
+				controller.abort(err);
+				return;
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(concurrency, unseen.length) }, run));
+	if (firstError) throw firstError;
+	return results;
+}
+
 // The newest snapshot by snapshot `time`. When the storage client supports
 // `latestHeadSnapshot()`, reads only that single head-referenced snapshot on
 // open (10x faster than decrypting hundreds of snapshots), falling back to a
-// full `snapshots/` scan when coordination is absent or the snapshot was pruned.
-export async function newestSnapshot(storage, decode, cache, opened) {
+// bounded `snapshots/` scan when coordination is absent or the snapshot was pruned.
+export async function newestSnapshot(storage, decode, cache, opened, opts = {}) {
+	const limits = snapshotLimits(opts);
+	// Attach a no-op rejection handler while async listings/reads run in parallel
+	// so an early unlock failure never triggers an unhandled rejection warning.
+	const openedReady = Promise.resolve(opened);
+	openedReady.catch(() => {});
+
 	if (typeof storage.latestHeadSnapshot === "function") {
+		const headController = new AbortController();
+		openedReady.catch((err) => headController.abort(err));
 		try {
 			const headId = await storage.latestHeadSnapshot();
 			if (headId) {
 				if (cache.has(headId)) {
-					await opened;
+					await openedReady;
 					return cache.get(headId);
 				}
-				const stored = await storage.read(`snapshots/${headId}`);
-				await opened;
+				const headBudget = new ByteBudget(limits.maxSnapshotBytes);
+				let stored = await readBoundedSnapshot(storage, headId, limits.maxSnapshotBytes, headBudget, headController.signal);
+				await openedReady;
 				const snap = { ...(await decode(stored)), name: headId };
+				stored = null;
 				cache.set(headId, snap);
 				return snap;
 			}
 		} catch (e) {
-			// If key unlock itself failed, propagate immediately instead of retrying on fallback.
-			await opened;
+			// Propagate key unlock failure or byte-limit refusal immediately instead of falling back.
+			await openedReady;
+			if (e instanceof ByteLimitError) throw e;
 		}
 	}
-	let names;
-	if (typeof storage.listed === "function") {
-		const listed = await storage.listed("snapshots");
-		if (listed.length > 20) {
-			listed.sort((a, b) => ts(b.modified) - ts(a.modified));
-			names = listed.slice(0, 20).map((f) => f.name);
-		} else {
-			names = listed.map((f) => f.name);
+	const listPromise = (async () => {
+		if (typeof storage.listed === "function") {
+			const listed = await storage.listed("snapshots");
+			if (listed.length > 20) {
+				listed.sort((a, b) => ts(b.modified) - ts(a.modified));
+				return listed.slice(0, 20).map((f) => f.name);
+			}
+			return listed.map((f) => f.name);
 		}
-	} else {
-		names = await storage.list("snapshots");
-	}
+		return storage.list("snapshots");
+	})();
+	const [names] = await Promise.all([listPromise, openedReady]);
 	const present = new Set(names);
 	const unseen = [...present].filter((name) => !cache.has(name));
-	const stored = await each(unseen, (name) => storage.read(`snapshots/${name}`));
-	await opened;
-	const decoded = await Promise.all(unseen.map(async (name, i) => ({ ...(await decode(stored[i])), name })));
+	const decoded = await loadSnapshots(storage, unseen, decode, limits);
 	for (const snap of decoded) cache.set(snap.name, snap);
 	for (const name of cache.keys()) if (!present.has(name)) cache.delete(name);
 	let latest = null;
@@ -98,12 +186,12 @@ export async function newestSnapshot(storage, decode, cache, opened) {
 
 // Lazily fetch & cache every snapshot in the repository, sorted newest-first.
 // Used only on demand when the user opens Version History or Recently Deleted.
-export async function allSnapshots(storage, decode, cache) {
+export async function allSnapshots(storage, decode, cache, opts = {}) {
+	const limits = snapshotLimits(opts);
 	const names = await storage.list("snapshots");
 	const present = new Set(names);
 	const unseen = [...present].filter((name) => !cache.has(name));
-	const stored = await each(unseen, (name) => storage.read(`snapshots/${name}`));
-	const decoded = await Promise.all(unseen.map(async (name, i) => ({ ...(await decode(stored[i])), name })));
+	const decoded = await loadSnapshots(storage, unseen, decode, limits);
 	for (const snap of decoded) cache.set(snap.name, snap);
 	for (const name of cache.keys()) if (!present.has(name)) cache.delete(name);
 	const list = [...present].map((name) => cache.get(name));

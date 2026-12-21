@@ -8,6 +8,8 @@
 //   embedded inside the OAuth code / access token / refresh token held by the user's AI client.
 // - Revoking a token wipes `server_half` in D1, permanently invalidating both access & refresh tokens.
 
+// @ts-ignore: plain JS bounded response reader shared with the browser reader
+import { cancelBody, readResponseText } from "../../web/bounded.js";
 import {
 	RefusedError,
 	RemoteVault,
@@ -726,9 +728,11 @@ async function resolveClient(
 			const res = await fetcher(clientId, {
 				headers: { Accept: "application/json", "User-Agent": "Omacloud-MCP/1.0 (+https://omacloud.computer/mcp)" },
 			});
-			if (!res.ok) return null;
-			const raw = await res.text();
-			if (raw.length > 64 * 1024) return null;
+			if (!res.ok) {
+				await cancelBody(res);
+				return null;
+			}
+			const raw = await readResponseText(res, { maxBytes: 64 * 1024, label: "Client metadata" });
 			const doc = JSON.parse(raw) as {
 				client_id?: string;
 				client_name?: string;

@@ -12,7 +12,7 @@ import {
 	normalizePairCode,
 	redirectUriMatches,
 } from "../src/mcp.ts";
-import { type WasmReader, isPublicHttpsUrl, normalizePath } from "../src/mcp-vault.ts";
+import { RefusedError, type WasmReader, isPublicHttpsUrl, normalizePath, resolveUserCredential } from "../src/mcp-vault.ts";
 
 function memoryMcpStore(): {
 	store: McpStore;
@@ -817,4 +817,65 @@ test("First-class Claude, Gemini, and Codex compatibility: RFC 8252 loopback CIM
 	const badResource = await handleMcp(deps, new Request(codexUrl));
 	assert.equal(badResource?.status, 400);
 	assert.equal(((await badResource!.json()) as { error: string }).error, "invalid_target");
+});
+
+test("resolveUserCredential enforces sealed web-link byte limit before buffering", async () => {
+	const b64url = (bytes: Uint8Array) =>
+		btoa(String.fromCharCode(...bytes))
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=+$/, "");
+	const seed = b64url(new Uint8Array(32).fill(9));
+	const addr = b64url(new TextEncoder().encode("https://example.r2.cloudflarestorage.com/b/link"));
+	const link = `https://omacloud.computer/#link=${seed}.${addr}`;
+
+	// Oversized Content-Length rejected with 0 pulls.
+	let pulls = 0;
+	let cancelled = false;
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				pulls++;
+				controller.enqueue(new Uint8Array(1024));
+			},
+			cancel() {
+				cancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	await assert.rejects(
+		resolveUserCredential(link, {
+			createReader: fakeReaderFactory({}),
+			fetcher: (async () => new Response(stream, { status: 200, headers: { "content-length": "1048576" } })) as typeof fetch,
+		}),
+		(err: unknown) => err instanceof RefusedError && /too large/i.test(err.message),
+	);
+	assert.equal(pulls, 0);
+	assert.equal(cancelled, true);
+
+	// Chunked oversized stream aborts mid-stream without buffering full payload.
+	let chunkPulls = 0;
+	let chunkCancelled = false;
+	const chunkStream = new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				chunkPulls++;
+				controller.enqueue(new Uint8Array(64 * 1024));
+			},
+			cancel() {
+				chunkCancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	await assert.rejects(
+		resolveUserCredential(link, {
+			createReader: fakeReaderFactory({}),
+			fetcher: (async () => new Response(chunkStream, { status: 200 })) as typeof fetch,
+		}),
+		(err: unknown) => err instanceof RefusedError && /too large/i.test(err.message),
+	);
+	assert.equal(chunkPulls, 5, "should abort on 5th 64 KiB chunk (> 256 KiB)");
+	assert.equal(chunkCancelled, true);
 });

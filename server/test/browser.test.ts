@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 // @ts-ignore: the browser page's own script, plain JavaScript
-import { coalesceRanges, fileVersions, newestSnapshot, placeFiles, recentlyDeleted } from "../../web/vault.js";
+import { ByteBudget, ByteLimitError, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, readResponseBytes } from "../../web/bounded.js";
+// @ts-ignore: plain JavaScript Dropbox client
+import { Dropbox } from "../../web/dropbox.js";
+// @ts-ignore: the browser page's own script, plain JavaScript
+import { allSnapshots, coalesceRanges, fileVersions, newestSnapshot, placeFiles, recentlyDeleted } from "../../web/vault.js";
 // @ts-ignore: plain JavaScript S3 client
 import { Bucket } from "../../web/s3.js";
 // @ts-ignore: plain JavaScript Google Drive client
@@ -597,6 +601,518 @@ test("Gdrive.resolveFile deduplicates concurrent in-flight files.list queries fo
 		assert.deepEqual(ids, ["file-pack", "file-pack", "file-pack", "file-pack"]);
 		// Exactly 4 queries total: Omacloud, data, ab, ab1234 — NOT 16!
 		assert.equal(listCalls, 4);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+// Helper: assert ByteLimitError with expected scope ("response" | "aggregate").
+const isLimit = (scope: "response" | "aggregate") => (err: unknown) =>
+	err instanceof ByteLimitError && (err as { scope?: string }).scope === scope;
+
+// Helper: build a ReadableStream that counts every pull() and records cancel().
+function trackedStream(chunks: Uint8Array[], delayMs = 0) {
+	let pulls = 0;
+	let bytesPulled = 0;
+	let cancelled = false;
+	let idx = 0;
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+				if (cancelled) return;
+				if (idx >= chunks.length) {
+					controller.close();
+					return;
+				}
+				const chunk = chunks[idx++];
+				pulls++;
+				bytesPulled += chunk.byteLength;
+				controller.enqueue(chunk);
+			},
+			cancel() {
+				cancelled = true;
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+	return {
+		stream,
+		get pulls() {
+			return pulls;
+		},
+		get bytesPulled() {
+			return bytesPulled;
+		},
+		get cancelled() {
+			return cancelled;
+		},
+	};
+}
+
+test("readResponseBytes rejects oversized or invalid Content-Length before pulling any body chunks", async () => {
+	const oversized = trackedStream([new Uint8Array(256), new Uint8Array(256)]);
+	const res = new Response(oversized.stream, {
+		status: 200,
+		headers: { "content-length": "1048576" },
+	});
+	await assert.rejects(readResponseBytes(res, { maxBytes: 1024, label: "Snapshot" }), isLimit("response"));
+	assert.equal(oversized.pulls, 0, "oversized Content-Length must never pull body chunks");
+	assert.equal(oversized.cancelled, true, "oversized response body must be cancelled");
+
+	for (const badHeader of ["100, 200", "-5", "not-a-number"]) {
+		const bad = trackedStream([new Uint8Array(64)]);
+		await assert.rejects(
+			readResponseBytes(new Response(bad.stream, { headers: { "content-length": badHeader } }), { maxBytes: 1024 }),
+			/invalid Content-Length/i,
+		);
+		assert.equal(bad.pulls, 0);
+		assert.equal(bad.cancelled, true);
+	}
+});
+
+test("readResponseBytes aborts chunked and lying Content-Length streams mid-stream and reconciles budgets", async () => {
+	// Chunked (no Content-Length): 10 x 256B = 2560B against 600B cap -> aborts on chunk 3.
+	const chunked = trackedStream(Array.from({ length: 10 }, () => new Uint8Array(256)));
+	await assert.rejects(readResponseBytes(new Response(chunked.stream, { status: 200 }), { maxBytes: 600, label: "Snapshot" }), isLimit("response"));
+	assert.equal(chunked.pulls, 3, "must abort as soon as cumulative bytes exceed limit");
+	assert.equal(chunked.cancelled, true);
+
+	// Lying Content-Length claims 16 bytes while stream emits 10 x 256B.
+	const lying = trackedStream(Array.from({ length: 10 }, () => new Uint8Array(256)));
+	await assert.rejects(
+		readResponseBytes(new Response(lying.stream, { status: 200, headers: { "content-length": "16" } }), { maxBytes: 600 }),
+		isLimit("response"),
+	);
+	assert.equal(lying.pulls, 3);
+	assert.equal(lying.cancelled, true);
+
+	// Over-declared Content-Length (800B) with shorter actual stream (100B) reconciles unused reservation.
+	const budget = new ByteBudget(900);
+	const first = await readResponseBytes(
+		new Response(new Uint8Array(100), { status: 200, headers: { "content-length": "800" } }),
+		{ maxBytes: 1000, budget },
+	);
+	assert.equal(first.byteLength, 100);
+	assert.equal(budget.used, 100);
+	const second = await readResponseBytes(new Response(new Uint8Array(700), { status: 200 }), { maxBytes: 1000, budget });
+	assert.equal(second.byteLength, 700);
+	assert.equal(budget.used, 800);
+});
+
+test("Bucket, Gdrive, and Dropbox enforce per-response, range, and streaming limits before buffering", async () => {
+	const origFetch = globalThis.fetch;
+	const enc = new TextEncoder();
+
+	// 1. S3 / Hosted R2 (Bucket)
+	try {
+		const b = new Bucket({
+			endpoint: "https://example.r2.cloudflarestorage.com",
+			bucket: "b",
+			root: "",
+			region: "auto",
+			accessKeyId: "AKIA",
+			secretAccessKey: "secret",
+		});
+
+		const overCl = trackedStream([new Uint8Array(200)]);
+		const overChunked = trackedStream(Array.from({ length: 8 }, () => new Uint8Array(200)));
+		const overRange = trackedStream(Array.from({ length: 8 }, () => new Uint8Array(100)));
+		const overHead = trackedStream([new Uint8Array(1024)]);
+
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const u = new URL(String(input));
+			if (u.pathname.endsWith("/snapshots/ok")) {
+				return new Response(enc.encode('{"time":"2026-12-20T00:00:00Z","tree":"t1"}'), {
+					status: 200,
+					headers: { "content-length": "42" },
+				});
+			}
+			if (u.pathname.endsWith("/snapshots/over-cl")) {
+				return new Response(overCl.stream, { status: 200, headers: { "content-length": "999999" } });
+			}
+			if (u.pathname.endsWith("/snapshots/over-chunked")) {
+				return new Response(overChunked.stream, { status: 200 });
+			}
+			if (u.pathname.endsWith("/data/aa/aapack")) {
+				// Malicious server ignores Range and streams 800B for a 150B request.
+				return new Response(overRange.stream, { status: 200 });
+			}
+			if (u.pathname.endsWith("/omacloud-coordination/changed")) {
+				return new Response("abc h=5", { status: 200 });
+			}
+			if (u.pathname.endsWith("/heads/00000000000000000005.json")) {
+				return new Response(overHead.stream, { status: 200, headers: { "content-length": "10485760" } });
+			}
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const okBytes = await b.read("snapshots/ok", undefined, undefined, { maxBytes: 1024 });
+		assert.equal(new TextDecoder().decode(okBytes), '{"time":"2026-12-20T00:00:00Z","tree":"t1"}');
+
+		await assert.rejects(b.read("snapshots/over-cl", undefined, undefined, { maxBytes: 1024 }), isLimit("response"));
+		assert.equal(overCl.pulls, 0);
+		assert.equal(overCl.cancelled, true);
+
+		await assert.rejects(b.read("snapshots/over-chunked", undefined, undefined, { maxBytes: 500 }), isLimit("response"));
+		assert.equal(overChunked.pulls, 3);
+		assert.equal(overChunked.cancelled, true);
+
+		await assert.rejects(b.read("data/aa/aapack", 0, 150), isLimit("response"));
+		assert.equal(overRange.pulls, 2);
+		assert.equal(overRange.cancelled, true);
+
+		// Oversized head file is aborted before buffering and safely returns null.
+		assert.equal(await b.latestHeadSnapshot(), null);
+		assert.equal(overHead.pulls, 0);
+		assert.equal(overHead.cancelled, true);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	// 2. Google Drive (Gdrive)
+	try {
+		const overCl = trackedStream([new Uint8Array(200)]);
+		const overChunked = trackedStream(Array.from({ length: 8 }, () => new Uint8Array(200)));
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			if (s.includes("/files/f-ok?alt=media")) return new Response(enc.encode('{"time":"2026-12-20T00:00:00Z","tree":"tg"}'), { status: 200 });
+			if (s.includes("/files/f-cl?alt=media")) return new Response(overCl.stream, { status: 200, headers: { "content-length": "999999" } });
+			if (s.includes("/files/f-ch?alt=media")) return new Response(overChunked.stream, { status: 200 });
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const g = new Gdrive({
+			clientId: "cid",
+			clientSecret: "csec",
+			refreshToken: "rt",
+			root: "/Omacloud",
+			apiUrl: "https://drive.test",
+			tokenUrl: "https://drive.test/token",
+		});
+		g.files.set("snapshots/ok", "f-ok");
+		g.files.set("snapshots/over-cl", "f-cl");
+		g.files.set("snapshots/over-ch", "f-ch");
+
+		assert.equal(new TextDecoder().decode(await g.read("snapshots/ok", undefined, undefined, { maxBytes: 1024 })), '{"time":"2026-12-20T00:00:00Z","tree":"tg"}');
+		await assert.rejects(g.read("snapshots/over-cl", undefined, undefined, { maxBytes: 1024 }), ByteLimitError);
+		assert.equal(overCl.pulls, 0);
+		assert.equal(overCl.cancelled, true);
+		await assert.rejects(g.read("snapshots/over-ch", undefined, undefined, { maxBytes: 500 }), ByteLimitError);
+		assert.equal(overChunked.pulls, 3);
+		assert.equal(overChunked.cancelled, true);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+
+	// 3. Dropbox
+	try {
+		const overCl = trackedStream([new Uint8Array(200)]);
+		const overChunked = trackedStream(Array.from({ length: 8 }, () => new Uint8Array(200)));
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const s = String(input);
+			if (s.includes("/oauth2/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			const arg = JSON.parse(((init?.headers as Record<string, string>)?.["Dropbox-API-Arg"] ?? "{}"));
+			if (arg.path === "/Omacloud/snapshots/ok") return new Response(enc.encode('{"time":"2026-12-20T00:00:00Z","tree":"td"}'), { status: 200 });
+			if (arg.path === "/Omacloud/snapshots/over-cl") return new Response(overCl.stream, { status: 200, headers: { "content-length": "999999" } });
+			if (arg.path === "/Omacloud/snapshots/over-ch") return new Response(overChunked.stream, { status: 200 });
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const d = new Dropbox({ appKey: "app", refreshToken: "rt", root: "/Omacloud" });
+		assert.equal(new TextDecoder().decode(await d.read("snapshots/ok", undefined, undefined, { maxBytes: 1024 })), '{"time":"2026-12-20T00:00:00Z","tree":"td"}');
+		await assert.rejects(d.read("snapshots/over-cl", undefined, undefined, { maxBytes: 1024 }), ByteLimitError);
+		assert.equal(overCl.pulls, 0);
+		assert.equal(overCl.cancelled, true);
+		await assert.rejects(d.read("snapshots/over-ch", undefined, undefined, { maxBytes: 500 }), ByteLimitError);
+		assert.equal(overChunked.pulls, 3);
+		assert.equal(overChunked.cancelled, true);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("newestSnapshot fallback and allSnapshots enforce per-snapshot and aggregate limits across concurrent fetches", async () => {
+	const origFetch = globalThis.fetch;
+	const dec = new TextDecoder();
+	const xml = (keys: string[]) =>
+		`<ListBucketResult>${keys.map((k) => `<Contents><Key>${k}</Key><LastModified>2026-12-20T00:00:00Z</LastModified></Contents>`).join("")}</ListBucketResult>`;
+	const makeBucket = () =>
+		new Bucket({
+			endpoint: "https://example.r2.cloudflarestorage.com",
+			bucket: "my-bucket",
+			root: "",
+			region: "auto",
+			accessKeyId: "AKIA",
+			secretAccessKey: "secret",
+		});
+
+	try {
+		// A. Default MAX_SNAPSHOT_BYTES (512 KiB) rejects oversized head snapshot immediately without falling back.
+		let listCalls = 0;
+		const hugeHeadSnap = trackedStream([new Uint8Array(512)]);
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const u = new URL(String(input));
+			if (u.searchParams.get("list-type") === "2") {
+				listCalls++;
+				return new Response(xml([]), { status: 200 });
+			}
+			if (u.pathname.endsWith("/omacloud-coordination/changed")) return new Response("abc h=1", { status: 200 });
+			if (u.pathname.endsWith("/heads/00000000000000000001.json")) return new Response(JSON.stringify({ seq: 1, snapshot: "big-head" }), { status: 200 });
+			if (u.pathname.endsWith("/snapshots/big-head")) {
+				return new Response(hugeHeadSnap.stream, { status: 200, headers: { "content-length": String(MAX_SNAPSHOT_BYTES + 1) } });
+			}
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const cacheA = new Map();
+		await assert.rejects(
+			newestSnapshot(makeBucket(), (b: Uint8Array) => JSON.parse(dec.decode(b)), cacheA, Promise.resolve()),
+			isLimit("response"),
+		);
+		assert.equal(listCalls, 0, "oversized head snapshot must fail fast without falling back");
+		assert.equal(hugeHeadSnap.pulls, 0);
+		assert.equal(hugeHeadSnap.cancelled, true);
+		assert.equal(cacheA.size, 0);
+
+		// B. Aggregate limit with Content-Length across fallback snapshots: 6 x 300B > 1000B budget.
+		const clStreams = new Map<string, ReturnType<typeof trackedStream>>();
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const u = new URL(String(input));
+			if (u.searchParams.get("list-type") === "2") {
+				if (u.searchParams.get("prefix") === "snapshots/") {
+					return new Response(xml(["snapshots/s1", "snapshots/s2", "snapshots/s3", "snapshots/s4", "snapshots/s5", "snapshots/s6"]), { status: 200 });
+				}
+				return new Response(xml([]), { status: 200 });
+			}
+			const m = u.pathname.match(/\/snapshots\/(s\d)$/);
+			if (m) {
+				const pad = "x".repeat(250);
+				const payload = new TextEncoder().encode(JSON.stringify({ time: `2026-12-20T00:00:0${m[1][1]}Z`, tree: "t", pad })).slice(0, 300);
+				const st = trackedStream([payload], 5);
+				clStreams.set(m[1], st);
+				return new Response(st.stream, { status: 200, headers: { "content-length": String(payload.byteLength) } });
+			}
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const cacheB = new Map();
+		await assert.rejects(
+			newestSnapshot(makeBucket(), (b: Uint8Array) => JSON.parse(dec.decode(b)), cacheB, Promise.resolve(), {
+				maxSnapshotBytes: 500,
+				maxTotalBytes: 1000,
+				concurrency: 4,
+			}),
+			isLimit("aggregate"),
+		);
+		assert.equal(cacheB.size, 0);
+		const totalPulledB = [...clStreams.values()].reduce((s, st) => s + st.bytesPulled, 0);
+		assert.ok(totalPulledB <= 1000, `expected <= 1000 bytes pulled, got ${totalPulledB}`);
+		assert.ok([...clStreams.values()].some((st) => st.pulls === 0 && st.cancelled), "snapshot exceeding remaining aggregate budget must be rejected before pulling");
+
+		// C. Aggregate limit across concurrent chunked streams (no Content-Length) in both newestSnapshot & allSnapshots.
+		for (const mode of ["newest", "all"] as const) {
+			const chunkStreams: Array<ReturnType<typeof trackedStream>> = [];
+			globalThis.fetch = (async (input: string | URL | Request) => {
+				const u = new URL(String(input));
+				if (u.searchParams.get("list-type") === "2") {
+					if (u.searchParams.get("prefix") === "snapshots/") {
+						return new Response(xml(["snapshots/c1", "snapshots/c2", "snapshots/c3", "snapshots/c4", "snapshots/c5", "snapshots/c6"]), { status: 200 });
+					}
+					return new Response(xml([]), { status: 200 });
+				}
+				if (/\/snapshots\/c\d$/.test(u.pathname)) {
+					// 5 chunks of 100B = 500B per snapshot (3000B total), no Content-Length.
+					const st = trackedStream(Array.from({ length: 5 }, () => new Uint8Array(100)), 2);
+					chunkStreams.push(st);
+					return new Response(st.stream, { status: 200 });
+				}
+				return new Response("NotFound", { status: 404 });
+			}) as typeof fetch;
+
+			const cacheC = new Map();
+			const run =
+				mode === "newest"
+					? newestSnapshot(makeBucket(), (b: Uint8Array) => JSON.parse(dec.decode(b)), cacheC, Promise.resolve(), {
+							maxSnapshotBytes: 600,
+							maxTotalBytes: 950,
+							concurrency: 4,
+						})
+					: allSnapshots(makeBucket(), (b: Uint8Array) => JSON.parse(dec.decode(b)), cacheC, {
+							maxSnapshotBytes: 600,
+							maxTotalBytes: 950,
+							concurrency: 4,
+						});
+			await assert.rejects(run, isLimit("aggregate"));
+			assert.equal(cacheC.size, 0);
+			assert.ok(chunkStreams.length <= 4, `should abort before starting remaining snapshots (${chunkStreams.length})`);
+			const totalChunksPulled = chunkStreams.reduce((s, st) => s + st.pulls, 0);
+			// Total buffered bytes never exceeds 950; at most a single rejected chunk per concurrent worker is pulled before cancel.
+			assert.ok(totalChunksPulled < 20, `expected mid-stream abort well below 30 total chunks, got ${totalChunksPulled}`);
+			assert.ok(chunkStreams.some((st) => st.cancelled), "in-flight chunked streams must be cancelled");
+		}
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("newestSnapshot fallback decodes incrementally without retaining all raw buffers and skips reads if unlock fails", async () => {
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+	const names = Array.from({ length: 12 }, (_, i) => `snap-${String(i).padStart(2, "0")}`);
+
+	let readsStarted = 0;
+	let pendingRaw = 0;
+	let maxPendingRaw = 0;
+	let decodedBeforeAllStarted = 0;
+
+	const storage = {
+		list: async () => names,
+		read: async (path: string) => {
+			readsStarted++;
+			const id = path.slice("snapshots/".length);
+			const num = Number(id.slice(5));
+			await new Promise((r) => setTimeout(r, 3));
+			pendingRaw++;
+			if (pendingRaw > maxPendingRaw) maxPendingRaw = pendingRaw;
+			return enc.encode(JSON.stringify({ time: `2026-12-20T00:00:${String(num).padStart(2, "0")}Z`, tree: `t-${id}` }));
+		},
+	};
+	const decode = async (stored: Uint8Array) => {
+		if (readsStarted < names.length) decodedBeforeAllStarted++;
+		pendingRaw--;
+		return JSON.parse(dec.decode(stored));
+	};
+
+	const cache = new Map();
+	const latest = await newestSnapshot(storage, decode, cache, Promise.resolve(), { concurrency: 2 });
+	assert.equal(latest?.name, "snap-11");
+	assert.equal(cache.size, 12);
+	assert.ok(decodedBeforeAllStarted >= 8, `expected incremental decoding while fetching, got ${decodedBeforeAllStarted}`);
+	assert.ok(maxPendingRaw <= 2, `peak raw buffers awaiting decode (${maxPendingRaw}) must not exceed concurrency 2`);
+	assert.equal(pendingRaw, 0);
+
+	// Rejected key unlock aborts before any fallback snapshot response is fetched.
+	let fetchedOnBadUnlock = 0;
+	await assert.rejects(
+		newestSnapshot(
+			{
+				list: async () => names,
+				read: async () => {
+					fetchedOnBadUnlock++;
+					return new Uint8Array(10);
+				},
+			},
+			decode,
+			new Map(),
+			Promise.reject(new Error("bad password")),
+		),
+		/bad password/,
+	);
+	assert.equal(fetchedOnBadUnlock, 0);
+});
+
+test("normal snapshots load, decode, and cache cleanly across S3, Google Drive, and Dropbox", async () => {
+	const origFetch = globalThis.fetch;
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+	const decode = (b: Uint8Array) => JSON.parse(dec.decode(b));
+	const s1 = JSON.stringify({ time: "2026-12-19T10:00:00Z", tree: "t1", hostname: "a" });
+	const s2 = JSON.stringify({ time: "2026-12-20T10:00:00Z", tree: "t2", hostname: "b" });
+	assert.ok(MAX_SNAPSHOT_BYTES >= 512 * 1024 && MAX_SNAPSHOT_TOTAL_BYTES >= 4 * 1024 * 1024);
+
+	try {
+		// S3 (fallback + allSnapshots + cache reuse)
+		let s3Reads = 0;
+		const xml = (keys: string[]) =>
+			`<ListBucketResult>${keys.map((k) => `<Contents><Key>${k}</Key><LastModified>2026-12-20T00:00:00Z</LastModified></Contents>`).join("")}</ListBucketResult>`;
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const u = new URL(String(input));
+			if (u.searchParams.get("list-type") === "2") {
+				if (u.searchParams.get("prefix") === "snapshots/") return new Response(xml(["snapshots/s1", "snapshots/s2"]), { status: 200 });
+				return new Response(xml([]), { status: 200 });
+			}
+			if (u.pathname.endsWith("/snapshots/s1")) return s3Reads++, new Response(enc.encode(s1), { status: 200, headers: { "content-length": String(s1.length) } });
+			if (u.pathname.endsWith("/snapshots/s2")) return s3Reads++, new Response(enc.encode(s2), { status: 200, headers: { "content-length": String(s2.length) } });
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const s3 = new Bucket({ endpoint: "https://acct.r2.cloudflarestorage.com", bucket: "b", root: "", region: "auto", accessKeyId: "k", secretAccessKey: "s" });
+		const s3Cache = new Map();
+		const s3Latest = await newestSnapshot(s3, decode, s3Cache, Promise.resolve());
+		assert.equal(s3Latest?.name, "s2");
+		assert.equal(s3Reads, 2);
+		const s3All = await allSnapshots(s3, decode, s3Cache);
+		assert.deepEqual(
+			s3All.map((s: { name: string }) => s.name),
+			["s2", "s1"],
+		);
+		assert.equal(s3Reads, 2, "allSnapshots should reuse cached snapshots");
+
+		// Google Drive
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			if (s.includes("/files?")) {
+				const q = new URL(s).searchParams.get("q") ?? "";
+				if (q.includes("name = 'Omacloud'")) return new Response(JSON.stringify({ files: [{ id: "f-root" }] }), { status: 200 });
+				if (q.includes("name = 'snapshots'")) return new Response(JSON.stringify({ files: [{ id: "f-snaps" }] }), { status: 200 });
+				if (q.includes("'f-snaps' in parents")) {
+					return new Response(
+						JSON.stringify({
+							files: [
+								{ id: "id-s1", name: "s1", modifiedTime: "2026-12-19T10:00:00Z" },
+								{ id: "id-s2", name: "s2", modifiedTime: "2026-12-20T10:00:00Z" },
+							],
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ files: [] }), { status: 200 });
+			}
+			if (s.includes("/files/id-s1?alt=media")) return new Response(enc.encode(s1), { status: 200 });
+			if (s.includes("/files/id-s2?alt=media")) return new Response(enc.encode(s2), { status: 200 });
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const gd = new Gdrive({ clientId: "c", clientSecret: "s", refreshToken: "r", root: "/Omacloud", apiUrl: "https://drive.test", tokenUrl: "https://drive.test/token" });
+		const gdCache = new Map();
+		assert.equal((await newestSnapshot(gd, decode, gdCache, Promise.resolve()))?.name, "s2");
+		assert.equal((await allSnapshots(gd, decode, gdCache)).length, 2);
+
+		// Dropbox
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const s = String(input);
+			if (s.includes("/oauth2/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			if (s.endsWith("/2/files/list_folder")) {
+				const body = JSON.parse(String(init?.body ?? "{}"));
+				if (body.path === "/Omacloud/snapshots") {
+					return new Response(
+						JSON.stringify({
+							entries: [
+								{ ".tag": "file", name: "s1", server_modified: "2026-12-19T10:00:00Z" },
+								{ ".tag": "file", name: "s2", server_modified: "2026-12-20T10:00:00Z" },
+							],
+							has_more: false,
+						}),
+						{ status: 200 },
+					);
+				}
+				return new Response(JSON.stringify({ error_summary: "path/not_found/" }), { status: 409 });
+			}
+			if (s.endsWith("/2/files/download")) {
+				const arg = JSON.parse((init?.headers as Record<string, string>)["Dropbox-API-Arg"]);
+				if (arg.path === "/Omacloud/snapshots/s1") return new Response(enc.encode(s1), { status: 200 });
+				if (arg.path === "/Omacloud/snapshots/s2") return new Response(enc.encode(s2), { status: 200 });
+			}
+			return new Response("NotFound", { status: 404 });
+		}) as typeof fetch;
+
+		const dbx = new Dropbox({ appKey: "k", refreshToken: "r", root: "/Omacloud" });
+		const dbxCache = new Map();
+		assert.equal((await newestSnapshot(dbx, decode, dbxCache, Promise.resolve()))?.name, "s2");
+		assert.equal((await allSnapshots(dbx, decode, dbxCache)).length, 2);
 	} finally {
 		globalThis.fetch = origFetch;
 	}
