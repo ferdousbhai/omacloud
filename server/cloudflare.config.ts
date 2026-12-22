@@ -44,6 +44,9 @@ export default defineConfig({
 			// Secret key used with per-token D1 server_half (HKDF) to seal remote MCP OAuth tokens.
 			// Vault keys are never stored at rest in D1.
 			MCP_TOKEN_KEY: bindings.secret(),
+			// Optional comma-separated account_hash values allowed on hosted /mcp without a Stripe plan
+			// (e.g. operator or directory reviewer test accounts).
+			MCP_ALLOW_ACCOUNTS: bindings.secret(),
 		},
 	},
 });

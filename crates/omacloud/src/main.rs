@@ -292,10 +292,10 @@ enum Cmd {
     ///
     /// It holds the key to your storage and the key to your files
     WebCode,
-    /// More storage at Omacloud: 100 GB for $3.99/mo ($39/yr), 500 GB for $9.99/mo ($99/yr)
+    /// 100 GB ($3.99/mo or $39/yr) or 500 GB ($9.99/mo or $99/yr) + 24/7 hosted phone AI (14-day free trial)
     ///
-    /// Storage at Omacloud is free up to 1 GB. This shows the address where you pay; no account, no
-    /// email kept here. With a subscription already, `--plan` moves it to another plan
+    /// Storage at Omacloud is free up to 1 GB. Paid plans start with a 14-day free trial and include
+    /// hosted remote MCP (`https://omacloud.computer/mcp`). With a subscription already, `--plan` moves it to another plan
     Subscribe {
         /// `100gb` ($3.99/mo or $39/yr) or `500gb` ($9.99/mo or $99/yr) [default: 100gb]
         #[arg(long)]
@@ -2117,10 +2117,11 @@ fn hosted(
         let (price, period) = plan_terms(monthly, yearly_price, yearly);
         let url = plan.subscribe_url_for(name, yearly);
         eprintln!(
-            "Storage at Omacloud: {size} for {price} a {period}, paid through Stripe. It renews each {period} until \
-             you end it. If it ends while the storage holds more than the free 1 GB, what is stored there is \
-             deleted: `omacloud export --to` copies it to storage of your own first.\n\nOpen this to subscribe, \
-             and setting up goes on by itself:\n\n     {url}\n"
+            "Storage at Omacloud: {size} + 24/7 hosted phone AI (MCP) for {price} a {period}, paid through Stripe \
+             (first 14 days free for new subscribers). It renews each {period} until you end it. If it ends while \
+             the storage holds more than the free 1 GB, what is stored there is deleted: `omacloud export --to` \
+             copies it to storage of your own first.\n\nOpen this to subscribe, and setting up goes on by \
+             itself:\n\n     {url}\n"
         );
         // the window runs this too, with nobody reading the terminal
         if loopback::on_desktop() {
@@ -2609,11 +2610,16 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
                 "folders": folders,
             })
             .to_string();
+            let auth_header = plan::Plan::read(&paths.subscription()).map(|p| format!("Bearer {}", p.key()));
+            let mut headers = vec![("content-type", "application/json")];
+            if let Some(ref auth) = auth_header {
+                headers.push(("authorization", auth.as_str()));
+            }
             let response = client
                 .request(
                     "POST",
                     &format!("{site}/oauth/pair"),
-                    &[("content-type", "application/json")],
+                    &headers,
                     Some(body.as_bytes()),
                     None,
                     1024 * 1024,
@@ -2626,6 +2632,14 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
                     .as_str()
                     .or_else(|| said["error"].as_str())
                     .map_or_else(|| format!("omacloud.computer answered {status}"), str::to_string);
+                if status == 402 {
+                    return Err(fail::setup("not_subscribed", msg)
+                        .hint(
+                            "`omacloud subscribe --plan 100gb` starts a 14-day free trial (100 GB + hosted phone AI \
+                             for $3.99/mo), or `omacloud mcp init --enable` runs locally for free",
+                        )
+                        .into());
+                }
                 return Err(if (400..500).contains(&status) {
                     fail::usage(msg).into()
                 } else {
@@ -3289,9 +3303,9 @@ fn run(cli: Cli) -> Out {
             let url = plan.subscribe_url_for(name, yearly);
             // free storage at Omacloud grows to the plan by itself
             let then = if paths.hosted().exists() {
-                "Your computers see the new plan within a minute of paying."
+                "Your computers see the new plan within a minute, and hosted phone AI (omacloud.computer/mcp) works right away."
             } else {
-                "Then `omacloud init --provider omacloud` sets a computer up on it."
+                "Hosted phone AI (omacloud.computer/mcp) works right away; run `omacloud init --provider omacloud` to use the hosted storage too."
             };
             let other = if name == "500gb" {
                 "`--plan 100gb` is 100 GB for $3.99/mo ($39/yr with `--yearly`)."
@@ -3303,10 +3317,11 @@ fn run(cli: Cli) -> Out {
                 "open the address to subscribe",
             )
             .human(format!(
-                "Storage at Omacloud: {size} for {price} a {period}, paid through Stripe. It renews each {period} \
-                 until you end it (`omacloud subscription manage`). If it ends while the storage holds more \
-                 than the free 1 GB, that storage is deleted: `omacloud export --to` copies it to storage of \
-                 your own first.\n\n     {url}\n\n{then} {other}"
+                "Storage at Omacloud: {size} + 24/7 hosted phone AI (MCP) for {price} a {period}, paid through Stripe \
+                 (14-day free trial on a first subscription). It renews each {period} until you end it \
+                 (`omacloud subscription manage`). If it ends while the storage holds more than the free 1 GB, that \
+                 storage is deleted: `omacloud export --to` copies it to storage of your own first.\n\n     \
+                 {url}\n\n{then} {other}"
             )))
         }
         Cmd::Subscription { action } => {

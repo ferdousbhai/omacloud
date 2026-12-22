@@ -139,6 +139,17 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 	});
 }
 
+// Optional comma-separated list of account_hash values exempt from hosted MCP billing
+// (set via Worker secret for operator/reviewer accounts; empty by default).
+function parseAllowAccounts(raw?: string): Set<string> | undefined {
+	if (!raw) return undefined;
+	const entries = raw
+		.split(",")
+		.map((s) => s.trim().toLowerCase())
+		.filter((s) => /^[0-9a-f]{64}$/.test(s));
+	return entries.length ? new Set(entries) : undefined;
+}
+
 export default {
 	async fetch(req, env, ctx?: ExecutionContext): Promise<Response> {
 		const url = new URL(req.url);
@@ -162,6 +173,7 @@ export default {
 					site: env.PUBLIC_URL,
 					tokenKey: env.MCP_TOKEN_KEY,
 					paidApi: accounts(env, ctx),
+					mcpAllowAccounts: parseAllowAccounts(env.MCP_ALLOW_ACCOUNTS),
 					googleClientId: env.GOOGLE_DRIVE_CLIENT_ID,
 					googleClientSecret: env.GOOGLE_DRIVE_CLIENT_SECRET,
 					waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,

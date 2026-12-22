@@ -1,8 +1,8 @@
 # Omacloud
 
-Zero-knowledge, end-to-end encrypted sync of files, [Omarchy](https://omarchy.org) desktop settings, AI agent configs, browser and Wi-Fi state, package lists, and SSH/GPG keys across Omarchy computers (x86_64 and aarch64). Built on plain restic repositories with key-rotation epochs, hash-chained device approvals, an in-browser WASM reader ([omacloud.computer](https://omacloud.computer/)), a built-in OAuth 2.1 MCP server to chat with your synced files from Gemini, Claude, or Codex on your phone, a GTK4 desktop app, an Omarchy bar widget, and a JSON-native CLI for AI agents.
+Zero-knowledge, end-to-end encrypted backup, sync, and 24/7 phone AI for [Omarchy](https://omarchy.org) (x86_64 and aarch64) — works on one machine or many. Backs up and syncs chosen files, Omarchy desktop settings, AI agent configs, browser and Wi-Fi state, package lists, and SSH/GPG keys on plain restic repositories with key-rotation epochs, hash-chained device approvals, an in-browser WASM reader ([omacloud.computer](https://omacloud.computer/)), hosted and local OAuth 2.1 MCP servers to chat with your files from Gemini, Claude, or Codex on your phone, a GTK4 desktop app, an Omarchy bar widget, and a JSON-native CLI for AI agents.
 
-1 GB free on Omacloud's hosted storage, or free on your own Google Drive (Google One), Dropbox, S3-compatible bucket (Cloudflare R2, Hetzner, AWS S3, MinIO, SeaweedFS), or local drive/NAS. No account with us on your own storage, no analytics, and `omacloud export` restores everything with plain `restic` or `rustic`.
+**Plans:** 100 GB + 24/7 hosted phone AI (`omacloud.computer/mcp`) for **$3.99/mo ($39/yr)** or 500 GB + hosted phone AI for **$9.99/mo ($99/yr)**, starting with a **14-day free trial**. **Free forever:** 1 GB hosted (settings, agents, keys and small folders), or unlimited sync on your own Google Drive (Google One), Dropbox, S3-compatible bucket (Cloudflare R2, Hetzner, AWS S3, MinIO, SeaweedFS), or local drive/NAS — plus free self-hosted local `omacloud mcp`. No account with us on your own storage, no analytics, and `omacloud export` restores everything with plain `restic` or `rustic`.
 
 ![Omacloud overview: sync status and home folder switches](docs/overview.png)
 
@@ -12,8 +12,8 @@ On Omarchy (x86_64 or aarch64):
 
 ```sh
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.53/install.sh &&
-  echo "fcba809bccd5580e9dc44a5bcd85a2bdfd634f57c6d5843d11648c9e7d3c7e54  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.54/install.sh &&
+  echo "85a2ba1464f186adf05d33064abaad3c6668a5d4b54f1cc0679cfcbd61c51559  $f" | sha256sum -c && bash "$f"'
 ```
 
 Root downloads the installer into its own temp file, verifies its SHA-256, and executes that same file. Pass `--with-skill` (or run `omacloud skill install` later) to register the coding-agent skill. Then open Omacloud (`Super+Space`, type Omacloud) or use the CLI.
@@ -52,9 +52,9 @@ With no existing computer at hand, pass `--provider ...` and set `OMACLOUD_RECOV
 
 ## Storage at Omacloud
 
-1 GB free (no card). Paid plans: 100 GB for $3.99/mo ($39/yr) or 500 GB for $9.99/mo ($99/yr) via Stripe. Each account gets a dedicated Cloudflare R2 bucket and bucket-scoped key; computers talk to R2 directly with client-side encryption.
+1 GB free (no card, ideal for Omarchy settings, AI agents, keys and small folders). Paid plans start with a **14-day free trial** and include both dedicated encrypted Cloudflare R2 storage (with browser uploads, 5-minute phone links, and zero CORS/IAM setup) and **24/7 hosted phone AI (`https://omacloud.computer/mcp`)**: **100 GB for $3.99/mo ($39/yr)** or **500 GB for $9.99/mo ($99/yr)** via Stripe. Computers talk to R2 directly with client-side encryption.
 
-- `omacloud subscribe --plan 100gb|500gb` opens Stripe checkout (prorated on upgrade); `omacloud subscription` shows status; `omacloud subscription manage` opens billing/cancellation.
+- `omacloud subscribe --plan 100gb|500gb` opens Stripe checkout (14-day free trial on first subscription; prorated on upgrade); `omacloud subscription` shows status; `omacloud subscription manage` opens billing/cancellation. Works on your own Drive/Dropbox/S3 too if you want hosted 24/7 phone AI without moving storage.
 - When full (or when a change exceeds remaining space), local uploads wait while remote pulls continue. Free storage is checked daily: accounts holding over 3x their 1 GB quota lose their key until upgraded. Limit: 3 free accounts/day per network.
 - Recovery on a new machine needs only the recovery code: `OMACLOUD_RECOVERY_CODE=... omacloud init --provider omacloud`.
 - **Cancellation:** accounts at or under 1 GB stay free. **Accounts over 1 GB are deleted with all history** (local files stay). Copy out first with `omacloud export --to <folder>`.
@@ -93,8 +93,8 @@ omacloud secrets restore --from laptop --yes               # SSH/GPG keys (promp
 - **Versions:** kept 30 days (every version for 24h, hourly for 7d, daily to 30d). `omacloud versions <path>`, `omacloud restore <path> --at <n> [--to <dest>]`, and `omacloud deleted` (or Recently Deleted in Overview).
 - **Browser ([omacloud.computer](https://omacloud.computer/)):** static WASM reader decrypting directly in the tab (Files, Photos, Recents). Nothing stays signed in; closing the tab or pressing Lock clears keys. Open on a phone via `omacloud web-link` (or Open on a Phone in the app): 5-minute QR/link carrying keys in the URL `#` fragment (never sent to the server), supporting uploads up to 100 MB (a running computer ingests them within ~1 min). `omacloud web-code` prints a persistent read-only code. Buckets need a CORS rule ([docs/providers.md](docs/providers.md#reading-in-a-browser)); Dropbox needs nothing; Google Drive supports `web-code` read-only (no web links or uploads).
 - **Chat with your files from your phone (Gemini, Claude, Codex, ChatGPT):** two ways, both OAuth 2.1 + PKCE + DCR + CIMD:
-  - **Hosted remote MCP (`https://omacloud.computer/mcp`, works even when your computers are offline):** add `https://omacloud.computer/mcp` in Claude (`claude.ai` -> Settings -> Connectors -> Add custom connector, or `claude mcp add --transport http --scope user omacloud https://omacloud.computer/mcp`), Gemini (`gemini.google.com` -> Settings -> Connected Apps -> Add a custom app, or `gemini mcp add --transport http omacloud https://omacloud.computer/mcp`), or Codex (`codex mcp add omacloud --url https://omacloud.computer/mcp`, or ChatGPT Connectors). When your browser opens Omacloud, run the shown `omacloud mcp approve <CODE>` command (or open the Omacloud app -> **Connect AI…** and enter the 8-character code) and your AI app connects automatically (read + encrypted inbox writes on R2, Dropbox, or S3, synced when a computer wakes). Away from your computer, paste your 28-character recovery code (read-only on Storage at Omacloud) or `omacloud mcp code`. Vault keys are split-key sealed inside your AI app's OAuth token and never stored at rest in D1; revoke anytime at [omacloud.computer/mcp/manage](https://omacloud.computer/mcp/manage).
-  - **Local self-tunnelled MCP (`omacloud mcp`, zero server decryption even in memory + local Recall OCR search):**
+  - **Hosted remote MCP (`https://omacloud.computer/mcp`, included with 100 GB & 500 GB plans — 14-day free trial; works even when your computers are offline):** add `https://omacloud.computer/mcp` in Claude (`claude.ai` -> Settings -> Connectors -> Add custom connector, or `claude mcp add --transport http --scope user omacloud https://omacloud.computer/mcp`), Gemini (`gemini.google.com` -> Settings -> Connected Apps -> Add a custom app, or `gemini mcp add --transport http omacloud https://omacloud.computer/mcp`), or Codex (`codex mcp add omacloud --url https://omacloud.computer/mcp`, or ChatGPT Connectors). When your browser opens Omacloud, run the shown `omacloud mcp approve <CODE>` command (or open the Omacloud app -> **Connect AI…** and enter the 8-character code) and your AI app connects automatically (read + encrypted inbox writes on R2, Dropbox, or S3, synced when a computer wakes). Away from your computer, paste your 28-character recovery code (read-only on Storage at Omacloud) or `omacloud mcp code`. Vault keys are split-key sealed inside your AI app's OAuth token and never stored at rest in D1; revoke anytime for free at [omacloud.computer/mcp/manage](https://omacloud.computer/mcp/manage).
+  - **Local self-tunnelled MCP (`omacloud mcp`, free & MIT; zero server decryption even in memory + local Recall OCR search):**
     ```sh
     omacloud mcp init --enable                  # or --pair-only (10-min codes only) or --read-only
     tailscale funnel --bg 7432                  # or --https=8443 7432 if port 443 is busy

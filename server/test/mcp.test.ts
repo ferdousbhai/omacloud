@@ -12,7 +12,8 @@ import {
 	normalizePairCode,
 	redirectUriMatches,
 } from "../src/mcp.ts";
-import { RefusedError, type WasmReader, isPublicHttpsUrl, normalizePath, resolveUserCredential } from "../src/mcp-vault.ts";
+import { RefusedError, type WasmReader, accountIdentityHash, isPublicHttpsUrl, normalizePath, resolveUserCredential } from "../src/mcp-vault.ts";
+import type { Paid, Storage, Store, Subscriber } from "../src/paid.ts";
 
 function memoryMcpStore(): {
 	store: McpStore;
@@ -221,7 +222,7 @@ function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>): typeof fet
 		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 		const method = init?.method ?? "GET";
 		if (method === "PUT") {
-			const key = url.pathname.replace(/^\/test-bucket\//, "");
+			const key = url.pathname.replace(/^\/[^/]+\//, "");
 			const raw = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
 			puts.push({ key, body: raw });
 			return new Response("", { status: 200 });
@@ -233,7 +234,7 @@ function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>): typeof fet
 			if (prefix === "index/") return new Response(listXml(["index/idx1"]), { status: 200 });
 			return new Response(listXml([]), { status: 200 });
 		}
-		const key = url.pathname.replace(/^\/test-bucket\//, "");
+		const key = url.pathname.replace(/^\/[^/]+\//, "");
 		if (key === "omacloud-coordination/heads/2.json") {
 			return new Response(JSON.stringify({ snapshot: "snap-new" }), { status: 200 });
 		}
@@ -878,4 +879,270 @@ test("resolveUserCredential enforces sealed web-link byte limit before buffering
 	);
 	assert.equal(chunkPulls, 5, "should abort on 5th 64 KiB chunk (> 256 KiB)");
 	assert.equal(chunkCancelled, true);
+});
+
+test("hosted /mcp requires an active paid or trialing plan when paidApi is configured, while /mcp/manage stays free", async () => {
+	const { store } = memoryMcpStore();
+	const subscribers = new Map<string, Subscriber>();
+	const storageRows = new Map<string, Storage>();
+	const paidStore: Store = {
+		subscriber: async (i) => subscribers.get(i) ?? null,
+		bySubscription: async (s) => [...subscribers.values()].find((x) => x.subscription === s) ?? null,
+		putSubscriber: async (s) => void subscribers.set(s.id, s),
+		storage: async (i) => storageRows.get(i) ?? null,
+		storageOf: async (a) => [...storageRows.values()].find((s) => s.account === a) ?? null,
+		storageByBucket: async (b) => [...storageRows.values()].find((s) => s.bucket === b) ?? null,
+		endedStorage: async () => [],
+		putStorage: async (s) => void storageRows.set(s.subscriber, s),
+		dropStorage: async () => {},
+		inUse: async () => [],
+		freeGiven: async () => 0,
+		noteFree: async () => {},
+		forgetFree: async () => {},
+	};
+	const paidApi: Paid = {
+		store: paidStore,
+		site: "https://omacloud.computer",
+		stripeKey: "sk_test",
+		stripeWebhookSecret: "whsec",
+		stripeProduct: "prod_test",
+		buckets: { token: "r2", account: "acct-hosted" },
+		fetch: globalThis.fetch,
+		now: () => 1_800_000_000,
+	};
+
+	const planKey = "b".repeat(64);
+	const subId = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(planKey))).toString("hex");
+	const hostedBucket = `omacloud-${subId.slice(0, 32)}`;
+	const hostedEndpoint = "https://acct-hosted.r2.cloudflarestorage.com";
+	storageRows.set(subId, { subscriber: subId, bucket: hostedBucket, key: "k1", ended: 0 });
+
+	const makeCode = (endpoint: string, bucket: string) =>
+		`omacloud-web-${btoa(
+			JSON.stringify({
+				v: 2,
+				endpoint,
+				bucket,
+				root: "",
+				region: "auto",
+				key: "AKIA_TEST_KEY",
+				secret: "SUPER_SECRET_BUCKET_KEY",
+				master: { encrypt: "MASTER_ENC_KEY_SECRET", mac: { k: "k", r: "r" } },
+			}),
+		)
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=+$/, "")}`;
+
+	const hostedCode = makeCode(hostedEndpoint, hostedBucket);
+	const byoCode = makeCode("https://other.r2.cloudflarestorage.com", "my-own-bucket");
+	const byoAccountHash = await accountIdentityHash({ endpoint: "https://other.r2.cloudflarestorage.com", bucket: "my-own-bucket" });
+
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = makeFakeS3Fetch([]);
+
+	try {
+		const deps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-token-key-for-paid-mcp",
+			paidApi,
+			createReader: fakeReaderFactory({ "notes.md": "hello" }),
+			now: () => 1_800_000_000,
+		};
+
+		// Register OAuth client
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }),
+			}),
+		);
+		const reg = (await regRes!.json()) as { client_id: string };
+		const { verifier, challenge } = await pkcePair();
+
+		const startPair = async () => {
+			const u = new URL("https://omacloud.computer/oauth/authorize");
+			u.searchParams.set("response_type", "code");
+			u.searchParams.set("client_id", reg.client_id);
+			u.searchParams.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
+			u.searchParams.set("code_challenge", challenge);
+			u.searchParams.set("code_challenge_method", "S256");
+			u.searchParams.set("state", "s1");
+			const page = await (await handleMcp(deps, new Request(u)))!.text();
+			const pairCode = page.match(/data-code="([A-Z0-9-]+)"/)?.[1]!;
+			const pollToken = page.match(/data-poll="([0-9a-f]+)"/)?.[1]!;
+			const csrf = page.match(/name="csrf" value="([^"]+)"/)?.[1]!;
+			return { pairCode, pollToken, csrf };
+		};
+
+		// 1. Free 1 GB hosted bucket is rejected with 402 + subscribe_url on /oauth/pair
+		const p1 = await startPair();
+		const freePair = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: p1.pairCode, credential: hostedCode }),
+			}),
+		);
+		assert.equal(freePair?.status, 402);
+		const freeErr = (await freePair!.json()) as { error: string; subscribe_url?: string };
+		assert.equal(freeErr.error, "subscription_required");
+		assert.equal(freeErr.subscribe_url, `https://omacloud.computer/subscribe/${subId}?plan=100gb`);
+
+		// 2. Unpaid /oauth/authorize POST renders error + 1-click trial link
+		const authDeny = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/authorize", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					client_id: reg.client_id,
+					redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+					response_type: "code",
+					state: "s1",
+					code_challenge: challenge,
+					code_challenge_method: "S256",
+					scope: "omacloud",
+					csrf: p1.csrf,
+					credential: hostedCode,
+					decision: "allow",
+				}).toString(),
+			}),
+		);
+		assert.equal(authDeny?.status, 200);
+		const denyHtml = await authDeny!.text();
+		assert.match(denyHtml, /14-day free trial/);
+		assert.ok(denyHtml.includes(`/subscribe/${subId}?plan=100gb`));
+
+		// 3. /mcp/manage stays free even for unpaid accounts
+		const managePage = await (await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage")))!.text();
+		const manageCode = managePage.match(/data-code="([A-Z0-9-]+)"/)?.[1]!;
+		const manageApprove = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: manageCode, credential: byoCode }),
+			}),
+		);
+		assert.equal(manageApprove?.status, 200);
+
+		// 4. Trialing 100gb hosted subscriber succeeds via bucket lookup (no Bearer header needed)
+		subscribers.set(subId, { id: subId, customer: "cus_1", subscription: "sub_1", status: "trialing", until: 1_801_209_600, plan: "100gb" });
+		const paidPair = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: p1.pairCode, credential: hostedCode }),
+			}),
+		);
+		assert.equal(paidPair?.status, 200);
+		const pollRes = await (
+			await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/pair/status", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ code: p1.pairCode, poll_token: p1.pollToken }),
+				}),
+			)
+		)!.json();
+		const authCode = new URL((pollRes as { redirect: string }).redirect).searchParams.get("code")!;
+		const tokRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					code: authCode,
+					client_id: reg.client_id,
+					code_verifier: verifier,
+				}).toString(),
+			}),
+		);
+		const tok = (await tokRes!.json()) as { access_token: string; refresh_token: string };
+
+		// Active trial calls tools cleanly
+		const okCall = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${tok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			}),
+		);
+		assert.equal(okCall?.status, 200);
+
+		// 5. BYO subscriber with Authorization: Bearer <planKey> also succeeds
+		const p2 = await startPair();
+		const byoPaid = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${planKey}` },
+				body: JSON.stringify({ code: p2.pairCode, credential: byoCode }),
+			}),
+		);
+		assert.equal(byoPaid?.status, 200);
+
+		// 6. Once subscription cancels, existing tokens immediately stop serving & cannot refresh
+		subscribers.set(subId, { id: subId, customer: "cus_1", subscription: "sub_1", status: "canceled", until: 1_800_000_000, plan: "100gb" });
+		const blockedTool = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${tok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+			}),
+		);
+		assert.equal(blockedTool?.status, 200);
+		const blockedBody = (await blockedTool!.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+		assert.equal(blockedBody.result.isError, true);
+		assert.match(blockedBody.result.content[0].text, /14-day free trial/);
+
+		const blockedInit = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${tok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+			}),
+		);
+		assert.equal(blockedInit?.status, 402);
+
+		const blockedRefresh = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "refresh_token",
+					refresh_token: tok.refresh_token,
+					client_id: reg.client_id,
+				}).toString(),
+			}),
+		);
+		assert.equal(blockedRefresh?.status, 403);
+
+		// 7. Operator allowlist (`mcpAllowAccounts`) permits an allowlisted account without Stripe
+		const p3 = await startPair();
+		const allowedDeps = { ...deps, mcpAllowAccounts: new Set([byoAccountHash]) };
+		const allowedPair = await handleMcp(
+			allowedDeps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: p3.pairCode, credential: byoCode }),
+			}),
+		);
+		assert.equal(allowedPair?.status, 200);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
 });

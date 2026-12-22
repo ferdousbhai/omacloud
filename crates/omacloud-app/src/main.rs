@@ -1891,10 +1891,9 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     first.set_halign(gtk::Align::Center);
     let welcome = EmptyState::new(
         Some(name::CLOUD),
-        &tr("Your files, settings, agents and keys, the same on every Omarchy computer"),
+        &tr("Encrypted backup, sync and phone AI for Omarchy"),
         Some(&tr(
-            "Encrypted on this computer before anything leaves. Start with 1 GB free at Omacloud, or use your own \
-             Google Drive or Dropbox.",
+            "Your files, settings, agents and keys, encrypted before anything leaves. Start with 1 GB free, or try 100 GB + 24/7 phone AI free for 14 days.",
         )),
     );
     welcome.set_child(Some(first.upcast_ref()));
@@ -2045,7 +2044,7 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let storage = Group::new(
         "",
         &tr(
-            "1 GB is free for Omarchy settings, agents and small folders. Add 100 GB ($3.99/month) or 500 GB ($9.99/month) any time from Overview.",
+            "1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 phone AI) from Overview.",
         ),
     );
     column.append(&storage.widget);
@@ -2566,10 +2565,11 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     files.add(&excl_row.widget);
     if matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox" | "gdrive")) {
         let can_write = matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox"));
+        let has_paid_plan = matches!(s["storage"]["plan"].as_str(), Some("100gb" | "500gb"));
         let ai = row(&tr("AI apps"), &tr("Gemini, Claude, Codex, or ChatGPT"));
         let connect = button(&tr("Connect AI…"), None);
         let ui2 = ui.clone();
-        connect.connect_clicked(move |_| show_connect_ai(&ui2, can_write));
+        connect.connect_clicked(move |_| show_connect_ai(&ui2, can_write, has_paid_plan));
         ai.add_suffix(&connect);
         files.add(&ai.widget);
     }
@@ -2797,8 +2797,9 @@ fn upgrade(ui: &Rc<Ui>) {
     dialog.bind(move |dialog| {
         dialog.set_heading(&tr("Upgrade storage"));
         dialog.set_body(&tr(
-            "100 GB for $39 a year ($3.99/mo), or 500 GB for $99 a year ($9.99/mo). Renews until you end it; storage \
-             holding more than 1 GB is deleted if the subscription ends.",
+            "First 14 days free, then 100 GB ($39/yr or $3.99/mo) or 500 GB ($99/yr or $9.99/mo), including 24/7 \
+             hosted phone AI (MCP). Renews until you end it; storage holding more than 1 GB is deleted if the \
+             subscription ends.",
         ));
         set_labels(dialog, sw_for_bind.is_active());
     });
@@ -3783,7 +3784,7 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> 
                 .sum();
             let desc = match (free_limit, total) {
                 (Some(limit), t) if t > limit => tr!(
-                    "{} selected — over the free 1 GB tier. Uncheck large folders or upgrade after setup.",
+                    "{} selected — over the free 1 GB tier. Start a 14-day free trial (100 GB) from Overview after setup, or uncheck large folders.",
                     human(t)
                 ),
                 (Some(_), t) if t > 0 => tr!("{} selected (fits in the free 1 GB tier)", human(t)),
@@ -4881,13 +4882,19 @@ fn show_versions(ui: &Rc<Ui>) {
 }
 
 /// Approve an AI app (Gemini, Claude, Codex, or ChatGPT) using the 8-character code shown at omacloud.computer.
-fn show_connect_ai(ui: &Rc<Ui>, can_write: bool) {
+fn show_connect_ai(ui: &Rc<Ui>, can_write: bool, has_paid_plan: bool) {
     let dialog = Dialog::new(Some(""), Some(""));
-    dialog.bind(|d| {
+    dialog.bind(move |d| {
         d.set_heading(&tr("Connect AI"));
-        d.set_body(&tr(
-            "Add the server URL in Gemini, Claude, Codex, or ChatGPT, then enter the 8-character code it shows.",
-        ));
+        d.set_body(&if has_paid_plan {
+            tr("Add the server URL in Gemini, Claude, Codex, or ChatGPT, then enter the 8-character code it shows.")
+        } else {
+            tr(
+                "Add the server URL in Gemini, Claude, Codex, or ChatGPT, then enter the 8-character code it shows. \
+                 Hosted 24/7 phone AI is included with 100 GB ($3.99/mo) and 500 GB ($9.99/mo) plans (14-day free \
+                 trial), or run omacloud mcp locally for free.",
+            )
+        });
     });
     let g = Group::new("", "");
     let url = "https://omacloud.computer/mcp";
@@ -4914,6 +4921,10 @@ fn show_connect_ai(ui: &Rc<Ui>, can_write: bool) {
     dialog.set_extra_child(Some(g.widget.upcast_ref()));
     dialog.add_response("cancel", "");
     dialog.set_response_translated("cancel", "Cancel");
+    if !has_paid_plan {
+        dialog.add_response("trial", "");
+        dialog.set_response_translated("trial", "Start 14-Day Free Trial…");
+    }
     dialog.add_response("approve", "");
     dialog.set_response_translated("approve", "Approve");
     dialog.set_response_appearance("approve", Appearance::Suggested);
@@ -4931,6 +4942,10 @@ fn show_connect_ai(ui: &Rc<Ui>, can_write: bool) {
     dialog.set_close_response("cancel");
     let (ui2, entry2) = (ui.clone(), code_entry.clone());
     dialog.connect_response(move |_, id| {
+        if id == "trial" {
+            upgrade(&ui2);
+            return;
+        }
         if id != "approve" {
             return;
         }

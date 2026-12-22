@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.54 (2026-12-22)
+
+- Added a 14-day free trial (first subscription, card upfront) on 100 GB ($3.99/mo or $39/yr) and 500 GB ($9.99/mo or $99/yr) plans, and bundled hosted 24/7 phone AI (`https://omacloud.computer/mcp`) into paid plans while keeping BYO storage sync, browser PWA, `/mcp/manage` revocation, and local `omacloud mcp` free and MIT-licensed.
+- Updated `omacloud mcp approve` to authenticate existing subscriptions (for both Storage at Omacloud and BYO Drive/Dropbox/S3 subscribers) and added a 14-day free trial prompt in the desktop app's **Connect AI…** and setup flows.
+- Reframed `omacloud.computer`, desktop welcome copy, and docs around single-machine encrypted Omarchy backup, 24/7 phone AI, and multi-machine sync.
+- Enforced strict per-response and aggregate byte limits before buffering in both the browser WASM reader and hosted MCP reader (`web/bounded.js`).
+- Pinned `install.sh` initial release fetch to `v0.0.54`.
+
 ## 0.0.53 (2026-12-19)
 
 - Revalidated every entry of local subtrees on browser and MCP delete and rename against folder excludes, `.omacloudignore`, hidden/symlink guards, and the synced base snapshot, preserving excluded, ignored, local-only, and locally modified files without moving excluded files into sync scope.

@@ -56,6 +56,7 @@ export interface Store {
 	putSubscriber(s: Subscriber): Promise<void>;
 	storage(id: string): Promise<Storage | null>;
 	storageOf(account: string): Promise<Storage | null>;
+	storageByBucket?(bucket: string): Promise<Storage | null>;
 	endedStorage(): Promise<Storage[]>;
 	putStorage(s: Storage): Promise<void>;
 	/** Forget a subscriber's storage, if it ended: never storage in use. */
@@ -96,9 +97,10 @@ export interface Paid {
 	waitUntil?: (promise: Promise<unknown>) => void;
 }
 
-// What's sold: storage, `bytes` of it, billed monthly or yearly (two months off
-// yearly), priced to cover R2's with room over.
+// What's sold: storage + hosted 24/7 phone AI (MCP), billed monthly or yearly
+// (save 18% yearly), with a 14-day free trial on a first subscription.
 type Interval = "month" | "year";
+const TRIAL_DAYS = 14;
 const PLANS: Record<string, { month: number; year: number; bytes: number }> = {
 	"100gb": { month: 399, year: 3900, bytes: 100e9 },
 	"500gb": { month: 999, year: 9900, bytes: 500e9 },
@@ -107,6 +109,7 @@ const sold = (plan: unknown): plan is string => typeof plan === "string" && Obje
 const billingInterval = (value: unknown): Interval | null => (value === "month" || value === "year" ? value : null);
 // how much storage a subscriber's plan holds: none on one from before storage was sold
 const quotaOf = (s: Subscriber | null) => (s && sold(s.plan) ? PLANS[s.plan].bytes : 0);
+export const hostedEndpoint = (p: Paid): string | null => (p.buckets ? endpoint(p.buckets) : null);
 // Storage for anyone who asks, with no subscription.
 const FREE_BYTES = 1e9;
 // new free buckets a network may ask for in a day, and across all networks combined
@@ -151,10 +154,12 @@ const standing = (s: { status: string | null; plan?: string | null } | null) =>
 const wellOver = (bytes: number, quota: number) => bytes > quota * 3;
 const tooManyRequests = (requests: number, plan: string) => requests > (MAX_REQUESTS[plan] ?? MAX_REQUESTS.free);
 const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
-const UPGRADE = "`omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month";
+const UPGRADE = "`omacloud subscribe --plan 100gb` starts a 14-day free trial (100 GB + hosted phone AI for $3.99/mo)";
 // said where the paying is done: what ends with the subscription
+const WITH_STORAGE_TRIAL =
+	"14 days free, then renews until you cancel. Includes encrypted storage and 24/7 hosted phone AI (MCP). If the subscription ends while storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
 const WITH_STORAGE =
-	"Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. If the subscription ends while that storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
+	"Includes encrypted storage and 24/7 hosted phone AI (MCP). Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. If the subscription ends while that storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
 
 const utf8 = new TextEncoder();
 const hex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as ArrayBuffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -179,6 +184,7 @@ async function hmac(secret: string, words: string): Promise<string> {
 // Whether a subscriber's standing still gets them the service: Stripe keeps
 // trying a failed payment for a while (`past_due`) before it gives up.
 const active = <T extends { status: string | null }>(s: T | null): s is T => !!s && ["active", "trialing", "past_due"].includes(s.status ?? "");
+export const isPaidSubscriber = (s: { status: string | null; plan?: string | null } | null): boolean => active(s) && sold(s.plan);
 
 // The id of the subscriber a request's key names, if it carries one.
 async function who(req: Request): Promise<string | null> {
@@ -278,8 +284,9 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	if (event.type === "checkout.session.completed" && /^[0-9a-f]{64}$/.test(o.client_reference_id ?? "") && o.subscription) {
 		const was = await p.store.subscriber(o.client_reference_id);
 		const plan = sold(o.metadata?.plan) ? o.metadata.plan : undefined;
+		const status = o.metadata?.trial === "1" ? "trialing" : "active";
 		const until = was && was.subscription === String(o.subscription) ? was.until : 0;
-		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status: "active", until, plan });
+		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status, until, plan });
 	}
 	if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
 		const subId = String(o.id);
@@ -288,7 +295,7 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 		// Never let a stale webhook for an older subscription overwrite or tear down a newer active one.
 		if (s && (bySub || !s.subscription || s.subscription === subId || !active(s))) {
 			const status = event.type.endsWith("deleted") ? "canceled" : String(o.status);
-			const until = Number(o.current_period_end ?? o.items?.data?.[0]?.current_period_end ?? s.until);
+			const until = Number(o.current_period_end ?? o.trial_end ?? o.items?.data?.[0]?.current_period_end ?? s.until);
 			const plan = sold(o.metadata?.plan) ? o.metadata.plan : s.plan;
 			const now = { ...s, subscription: subId, status, until, plan };
 			await p.store.putSubscriber(now);
@@ -326,12 +333,16 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	const subscribing = path.match(/^\/subscribe\/([0-9a-f]{64})$/);
 	if (subscribing && req.method === "GET") {
 		const id = subscribing[1];
-		if (active(await p.store.subscriber(id))) return Response.redirect(`${p.site}/subscribed`, 303);
+		const existing = await p.store.subscriber(id);
+		if (active(existing)) return Response.redirect(`${p.site}/subscribed`, 303);
 		const plan = url.searchParams.get("plan") ?? "100gb";
 		const interval = billingInterval(url.searchParams.get("interval") ?? "month");
 		// storage is sold only where there are the means to give it
 		if (!sold(plan) || !interval || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
-		const session = await stripe(p, "checkout/sessions", {
+		// First-time subscribers get one 14-day card-upfront trial; returning previously canceled
+		// accounts bill immediately (and keep cardless 100%-off promo support).
+		const trial = !existing;
+		const checkoutParams: Record<string, string> = {
 			mode: "subscription",
 			// the price is said here, not kept at Stripe: one place to change it
 			"line_items[0][price_data][product]": p.stripeProduct,
@@ -347,12 +358,16 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			"metadata[interval]": interval,
 			success_url: `${p.site}/subscribed?plan=${plan}`,
 			cancel_url: `${p.site}/`,
-			"custom_text[submit][message]": WITH_STORAGE,
-			// a code of Stripe's making (Product catalog, Coupons) takes the
-			// price off, and then no card is asked for
+			"custom_text[submit][message]": trial ? WITH_STORAGE_TRIAL : WITH_STORAGE,
 			allow_promotion_codes: "true",
-			payment_method_collection: "if_required",
-		});
+			payment_method_collection: trial ? "always" : "if_required",
+		};
+		if (trial) {
+			checkoutParams["subscription_data[trial_period_days]"] = String(TRIAL_DAYS);
+			checkoutParams["subscription_data[metadata][trial]"] = "1";
+			checkoutParams["metadata[trial]"] = "1";
+		}
+		const session = await stripe(p, "checkout/sessions", checkoutParams);
 		return Response.redirect(String(session.url), 303);
 	}
 	if (!path.startsWith("/api/")) return null;
@@ -547,6 +562,7 @@ export function d1Store(db: D1Database): Store {
 					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0, record TEXT)",
 				),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
+				db.prepare("CREATE INDEX IF NOT EXISTS storage_bucket ON storage (bucket)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
 				// the free buckets each network was given lately, under its keyed hash
 				db.prepare("CREATE TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)"),
@@ -586,6 +602,7 @@ export function d1Store(db: D1Database): Store {
 		storage: (id) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE subscriber = ?`, id),
 		endedStorage: () => all<Storage>(`SELECT ${STORAGE} FROM storage WHERE ended > 0`),
 		storageOf: (account) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE account = ?`, account),
+		storageByBucket: (bucket) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE bucket = ?`, bucket),
 		putStorage: (s) =>
 			run(
 				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

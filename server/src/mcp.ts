@@ -21,7 +21,7 @@ import {
 	makeStorage,
 	resolveUserCredential,
 } from "./mcp-vault.ts";
-import type { Paid } from "./paid.ts";
+import { type Paid, hostedEndpoint, isPaidSubscriber } from "./paid.ts";
 import { secureDocument } from "./security-headers.ts";
 
 const textEncoder = new TextEncoder();
@@ -36,7 +36,9 @@ const ACCESS_TOKEN_TTL = 30 * 86_400; // 30 days
 const REFRESH_TOKEN_TTL = 180 * 86_400; // 180 days
 const CSRF_TTL = 900; // 15 minutes
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
-const MCP_SERVER_VERSION = "0.0.51";
+const MCP_SERVER_VERSION = "0.0.54";
+const MCP_PLAN_REQUIRED =
+	"Hosted remote MCP requires an active Omacloud plan (100 GB + 24/7 phone AI from $3.99/mo, 14-day free trial). Run `omacloud subscribe` to start your trial, or run `omacloud mcp` locally for free.";
 // Unambiguous 32-char alphabet (omits 0, 1, I, O) -> exact 5 bits per char, 40 bits for 8 chars.
 const PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
@@ -121,6 +123,8 @@ export interface McpDeps {
 	site: string;
 	tokenKey: string;
 	paidApi?: Paid | null;
+	// Optional operator allowlist of account_hash values (set via Worker secret, never hardcoded).
+	mcpAllowAccounts?: ReadonlySet<string>;
 	googleClientId?: string;
 	googleClientSecret?: string;
 	createReader?: () => Promise<WasmReader>;
@@ -136,6 +140,55 @@ interface SealedVaultPayload {
 	folders: string[];
 	readOnly: boolean;
 	accountHash: string;
+	subscriberId?: string;
+}
+
+function bearerPlanKey(req: Request): string | null {
+	return req.headers.get("authorization")?.match(/^Bearer\s+([0-9a-f]{64})$/i)?.[1]?.toLowerCase() ?? null;
+}
+
+async function checkHostedMcpAccess(
+	deps: McpDeps,
+	opts: { creds: VaultCreds; accountHash: string; planKey?: string | null },
+): Promise<{ allowed: boolean; subscriberId?: string; subscribeUrl?: string }> {
+	if (!deps.paidApi) return { allowed: true };
+	if (deps.mcpAllowAccounts?.has(opts.accountHash)) return { allowed: true };
+
+	let knownSubId: string | undefined;
+	if (opts.planKey) {
+		const subId = await sha256Hex(opts.planKey);
+		const sub = await deps.paidApi.store.subscriber(subId);
+		if (isPaidSubscriber(sub)) return { allowed: true, subscriberId: subId };
+		knownSubId = subId;
+	}
+
+	const expectedOrigin = hostedEndpoint(deps.paidApi)?.toLowerCase();
+	if (expectedOrigin && opts.creds.bucket && opts.creds.endpoint && deps.paidApi.store.storageByBucket) {
+		try {
+			if (new URL(opts.creds.endpoint).origin.toLowerCase() === expectedOrigin) {
+				const kept = await deps.paidApi.store.storageByBucket(opts.creds.bucket);
+				if (kept && !kept.ended) {
+					const sub = await deps.paidApi.store.subscriber(kept.subscriber);
+					if (isPaidSubscriber(sub)) return { allowed: true, subscriberId: kept.subscriber };
+					knownSubId ??= kept.subscriber;
+				}
+			}
+		} catch {}
+	}
+
+	const site = deps.site.replace(/\/$/, "");
+	return {
+		allowed: false,
+		subscriberId: knownSubId,
+		subscribeUrl: knownSubId ? `${site}/subscribe/${knownSubId}?plan=100gb` : undefined,
+	};
+}
+
+async function checkTokenMcpAccess(deps: McpDeps, payload: SealedVaultPayload): Promise<boolean> {
+	if (!deps.paidApi) return true;
+	if (deps.mcpAllowAccounts?.has(payload.accountHash)) return true;
+	if (!payload.subscriberId) return false;
+	return isPaidSubscriber(await deps.paidApi.store.subscriber(payload.subscriberId));
 }
 
 // Per-isolate schema initialization guard.
@@ -923,6 +976,7 @@ summary:hover{color:var(--ink)}
 .footer-bar .meta code{white-space:nowrap}
 button{height:2.3rem;padding:0 1.15rem;border-radius:999px;border:1px solid var(--line-s);background:transparent;color:var(--ink);font:inherit;font-size:.875rem;font-weight:500;cursor:pointer}
 button.primary{background:var(--ink);color:var(--ground);border-color:var(--ink)}
+a.trial-cta{display:inline-flex;align-items:center;height:2.2rem;padding:0 1.05rem;border-radius:999px;background:var(--ink);color:var(--ground);text-decoration:none;font-weight:500;font-size:.8125rem}
 button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 .list{display:flex;flex-direction:column;gap:.75rem;margin-top:1rem}
 .row{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.9rem 1rem;border:1px solid var(--line);border-radius:10px;background:var(--ground)}
@@ -1342,6 +1396,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		creds: VaultCreds;
 		folders: string[];
 		readOnly: boolean;
+		subscriberId?: string;
 	}) => {
 		const accountHash = await accountIdentityHash(spec.creds);
 		const codeId = randomHex(12);
@@ -1352,6 +1407,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			folders: spec.folders,
 			readOnly: spec.readOnly,
 			accountHash,
+			...(spec.subscriberId ? { subscriberId: spec.subscriberId } : {}),
 		};
 		const code = await sealTokenPayload("omc_cd", codeId, serverHalf, deps.tokenKey, payload);
 		await deps.store.putCode({
@@ -1500,6 +1556,24 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				return jsonResponse({ ok: true, purpose: "manage", client_name: "Manage AI apps" });
 			}
 
+			const accountHash = await accountIdentityHash(creds);
+			const access = await checkHostedMcpAccess(deps, {
+				creds,
+				accountHash,
+				planKey: bearerPlanKey(req),
+			});
+			if (!access.allowed) {
+				return jsonResponse(
+					{
+						error: "subscription_required",
+						error_description: MCP_PLAN_REQUIRED,
+						...(access.subscribeUrl ? { subscribe_url: access.subscribeUrl } : {}),
+					},
+					402,
+					corsHeaders({ "cache-control": "no-store" }),
+				);
+			}
+
 			const redirect = await issueAuthCode({
 				clientId: row.client_id,
 				clientName: row.client_name,
@@ -1510,6 +1584,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				creds,
 				folders,
 				readOnly,
+				subscriberId: access.subscriberId,
 			});
 			const wrapped = await wrapPairResult(deps.tokenKey, norm, id, { redirect });
 			if (!(await deps.store.completePairing(id, wrapped))) {
@@ -1556,7 +1631,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		}
 		const bound = `${clientId}\n${redirectUri}\n${codeChallenge}\n${state}`;
 
-		const renderForm = async (errorMsg = "", prevFolders = "", prevReadOnly = false, openFallback = false) => {
+		const renderForm = async (errorMsg = "", prevFolders = "", prevReadOnly = false, openFallback = false, subscribeUrl?: string) => {
 			const csrf = await signCsrf(deps.tokenKey, bound, now() + CSRF_TTL);
 			const pair = await createPairing({
 				purpose: "authorize",
@@ -1575,12 +1650,15 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				clientName: client.clientName,
 				purpose: "authorize",
 			});
+			const trialCta = subscribeUrl
+				? `<div class="actions"><a href="${escapeHtml(subscribeUrl)}" class="trial-cta">Start 14-day free trial (100 GB + Phone AI)</a></div>`
+				: "";
 			return await pageShell(
 				`Connect ${client.clientName}`,
 				`<div class="card">
 <h1>Connect ${escapeHtml(client.clientName)}</h1>
-<p>Access your synced files from <strong>${escapeHtml(client.clientName)}</strong>, even when your computers are offline.</p>
-${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}</div>` : ""}
+<p>Access your synced files from <strong>${escapeHtml(client.clientName)}</strong>, even when your computers are offline. Included with Omacloud 100&nbsp;GB ($3.99/mo) &amp; 500&nbsp;GB ($9.99/mo), starting with a 14-day free trial.</p>
+${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}${trialCta}</div>` : ""}
 ${pairBox}
 <form method="POST" action="/oauth/authorize" autocomplete="off">
 <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
@@ -1647,6 +1725,12 @@ ${pairBox}
 			const vault = new RemoteVault({ creds, storage, allowedFolders: folders, readOnly, createReader });
 			await vault.latest();
 
+			const accountHash = await accountIdentityHash(creds);
+			const access = await checkHostedMcpAccess(deps, { creds, accountHash });
+			if (!access.allowed) {
+				return renderForm(MCP_PLAN_REQUIRED, foldersRaw, readOnly, true, access.subscribeUrl);
+			}
+
 			const redirect = await issueAuthCode({
 				clientId: client.clientId,
 				clientName: client.clientName,
@@ -1657,6 +1741,7 @@ ${pairBox}
 				creds,
 				folders,
 				readOnly,
+				subscriberId: access.subscriberId,
 			});
 			return Response.redirect(redirect, 302);
 		} catch (e) {
@@ -1763,6 +1848,9 @@ ${pairBox}
 
 			const unsealed = await unsealTokenPayload("omc_rt", refresh, row.server_half, deps.tokenKey);
 			if (!unsealed) return oauthError("invalid_grant", "Could not unwrap refresh token");
+			if (!(await checkTokenMcpAccess(deps, unsealed.payload))) {
+				return oauthError("subscription_required", MCP_PLAN_REQUIRED, 403);
+			}
 
 			// Rotate token ID and server_half, revoking the old row immediately.
 			await deps.store.revokeToken(row.id);
@@ -1937,7 +2025,7 @@ ${pairBox}
 					"Connect AI",
 					`<div class="card">
 <h1>Connect AI to Omacloud</h1>
-<p>Chat with your synced files from <strong>Claude</strong>, <strong>Gemini</strong>, or <strong>Codex</strong>, even when your computers are offline.</p>
+<p>Chat with your synced files from <strong>Claude</strong>, <strong>Gemini</strong>, or <strong>Codex</strong>, even when your computers are offline. Included with Omacloud <strong>100&nbsp;GB ($3.99/mo)</strong> and <strong>500&nbsp;GB ($9.99/mo)</strong> plans, starting with a <strong>14-day free trial</strong>.</p>
 <div class="step">
 <div class="step-title"><span class="num">1</span>Add Omacloud in your AI app</div>
 <div class="cmd plain"><code>${escapeHtml(mcpUrl)}</code><button type="button" data-copy="${escapeHtml(mcpUrl)}">Copy URL</button></div>
@@ -2042,6 +2130,18 @@ ${pairBox}
 			parsed = JSON.parse(rawBody);
 		} catch {
 			return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+		}
+
+		if (!(await checkTokenMcpAccess(deps, unsealed.payload))) {
+			if (!Array.isArray(parsed) && parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).method === "tools/call") {
+				return jsonResponse({
+					jsonrpc: "2.0",
+					id: (parsed as Record<string, unknown>).id ?? null,
+					result: { isError: true, content: [{ type: "text", text: MCP_PLAN_REQUIRED }] },
+				});
+			}
+			const reqId = !Array.isArray(parsed) && parsed && typeof parsed === "object" ? ((parsed as Record<string, unknown>).id ?? null) : null;
+			return jsonResponse({ jsonrpc: "2.0", id: reqId, error: { code: -32002, message: MCP_PLAN_REQUIRED } }, 402);
 		}
 
 		// Record last_used_at without blocking the MCP response.

@@ -28,6 +28,7 @@ function memory(given: { address: string; at: number }[] = []): Store {
 		},
 		storage: async (i) => storage.get(i) ?? null,
 		storageOf: async (a) => [...storage.values()].find((s) => s.account === a) ?? null,
+		storageByBucket: async (b) => [...storage.values()].find((s) => s.bucket === b) ?? null,
 		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
 		putStorage: async (s) => void storage.set(s.subscriber, s),
 		dropStorage: async (i) => {
@@ -151,9 +152,12 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /holds more than the free 1 GB, it is deleted/);
 	// the connector alone, once sold, is no plan now
 	assert.equal((await call(p, `/subscribe/${id}?plan=connector`)).status, 404);
-	// a promotion code is taken, and with nothing to pay no card is asked for
+	// first-time subscribers get a 14-day free trial (card upfront) and hosted phone AI
+	assert.equal(checkout.get("subscription_data[trial_period_days]"), "14");
+	assert.equal(checkout.get("metadata[trial]"), "1");
+	assert.equal(checkout.get("subscription_data[metadata][trial]"), "1");
 	assert.equal(checkout.get("allow_promotion_codes"), "true");
-	assert.equal(checkout.get("payment_method_collection"), "if_required");
+	assert.equal(checkout.get("payment_method_collection"), "always");
 	// an address that isn't one is that, subscribed or not
 	assert.equal((await call(p, "/api/nothing", { key })).status, 404);
 
@@ -717,4 +721,35 @@ test("Stripe webhook offloads sweep() to waitUntil when provided", async () => {
 	releaseDelete();
 	await Promise.all(background);
 	assert.equal(await p.store.storage(id), null);
+});
+
+test("first subscription gets a 14-day free trial; returning canceled accounts bill without a second trial", async () => {
+	const { p, asked } = freeTier();
+	const first = await call(p, `/subscribe/${id}?plan=100gb`);
+	assert.equal(first.status, 303);
+	const firstBody = asked[0].body as URLSearchParams;
+	assert.equal(firstBody.get("subscription_data[trial_period_days]"), "14");
+	assert.equal(firstBody.get("payment_method_collection"), "always");
+	assert.match(firstBody.get("custom_text[submit][message]") ?? "", /14 days free/);
+
+	// Checkout with trial metadata lands as trialing (active) immediately
+	await fromStripe(p, "checkout.session.completed", {
+		client_reference_id: id,
+		customer: "cus_1",
+		subscription: "sub_trial",
+		metadata: { plan: "100gb", trial: "1" },
+	});
+	const during = await said(await call(p, "/api/subscription", { key }));
+	assert.equal(during.active, true);
+	assert.equal(during.status, "trialing");
+	assert.equal(during.plan, "100gb");
+	assert.equal(during.storage, 100e9);
+
+	// Canceling ends the trial; re-subscribing gets no second 14-day trial
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_trial", status: "canceled" });
+	const again = await call(p, `/subscribe/${id}?plan=100gb`);
+	assert.equal(again.status, 303);
+	const againBody = asked.at(-1)!.body as URLSearchParams;
+	assert.equal(againBody.get("subscription_data[trial_period_days]"), null);
+	assert.equal(againBody.get("payment_method_collection"), "if_required");
 });
