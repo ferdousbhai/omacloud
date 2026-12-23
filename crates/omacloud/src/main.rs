@@ -824,6 +824,7 @@ enum McpServiceCmd {
 const SKILL: agent_skill::Skill = agent_skill::Skill {
     name: "omacloud",
     body: include_str!("../../../plugin/skills/omacloud/SKILL.md"),
+    references: &[],
     cli: "omacloud",
     version: env!("CARGO_PKG_VERSION"),
     adopts_legacy: false,
