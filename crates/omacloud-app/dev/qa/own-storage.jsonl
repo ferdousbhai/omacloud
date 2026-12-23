@@ -4,7 +4,7 @@
 # state: new
 
 # Nothing to say about storage Omacloud left; the keyboard starts on the zero-setup free 1 GB hosted option.
-{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage (1 GB free)"}}
+{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage"}}
 {"do":"wait","toasts":[]}
 
 # The provider is a drop-down the keyboard opens: its last, any S3, asks for an endpoint.

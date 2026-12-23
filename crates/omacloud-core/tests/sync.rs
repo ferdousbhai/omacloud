@@ -1724,6 +1724,40 @@ fn package_lists_travel_between_devices() -> Result<()> {
 }
 
 #[test]
+fn pull_settings_first_restores_config_and_packages_before_files() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
+    fs::create_dir_all(w.home("a").join(".config/nvim"))?;
+    fs::write(w.home("a").join(".config/nvim/init.lua"), "vim.opt.number = true\n")?;
+    fs::write(w.dir("a").join("report.txt"), "big project file\n")?;
+    assert!(a.update_package_list("[repo]\nhelix\nripgrep\n")?);
+    a.sync()?;
+
+    // Settings-first restores dotfiles and package lists without pulling home files.
+    let pulled = b.pull_settings_first()?;
+    assert!(pulled >= 2, "expected config and package list pulled, got {pulled}");
+    assert_eq!(
+        fs::read_to_string(w.home("b").join(".config/nvim/init.lua"))?,
+        "vim.opt.number = true\n"
+    );
+    assert_eq!(
+        fs::read_to_string(w.tmp.path().join("b-packages/a.txt"))?,
+        "[repo]\nhelix\nripgrep\n"
+    );
+    assert!(
+        !w.dir("b").join("report.txt").exists(),
+        "user files should wait for background sync"
+    );
+
+    // Follow-up full sync streams user files with zero conflicts and zero re-pushes.
+    let st = b.sync()?;
+    assert_eq!(st.conflicts, 0);
+    assert_eq!(fs::read_to_string(w.dir("b").join("report.txt"))?, "big project file\n");
+    assert_eq!(w.engine_with_settings("b")?.sync()?.pushed, 0);
+    Ok(())
+}
+
+#[test]
 fn secrets_travel_sealed_and_open_only_with_the_recovery_code() -> Result<()> {
     use omacloud_core::secrets;
     let w = World::new(&["a", "b"])?;

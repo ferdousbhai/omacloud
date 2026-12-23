@@ -3047,6 +3047,141 @@ impl Engine {
         self.alone(Self::sync_alone)
     }
 
+    /// Pull only internal `.omacloud/` settings, merged configs, package lists,
+    /// choices, and sealed secrets from the latest head without walking or
+    /// downloading user home folders, and without advancing `state.base`.
+    ///
+    /// Used by `omacloud restore-machine` so desktop config and packages restore
+    /// in seconds while the background daemon streams large home folders after.
+    ///
+    /// # Errors
+    ///
+    /// On storage, verification, or disk errors.
+    pub fn pull_settings_first(&mut self) -> Result<usize> {
+        self.alone(Self::pull_settings_first_alone)
+    }
+
+    fn pull_settings_first_alone(&mut self) -> Result<usize> {
+        self.clean_leftovers();
+        self.refresh_dormant();
+        self.state.logs = self.coord.look_ahead(&self.state.logs)?;
+        let head = self.read_account();
+        self.coord.look_again();
+        let Some(head) = head? else {
+            return Ok(0);
+        };
+        let epoch = self.secret()?.0;
+        if head.epoch > epoch {
+            bail!(EpochError::Pending { epoch: head.epoch });
+        }
+        let repo = self.latest_repo()?;
+        let trees = Trees::new(&repo);
+        let id = self
+            .snapshot_now(&head)
+            .ok_or_else(|| anyhow!("snapshot of head {} is not in this epoch", head.seq))?;
+        let snap = repo
+            .get_snapshots(&[id.as_str()])?
+            .pop()
+            .ok_or_else(|| anyhow!("snapshot {id} of head {} missing", head.seq))?;
+        if snapshot_hex(&snap.id) != id {
+            bail!("snapshot {} does not match head {}", snapshot_hex(&snap.id), head.seq);
+        }
+        let base_tree = self.base_tree()?;
+        let dot = Path::new(".omacloud");
+        let base_dot = trees.lookup(base_tree, dot)?.and_then(|n| n.subtree);
+        let head_dot = trees.lookup(Some(snap.tree), dot)?.and_then(|n| n.subtree);
+        let mut remote = BTreeMap::new();
+        let read = |tid: Option<TreeId>| trees.nodes_opt(tid);
+        diff_trees(&read, base_dot, head_dot, dot, &mut remote)?;
+
+        let mut local = BTreeMap::new();
+        let mut to_check: Vec<(PathBuf, PathBuf, &Node)> = Vec::new();
+        for (path, rnode) in &remote {
+            let Some(r) = rnode.as_ref() else { continue };
+            if !r.is_file() {
+                continue;
+            }
+            if let Some(full) = self.local(path)
+                && let Ok(meta) = fs::symlink_metadata(&full)
+                && meta.is_file()
+            {
+                let mut node = Node::new(
+                    path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    NodeType::File,
+                    Metadata::default(),
+                    None,
+                    None,
+                );
+                node.meta.size = meta.len();
+                _ = local.insert(
+                    path.clone(),
+                    Local::Put {
+                        node: Box::new(node),
+                        source: None,
+                    },
+                );
+                if meta.len() == r.meta.size {
+                    to_check.push((path.clone(), full, r));
+                }
+            }
+        }
+        let checked = each_at_once(&to_check, |(_, full, r)| file_matches(&repo, full, r))?;
+        let same: BTreeSet<PathBuf> = to_check
+            .into_iter()
+            .zip(checked)
+            .filter(|(_, matched)| *matched)
+            .map(|((path, ..), _)| path)
+            .collect();
+
+        let (mut deletes, mut writes) = (Vec::new(), Vec::new());
+        let mut stats = Stats::default();
+        for (path, rnode) in remote {
+            let is_dir = rnode.as_ref().is_some_and(Node::is_dir);
+            if self.excluded(&path, is_dir)
+                || rnode
+                    .as_ref()
+                    .is_some_and(|n| matches!(n.node_type, NodeType::Symlink { .. }))
+            {
+                continue;
+            }
+            if is_setting(&path) || path.starts_with(MERGED) {
+                self.pull_setting(
+                    &repo,
+                    &trees,
+                    base_tree,
+                    path,
+                    rnode,
+                    &mut local,
+                    &same,
+                    &mut writes,
+                    &mut deletes,
+                    &mut stats,
+                )?;
+            } else if let Some(r) = rnode
+                && !same.contains(&path)
+            {
+                writes.push((path, r));
+            }
+        }
+
+        let pulled = writes.len();
+        if !writes.is_empty() {
+            let _ = self.write_all(&repo, &trees, &writes)?;
+            self.reserved.clear();
+        }
+        self.apply_merged();
+        if !writes.is_empty()
+            && let Some(s) = self.settings_on()
+        {
+            sync_filesystem(&s.home)?;
+        }
+        // Save any held-conflict bookkeeping without advancing `state.base`, so the
+        // next full sync still pulls all home folders cleanly.
+        self.save_state()?;
+        self.park_repo(epoch, Some(head.seq), repo);
+        Ok(pulled)
+    }
+
     fn sync_alone(&mut self) -> Result<Stats> {
         self.clean_leftovers();
         self.refresh_dormant();

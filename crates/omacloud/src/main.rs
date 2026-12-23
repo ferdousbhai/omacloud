@@ -3592,8 +3592,8 @@ fn run(cli: Cli) -> Out {
             let mut out = settings_text(&settings_st);
             record_packages(&paths, &config, &mut e, true);
             _ = record_choices(&paths, &config, &mut e, Some(&settings_st.own));
-            let st = e.sync()?;
-            say!(out, "files and settings: pulled {}", st.pulled);
+            let mut pulled = e.pull_settings_first()?;
+            say!(out, "settings and config: pulled {pulled}");
             // only a computer taking another's place gets what it backed up only
             let mut taken = Vec::new();
             if replacing {
@@ -3608,9 +3608,6 @@ fn run(cli: Cli) -> Out {
                     e = engine(&paths, &config)?;
                 }
                 taken = e.take_machine_files(&from)?;
-                if !taken.is_empty() {
-                    _ = e.sync()?;
-                }
                 say!(
                     out,
                     "{from}'s backed-up-only settings: {} file{} brought here",
@@ -3640,8 +3637,12 @@ fn run(cli: Cli) -> Out {
             }
             let started = start_unit();
             if started {
-                say!(out, "keeping in sync from now on (systemd user unit omacloud)");
+                say!(out, "files: syncing in background (systemd user unit omacloud)");
             } else {
+                // No background unit: finish pulling home folders synchronously.
+                let st = e.sync()?;
+                pulled += st.pulled;
+                say!(out, "files: pulled {}", st.pulled);
                 say!(
                     out,
                     "to keep in sync, run `omacloud watch` (or install the package for its unit)"
@@ -3649,12 +3650,13 @@ fn run(cli: Cli) -> Out {
             }
             let data = json!({
                 "from": from,
-                "pulled": st.pulled,
+                "pulled": pulled,
                 "replacing": replacing,
                 "backed_up_only": taken,
                 "packages": packages.data(),
                 "secrets_bundle": has_secrets,
                 "daemon_started": started,
+                "background_files": started,
             });
             let response = Response::new(data, format!("set up from {from}")).human(out.trim_end());
             // everything but the daemon is done: the result, and that as a

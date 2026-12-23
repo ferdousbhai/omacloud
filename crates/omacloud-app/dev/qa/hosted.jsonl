@@ -5,12 +5,20 @@
 # dev/qa.sh target/debug/omacloud-app dev/qa/hosted.jsonl [directory for the shots]
 # state: new
 
-{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage (1 GB free)"}}
-{"do":"click","role":"button","name":"Use Omacloud's Storage (1 GB free)"}
-{"do":"wait","role":"label","name":"1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 remote MCP) from Overview.","visible":true}
+{"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage"}}
+{"do":"click","role":"button","name":"Use Omacloud's Storage"}
+{"do":"wait","focus":{"role":"combo-box","name":"Plan"}}
+{"do":"wait","role":"switch","name":"Documents","checked":true}
+{"do":"wait","role":"button","name":"Start 14-Day Free Trial","visible":true}
+{"do":"key","keys":"Return"}
+{"do":"wait","focus":{"role":"list-item","name":"100 GB · 14-day free trial ($3.99/mo)"}}
+{"do":"key","keys":"End"}
+{"do":"wait","focus":{"role":"list-item","name":"Free (1 GB)"}}
+{"do":"key","keys":"Return"}
+{"do":"wait","focus":{"role":"combo-box","name":"Plan"}}
+{"do":"wait","role":"label","name":"1 GB is free for Omarchy settings, agents and small folders (+ 20 remote MCP preview calls). Upgrade anytime from Overview.","visible":true}
 {"do":"wait","role":"switch","name":"Documents","checked":false}
 {"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
-{"do":"wait","role":"combo-box","name":"Plan","visible":false}
 {"do":"shot","path":"hosted-setup.png"}
 {"do":"click","role":"button","name":"Continue"}
 {"do":"wait","dialog":"One Moment"}
@@ -18,6 +26,11 @@
 {"do":"type","text":"4yzb","role":"text-box","name":"Type its last four characters"}
 {"do":"key","keys":"Return"}
 {"do":"wait","dialog":null}
+
+# Post-setup Connect your AI card appears once right after setup and can be dismissed.
+{"do":"wait","role":"group","name":"Connect your AI","visible":true}
+{"do":"click","role":"button","name":"Dismiss"}
+{"do":"wait","role":"group","name":"Connect your AI","visible":false}
 
 # How full the free storage is, and Upgrade, which offers 100 GB or 500 GB before opening the payment page.
 {"do":"wait","role":"label","name":"Storage at Omacloud","visible":true}

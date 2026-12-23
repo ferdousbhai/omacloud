@@ -522,6 +522,8 @@ struct Ui {
     has_recall: bool,
     /// Whether the overview page holds setup, which may be partway through.
     setting_up: Cell<bool>,
+    /// Show the post-setup Connect AI prompt once after a new account finishes setup.
+    post_setup_ai: Cell<bool>,
     /// Setup's pages while they are shown, for drawing them again in another language.
     setup_nav: RefCell<Option<omui::WeakNav>>,
     /// The last `omacloud status`: the pages are drawn from it, after each
@@ -594,7 +596,7 @@ fn daemon_says_key(said: &Value) -> Value {
     Value::Object(kept)
 }
 
-fn overview_key(s: &Value) -> Value {
+fn overview_key(s: &Value, post_setup_ai: bool) -> Value {
     let synced_at = s["synced_at"].as_u64();
     serde_json::json!({
         "folders": &s["folders"],
@@ -616,6 +618,7 @@ fn overview_key(s: &Value) -> Value {
         "synced_head": &s["synced_head"],
         "epoch": &s["epoch"],
         "settings_on": &s["settings"]["on"],
+        "post_setup_ai": post_setup_ai,
     })
 }
 
@@ -841,7 +844,7 @@ impl Ui {
                 // setup's pages are another thing: the keyboard has no place to keep there
                 let was_setting_up = self.setting_up.replace(false);
                 self.setup_nav.replace(None);
-                let ov_key = overview_key(&s);
+                let ov_key = overview_key(&s, self.post_setup_ai.get());
                 let dev_key = devices_key(&s);
                 let set_key = settings_key(&s);
                 let sec_key = secrets_key(&s);
@@ -1253,6 +1256,7 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         bar_monitor: RefCell::new(None),
         has_recall,
         setting_up: Cell::new(false),
+        post_setup_ai: Cell::new(false),
         setup_nav: RefCell::new(None),
         status: RefCell::new(None),
         rendered: RefCell::default(),
@@ -1845,7 +1849,10 @@ fn show_recovery_code(ui: &Rc<Ui>, code: String) {
             ui2.window.clipboard().set_text(&code);
             ui2.toast(&tr("Copied"));
         }
-        _ => ui2.refresh(),
+        _ => {
+            ui2.post_setup_ai.set(true);
+            ui2.refresh();
+        }
     });
     dialog.present(&ui.window);
 }
@@ -1929,12 +1936,8 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
         b.connect_clicked(move |_| open(tag));
         first.append(&b);
     };
-    // zero-setup 1 GB free at Omacloud first, then Google Drive and Dropbox
-    choice(
-        &tr("Use Omacloud's Storage (1 GB free)"),
-        Some("suggested-action"),
-        "hosted",
-    );
+    // Storage at Omacloud first (14-day free trial or 1 GB free), then Google Drive and Dropbox
+    choice(&tr("Use Omacloud's Storage"), Some("suggested-action"), "hosted");
     choice(&tr("Set Up With Google Drive"), None, "gdrive");
     choice(&tr("Set Up With Dropbox"), None, "dropbox");
     choice(&tr("I Already Use Omacloud"), None, "join");
@@ -2039,28 +2042,82 @@ fn dropbox_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 
 fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    // the page's title says what it is; it starts free with settings on and folders off so large home folders never
-    // stall day-1 sync, and Overview has Upgrade
-    let storage = Group::new(
+    // Let new users choose a 14-day free trial (100 GB or 500 GB, home folders ON) or 1 GB free (folders OFF).
+    let plan_names = [
+        tr("100 GB · 14-day free trial ($3.99/mo)"),
+        tr("500 GB · 14-day free trial ($9.99/mo)"),
+        tr("Free (1 GB)"),
+    ];
+    let plan_refs: Vec<&str> = plan_names.iter().map(String::as_str).collect();
+    let storage = Rc::new(Group::new(
         "",
         &tr(
-            "1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 remote MCP) from Overview.",
+            "14 days free, then renews until you cancel. Includes dedicated encrypted storage and unlimited 24/7 remote MCP.",
         ),
-    );
+    ));
+    let (plan_row, plan) = omui::combo_row(&tr("Plan"), "", &gtk::StringList::new(&plan_refs), 0);
+    storage.add(&plan_row.widget);
+    let (yearly_row, yearly) = omui::switch_row(&tr("Pay yearly (save 18%)"), "", false);
+    storage.add(&yearly_row.widget);
     column.append(&storage.widget);
-    let (what, sync_args) = choose_what_syncs(ui, false);
+
+    let (what, set_folders_on, sync_args) = choose_what_syncs_inner(ui, true);
     column.append(&what.widget);
     let (rescue_group, rescue) = recovery_group();
     column.append(&rescue_group.widget);
-    let connect = button(&tr("Continue"), Some("suggested-action"));
+    let connect = button(&tr("Start 14-Day Free Trial"), Some("suggested-action"));
+    {
+        let storage = storage.clone();
+        let yearly_widget = yearly_row.widget.clone();
+        let connect = connect.clone();
+        plan.connect_selected_notify(move |p| {
+            let paid = p.selected() != 2;
+            yearly_widget.set_visible(paid);
+            set_folders_on(paid);
+            storage.set_description(&if paid {
+                tr("14 days free, then renews until you cancel. Includes dedicated encrypted storage and unlimited 24/7 remote MCP.")
+            } else {
+                tr("1 GB is free for Omarchy settings, agents and small folders (+ 20 remote MCP preview calls). Upgrade anytime from Overview.")
+            });
+            connect.set_label(&if paid {
+                tr("Start 14-Day Free Trial")
+            } else {
+                tr("Continue")
+            });
+        });
+    }
     let ui = ui.clone();
-    connect.connect_clicked(move |_| {
+    let connect_for_click = connect.clone();
+    connect_for_click.connect_clicked(move |_| {
         let Some(env) = recovery_env(&ui, &rescue) else {
             return;
         };
+        let recovering = !env.is_empty();
         let mut args = vec!["--provider".to_string(), "omacloud".to_string()];
+        let paid_plan = if recovering {
+            None
+        } else {
+            match plan.selected() {
+                0 => Some("100gb"),
+                1 => Some("500gb"),
+                _ => None,
+            }
+        };
+        if let Some(code) = paid_plan {
+            args.push("--plan".to_string());
+            args.push(code.to_string());
+            if yearly.is_active() {
+                args.push("--yearly".to_string());
+            }
+        }
         args.extend(sync_args());
-        run_init(&ui, args, env, setting_up_text);
+        if paid_plan.is_some() {
+            run_init(&ui, args, env, || {
+                tr("Finish starting your 14-day free trial in your browser. Setting up goes on by itself.")
+            });
+        } else {
+            run_init(&ui, args, env, setting_up_text);
+        }
     });
     step(Some(nav), &tr("Storage at Omacloud"), &page, Some(&connect))
 }
@@ -2460,6 +2517,40 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
     let ui2 = ui.clone();
     browse_versions.connect_clicked(move |_| show_versions(&ui2));
     versions.add_suffix(&browse_versions);
+    if ui.post_setup_ai.get() && matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox" | "gdrive")) {
+        let can_write = matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox"));
+        let has_paid_plan = matches!(s["storage"]["plan"].as_str(), Some("100gb" | "500gb"));
+        let prompt = Group::new(&tr("Connect your AI"), "");
+        let ai_row = row(
+            &tr("Gemini, Claude, Codex, or ChatGPT"),
+            &if has_paid_plan {
+                tr("Unlimited 24/7 remote MCP access to your files is included with your plan.")
+            } else {
+                tr("Try 20 free remote MCP preview calls to chat with your files even when your PC is off.")
+            },
+        );
+        let dismiss = button(&tr("Dismiss"), Some("flat"));
+        {
+            let ui2 = ui.clone();
+            dismiss.connect_clicked(move |_| {
+                ui2.post_setup_ai.set(false);
+                ui2.render(false);
+            });
+        }
+        let connect_ai = button(&tr("Connect AI…"), Some("suggested-action"));
+        {
+            let ui2 = ui.clone();
+            connect_ai.connect_clicked(move |_| {
+                ui2.post_setup_ai.set(false);
+                ui2.render(false);
+                show_connect_ai(&ui2, can_write, has_paid_plan);
+            });
+        }
+        ai_row.add_suffix(&dismiss);
+        ai_row.add_suffix(&connect_ai);
+        prompt.add(&ai_row.widget);
+        column.append(&prompt.widget);
+    }
     column.append(&sync.widget);
     let file_conflicts = array(&s["file_conflicts"]);
     if !file_conflicts.is_empty() {
@@ -3744,7 +3835,14 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
 /// With `folders_on` false (the free 1 GB hosted tier), folders start off so
 /// large home directories never stall day-1 sync while Omarchy settings sync immediately.
 /// Returns the group and what to add to `omacloud init`.
+type FolderMode = Rc<dyn Fn(bool)>;
+
 fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> Vec<String> + use<>) {
+    let (g, _, args) = choose_what_syncs_inner(ui, folders_on);
+    (g, args)
+}
+
+fn choose_what_syncs_inner(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, FolderMode, impl Fn() -> Vec<String> + use<>) {
     let g = Rc::new(Group::new(&tr("What to sync"), ""));
     let home = std::env::var("HOME").unwrap_or_default();
     let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
@@ -3769,11 +3867,12 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> 
     };
     type FolderSwitch = (&'static str, String, gtk::Switch);
     let entries: Rc<RefCell<Vec<FolderSwitch>>> = Rc::new(RefCell::new(Vec::new()));
-    let free_limit = (!folders_on).then_some(1_000_000_000u64);
+    let free_limit: Rc<Cell<Option<u64>>> = Rc::new(Cell::new((!folders_on).then_some(1_000_000_000u64)));
     let update_total: Rc<dyn Fn()> = {
         let g = g.clone();
         let ui = ui.clone();
         let entries = entries.clone();
+        let free_limit = free_limit.clone();
         Rc::new(move || {
             let sizes = ui.sizes.borrow();
             let total: u64 = entries
@@ -3782,7 +3881,7 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> 
                 .filter(|(_, _, sw)| sw.is_active())
                 .filter_map(|(_, path, _)| sizes.get(path).map(|(b, _)| *b))
                 .sum();
-            let desc = match (free_limit, total) {
+            let desc = match (free_limit.get(), total) {
                 (Some(limit), t) if t > limit => tr!(
                     "{} selected — over the free 1 GB tier. Start a 14-day free trial (100 GB) from Overview after setup, or uncheck large folders.",
                     human(t)
@@ -3815,6 +3914,19 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> 
     let (settings_row, settings) = omui::switch_row(&tr("Omarchy settings"), &settings_synced(), true);
     g.add(&settings_row.widget);
     update_total();
+    let set_folders_on: Rc<dyn Fn(bool)> = {
+        let entries = entries.clone();
+        let free_limit = free_limit.clone();
+        let update_total = update_total.clone();
+        Rc::new(move |paid: bool| {
+            free_limit.set((!paid).then_some(1_000_000_000u64));
+            for (name, _, sw) in entries.borrow().iter() {
+                let default_on = paid && matches!(*name, "Desktop" | "Documents" | "Pictures");
+                sw.set_active(default_on);
+            }
+            update_total();
+        })
+    };
     let args = move || {
         let chosen: Vec<&str> = entries
             .borrow()
@@ -3828,7 +3940,7 @@ fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> 
         }
         args
     };
-    (g, args)
+    (g, set_folders_on, args)
 }
 
 fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
@@ -5781,7 +5893,8 @@ mod tests {
         });
         let mut moved = base.clone();
         moved["synced_head"] = serde_json::json!(11);
-        assert_ne!(super::overview_key(&base), super::overview_key(&moved));
+        assert_ne!(super::overview_key(&base, false), super::overview_key(&moved, false));
+        assert_ne!(super::overview_key(&base, false), super::overview_key(&base, true));
         assert_eq!(super::devices_key(&base), super::devices_key(&moved));
         assert_eq!(super::settings_key(&base), super::settings_key(&moved));
         assert_eq!(super::secrets_key(&base), super::secrets_key(&moved));
@@ -5789,7 +5902,10 @@ mod tests {
         let mut new_device = base.clone();
         new_device["requests"] = serde_json::json!([{ "name": "desk", "fingerprint": "bbbb" }]);
         assert_ne!(super::devices_key(&base), super::devices_key(&new_device));
-        assert_eq!(super::overview_key(&base), super::overview_key(&new_device));
+        assert_eq!(
+            super::overview_key(&base, false),
+            super::overview_key(&new_device, false)
+        );
         assert_eq!(super::settings_key(&base), super::settings_key(&new_device));
         assert_eq!(super::secrets_key(&base), super::secrets_key(&new_device));
 
@@ -5798,7 +5914,10 @@ mod tests {
         heartbeat["daemon_says"] = serde_json::json!({ "state": "synced", "text": "up to date", "at": 100 });
         let mut heartbeat2 = base.clone();
         heartbeat2["daemon_says"] = serde_json::json!({ "state": "synced", "text": "up to date", "at": 130 });
-        assert_eq!(super::overview_key(&heartbeat), super::overview_key(&heartbeat2));
+        assert_eq!(
+            super::overview_key(&heartbeat, false),
+            super::overview_key(&heartbeat2, false)
+        );
 
         let mut syncing_no_prog = base.clone();
         syncing_no_prog["daemon_says"] = serde_json::json!({ "state": "syncing", "text": "syncing", "at": 200 });
@@ -5816,7 +5935,13 @@ mod tests {
             "at": 202,
             "progress": { "phase": "pushing", "bytes_done": 800, "bytes_total": 1000, "speed_bps": 400 }
         });
-        assert_ne!(super::overview_key(&syncing_no_prog), super::overview_key(&syncing_p1));
-        assert_eq!(super::overview_key(&syncing_p1), super::overview_key(&syncing_p2));
+        assert_ne!(
+            super::overview_key(&syncing_no_prog, false),
+            super::overview_key(&syncing_p1, false)
+        );
+        assert_eq!(
+            super::overview_key(&syncing_p1, false),
+            super::overview_key(&syncing_p2, false)
+        );
     }
 }
