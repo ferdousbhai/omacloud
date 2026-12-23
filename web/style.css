@@ -172,7 +172,7 @@ svg.line {
 }
 .lede {
 	margin: 0;
-	max-width: 44rem;
+	max-width: 50rem;
 	font-size: 1.0625rem;
 	color: var(--soft);
 }
