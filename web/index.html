@@ -8,16 +8,16 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="referrer" content="no-referrer">
-<title>Omacloud: encrypted backup, sync and phone AI for Omarchy</title>
-<meta name="description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 phone AI (MCP) from Gemini, Claude or Codex even when your PC is off.">
+<title>Omacloud: encrypted backup, sync and remote MCP for Omarchy</title>
+<meta name="description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 remote MCP access from Claude, Gemini or Codex even when your PC is off.">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/logo.svg">
 <link rel="manifest" href="/manifest.json">
 <link rel="canonical" href="https://omacloud.computer/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Omacloud">
-<meta property="og:title" content="Omacloud: encrypted backup and phone AI for Omarchy">
-<meta property="og:description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 phone AI at omacloud.computer/mcp (20 free preview calls, then 14-day free trial).">
+<meta property="og:title" content="Omacloud: encrypted backup, sync and remote MCP for Omarchy">
+<meta property="og:description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 remote MCP at omacloud.computer/mcp (20 free preview calls, then 14-day free trial).">
 <meta property="og:url" content="https://omacloud.computer/">
 <meta property="og:image" content="https://omacloud.computer/og-card.png">
 <meta property="og:image:type" content="image/png">
@@ -25,11 +25,11 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Omacloud: encrypted backup and phone AI for Omarchy">
-<meta name="twitter:description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 phone AI at omacloud.computer/mcp (20 free preview calls, then 14-day free trial).">
+<meta name="twitter:title" content="Omacloud: encrypted backup, sync and remote MCP for Omarchy">
+<meta name="twitter:description" content="End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys, plus 24/7 remote MCP at omacloud.computer/mcp (20 free preview calls, then 14-day free trial).">
 <meta name="twitter:image" content="https://omacloud.computer/og-card.png">
 <meta name="twitter:image:alt" content="Omacloud share card showing end-to-end encrypted sync for Omarchy computers alongside the app overview screen">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys (one machine or many), with a zero-knowledge browser PWA, 30-day version history, and 24/7 hosted phone AI (MCP) at omacloud.computer/mcp (20 free preview calls on any account, then unlimited in 100 GB $3.99/mo and 500 GB $9.99/mo plans with a 14-day free trial). Free 1 GB hosted tier, or free with your own Google Drive, Dropbox or S3 plus local omacloud mcp.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":[{"@type":"Offer","price":"0","priceCurrency":"USD","name":"Free (1 GB hosted or own storage + 20 Phone AI preview calls)"},{"@type":"Offer","price":"3.99","priceCurrency":"USD","name":"100 GB + Phone AI (14-day free trial)"},{"@type":"Offer","price":"9.99","priceCurrency":"USD","name":"500 GB + Phone AI (14-day free trial)"}],"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Omacloud","description":"End-to-end encrypted backup and sync for Omarchy files, settings, agents and keys (one machine or many), with a zero-knowledge browser PWA, 30-day version history, and 24/7 hosted remote MCP at omacloud.computer/mcp (20 free preview calls on any account, then unlimited in 100 GB $3.99/mo and 500 GB $9.99/mo plans with a 14-day free trial). Free 1 GB hosted tier, or free with your own Google Drive, Dropbox or S3 plus local omacloud mcp.","url":"https://omacloud.computer/","image":"https://omacloud.computer/overview.png","applicationCategory":"UtilitiesApplication","operatingSystem":"Omarchy (Arch Linux), x86_64 and aarch64","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"codeRepository":"https://github.com/ferdousbhai/omacloud","offers":[{"@type":"Offer","price":"0","priceCurrency":"USD","name":"Free (1 GB hosted or own storage + 20 remote MCP preview calls)"},{"@type":"Offer","price":"3.99","priceCurrency":"USD","name":"100 GB + Remote MCP (14-day free trial)"},{"@type":"Offer","price":"9.99","priceCurrency":"USD","name":"500 GB + Remote MCP (14-day free trial)"}],"publisher":{"@type":"Organization","name":"SummonGhost, Inc."}}</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -44,22 +44,22 @@
 <div id="install"><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.55/install.sh &amp;&amp; echo &quot;2a791be08bc6c5188b34d9c913476ea111610533ab392020cbf9c9f266123650  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
 <p id="install-note">Verified SHA-256 installer · adds signed <code>[omacloud]</code> pacman repo (x86_64 &amp; aarch64) · auto-migrates to <code>[omarchy]</code></p>
 </section>
-<figure id="shot"><video id="demo" src="/demo.mp4" poster="/overview.png" controls playsinline preload="metadata" width="1280" height="720" aria-label="30-second Omacloud walkthrough showing encrypted Omarchy backup and phone AI"></video></figure>
+<figure id="shot"><video id="demo" src="/demo.mp4" poster="/overview.png" controls playsinline preload="metadata" width="1280" height="720" aria-label="30-second Omacloud walkthrough showing encrypted Omarchy backup and remote MCP access"></video></figure>
 <dl id="plans">
-<div><dt>100&nbsp;GB + Phone AI</dt><dd>$3.99/mo ($39/yr) · 14-day free trial</dd></div>
-<div><dt>500&nbsp;GB + Phone AI</dt><dd>$9.99/mo ($99/yr) · 14-day free trial</dd></div>
-<div><dt>1&nbsp;GB hosted</dt><dd>Free + 20 Phone AI preview calls</dd></div>
+<div><dt>100&nbsp;GB + Remote MCP</dt><dd>$3.99/mo ($39/yr) · 14-day free trial</dd></div>
+<div><dt>500&nbsp;GB + Remote MCP</dt><dd>$9.99/mo ($99/yr) · 14-day free trial</dd></div>
+<div><dt>1&nbsp;GB hosted</dt><dd>Free + 20 remote MCP preview calls</dd></div>
 <div><dt>Your Drive, Dropbox or S3</dt><dd>Free sync + local MCP</dd></div>
 </dl>
 <dl id="highlights">
 <div><dt>Encrypted backup, 10-min restore</dt><dd>30-day versions, Recently Deleted, Omarchy settings, AI skills, Wi-Fi, packages and sealed SSH/GPG keys. Works on one laptop or stays in sync across machines.</dd></div>
-<div><dt>24/7 phone AI, PC off</dt><dd>Try 20 free preview calls on any account, then unlimited in 100&nbsp;GB &amp; 500&nbsp;GB (14-day free trial). Add <code>omacloud.computer/mcp</code> in Gemini, Claude or Codex, or self-host <code>omacloud mcp</code> locally for free.</dd></div>
+<div><dt>24/7 AI access, PC off</dt><dd>Try 20 free remote MCP calls on any account, then unlimited in 100&nbsp;GB &amp; 500&nbsp;GB (14-day free trial). Add <code>omacloud.computer/mcp</code> in Claude, Gemini or Codex to chat with your files from any device, or self-host <code>omacloud mcp</code> locally for free.</dd></div>
 <div><dt>Zero setup, plain restic</dt><dd>Hosted storage adds browser uploads, 5-min phone links and zero CORS/IAM setup. Or bring your own Drive, Dropbox or S3. MIT open source; restore with <code>restic</code> anytime.</dd></div>
 </dl>
 <section id="compare" aria-labelledby="compare-title">
 <h2 id="compare-title">Why not just Syncthing + Tailscale?</h2>
 <dl>
-<div><dt>Works when your PC is off</dt><dd>Syncthing and Tailscale need a computer awake and online. Omacloud keeps encrypted snapshots in cloud storage, so your phone PWA and 24/7 MCP AI work with every laptop closed.</dd></div>
+<div><dt>Works when your PC is off</dt><dd>Syncthing and Tailscale need a computer awake and online. Omacloud keeps encrypted snapshots in cloud storage, so your browser PWA and 24/7 remote MCP work with every laptop closed.</dd></div>
 <div><dt>30-day undo, not delete mirroring</dt><dd>Syncthing copies accidental deletes straight to every peer. Omacloud writes versioned plain <code>restic</code> snapshots (24h every change, 7d hourly, 30d daily) plus Recently Deleted.</dd></div>
 <div><dt>Whole Omarchy restore in 10 min</dt><dd>Not just one folder: backs up Omarchy settings, theme, AI agent skills, Chromium bookmarks and extensions, Wi-Fi networks, package lists, and recovery-sealed SSH/GPG keys.</dd></div>
 </dl>

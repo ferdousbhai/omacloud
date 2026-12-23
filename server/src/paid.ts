@@ -97,7 +97,7 @@ export interface Paid {
 	waitUntil?: (promise: Promise<unknown>) => void;
 }
 
-// What's sold: storage + hosted 24/7 phone AI (MCP), billed monthly or yearly
+// What's sold: storage + hosted 24/7 remote MCP (AI access to your files), billed monthly or yearly
 // (save 18% yearly), with a 14-day free trial on a first subscription.
 type Interval = "month" | "year";
 const TRIAL_DAYS = 14;
@@ -154,12 +154,12 @@ const standing = (s: { status: string | null; plan?: string | null } | null) =>
 const wellOver = (bytes: number, quota: number) => bytes > quota * 3;
 const tooManyRequests = (requests: number, plan: string) => requests > (MAX_REQUESTS[plan] ?? MAX_REQUESTS.free);
 const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
-const UPGRADE = "`omacloud subscribe --plan 100gb` starts a 14-day free trial (100 GB + hosted phone AI for $3.99/mo)";
+const UPGRADE = "`omacloud subscribe --plan 100gb` starts a 14-day free trial (100 GB + hosted remote MCP for $3.99/mo)";
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE_TRIAL =
-	"14 days free, then renews until you cancel. Includes encrypted storage and 24/7 hosted phone AI (MCP). If the subscription ends while storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
+	"14 days free, then renews until you cancel. Includes encrypted storage and 24/7 hosted remote MCP for AI access to your files. If the subscription ends while storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
 const WITH_STORAGE =
-	"Includes encrypted storage and 24/7 hosted phone AI (MCP). Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. If the subscription ends while that storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
+	"Includes encrypted storage and 24/7 hosted remote MCP for AI access to your files. Your files are kept in storage Omacloud runs for you, encrypted so only your computers can read them. If the subscription ends while that storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
 
 const utf8 = new TextEncoder();
 const hex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as ArrayBuffer)].map((b) => b.toString(16).padStart(2, "0")).join("");

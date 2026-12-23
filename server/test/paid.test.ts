@@ -152,7 +152,7 @@ test("subscribing goes to Stripe's checkout, and only Stripe says who has paid",
 	assert.match(checkout.get("custom_text[submit][message]") ?? "", /holds more than the free 1 GB, it is deleted/);
 	// the connector alone, once sold, is no plan now
 	assert.equal((await call(p, `/subscribe/${id}?plan=connector`)).status, 404);
-	// first-time subscribers get a 14-day free trial (card upfront) and hosted phone AI
+	// first-time subscribers get a 14-day free trial (card upfront) and hosted remote MCP
 	assert.equal(checkout.get("subscription_data[trial_period_days]"), "14");
 	assert.equal(checkout.get("metadata[trial]"), "1");
 	assert.equal(checkout.get("subscription_data[metadata][trial]"), "1");

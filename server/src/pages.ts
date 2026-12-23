@@ -97,7 +97,7 @@ export const subscribed = (env?: Pick<Env, "PUBLIC_URL">) =>
 		site: siteOrigin(env),
 		noindex: true,
 		body: `<h1>You are subscribed</h1>
-<p>Go back to your computer. Your storage and 24/7 hosted phone AI (<a href="/mcp">/mcp</a>) are ready.</p>
+<p>Go back to your computer. Your storage and 24/7 hosted remote MCP (<a href="/mcp">/mcp</a>) are ready.</p>
 <p>If your computers use storage at Omacloud already, they see the new plan within a minute.</p>
 <p>To see the status of your subscription or trial, run <code>omacloud subscription</code>.</p>`,
 	});
@@ -226,12 +226,12 @@ export const llms = (env: Env) => {
 	return new Response(
 		`# Omacloud
 
-> Omacloud is end-to-end encrypted backup, sync, and 24/7 phone AI for Omarchy (works on one machine or many).
+> Omacloud is end-to-end encrypted backup, sync, and 24/7 remote MCP file access for Omarchy (works on one machine or many).
 > The folders that a person chooses stay backed up and in sync. Omarchy settings, AI agent instructions, skills and settings,
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys are included.
 > Earlier versions and deleted files stay for 30 days (every version from the last day, then one an hour for a
-> week, then one a day). Plans: 100 GB + hosted 24/7 phone AI (MCP) for $3.99/mo ($39/yr) or 500 GB + hosted phone AI for $9.99/mo ($99/yr),
-> starting with a 14-day free trial; 1 GB hosted free (plus 20 free hosted phone AI preview calls on any account); or $0 forever on your own storage
+> week, then one a day). Plans: 100 GB + hosted 24/7 remote MCP for $3.99/mo ($39/yr) or 500 GB + hosted remote MCP for $9.99/mo ($99/yr),
+> starting with a 14-day free trial; 1 GB hosted free (plus 20 free hosted remote MCP preview calls on any account); or $0 forever on your own storage
 > (Google Drive / Google One, Dropbox, Cloudflare R2, Hetzner S3, AWS S3, MinIO, or local drive/NAS) with free local \`omacloud mcp\`.
 > The storage format is plain restic, so restic or rustic can restore all data without Omacloud.
 

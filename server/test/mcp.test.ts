@@ -990,7 +990,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 			return { pairCode, pollToken, csrf };
 		};
 
-		// 1. Free 1 GB hosted bucket gets 20 free Phone AI preview calls (no card upfront)
+		// 1. Free 1 GB hosted bucket gets 20 free remote MCP preview calls (no card upfront)
 		const p1 = await startPair();
 		const freePair = await handleMcp(
 			deps,
@@ -1074,7 +1074,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 		assert.equal(overLimit?.status, 200);
 		const overBody = (await overLimit!.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
 		assert.equal(overBody.result.isError, true);
-		assert.match(overBody.result.content[0].text, /20 free hosted Phone AI preview calls/);
+		assert.match(overBody.result.content[0].text, /20 free hosted remote MCP preview calls/);
 		assert.ok(overBody.result.content[0].text.includes(`/subscribe/${subId}?plan=100gb`));
 
 		// Exhausted account cannot re-pair or authorize without upgrading (revoking/re-pairing does not reset counter)

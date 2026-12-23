@@ -7,7 +7,7 @@
 
 {"do":"wait","focus":{"role":"button","name":"Use Omacloud's Storage (1 GB free)"}}
 {"do":"click","role":"button","name":"Use Omacloud's Storage (1 GB free)"}
-{"do":"wait","role":"label","name":"1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 phone AI) from Overview.","visible":true}
+{"do":"wait","role":"label","name":"1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 remote MCP) from Overview.","visible":true}
 {"do":"wait","role":"switch","name":"Documents","checked":false}
 {"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
 {"do":"wait","role":"combo-box","name":"Plan","visible":false}

@@ -1891,9 +1891,9 @@ fn setup(ui: &Rc<Ui>, at: Option<&str>) -> gtk::Stack {
     first.set_halign(gtk::Align::Center);
     let welcome = EmptyState::new(
         Some(name::CLOUD),
-        &tr("Encrypted backup, sync and phone AI for Omarchy"),
+        &tr("Encrypted backup, sync and remote MCP for Omarchy"),
         Some(&tr(
-            "Your files, settings, agents and keys, encrypted before anything leaves. Start with 1 GB free, or try 100 GB + 24/7 phone AI free for 14 days.",
+            "Your files, settings, agents and keys, encrypted before anything leaves. Start with 1 GB free, or try 100 GB + 24/7 remote MCP free for 14 days.",
         )),
     );
     welcome.set_child(Some(first.upcast_ref()));
@@ -2044,7 +2044,7 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let storage = Group::new(
         "",
         &tr(
-            "1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 phone AI) from Overview.",
+            "1 GB is free for Omarchy settings, agents and small folders. Try 100 GB ($3.99/mo) or 500 GB ($9.99/mo) free for 14 days (includes 24/7 remote MCP) from Overview.",
         ),
     );
     column.append(&storage.widget);
@@ -2798,7 +2798,7 @@ fn upgrade(ui: &Rc<Ui>) {
         dialog.set_heading(&tr("Upgrade storage"));
         dialog.set_body(&tr(
             "First 14 days free, then 100 GB ($39/yr or $3.99/mo) or 500 GB ($99/yr or $9.99/mo), including 24/7 \
-             hosted phone AI (MCP). Renews until you end it; storage holding more than 1 GB is deleted if the \
+             hosted remote MCP. Renews until you end it; storage holding more than 1 GB is deleted if the \
              subscription ends.",
         ));
         set_labels(dialog, sw_for_bind.is_active());
@@ -4891,8 +4891,8 @@ fn show_connect_ai(ui: &Rc<Ui>, can_write: bool, has_paid_plan: bool) {
         } else {
             tr(
                 "Add the server URL in Gemini, Claude, Codex, or ChatGPT, then enter the 8-character code it shows. \
-                 Hosted 24/7 phone AI is included with 100 GB ($3.99/mo) and 500 GB ($9.99/mo) plans (14-day free \
-                 trial), or run omacloud mcp locally for free.",
+                 Try 20 free preview calls on any account, or get unlimited 24/7 hosted remote MCP with 100 GB \
+                 ($3.99/mo) and 500 GB ($9.99/mo) plans (14-day free trial), or run omacloud mcp locally for free.",
             )
         });
     });
