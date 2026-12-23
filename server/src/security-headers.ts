@@ -32,7 +32,7 @@ export function filesCsp(styleHash = ""): string {
 		"worker-src 'self'",
 		styleSrc,
 		"img-src 'self' blob:",
-		"media-src blob:",
+		"media-src 'self' blob:",
 		"frame-src blob:",
 		"manifest-src 'self'",
 		"connect-src 'self' https:",

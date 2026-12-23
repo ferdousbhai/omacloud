@@ -8,6 +8,53 @@ import { filesCsp, secureAsset, secureDocument } from "./security-headers.ts";
 declare const __STYLE_HASH__: string | undefined;
 const FILES_DOCUMENT_CSP = filesCsp(typeof __STYLE_HASH__ === "string" ? __STYLE_HASH__ : "");
 
+// Static assets are served whole by Cloudflare Workers, without byte ranges;
+// Safari plays <video> only from a server that answers Range with 206 Partial Content.
+async function serveVideo(req: Request, env: Env): Promise<Response> {
+	const head = req.method === "HEAD";
+	const response = await env.ASSETS.fetch(new Request(req.url, { headers: req.headers }));
+	if (response.status !== 200) {
+		if (!head) return response;
+		await response.body?.cancel();
+		return new Response(null, { status: response.status, headers: response.headers });
+	}
+	const headers = new Headers(response.headers);
+	headers.set("X-Content-Type-Options", "nosniff");
+	headers.set("Accept-Ranges", "bytes");
+	if (!headers.has("Cache-Control")) {
+		headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
+	}
+	const [, first = "", last = ""] = req.headers.get("Range")?.match(/^bytes=(\d*)-(\d*)$/) ?? [];
+	if (first === "" && last === "") {
+		if (head) await response.body?.cancel();
+		return new Response(head ? null : response.body, { status: 200, headers });
+	}
+	const rawLength = !headers.has("Content-Encoding") ? headers.get("Content-Length") : null;
+	const knownSize = rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : null;
+	const body = knownSize === null ? await response.arrayBuffer() : null;
+	const size = knownSize ?? body!.byteLength;
+	const start = first === "" ? Math.max(0, size - Number(last)) : Number(first);
+	const end = first === "" || last === "" ? size - 1 : Math.min(Number(last), size - 1);
+	if (start > end || start >= size) {
+		if (body === null) await response.body?.cancel();
+		return new Response(null, {
+			status: 416,
+			headers: { "Content-Range": `bytes */${size}`, "Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff" },
+		});
+	}
+	headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+	headers.set("Content-Length", String(end - start + 1));
+	if (head) {
+		if (body === null) await response.body?.cancel();
+		return new Response(null, { status: 206, headers });
+	}
+	if (body === null && start === 0 && end === size - 1) {
+		return new Response(response.body, { status: 206, headers });
+	}
+	const bytes = body ?? (await response.arrayBuffer());
+	return new Response(new Uint8Array(bytes, start, end - start + 1), { status: 206, headers });
+}
+
 // Omacloud in a browser: a page of static files that reads a person's storage from
 // their browser. Nothing of theirs comes here unless they ask (paid.ts: a
 // subscription): the Worker only hands out the page, under a policy that lets it load this site's own code and nothing else.
@@ -197,6 +244,7 @@ export default {
 			return new Response("Not found\n", { status: 404 });
 		}
 		if (req.method === "GET" || req.method === "HEAD") {
+			if (url.pathname === "/demo.mp4") return serveVideo(req, env);
 			// the site is what it's for: installing Omacloud, opening a person's files, and what that page loads
 			if (
 				url.pathname === "/" ||

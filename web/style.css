@@ -237,6 +237,16 @@ svg.line {
 .primary:hover {
 	opacity: 0.86;
 }
+#install-note {
+	margin: -0.5rem 0 0;
+	font: 0.75rem var(--mono);
+	letter-spacing: 0.01em;
+	color: var(--faint);
+	animation-delay: 0.3s;
+}
+#install-note code {
+	color: var(--soft);
+}
 
 /* the app, framed and matted like a print, with a mark off each corner */
 #shot {
@@ -269,12 +279,14 @@ svg.line {
 	background-repeat: no-repeat;
 	pointer-events: none;
 }
-#shot img {
+#shot img,
+#shot video {
 	display: block;
 	width: 100%;
 	height: auto;
 	border-radius: 2px;
 	box-shadow: 0 0 0 1px var(--line);
+	background: var(--ground);
 }
 
 /* what it costs, as the print's label */
@@ -321,11 +333,44 @@ svg.line {
 	line-height: 1.55;
 	color: var(--soft);
 }
-#highlights code {
+#highlights code,
+#compare code {
 	color: var(--ink);
 }
+#compare {
+	width: min(100% - 4rem, 58rem);
+	margin: 2.75rem auto 0;
+	padding-top: 2.25rem;
+	border-top: 1px solid var(--line);
+}
+#compare h2 {
+	margin: 0 0 1.25rem;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	letter-spacing: 0.02em;
+	color: var(--soft);
+}
+#compare dl {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 1.5rem 2rem;
+	margin: 0;
+}
+#compare dt {
+	margin-bottom: 0.35rem;
+	font-size: 0.875rem;
+	font-weight: 500;
+	color: var(--ink);
+}
+#compare dd {
+	margin: 0;
+	font-size: 0.8125rem;
+	line-height: 1.55;
+	color: var(--soft);
+}
 @media (max-width: 44rem) {
-	#highlights {
+	#highlights,
+	#compare dl {
 		grid-template-columns: 1fr;
 		gap: 1.25rem;
 	}

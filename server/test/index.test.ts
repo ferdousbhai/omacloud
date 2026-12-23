@@ -13,6 +13,7 @@ const assets = {
 		if (path === "/") return new Response("<!doctype html>", { headers: { "content-type": "text/html; charset=utf-8" } });
 		if (path === "/overview.png") return new Response("\x89PNG", { headers: { "content-type": "image/png" } });
 		if (path === "/og-card.png") return new Response("\x89PNG", { headers: { "content-type": "image/png" } });
+		if (path === "/demo.mp4") return new Response("0123456789", { headers: { "content-type": "video/mp4", "content-length": "10" } });
 		if (path === "/manifest.json") return new Response('{"name":"Omacloud"}', { headers: { "content-type": "application/manifest+json" } });
 		if (path === "/assets/app-abc123.js") return new Response("//", { headers: { "content-type": "text/javascript" } });
 		if (path === "/omacloud_web.wasm") return new Response("\0asm", { headers: { "content-type": "application/wasm" } });
@@ -66,7 +67,7 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const page = await get("/");
 	assert.equal(page.status, 200);
 	const csp = page.headers.get("content-security-policy") ?? "";
-	for (const part of ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "manifest-src 'self'", "connect-src 'self' https:", "frame-ancestors 'none'"]) {
+	for (const part of ["default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self'", "media-src 'self' blob:", "manifest-src 'self'", "connect-src 'self' https:", "frame-ancestors 'none'"]) {
 		assert.ok(csp.includes(part), part);
 	}
 	assert.doesNotMatch(csp, /'unsafe-inline'|'unsafe-eval'|\*/);
@@ -92,6 +93,23 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const manifest = await get("/manifest.json");
 	assert.equal(manifest.status, 200);
 	assert.equal(manifest.headers.get("x-content-type-options"), "nosniff");
+	// /demo.mp4 supports Safari byte ranges (206 Partial Content + 416)
+	const fullVideo = await get("/demo.mp4");
+	assert.equal(fullVideo.status, 200);
+	assert.equal(fullVideo.headers.get("accept-ranges"), "bytes");
+	assert.equal(fullVideo.headers.get("x-content-type-options"), "nosniff");
+	const rangeVideo = await worker.fetch(
+		new Request("https://omacloud.computer/demo.mp4", { headers: { Range: "bytes=2-5" } }) as never,
+		env,
+	);
+	assert.equal(rangeVideo.status, 206);
+	assert.equal(rangeVideo.headers.get("content-range"), "bytes 2-5/10");
+	assert.equal(await rangeVideo.text(), "2345");
+	const badRange = await worker.fetch(
+		new Request("https://omacloud.computer/demo.mp4", { headers: { Range: "bytes=20-25" } }) as never,
+		env,
+	);
+	assert.equal(badRange.status, 416);
 	// style hash pins only valid sha256 values, never 'unsafe-inline'
 	const hashedCsp = filesCsp("sha256-AbCdEf012345+/=");
 	assert.ok(hashedCsp.includes("style-src 'self' 'sha256-AbCdEf012345+/='"));

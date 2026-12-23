@@ -99,6 +99,7 @@ copyFileSync(wasmSrc, path.resolve(serverDir, ".generated/omacloud_web.wasm"));
 copyFileSync(path.resolve(webDir, "manifest.json"), path.join(outDir, "manifest.json"));
 copyFileSync(path.resolve(serverDir, "../docs/overview.png"), path.join(outDir, "overview.png"));
 copyFileSync(path.resolve(serverDir, "../docs/og-card.png"), path.join(outDir, "og-card.png"));
+copyFileSync(path.resolve(serverDir, "../docs/demo.mp4"), path.join(outDir, "demo.mp4"));
 
 const htmlPath = path.join(outDir, "index.html");
 let html = readFileSync(htmlPath, "utf8");

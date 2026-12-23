@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+	MCP_FREE_PREVIEW_CALLS,
 	type McpClientRow,
 	type McpCodeRow,
 	type McpPairingRow,
@@ -26,6 +27,7 @@ function memoryMcpStore(): {
 	const codes = new Map<string, McpCodeRow>();
 	const tokens = new Map<string, McpTokenRow>();
 	const pairings = new Map<string, McpPairingRow>();
+	const previewCalls = new Map<string, number>();
 	const store: McpStore = {
 		async getClient(id) {
 			return clients.get(id) ?? null;
@@ -100,6 +102,16 @@ function memoryMcpStore(): {
 			if (!row || row.status !== "ready") return null;
 			pairings.delete(id);
 			return row;
+		},
+		async getPreviewCalls(accountHash) {
+			return previewCalls.get(accountHash) ?? 0;
+		},
+		async consumePreviewCall(accountHash, limit) {
+			const current = previewCalls.get(accountHash) ?? 0;
+			if (current >= limit) return { allowed: false, used: current };
+			const next = current + 1;
+			previewCalls.set(accountHash, next);
+			return { allowed: true, used: next };
 		},
 	};
 	return { store, clients, codes, tokens, pairings };
@@ -978,7 +990,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 			return { pairCode, pollToken, csrf };
 		};
 
-		// 1. Free 1 GB hosted bucket is rejected with 402 + subscribe_url on /oauth/pair
+		// 1. Free 1 GB hosted bucket gets 20 free Phone AI preview calls (no card upfront)
 		const p1 = await startPair();
 		const freePair = await handleMcp(
 			deps,
@@ -988,12 +1000,99 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 				body: JSON.stringify({ code: p1.pairCode, credential: hostedCode }),
 			}),
 		);
-		assert.equal(freePair?.status, 402);
-		const freeErr = (await freePair!.json()) as { error: string; subscribe_url?: string };
-		assert.equal(freeErr.error, "subscription_required");
-		assert.equal(freeErr.subscribe_url, `https://omacloud.computer/subscribe/${subId}?plan=100gb`);
+		assert.equal(freePair?.status, 200);
+		const freePairBody = (await freePair!.json()) as { ok: boolean; preview_remaining?: number };
+		assert.equal(freePairBody.ok, true);
+		assert.equal(freePairBody.preview_remaining, MCP_FREE_PREVIEW_CALLS);
 
-		// 2. Unpaid /oauth/authorize POST renders error + 1-click trial link
+		const freePoll = await (
+			await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/pair/status", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ code: p1.pairCode, poll_token: p1.pollToken }),
+				}),
+			)
+		)!.json();
+		const freeCode = new URL((freePoll as { redirect: string }).redirect).searchParams.get("code")!;
+		const freeTokRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/token", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					grant_type: "authorization_code",
+					code: freeCode,
+					client_id: reg.client_id,
+					code_verifier: verifier,
+				}).toString(),
+			}),
+		);
+		const freeTok = (await freeTokRes!.json()) as { access_token: string; refresh_token: string };
+
+		// Non-tool calls (tools/list) do not burn preview quota
+		const freeList = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${freeTok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/list" }),
+			}),
+		);
+		assert.equal(freeList?.status, 200);
+
+		// Run all 20 preview tool calls; calls 18..20 include a soft remaining-calls note
+		for (let i = 1; i <= MCP_FREE_PREVIEW_CALLS; i++) {
+			const res = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/mcp", {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${freeTok.access_token}` },
+					body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+				}),
+			);
+			assert.equal(res?.status, 200);
+			const body = (await res!.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+			assert.equal(body.result.isError, false, `preview call ${i} should succeed`);
+			if (i <= MCP_FREE_PREVIEW_CALLS - 4) {
+				assert.doesNotMatch(body.result.content[0].text, /Omacloud preview:/);
+			} else if (i >= MCP_FREE_PREVIEW_CALLS - 2) {
+				assert.match(body.result.content[0].text, /Omacloud preview:/);
+			}
+		}
+
+		// 21st tool call hits the preview limit and links straight to the 14-day free trial
+		const overLimit = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${freeTok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+			}),
+		);
+		assert.equal(overLimit?.status, 200);
+		const overBody = (await overLimit!.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+		assert.equal(overBody.result.isError, true);
+		assert.match(overBody.result.content[0].text, /20 free hosted Phone AI preview calls/);
+		assert.ok(overBody.result.content[0].text.includes(`/subscribe/${subId}?plan=100gb`));
+
+		// Exhausted account cannot re-pair or authorize without upgrading (revoking/re-pairing does not reset counter)
+		const pExhausted = await startPair();
+		const exhaustedPair = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pExhausted.pairCode, credential: hostedCode }),
+			}),
+		);
+		assert.equal(exhaustedPair?.status, 402);
+		const exhaustedErr = (await exhaustedPair!.json()) as { error: string; subscribe_url?: string };
+		assert.equal(exhaustedErr.error, "subscription_required");
+		assert.equal(exhaustedErr.subscribe_url, `https://omacloud.computer/subscribe/${subId}?plan=100gb`);
+
+		// 2. Exhausted /oauth/authorize POST renders error + 1-click trial link
 		const authDeny = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/authorize", {
@@ -1007,7 +1106,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 					code_challenge: challenge,
 					code_challenge_method: "S256",
 					scope: "omacloud",
-					csrf: p1.csrf,
+					csrf: pExhausted.csrf,
 					credential: hostedCode,
 					decision: "allow",
 				}).toString(),
@@ -1018,7 +1117,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 		assert.match(denyHtml, /14-day free trial/);
 		assert.ok(denyHtml.includes(`/subscribe/${subId}?plan=100gb`));
 
-		// 3. /mcp/manage stays free even for unpaid accounts
+		// 3. /mcp/manage stays free even for exhausted/unpaid accounts
 		const managePage = await (await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage")))!.text();
 		const manageCode = managePage.match(/data-code="([A-Z0-9-]+)"/)?.[1]!;
 		const manageApprove = await handleMcp(
@@ -1031,14 +1130,27 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 		);
 		assert.equal(manageApprove?.status, 200);
 
-		// 4. Trialing 100gb hosted subscriber succeeds via bucket lookup (no Bearer header needed)
+		// 4. Upgrading to trialing 100gb unlocks the existing token immediately with zero re-pairing, AND allows new pairing
 		subscribers.set(subId, { id: subId, customer: "cus_1", subscription: "sub_1", status: "trialing", until: 1_801_209_600, plan: "100gb" });
+		const unlockedExisting = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${freeTok.access_token}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+			}),
+		);
+		assert.equal(unlockedExisting?.status, 200);
+		const unlockedBody = (await unlockedExisting!.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+		assert.equal(unlockedBody.result.isError, false);
+		assert.doesNotMatch(unlockedBody.result.content[0].text, /Omacloud preview:/);
+
 		const paidPair = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/pair", {
 				method: "POST",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ code: p1.pairCode, credential: hostedCode }),
+				body: JSON.stringify({ code: pExhausted.pairCode, credential: hostedCode }),
 			}),
 		);
 		assert.equal(paidPair?.status, 200);
@@ -1048,7 +1160,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 				new Request("https://omacloud.computer/oauth/pair/status", {
 					method: "POST",
 					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ code: p1.pairCode, poll_token: p1.pollToken }),
+					body: JSON.stringify({ code: pExhausted.pairCode, poll_token: pExhausted.pollToken }),
 				}),
 			)
 		)!.json();
