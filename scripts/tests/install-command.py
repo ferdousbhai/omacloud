@@ -98,6 +98,10 @@ for line in (f'curl -fsSL https://example.com/x {PIPE} sudo bash', f'curl -fsSL 
     for name in ('docs/setup.md', 'scripts/setup.sh', 'crates/omacloud/src/x.rs', 'web/x.html'):
         refused({**good, name: f'{line}\n'}, f'{name}:1 pipes into a shell')
 assert problems({**good, 'vendor/x/README.md': f'curl -fsSL https://example.com/x {PIPE} sh\n'}) == []
+# The website landing page alone may show the short omacloud.computer one-liner (README stays SHA-256 pinned),
+# while any other piped URL in web/index.html is still refused.
+assert problems({**good, 'web/index.html': f'<code>curl -fsSL https://omacloud.computer/install.sh {PIPE} sudo bash</code>\n'}) == []
+refused({**good, 'web/index.html': f'<code>curl -fsSL https://example.com/install.sh {PIPE} sudo bash</code>\n'}, 'web/index.html:1 pipes into a shell')
 print('a download piped into a shell anywhere else is refused: passed')
 
 # A file checked in the user's own folder, then run by a separate root shell, can change in between.

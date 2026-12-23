@@ -3621,7 +3621,7 @@ fn run(cli: Cli) -> Out {
                     say!(out, "  ~/{}", p.display());
                 }
             }
-            let packages = packages(
+            let packages = packages_from_disk(
                 &paths,
                 PackagesCmd::Restore {
                     from: from.clone(),
@@ -4243,6 +4243,10 @@ fn packages(paths: &Paths, action: PackagesCmd) -> Out {
     let mut e = engine(paths, &config)?;
     record_packages(paths, &config, &mut e, true);
     e.sync()?;
+    packages_from_disk(paths, action)
+}
+
+fn packages_from_disk(paths: &Paths, action: PackagesCmd) -> Out {
     let dir = paths.data.join("packages");
     let read = |device: &str| -> Result<(Vec<String>, Vec<String>)> {
         let mut comps = Path::new(device).components();

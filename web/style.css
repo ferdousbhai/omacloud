@@ -153,20 +153,15 @@ svg.line {
 	grid-template-columns: minmax(0, 1fr);
 	justify-items: center;
 	align-content: center;
-	gap: 1.5rem;
-	/* the app's top edge shows at the foot of the window */
-	min-height: min(84svh, 50rem);
-	padding: 3rem 1.5rem 5rem;
+	gap: 1.35rem;
+	padding: clamp(3rem, 7vh, 5.5rem) 1.5rem 2.75rem;
 	text-align: center;
-}
-#hero > * {
-	animation: rise 1.1s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
 #hero h1 {
 	margin: 0;
 	/* room for the last line's descenders, which the gradient is clipped to */
 	padding-bottom: 0.12em;
-	font-size: clamp(2.375rem, 7.4vw, 5.5rem);
+	font-size: clamp(2.375rem, 7.4vw, 5.25rem);
 	line-height: 1.02;
 	font-weight: 300;
 	letter-spacing: -0.045em;
@@ -177,25 +172,20 @@ svg.line {
 }
 .lede {
 	margin: 0;
+	max-width: 44rem;
 	font-size: 1.0625rem;
 	color: var(--soft);
-	animation-delay: 0.12s;
-}
-/* a narrow window breaks between the sentences, not inside one */
-.lede span {
-	white-space: nowrap;
 }
 #install {
 	display: flex;
 	align-items: center;
 	gap: 0.75rem;
-	width: min(100%, 35rem);
-	margin-top: 1rem;
+	width: min(100%, 38rem);
+	margin-top: 0.5rem;
 	padding: 0.3125rem 0.3125rem 0.3125rem 1.125rem;
 	background: var(--ground);
 	border: 1px solid var(--line-strong);
 	border-radius: 999px;
-	animation-delay: 0.24s;
 }
 #install::before {
 	content: "$";
@@ -210,16 +200,9 @@ svg.line {
 	text-align: left;
 	font-size: 0.8125rem;
 	line-height: 2.25rem;
-	color: var(--soft);
+	color: var(--ink);
 	cursor: pointer;
 	scrollbar-width: none;
-	/* the long command fades out instead of ending at a hard edge */
-	-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-	mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-	transition: color 0.15s;
-}
-#install:hover code {
-	color: var(--ink);
 }
 #install-copy,
 .primary {
@@ -242,10 +225,14 @@ svg.line {
 	font: 0.75rem var(--mono);
 	letter-spacing: 0.01em;
 	color: var(--faint);
-	animation-delay: 0.3s;
 }
-#install-note code {
+#install-note a {
 	color: var(--soft);
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+#install-note a:hover {
+	color: var(--ink);
 }
 
 /* the app, framed and matted like a print, with a mark off each corner */
@@ -260,7 +247,6 @@ svg.line {
 	box-shadow:
 		0 -1px 80px -20px rgba(122, 162, 247, 0.16),
 		0 60px 120px -40px #000;
-	animation: rise 1.4s 0.4s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
 #shot::before {
 	content: "";
@@ -289,27 +275,71 @@ svg.line {
 	background: var(--ground);
 }
 
-/* what it costs, as the print's label */
+/* pricing cards aligned to the 3-column grid */
 #plans {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: center;
-	gap: 0.625rem 2.75rem;
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 1rem;
 	width: min(100% - 4rem, 58rem);
-	margin: 3.25rem auto 0;
-	font: 0.75rem var(--mono);
-	letter-spacing: 0.02em;
-	color: var(--soft);
+	margin: 3rem auto 0;
 }
-#plans div {
+.plan {
+	padding: 1.25rem 1.35rem;
+	border-radius: 10px;
+	background: var(--side);
+	border: 1px solid var(--line);
 	display: flex;
-	gap: 0.75em;
+	flex-direction: column;
+	gap: 0.5rem;
 }
-#plans dt {
+.plan.featured {
+	border-color: rgba(122, 162, 247, 0.45);
+	background: linear-gradient(180deg, rgba(122, 162, 247, 0.08), var(--side) 55%);
+}
+.plan-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+.plan-name {
+	font-size: 0.875rem;
+	font-weight: 500;
 	color: var(--ink);
 }
-#plans dd {
-	margin: 0;
+.plan-badge {
+	font: 0.6875rem var(--mono);
+	padding: 0.15rem 0.45rem;
+	border-radius: 999px;
+	background: rgba(122, 162, 247, 0.16);
+	color: #b4c7ff;
+	white-space: nowrap;
+}
+.plan-price {
+	font: 500 1.5rem/1.1 var(--mono);
+	letter-spacing: -0.02em;
+	color: var(--ink);
+	font-variant-numeric: tabular-nums;
+}
+.plan-price span {
+	font-size: 0.8125rem;
+	font-weight: 400;
+	color: var(--soft);
+}
+.plan-price small {
+	margin-left: 0.5rem;
+	font-size: 0.75rem;
+	font-weight: 400;
+	color: var(--faint);
+}
+.plan p {
+	margin: 0.15rem 0 0;
+	font-size: 0.8125rem;
+	line-height: 1.5;
+	color: var(--soft);
+}
+.plan code {
+	color: var(--ink);
 }
 
 #highlights {
@@ -369,6 +399,7 @@ svg.line {
 	color: var(--soft);
 }
 @media (max-width: 44rem) {
+	#plans,
 	#highlights,
 	#compare dl {
 		grid-template-columns: 1fr;
@@ -544,12 +575,10 @@ svg.line {
 		justify-content: center;
 	}
 	#shot,
-	#plans {
+	#plans,
+	#highlights,
+	#compare {
 		width: calc(100% - 2.5rem);
-	}
-	#plans {
-		flex-direction: column;
-		align-items: center;
 	}
 }
 /* a phone zooms into a field whose text is smaller than this */
