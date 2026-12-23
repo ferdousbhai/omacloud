@@ -28,7 +28,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 REPO=omacloud
-RELEASE_TAG=v0.0.54
+RELEASE_TAG=v0.0.55
 PINNED_RELEASES=https://github.com/ferdousbhai/omacloud/releases/download/$RELEASE_TAG
 UPDATES_RELEASES=https://github.com/ferdousbhai/omacloud/releases/latest/download
 RELEASES=${OMACLOUD_RELEASES:-$PINNED_RELEASES}

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.55 (2026-12-23)
+
+- Fixed Padmé padding repack churn in vendored `rustic_core` prune, enabled `fast_repack` with 24h orphan/delete cleanup, and added configurable retention via `omacloud prefs --keep-days <N>`.
+- Synced shared `agent_skill.rs` progressive-disclosure references support, switched default branch references to `main`, and tightened README top-of-fold docs.
+- Pinned `install.sh` initial release fetch to `v0.0.55`.
+
 ## 0.0.54 (2026-12-22)
 
 - Added a 14-day free trial (first subscription, card upfront) on 100 GB ($3.99/mo or $39/yr) and 500 GB ($9.99/mo or $99/yr) plans, and bundled hosted 24/7 phone AI (`https://omacloud.computer/mcp`) into paid plans while keeping BYO storage sync, browser PWA, `/mcp/manage` revocation, and local `omacloud mcp` free and MIT-licensed.

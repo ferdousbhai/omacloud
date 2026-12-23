@@ -36,7 +36,7 @@ const ACCESS_TOKEN_TTL = 30 * 86_400; // 30 days
 const REFRESH_TOKEN_TTL = 180 * 86_400; // 180 days
 const CSRF_TTL = 900; // 15 minutes
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
-const MCP_SERVER_VERSION = "0.0.54";
+const MCP_SERVER_VERSION = "0.0.55";
 const MCP_PLAN_REQUIRED =
 	"Hosted remote MCP requires an active Omacloud plan (100 GB + 24/7 phone AI from $3.99/mo, 14-day free trial). Run `omacloud subscribe` to start your trial, or run `omacloud mcp` locally for free.";
 // Unambiguous 32-char alphabet (omits 0, 1, I, O) -> exact 5 bits per char, 40 bits for 8 chars.
