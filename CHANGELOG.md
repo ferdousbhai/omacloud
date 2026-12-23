@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.56 (2026-12-23)
+
+- Added settings-first `omacloud restore-machine` (`pull_settings_first`): restores Omarchy settings, themes, AI skills, Chromium/Wi-Fi merged config, and package lists before walking home folders, runs `pacman` right away (without a redundant second sync), and streams large home folders in the background via `omacloud.service`.
+- Added a Plan picker (`100 GB` or `500 GB` 14-day free trial with home folders ON by default, or `Free (1 GB)` with folders OFF) and a dismissible post-setup **Connect your AI** card in the GTK app.
+- Added 20 free hosted remote MCP preview calls on any account (`omacloud.computer/mcp`), updated `omacloud.computer` with a 30s demo walkthrough, one-line installer, pricing cards, and refreshed share card, and replaced `"phone AI"` wording with clear remote MCP copy across CLI, GTK app, Worker, and docs.
+- Pinned `install.sh` initial release fetch to `v0.0.56`.
+
 ## 0.0.55 (2026-12-23)
 
 - Fixed Padmé padding repack churn in vendored `rustic_core` prune, enabled `fast_repack` with 24h orphan/delete cleanup, and added configurable retention via `omacloud prefs --keep-days <N>`.

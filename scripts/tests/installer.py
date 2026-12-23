@@ -118,7 +118,7 @@ def check(architecture, omarchy_repo=False, omarchy_has_omacloud=False, earlier_
             assert f'[{database}]' in repo_conf.read_text()
             assert 'Server = https://github.com/ferdousbhai/omacloud/releases/latest/download\n' in repo_conf.read_text()
             assert conf.read_text().count(f'Include = {repo_conf}') == 1
-            assert f'releases/download/v0.0.55/{database}-signing-key.asc' in log.read_text()
+            assert f'releases/download/v0.0.56/{database}-signing-key.asc' in log.read_text()
             assert 'install omacloud' in log.read_text()
             assert 'omacloud skill install' not in log.read_text()
             assert 'Optional coding-agent skill: omacloud skill install' in result.stdout
@@ -377,7 +377,7 @@ def test_release_pin_and_opt_in_skill():
         result = subprocess.run(['bash', str(script), '--pin-release'], env=env, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
         repo_conf = (etc / 'pacman.d/omacloud.conf').read_text()
-        assert 'Server = https://github.com/ferdousbhai/omacloud/releases/download/v0.0.55\n' in repo_conf
+        assert 'Server = https://github.com/ferdousbhai/omacloud/releases/download/v0.0.56\n' in repo_conf
         assert 'omacloud skill install' not in log.read_text()
         assert 'Optional coding-agent skill: omacloud skill install' in result.stdout
         assert list(tmp.iterdir()) == []
