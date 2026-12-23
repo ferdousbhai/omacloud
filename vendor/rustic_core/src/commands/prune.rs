@@ -26,7 +26,7 @@ use crate::{
     },
     blob::{
         BlobId, BlobLocations, BlobType, BlobTypeMap, Initialize,
-        packer::{BlobCopier, CopyPackBlobs, PackSizer},
+        packer::{BlobCopier, CRYPTO_OVERHEAD, CopyPackBlobs, PackSizer, padme},
         tree::TreeStreamerOnce,
     },
     error::{ErrorKind, RusticError, RusticResult},
@@ -559,9 +559,14 @@ impl PrunePack {
         self.to_do = todo;
     }
 
-    /// Returns whether the pack is compressed
-    fn is_compressed(&self) -> bool {
-        self.blobs
+    /// Returns whether the pack is compressed (ignoring a trailing Padmé padding blob if `padding_only`).
+    fn is_compressed(&self, padding_only: bool) -> bool {
+        let len = if padding_only {
+            self.blobs.len().saturating_sub(1)
+        } else {
+            self.blobs.len()
+        };
+        self.blobs[..len]
             .iter()
             .all(|blob| blob.location.uncompressed_length.is_some())
     }
@@ -591,6 +596,8 @@ pub struct PrunePlan {
     repack_candidates: Vec<(PackInfo, EnumSet<PackStatus>, RepackReason, usize, usize)>,
     /// The index files
     index_files: Vec<PruneIndex>,
+    /// Unused bytes belonging strictly to live Padmé-padded packs' trailing padding blobs
+    padding_unused: u64,
     /// `prune` statistics
     pub stats: PruneStats,
 }
@@ -666,6 +673,7 @@ impl PrunePlan {
             existing_packs,
             repack_candidates: Vec::new(),
             index_files,
+            padding_unused: 0,
             stats: PruneStats::default(),
         }
     }
@@ -840,12 +848,19 @@ impl PrunePlan {
                     .enumerate()
                     .filter(|(_, p)| p.delete_mark == mark_case)
                 {
-                    let pi = PackInfo::from_pack(pack, &mut self.used_ids);
+                    let pi = PackInfo::from_pack(
+                        pack,
+                        &mut self.used_ids,
+                        pack_sizer[pack.blob_type].is_padding(),
+                    );
                     //update used/unused stats
                     self.stats.blobs[pi.blob_type].used += u64::from(pi.used_blobs);
                     self.stats.blobs[pi.blob_type].unused += u64::from(pi.unused_blobs);
                     self.stats.size[pi.blob_type].used += u64::from(pi.used_size);
                     self.stats.size[pi.blob_type].unused += u64::from(pi.unused_size);
+                    if !pack.delete_mark && pi.is_padding_only {
+                        self.padding_unused += u64::from(pi.unused_size);
+                    }
                     let mut status = EnumSet::empty();
 
                     // Various checks to determine if packs need to be kept
@@ -855,7 +870,7 @@ impl PrunePlan {
                     }
                     let keep_uncacheable = repack_cacheable_only && !pack.blob_type.is_cacheable();
 
-                    let to_compress = repack_uncompressed && !pack.is_compressed();
+                    let to_compress = repack_uncompressed && !pack.is_compressed(pi.is_padding_only);
                     if to_compress {
                         _ = status.insert(PackStatus::NotCompressed);
                     }
@@ -866,7 +881,8 @@ impl PrunePlan {
                     if pack_sizer[pack.blob_type].is_too_large(pack.size) {
                         _ = status.insert(PackStatus::TooLarge);
                     }
-                    match (pack.delete_mark, pi.used_blobs, pi.unused_blobs) {
+                    let effective_unused_blobs = if pi.is_padding_only { 0 } else { pi.unused_blobs };
+                    match (pack.delete_mark, pi.used_blobs, effective_unused_blobs) {
                         (false, 0, _) => {
                             // unused pack
                             self.stats.packs.unused += 1;
@@ -1018,8 +1034,13 @@ impl PrunePlan {
             let blob_type = pi.blob_type;
 
             let total_repack_size: u64 = repack_size.into_values().sum();
+            let effective_unused = self
+                .stats
+                .size_sum()
+                .unused_after_prune()
+                .saturating_sub(self.padding_unused);
             if total_repack_size + u64::from(pi.used_size) >= max_repack
-                || (self.stats.size_sum().unused_after_prune() < max_unused
+                || (effective_unused < max_unused
                     && repack_reason == RepackReason::PartlyUsed
                     && blob_type == BlobType::Data)
                 || (repack_reason == RepackReason::SizeMismatch && no_resize)
@@ -1465,6 +1486,8 @@ struct PackInfo {
     used_size: u32,
     /// The size of the unused blobs in the pack
     unused_size: u32,
+    /// Whether the sole unused blob is a trailing Padmé padding blob
+    is_padding_only: bool,
 }
 
 impl PartialOrd<Self> for PackInfo {
@@ -1493,13 +1516,18 @@ impl PackInfo {
     ///
     /// * `pack` - The `PrunePack` to create the `PackInfo` from
     /// * `used_ids` - The `BTreeMap` of used ids
-    fn from_pack(pack: &PrunePack, used_ids: &mut BTreeMap<BlobId, u8>) -> Self {
+    fn from_pack(
+        pack: &PrunePack,
+        used_ids: &mut BTreeMap<BlobId, u8>,
+        pack_padding: bool,
+    ) -> Self {
         let mut pi = Self {
             blob_type: pack.blob_type,
             used_blobs: 0,
             unused_blobs: 0,
             used_size: 0,
             unused_size: 0,
+            is_padding_only: false,
         };
 
         // We search all blobs in the pack for needed ones. We do this by already marking
@@ -1532,6 +1560,7 @@ impl PackInfo {
             false // continue with next blob
         });
 
+        let mut last_blob_unused = false;
         if let Some(first_needed) = first_needed {
             // The pack is actually needed.
             // We reprocess the blobs up to the first needed one and mark all blobs which are generally needed as used.
@@ -1549,11 +1578,15 @@ impl PackInfo {
                 }
             }
             // Then we process the remaining blobs and mark all blobs which are generally needed as used in this blob
-            for blob in &pack.blobs[first_needed + 1..] {
+            let last_idx = pack.blobs.len().saturating_sub(1);
+            for (offset, blob) in pack.blobs[first_needed + 1..].iter().enumerate() {
                 match used_ids.get_mut(&blob.id) {
                     None | Some(0) => {
                         pi.unused_size += blob.location.length;
                         pi.unused_blobs += 1;
+                        if first_needed + 1 + offset == last_idx {
+                            last_blob_unused = true;
+                        }
                     }
                     Some(count) => {
                         // blob is used in this pack
@@ -1562,6 +1595,22 @@ impl PackInfo {
                         *count = 0; // count = 0 indicates to other packs that the blob is not needed anymore.
                     }
                 }
+            }
+        }
+
+        if pack_padding
+            && pi.used_blobs >= 1
+            && pi.unused_blobs == 1
+            && last_blob_unused
+            && let Some(last) = pack.blobs.last()
+            && last.location.uncompressed_length.is_none()
+            && last.location.length >= CRYPTO_OVERHEAD
+        {
+            let pad_plain = last.location.length - CRYPTO_OVERHEAD;
+            if let Some(unpadded) = pack.size.checked_sub(pad_plain)
+                && padme(unpadded) == pack.size
+            {
+                pi.is_padding_only = true;
             }
         }
 

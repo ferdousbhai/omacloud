@@ -48,6 +48,8 @@ omacloud settings status
 omacloud deleted [--days 90]                                # deleted files with restorable version
 omacloud versions '<path>'                                  # oldest first; path relative to synced folder
 omacloud restore '<path>' --at N --to '/tmp/<file>.vN'      # always restore to separate path first
+omacloud prefs --keep-days 7                                # shorten daily tidy retention (default 30; 0 keeps latest only)
+omacloud compact --keep-days 0 --yes                        # drop older versions and prune unused packs immediately
 ```
 
 Show the restored copy first; overwrite live path only after owner confirmation (`--to '<path>' --yes`). Note: there is no global snapshot browser, and skipped folders are not local.

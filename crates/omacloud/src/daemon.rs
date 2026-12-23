@@ -275,6 +275,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     || c.repo != config.repo
                     || c.limits != config.limits
                     || c.notifications != config.notifications
+                    || c.keep_days != config.keep_days
                     || c.device != config.device
                     || c.folder != config.folder
                     || c.coordinator != config.coordinator
@@ -676,7 +677,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                     // the account does it)
                     if tidied_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600)) {
                         tidied_at = Some(Instant::now());
-                        if let Err(e) = engine.tidy(omacloud_core::VERSIONS_KEPT) {
+                        if let Err(e) = engine.tidy(config.versions_kept()) {
                             warn!("letting old versions go: {e:#}");
                         }
                         give_back_memory();

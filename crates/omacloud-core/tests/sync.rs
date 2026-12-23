@@ -4241,3 +4241,126 @@ fn warm_repo_reused_across_burst_pushes_and_trimmed_when_idle() -> Result<()> {
     assert_eq!(fs::read_to_string(da.join("burst/five.txt"))?, "5\n");
     Ok(())
 }
+
+fn list_repo_packs(repo_dir: &Path) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    let data = repo_dir.join("data");
+    for shard in fs::read_dir(&data).into_iter().flatten().flatten() {
+        if shard.path().is_dir() {
+            for entry in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    _ = out.insert(entry.file_name().to_string_lossy().into_owned(), meta.len());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_padme_size(len: u32) -> bool {
+    if len < 2 {
+        return true;
+    }
+    let e = len.ilog2();
+    let s = e.ilog2() + 1;
+    len.trailing_zeros() >= e - s
+}
+
+#[test]
+fn padded_packs_are_not_repacked_as_partly_used_and_fast_repack_keeps_padding() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    let repo_dir = PathBuf::from(&w.repo.repository);
+
+    // Push two files in one snapshot so they share a data pack, then delete one so the pack becomes genuinely partly used.
+    write(&da, "keep.txt", &"K".repeat(32_000));
+    write(&da, "drop.txt", &"D".repeat(32_000));
+    a.sync()?;
+    fs::remove_file(da.join("drop.txt"))?;
+    a.notice(["drop.txt".into()]);
+    a.sync()?;
+    b.sync()?;
+    assert!(!db.join("drop.txt").exists());
+    assert_eq!(fs::read_to_string(db.join("keep.txt"))?, "K".repeat(32_000));
+
+    // First compact drops the dead snapshot, fast-repacks the partly-used pack, and keeps every pack a Padmé size.
+    let dropped = a.compact(Duration::ZERO)?;
+    assert!(dropped >= 1);
+    let packs_after_first = list_repo_packs(&repo_dir);
+    assert!(!packs_after_first.is_empty());
+    for (id, &size) in &packs_after_first {
+        assert!(
+            is_padme_size(u32::try_from(size)?),
+            "pack {id} size {size} must remain a Padmé size after fast_repack"
+        );
+    }
+
+    // Second compact with nothing dead must not repack live padded Tree or Data packs.
+    assert_eq!(a.compact(Duration::ZERO)?, 0);
+    let packs_after_second = list_repo_packs(&repo_dir);
+    assert_eq!(
+        packs_after_second, packs_after_first,
+        "live Padmé-padded packs must not be repacked on repeat compact"
+    );
+
+    // Data remains readable and byte-identical on a fresh device after fast_repack.
+    let verify_dir = w.tmp.path().join("verify");
+    fs::create_dir_all(&verify_dir)?;
+    let mut c_world_setup = w.setup("a", verify_dir.clone(), Some(w.tmp.path().join("verify.state")));
+    c_world_setup.device = "a".into();
+    let mut verify = Engine::new(c_world_setup, Arc::clone(&w.coord) as Arc<dyn Coordinator>)?;
+    verify.sync()?;
+    assert_eq!(fs::read_to_string(verify_dir.join("keep.txt"))?, "K".repeat(32_000));
+    Ok(())
+}
+
+#[test]
+fn stale_unreferenced_orphan_snapshots_are_pruned_while_fresh_ones_stay() -> Result<()> {
+    use rustic_core::{
+        Credentials, Repository, RepositoryBackends, RepositoryOptions, SnapshotOptions, repofile::SnapshotFile,
+    };
+
+    let w = World::new(&["a"])?;
+    let mut a = w.engine("a")?;
+    let da = w.dir("a");
+    write(&da, "live.txt", "hello\n");
+    a.sync()?;
+
+    // Open the underlying restic repo directly to inject two unreferenced snapshots
+    // (simulating crashed pushes): one 25h old (stale orphan) and one fresh (in-flight push).
+    let rec = w.coord.epochs()?.into_iter().next().context("epoch 0")?;
+    let secret: omacloud_core::epoch::EpochSecret =
+        omacloud_core::epoch::open(&w.keys["a"], &rec.keys[&w.public("a")])?;
+    let be = RepositoryBackends::new(
+        omacloud_core::storage::open_backend(&w.repo.repository, &w.repo.options)?,
+        None,
+    );
+    let repo = Repository::new(&RepositoryOptions::default(), &be)?
+        .open(&Credentials::Masterkey(secret.key))?
+        .to_indexed()?;
+    let live_snap = repo.get_all_snapshots()?.into_iter().next().context("live snapshot")?;
+
+    let mut stale = SnapshotOptions::default().host(Some("crashed".into())).to_snapshot()?;
+    stale.tree = live_snap.tree;
+    stale.time = (rustic_core::jiff::Timestamp::now() - rustic_core::jiff::SignedDuration::from_hours(25))
+        .to_zoned(rustic_core::jiff::tz::TimeZone::UTC);
+    let stale_id = repo.save_snapshot(&stale)?;
+
+    let mut fresh: SnapshotFile = SnapshotOptions::default().host(Some("inflight".into())).to_snapshot()?;
+    fresh.tree = live_snap.tree;
+    let fresh_id = repo.save_snapshot(&fresh)?;
+
+    // Tidy with full 30-day retention still drops the >24h orphan while preserving the in-flight snapshot.
+    assert_eq!(a.tidy_at_once(omacloud_core::VERSIONS_KEPT)?, Some(1));
+    let remaining: BTreeSet<_> = repo.get_all_snapshots()?.into_iter().map(|s| s.id).collect();
+    assert!(remaining.contains(&live_snap.id), "live snapshot must stay");
+    assert!(!remaining.contains(&stale_id), "stale >24h orphan must be pruned");
+    assert!(
+        remaining.contains(&fresh_id),
+        "fresh <24h unreferenced snapshot must stay"
+    );
+    Ok(())
+}

@@ -100,6 +100,7 @@ def account(hosted=False, extra=None, patch=None):
             'bandwidth': '',
             'pause_on_battery_below': 20,
             'notifications': True,
+            'keep_days': 30,
             'bar': True,
             'skill': False,
         },
@@ -185,6 +186,9 @@ def change(a, call):
                     i += 2
                 elif rest[i] == '--notifications' and i + 1 < len(rest):
                     limits['notifications'] = rest[i + 1] == 'on'
+                    i += 2
+                elif rest[i] == '--keep-days' and i + 1 < len(rest):
+                    limits['keep_days'] = int(rest[i + 1])
                     i += 2
                 else:
                     i += 1

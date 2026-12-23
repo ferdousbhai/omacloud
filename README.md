@@ -164,6 +164,7 @@ Interactive prompts and confirmations require a TTY on stdin and stdout; otherwi
 ```toml
 # ~/.config/omacloud/config.toml (0600; holds storage credentials)
 notifications = true          # false disables desktop notifications
+# keep_days = 30              # version history window in days (0 keeps latest only)
 
 [limits]
 # bandwidth = "5MiB"          # average cap/sec (1s burst after idle)

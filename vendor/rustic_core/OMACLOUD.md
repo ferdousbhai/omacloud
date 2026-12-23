@@ -20,5 +20,10 @@ Changes of Omacloud's own, not meant for upstream:
   pariter's default of a thread per CPU with twice that buffered, which held
   about 110 MB per file while a pull wrote several big files at once.
 
+- `commands/prune.rs`: recognizes packs whose sole unused blob is a trailing
+  Padmé padding blob (exact `padme(pack.size - pad_plain) == pack.size`) as
+  fully used rather than `PartlyUsed`, so `tidy` and `compact` do not
+  repeatedly repack live padded tree or data packs.
+
 - `Cargo.toml`: `backon` uses `default-features = false, features = ["std-blocking-sleep"]`
   since `rustic_core` only calls `BlockingRetryable` (keeps `tokio` and `gloo-timers` out).

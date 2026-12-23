@@ -182,7 +182,7 @@ enum Cmd {
     Pause,
     /// Resume background syncing on this computer
     Resume,
-    /// Update sync preferences (bandwidth cap, battery pause threshold, notifications)
+    /// Update sync preferences (bandwidth cap, battery pause threshold, notifications, version history)
     Prefs {
         /// Transfer speed cap (e.g. "5MiB", "20MiB") or "none" for unlimited
         #[arg(long)]
@@ -193,6 +193,9 @@ enum Cmd {
         /// Desktop notifications ("on" or "off")
         #[arg(long)]
         notifications: Option<String>,
+        /// Days to keep earlier versions and deleted files (default 30; 0 keeps latest only)
+        #[arg(long)]
+        keep_days: Option<u32>,
     },
     /// List or resolve local file conflict copies (*.sync-conflict-*)
     Conflicts {
@@ -1059,6 +1062,10 @@ struct Config {
     /// need a choice, this device being removed
     #[serde(default = "yes")]
     notifications: bool,
+    /// Days to keep earlier versions and deleted files before daily tidy drops
+    /// them (default 30; 0 keeps only the latest version)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_days: Option<u32>,
     /// The folders of home that sync here. A config without them synced one
     /// folder whole, which Omacloud no longer does (`read_config`)
     folders: FolderChoice,
@@ -1899,6 +1906,14 @@ impl Config {
             .filter(|(_, c)| **c == choice)
             .map(|(p, _)| p.clone())
             .collect()
+    }
+
+    fn keep_days(&self) -> u32 {
+        self.keep_days.unwrap_or(omacloud_core::VERSIONS_KEPT_DAYS)
+    }
+
+    fn versions_kept(&self) -> Duration {
+        Duration::from_secs(u64::from(self.keep_days()) * 86_400)
     }
 }
 
@@ -3053,6 +3068,7 @@ fn run(cli: Cli) -> Out {
                 settings_skip: std::collections::BTreeSet::new(),
                 settings_files: BTreeMap::new(),
                 notifications: true,
+                keep_days: None,
                 folders,
                 coordination_bucket: target.coordination_bucket,
                 bucket_key_seq: 0,
@@ -3144,6 +3160,7 @@ fn run(cli: Cli) -> Out {
             bandwidth,
             battery,
             notifications,
+            keep_days,
         } => {
             let mut config = load(&paths)?;
             if let Some(bw) = bandwidth {
@@ -3172,12 +3189,16 @@ fn run(cli: Cli) -> Out {
                     _ => return Err(fail::usage("notifications must be on or off").into()),
                 }
             }
+            if let Some(days) = keep_days {
+                config.keep_days = (days != omacloud_core::VERSIONS_KEPT_DAYS).then_some(days);
+            }
             save(&paths, &config)?;
             Ok(Response::new(
                 json!({
                     "bandwidth": config.limits.bandwidth,
                     "pause_on_battery_below": config.limits.pause_on_battery_below,
                     "notifications": config.notifications,
+                    "keep_days": config.keep_days(),
                 }),
                 "preferences saved",
             ))
@@ -5455,6 +5476,7 @@ fn build_limits_json(config: &Config) -> Value {
         "bandwidth": config.limits.bandwidth,
         "pause_on_battery_below": config.limits.pause_on_battery_below,
         "notifications": config.notifications,
+        "keep_days": config.keep_days(),
         "bar": bar::is_shown(&Paths::config_home()),
         "skill": skill_installed,
     })

@@ -1524,3 +1524,26 @@ fn status_scopes_and_daemon_cached_status() {
         "status-cache.json should be removed on clean exit"
     );
 }
+
+#[test]
+fn prefs_keep_days_persists_and_surfaces_in_status() {
+    let h = Home::new();
+    h.create();
+
+    let status = json(&h.run("a", &["status"]))["data"].clone();
+    assert_eq!(status["limits"]["keep_days"], 30);
+
+    let prefs = json(&h.run("a", &["prefs", "--keep-days", "7"]))["data"].clone();
+    assert_eq!(prefs["keep_days"], 7);
+    let toml = std::fs::read_to_string(h.path("a.toml")).unwrap();
+    assert!(toml.contains("keep_days = 7"), "{toml}");
+
+    let status = json(&h.run("a", &["status"]))["data"].clone();
+    assert_eq!(status["limits"]["keep_days"], 7);
+
+    // Resetting back to default (30) removes the explicit override cleanly.
+    let prefs = json(&h.run("a", &["prefs", "--keep-days", "30"]))["data"].clone();
+    assert_eq!(prefs["keep_days"], 30);
+    let toml = std::fs::read_to_string(h.path("a.toml")).unwrap();
+    assert!(!toml.contains("keep_days"), "{toml}");
+}

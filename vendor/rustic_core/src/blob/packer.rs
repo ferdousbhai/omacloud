@@ -143,6 +143,12 @@ impl PackSizer {
         self
     }
 
+    /// Whether finished packs are padded to a Padmé size.
+    #[must_use]
+    pub(crate) const fn is_padding(&self) -> bool {
+        self.padding
+    }
+
     /// Computes the size of the pack file.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
@@ -1133,7 +1139,7 @@ mod tests {
 }
 
 /// Encryption overhead of one blob: 16 byte IV plus 16 byte MAC.
-const CRYPTO_OVERHEAD: u32 = 32;
+pub(crate) const CRYPTO_OVERHEAD: u32 = 32;
 
 /// Padmé (Nikitin et al., PETS 2019): round `len` up so that only the top
 /// `floor(log2(log2(len))) + 1` bits of the size vary. Overhead is at most 12%,

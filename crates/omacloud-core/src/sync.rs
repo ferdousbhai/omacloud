@@ -140,6 +140,10 @@ const TIDIER_ACTIVE: Duration = Duration::from_secs(48 * 3600);
 /// recently (e.g., woke briefly without finishing tidy, or runs an older binary).
 const TIDIER_OVERDUE: Duration = Duration::from_secs(72 * 3600);
 
+/// Orphan snapshots (no head names them, e.g. from a crashed push) older than
+/// this are dropped on tidy/compact; younger ones stay in case a push is in flight.
+const ORPHAN_SNAPSHOT_GRACE: Duration = Duration::from_secs(24 * 3600);
+
 /// Orphaned heads (snapshot already gone, safe to drop) threshold at which
 /// any member cleans them from coordination even when it isn't the elected tidier.
 const OVERDUE_ORPHAN_HEADS: usize = 500;
@@ -3532,7 +3536,15 @@ impl Engine {
             })
             .collect();
         let thin = thinned(&dated, now.as_second(), cutoff.as_second());
-        let tidier_overdue = has_overdue_snapshots(&snap_times, &old, &thin, &standing, now, keep)?;
+        let orphan_cutoff = now - jiff::SignedDuration::try_from(ORPHAN_SNAPSHOT_GRACE)?;
+        let orphans: BTreeSet<String> = snaps
+            .iter()
+            .filter_map(|s| {
+                let id = snapshot_hex(&s.id);
+                (!place.contains_key(&id) && s.time.timestamp() < orphan_cutoff).then_some(id)
+            })
+            .collect();
+        let tidier_overdue = has_overdue_snapshots(&snap_times, &old, &thin, &orphans, &standing, now, keep)?;
         if !force_here && tidier != Some(&me) && !tidier_overdue {
             // the tidier deletes the heads of versions gone; this history
             // lets them go too, and clears a large orphan backlog left behind
@@ -3550,7 +3562,7 @@ impl Engine {
             .iter()
             .filter(|s| {
                 let id = snapshot_hex(&s.id);
-                (old.contains(&id) || thin.contains(&id)) && !standing.contains(&id)
+                (old.contains(&id) || thin.contains(&id) || orphans.contains(&id)) && !standing.contains(&id)
             })
             .map(|s| s.id)
             .collect();
@@ -3571,17 +3583,22 @@ impl Engine {
         if !forgotten.is_empty() {
             self.forget_heads_chunked(&forgotten);
         }
-        // packs written in the last day may be a push still underway; packs
-        // marked for deletion wait a week, for a computer reusing their data
+        // Packs written in the last day may belong to a push still underway;
+        // marked packs wait one day before deletion so active peers' cached
+        // indexes stay valid. `fast_repack` copies ciphertext directly without
+        // decrypt/re-encrypt, and Padmé-padded packs are freshly padded on save.
         let repo = if gone.is_empty() { repo } else { self.open_repo()? };
         let opts = if at_once {
             PruneOptions::default()
                 .instant_delete(true)
+                .fast_repack(true)
                 .max_unused(LimitOption::Percentage(0))
+                .max_repack(LimitOption::Unlimited)
         } else {
             PruneOptions::default()
+                .fast_repack(true)
                 .keep_pack(jiff::Span::new().hours(24))
-                .keep_delete(jiff::Span::new().hours(7 * 24))
+                .keep_delete(jiff::Span::new().hours(24))
         };
         let plan = repo.prune_plan(&opts)?;
         repo.prune(&opts, plan)?;
@@ -4841,7 +4858,8 @@ impl Engine {
             .to_snapshot()?;
         snap.tree = tree;
         snap.paths = self.folder.to_string_lossy().parse()?;
-        let id = snapshot_hex(&repo.save_snapshot(&snap)?);
+        let snap_id = repo.save_snapshot(&snap)?;
+        let id = snapshot_hex(&snap_id);
 
         let head = Head::next_in(
             &self.signing,
@@ -4852,6 +4870,9 @@ impl Engine {
         );
         if !self.coord.append(&head)? {
             debug!("head {} taken by another device, retrying", head.seq);
+            if let Err(e) = repo.delete_snapshots(&[snap_id]) {
+                debug!("removing superseded snapshot {id}: {e:#}");
+            }
             return Ok(None);
         }
         self.accept_own_head(&head)?;
@@ -6300,6 +6321,7 @@ fn has_overdue_snapshots(
     snap_times: &BTreeMap<String, Timestamp>,
     old: &BTreeSet<String>,
     thin: &BTreeSet<String>,
+    orphans: &BTreeSet<String>,
     standing: &BTreeSet<String>,
     now: Timestamp,
     keep: Duration,
@@ -6308,9 +6330,9 @@ fn has_overdue_snapshots(
         return Ok(false);
     }
     let overdue_cutoff = now - jiff::SignedDuration::try_from(TIDIER_OVERDUE)?;
-    Ok(snap_times
-        .iter()
-        .any(|(id, &t)| t < overdue_cutoff && (old.contains(id) || thin.contains(id)) && !standing.contains(id)))
+    Ok(snap_times.iter().any(|(id, &t)| {
+        t < overdue_cutoff && (old.contains(id) || thin.contains(id) || orphans.contains(id)) && !standing.contains(id)
+    }))
 }
 
 #[cfg(test)]
@@ -6371,10 +6393,12 @@ mod tests {
             ("s-71h".to_string(), hours_ago(71)),
             ("s-73h".to_string(), hours_ago(73)),
         ]);
+        let orphans = BTreeSet::new();
         assert!(!has_overdue_snapshots(
             &snap_times,
             &old,
             &thin,
+            &orphans,
             &BTreeSet::new(),
             now,
             Duration::ZERO
@@ -6383,6 +6407,7 @@ mod tests {
             &snap_times,
             &old,
             &thin,
+            &orphans,
             &BTreeSet::new(),
             now,
             crate::VERSIONS_KEPT
@@ -6393,6 +6418,7 @@ mod tests {
             &snap_times,
             &old,
             &thin,
+            &orphans,
             &standing,
             now,
             crate::VERSIONS_KEPT
