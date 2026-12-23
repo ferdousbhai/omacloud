@@ -22,8 +22,8 @@ retry() { # seconds command...
   done
   return 1
 }
-source_commit=$(retry 60 gh api "repos/$repository/commits/master" --jq .sha)
-# CI runs only when a release starts it: build master's commit now unless a run is named.
+source_commit=$(retry 60 gh api "repos/$repository/commits/main" --jq .sha)
+# CI runs only when a release starts it: build main's commit now unless a run is named.
 run=${2:-}
 if [[ -z $run ]]; then
   # the run dispatched now, not an earlier one for the same commit
@@ -32,7 +32,7 @@ if [[ -z $run ]]; then
       --limit 1 --json databaseId --jq '.[0].databaseId // empty'
   }
   before=$(newest)
-  gh workflow run ci.yml --repo "$repository" --ref master
+  gh workflow run ci.yml --repo "$repository" --ref main
   for _ in $(seq 1 30); do
     run=$(newest)
     [[ -n $run && $run != "$before" ]] && break
@@ -40,14 +40,14 @@ if [[ -z $run ]]; then
     sleep 5
   done
 fi
-[[ $run =~ ^[0-9]+$ ]] || { echo "No CI run started for master; run this command again." >&2; exit 1; }
+[[ $run =~ ^[0-9]+$ ]] || { echo "No CI run started for main; run this command again." >&2; exit 1; }
 echo "Waiting for CI run $run"
 gh run watch "$run" --repo "$repository" --exit-status >/dev/null || true
 # Only a run started this way will do: a push's run checks what the push changed (bin/check --changed) and builds
 # no packages, and this one runs every check.
 run_info=$(retry 60 gh run view "$run" --repo "$repository" --json event,headBranch,headSha,status,conclusion --jq '[.event,.headBranch,.headSha,.status,.conclusion] | @tsv')
-[[ $run_info == $'workflow_dispatch\tmaster\t'"$source_commit"$'\tcompleted\tsuccess' ]] \
-  || { echo "The run must be a successful CI build of the current master commit." >&2; exit 1; }
+[[ $run_info == $'workflow_dispatch\tmain\t'"$source_commit"$'\tcompleted\tsuccess' ]] \
+  || { echo "The run must be a successful CI build of the current main commit." >&2; exit 1; }
 
 mkdir -p dist
 staging=$(mktemp -d "$PWD/dist/release-$version.XXXXXX")
@@ -60,7 +60,7 @@ for path in Cargo.toml CHANGELOG.md install.sh README.md; do
 done
 version_re=${version//./\\.}
 grep -qxF "version = \"$version\"" "$staging/Cargo.toml" \
-  || { echo "The requested version does not match master." >&2; exit 1; }
+  || { echo "The requested version does not match main." >&2; exit 1; }
 grep -q "^## ${version_re}\([ (]\|$\)" "$staging/CHANGELOG.md" \
   || { echo "The changelog does not contain $version." >&2; exit 1; }
 # The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
@@ -153,10 +153,10 @@ sudo bash -c 'f=\$(mktemp) && trap "rm -f \$f" EXIT &&
   echo "$(sha256sum "$staging/install.sh" | cut -d' ' -f1)  \$f" | sha256sum -c && bash "\$f"'
 \`\`\`
 NOTES
-# Recheck master after download/signing so a concurrent change cannot be
+# Recheck main after download/signing so a concurrent change cannot be
 # mistaken for the tested source. No release exists until this point.
-[[ $(retry 60 gh api "repos/$repository/commits/master" --jq .sha) == "$source_commit" ]] \
-  || { echo "Master moved; use its new successful CI build before publishing." >&2; exit 1; }
+[[ $(retry 60 gh api "repos/$repository/commits/main" --jq .sha) == "$source_commit" ]] \
+  || { echo "Main moved; use its new successful CI build before publishing." >&2; exit 1; }
 gh release create "v$version" "$assets/"* --repo "$repository" --target "$source_commit" \
   --title "Omacloud $version" --notes-file "$staging/notes.md" --latest
 echo "Published v$version; watch the Release verification workflow."

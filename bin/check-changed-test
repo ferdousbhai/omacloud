@@ -135,7 +135,7 @@ done < <(grep -rnoE --include='*.rs' 'include_(str|bytes)!\(\s*"[^"]+"' crates |
 
 # A release publishes only what a run started by hand built (scripts/release-ci.sh), and such a run is a full one:
 # the workflow hands --changed to bin/check for a push alone.
-grep -qF 'workflow_dispatch\tmaster' scripts/release-ci.sh \
+grep -qF 'workflow_dispatch\tmain' scripts/release-ci.sh \
   || { echo "changed: scripts/release-ci.sh no longer asks for a run started by workflow_dispatch" >&2; failed=1; }
 passes=$(grep -v '^ *#' .github/workflows/ci.yml | grep -- '--changed' || true)
 [[ -n $passes ]] \
@@ -157,7 +157,7 @@ since() { # what should run, what this case is, then bin/check's arguments after
   got=$(ran "$said")
   [[ $got == "$want" && $said != *"exit "* ]] || { echo "changed: $what: runs '$got', not '$want': $said" >&2; failed=1; }
 }
-git init -q -b master "$work"
+git init -q -b main "$work"
 mkdir -p "$work/bin" "$work/docs" "$work/server"
 cp bin/check bin/check-changed "$work/bin/"
 echo one >"$work/docs/a.md"
@@ -181,9 +181,9 @@ since server "a commit under server/" "$first"
 since server "the same, from the commit before it" "$second"
 CHECK_ALL=1 since everything "CHECK_ALL=1" "$first"
 # The base is by default where the branch left the remote's.
-g update-ref refs/remotes/origin/master "$second"
+g update-ref refs/remotes/origin/main "$second"
 since server "the remote's branch as the base"
-g update-ref -d refs/remotes/origin/master
+g update-ref -d refs/remotes/origin/main
 # A base that isn't here, as in a shallow clone or a branch pushed for the first time.
 since everything "a base of zeros" 0000000000000000000000000000000000000000
 since everything "a base this clone doesn't have" 1234567890123456789012345678901234567890
@@ -193,7 +193,7 @@ echo aside >"$work/docs/b.md"
 g add -A
 g commit -qm aside
 aside=$(g rev-parse HEAD)
-g checkout -q master
+g checkout -q main
 since everything "a base on another branch" "$aside"
 # Commits that leave nothing changed don't read as nothing to check.
 g revert --no-edit HEAD >/dev/null

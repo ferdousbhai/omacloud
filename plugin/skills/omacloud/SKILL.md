@@ -54,7 +54,7 @@ Show the restored copy first; overwrite live path only after owner confirmation 
 
 ## Setup (only when requested)
 
-Agree on device name, folders, and settings sync first (`init` enables settings sync unless `--no-settings`). See [docs/providers.md](https://github.com/ferdousbhai/omacloud/blob/master/docs/providers.md).
+Agree on device name, folders, and settings sync first (`init` enables settings sync unless `--no-settings`). See [docs/providers.md](https://github.com/ferdousbhai/omacloud/blob/main/docs/providers.md).
 
 - **Hosted at Omacloud (1 GB free; 100 GB $3.99/mo or $39/yr, 500 GB $9.99/mo or $99/yr — 14-day free trial, includes 24/7 hosted phone AI):** owner runs `omacloud init --provider omacloud` (or `--plan 100gb|500gb` with optional `--yearly`; upgrade later with `omacloud subscribe --plan ... [--yearly]`). Warn before subscribing that accounts > 1 GB are deleted on cancellation.
 - **Google Drive / Dropbox:** owner runs `omacloud init --provider gdrive` or `--provider dropbox` and authorizes in browser. Env overrides: `OMACLOUD_GDRIVE_CLIENT_ID`, `OMACLOUD_GDRIVE_CLIENT_SECRET`, `OMACLOUD_GDRIVE_REFRESH_TOKEN`, `OMACLOUD_DROPBOX_REFRESH_TOKEN`.

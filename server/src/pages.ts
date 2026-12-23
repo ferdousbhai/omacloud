@@ -249,13 +249,13 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 
 ## Docs
 
-- [README](${repo}/blob/master/README.md): install, setup, what syncs, versions and configuration
-- [How Omacloud works](${repo}/blob/master/docs/design.md): the encryption, device approval and threat model
-- [Changelog](${repo}/blob/master/CHANGELOG.md): what each release changed
+- [README](${repo}/blob/main/README.md): install, setup, what syncs, versions and configuration
+- [How Omacloud works](${repo}/blob/main/docs/design.md): the encryption, device approval and threat model
+- [Changelog](${repo}/blob/main/CHANGELOG.md): what each release changed
 
 ## Command line
 
-- [omacloud CLI](${repo}/blob/master/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. Includes \`pause\` / \`resume\`, \`prefs\`, \`conflicts\`, \`compact\`, \`sign-out\`, \`versions\` / \`deleted\` / \`restore\`, and \`mcp\` (\`mcp approve\` / \`mcp code\` for hosted remote MCP, plus local Streamable HTTP + OAuth 2.1 MCP server). When output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print or approve secrets run only on a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\`, \`init\` (the recovery code of a new account), \`mcp approve\`, \`mcp code\`, \`mcp init\` (without \`--pair-only\`), \`mcp pair\`, and \`mcp token\`. Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
+- [omacloud CLI](${repo}/blob/main/README.md): \`omacloud --help\` lists all commands, and \`omacloud status\` reports the state. Includes \`pause\` / \`resume\`, \`prefs\`, \`conflicts\`, \`compact\`, \`sign-out\`, \`versions\` / \`deleted\` / \`restore\`, and \`mcp\` (\`mcp approve\` / \`mcp code\` for hosted remote MCP, plus local Streamable HTTP + OAuth 2.1 MCP server). When output is piped, each command prints a JSON envelope ({ok, data, summary}) on stdout and exits 0. \`--quiet\` prints the data only. A failure exits 1 and prints {ok: false, error: {code, kind, message, hint}} on one line of stderr. The kind is usage, setup, not_found, unavailable or error. Commands that print or approve secrets run only on a terminal: \`join-code\`, \`web-code\`, \`web-link\`, \`export\`, \`init\` (the recovery code of a new account), \`mcp approve\`, \`mcp code\`, \`mcp init\` (without \`--pair-only\`), \`mcp pair\`, and \`mcp token\`. Secrets come from a prompt or from environment variables, never from arguments: OMACLOUD_RECOVERY_CODE, OMACLOUD_JOIN_CODE, OMACLOUD_SECRET_ACCESS_KEY, OMACLOUD_DROPBOX_REFRESH_TOKEN, OMACLOUD_DROPBOX_AUTH_CODE, OMACLOUD_GDRIVE_CLIENT_ID, OMACLOUD_GDRIVE_CLIENT_SECRET, OMACLOUD_GDRIVE_REFRESH_TOKEN
 - [Remote AI access via MCP](${site}/mcp): included with Omacloud 100 GB ($3.99/mo) and 500 GB ($9.99/mo) plans (14-day free trial). Add \`${site}/mcp\` directly in Gemini (web and Android/iOS mobile), Claude (web and mobile), Codex, or ChatGPT over OAuth 2.1 + PKCE + Dynamic Client Registration + CIMD. Works 24/7 directly against R2, Dropbox, Google Drive, or S3 even when all computers are offline: approve the 8-character code shown in your browser with \`omacloud mcp approve <CODE>\` or the Omacloud desktop app's Connect AI dialog (read + signed inbox writes), or paste a 28-character recovery code when away from your computer (reads on Storage at Omacloud). Vault credentials are split-key encrypted inside the AI app's OAuth token and never stored at rest in D1; revoke anytime for free at \`${site}/mcp/manage\`. For free self-hosted remote AI (and strict zero-server-decryption even in memory plus local Recall OCR search), run \`omacloud mcp init --pair-only --enable\` locally behind your own HTTPS tunnel (\`tailscale funnel\` or \`cloudflared tunnel\`).
 
 ## Site
@@ -267,7 +267,7 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 ## Optional
 
 - [Source](${repo}): MIT licensed Rust (sync engine, CLI, GTK app) and the Cloudflare Worker behind this site
-- [Contributing](${repo}/blob/master/CONTRIBUTING.md): building, testing and releases
+- [Contributing](${repo}/blob/main/CONTRIBUTING.md): building, testing and releases
 `,
 		{ headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300" } },
 	);

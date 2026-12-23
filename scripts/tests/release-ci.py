@@ -62,10 +62,10 @@ if args[0] == 'api':
         number = 1 if name.endswith('x86_64') else 2
         print(number, (root / f'artifact-{number}.zip').stat().st_size)
     elif '/commits/' in args[1]:
-        count = root / 'master-reads'
+        count = root / 'main-reads'
         value = int(count.read_text()) if count.exists() else 0
         count.write_text(str(value + 1))
-        print(('b' if os.environ['FAILURE'] == 'master-moved' and value else 'a') * 40)
+        print(('b' if os.environ['FAILURE'] == 'main-moved' and value else 'a') * 40)
     else:
         path = args[1].split('/contents/')[1].split('?')[0]
         data = (root / path).read_bytes()
@@ -78,7 +78,7 @@ elif args[:2] == ['run', 'list']: print('123' if (root / 'dispatched').exists() 
 elif args[:2] == ['run', 'watch']: sys.exit(1 if os.environ['FAILURE'] == 'ci' else 0)
 elif args[:2] == ['run', 'view']:
     conclusion = 'failure' if os.environ['FAILURE'] == 'ci' else 'success'
-    print('workflow_dispatch\\tmaster\\t' + 'a' * 40 + '\\tcompleted\\t' + conclusion)
+    print('workflow_dispatch\\tmain\\t' + 'a' * 40 + '\\tcompleted\\t' + conclusion)
 elif args[:2] == ['auth', 'token']: print('test-token')
 ''',
             'curl': '''#!/usr/bin/python3
@@ -161,6 +161,6 @@ done
         print(f'{failure or "success"}: passed')
 
 
-for failure in ('', 'flaky', 'ci', 'manifest', 'metadata', 'signing', 'signature', 'database', 'master-moved', 'no-uid',
+for failure in ('', 'flaky', 'ci', 'manifest', 'metadata', 'signing', 'signature', 'database', 'main-moved', 'no-uid',
                 'readme-pin', 'pinned-same'):
     check(failure)

@@ -45,13 +45,13 @@ cd server && npm ci && npm run check                         # Worker types + te
 
 ## Releases
 
-1. Commit `Release X.Y.Z` to `master`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, and rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`.
+1. Commit `Release X.Y.Z` to `main`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, and rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`.
 2. If `install.sh` changed, update its pinned version and SHA-256 across all pages (`README.md`, `plugin/skills/omacloud/SKILL.md`, `web/index.html`, `server/src/pages.ts`). `bin/check-install-command` verifies tagged pins against that tag's `install.sh` and untagged pins against the working tree, and forbids piping downloads into a shell anywhere outside `vendor/`.
 3. With the local GPG signing key imported (never leaves the host), run:
    ```sh
    scripts/release-ci.sh <version> [successful-ci-run-id]
    ```
-   Requires `gh`, `curl`, `unzip`, `gpg`, `repo-add`, `bsdtar`, `python3`. Dispatches full `workflow_dispatch` CI on `master`, downloads native `x86_64`/`aarch64` packages, verifies provenance, signs packages and repo DBs, publishes the GitHub release, triggers `.github/workflows/release-verification.yml` (confirmed post-install defects delete the release/tag; infra/installer failures keep them), and runs `scripts/omarchy-pkgs.sh <version>` (updates `omacom/omarchy-pkgs#778` while open, or opens a PR only when the recipe changes beyond `pkgver`/`sha256sums`; supports `--dry-run`). Do not push to `master` while releasing.
+   Requires `gh`, `curl`, `unzip`, `gpg`, `repo-add`, `bsdtar`, `python3`. Dispatches full `workflow_dispatch` CI on `main`, downloads native `x86_64`/`aarch64` packages, verifies provenance, signs packages and repo DBs, publishes the GitHub release, triggers `.github/workflows/release-verification.yml` (confirmed post-install defects delete the release/tag; infra/installer failures keep them), and runs `scripts/omarchy-pkgs.sh <version>` (updates `omacom/omarchy-pkgs#778` while open, or opens a PR only when the recipe changes beyond `pkgver`/`sha256sums`; supports `--dry-run`). Do not push to `main` while releasing.
 
 ### Local package build and verification
 

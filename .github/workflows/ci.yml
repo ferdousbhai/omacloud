@@ -1,6 +1,6 @@
 name: ci
 
-# A push to master runs the checks its changes reach (bin/check --changed, against the push before it; what that
+# A push to main runs the checks its changes reach (bin/check --changed, against the push before it; what that
 # can't tell is everything), and the summary says which were left out. Everything runs each night, on any other
 # push, and when the workflow is started by hand: a release (scripts/release-ci.sh) starts it itself and takes no
 # other run, and then it also tests on a native ARM runner and builds the packages.
@@ -50,7 +50,7 @@ jobs:
           fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
         env:
-          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
+          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('--changed {0}', github.event.before) || '' }}
       # Hybrid cache: rust-cache keeps warm pushes ~3 min (skipping proc-macros and build scripts), while R2 sccache
       # rescues cold misses when dependencies or Arch's rustc bump.
       - uses: Swatinem/rust-cache@v2
@@ -85,7 +85,7 @@ jobs:
         env:
           CF_SEND_TELEMETRY: "false"
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
-          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && format('--changed {0}', github.event.before) || '' }}
+          CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('--changed {0}', github.event.before) || '' }}
 
   arm:
     if: github.event_name == 'workflow_dispatch'
