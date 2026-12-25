@@ -371,16 +371,24 @@ fn a_machine_error_is_one_json_document_and_text_goes_to_stderr() {
     assert_eq!(stdout(&text), "");
     let err = stderr(&text);
     assert!(err.starts_with("error: this computer isn't set up"), "{err}");
-    assert!(err.contains("\nhint: run `omacloud init`"), "{err}");
+    assert!(err.contains("\nhint: Try: omacloud init"), "{err}");
 }
 
 #[test]
 fn usage_errors_follow_the_contract() {
     let h = Home::new();
     let e = machine_error(&h.run("a", &["no-such-command"]), "usage", "usage");
-    assert_eq!(e["hint"], "run `omacloud --help`");
-    machine_error(&h.run("a", &["folders", "add", "--json"]), "usage", "usage");
-    machine_error(&h.run("a", &["restore", "x", "--at", "many"]), "usage", "usage");
+    assert_eq!(e["hint"], "Try: omacloud --help");
+    let e_add = machine_error(&h.run("a", &["folders", "add", "--json"]), "usage", "usage");
+    assert!(
+        e_add["hint"].as_str().unwrap().contains("omacloud folders add"),
+        "{e_add}"
+    );
+    let e_rest = machine_error(&h.run("a", &["restore", "x", "--at", "many"]), "usage", "usage");
+    assert!(
+        e_rest["hint"].as_str().unwrap().contains("omacloud restore --help"),
+        "{e_rest}"
+    );
     // a folder of home is a name directly in it, as `folders add` takes
     let (repo, coord) = (h.path("repo"), h.path("coord"));
     let mut bad = h.cmd("a", &["init", "--folders", "Documents,.ssh"]);
@@ -490,7 +498,10 @@ fn failures_exit_1_and_their_kind_says_what_went_wrong() {
         "confirmation_required",
         "usage",
     );
-    assert_eq!(e["hint"], "pass --yes");
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("Try: omacloud devices revoke"), "{e}");
+    assert!(hint.contains("--rotate --yes"), "{e}");
     // not_found: no such device, no such file
     let e = machine_error(&h.run("a", &["devices", "approve", "ffff"]), "not_found", "not_found");
     assert!(e["hint"].as_str().unwrap().contains("devices list"));
@@ -720,7 +731,14 @@ fn watch_exits_2_once_this_computer_is_removed() {
         "confirmation_required",
         "usage",
     );
-    assert_eq!(e["hint"], "pass --yes");
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Try: omacloud devices revoke {fp} --yes")),
+        "{e}"
+    );
     let out = h.run("a", &["devices", "revoke", &fp, "--yes"]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
 
@@ -1501,11 +1519,31 @@ fn status_scopes_and_daemon_cached_status() {
     assert!(full.get("settings").is_some());
     assert!(full.get("devices").is_some());
 
-    // Resolving a conflict invalidates the cache immediately so status sees 0 conflicts.
+    // Resolving a conflict requires --yes off-TTY, and invalidates the cache immediately once confirmed.
+    let e_conf = machine_error(
+        &h.run(
+            "a",
+            &["conflicts", "resolve", conflict.to_str().unwrap(), "--keep", "mine"],
+        ),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(
+        e_conf["message"].as_str().unwrap().contains("nothing was changed"),
+        "{e_conf}"
+    );
+    assert!(e_conf["hint"].as_str().unwrap().contains("--yes"), "{e_conf}");
     assert_eq!(
         code(&h.run(
             "a",
-            &["conflicts", "resolve", conflict.to_str().unwrap(), "--keep", "mine"]
+            &[
+                "conflicts",
+                "resolve",
+                conflict.to_str().unwrap(),
+                "--keep",
+                "mine",
+                "--yes",
+            ]
         )),
         0
     );
@@ -1546,4 +1584,377 @@ fn prefs_keep_days_persists_and_surfaces_in_status() {
     assert_eq!(prefs["keep_days"], 30);
     let toml = std::fs::read_to_string(h.path("a.toml")).unwrap();
     assert!(!toml.contains("keep_days"), "{toml}");
+}
+
+#[test]
+fn self_healing_usage_hints_and_ansi_free_non_tty_errors() {
+    let h = Home::new();
+
+    // Common guessed subcommands map directly to runnable `Try: omacloud ...` hints.
+    for (args, expected_hint) in [
+        (&["list"][..], "Try: omacloud folders list"),
+        (&["history"][..], "Try: omacloud versions <path>"),
+        (&["trash"][..], "Try: omacloud deleted"),
+        (&["doctor"][..], "Try: omacloud status"),
+        (&["devices", "remove", "abcd"][..], "Try: omacloud devices revoke"),
+        (&["folders", "ls"][..], "Try: omacloud folders list"),
+        (&["settings", "list"][..], "Try: omacloud settings status"),
+        (&["statu"][..], "Try: omacloud status"),
+        (&["deleted", "--day", "5"][..], "Try: omacloud deleted --days"),
+        (&["open", "nowhere"][..], "Try: omacloud open --help"),
+    ] {
+        let e = machine_error(&h.run("a", args), "usage", "usage");
+        let hint = e["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains(expected_hint), "{args:?}: got {e}");
+    }
+
+    // Styled non-TTY usage errors also print ANSI-free `error:` + `hint: Try: ...` lines.
+    let styled = h.run("a", &["list", "--styled"]);
+    assert_eq!(code(&styled), 1);
+    assert_eq!(stdout(&styled), "");
+    let err = stderr(&styled);
+    assert!(!err.contains('\x1b'), "unexpected ANSI escape in {err:?}");
+    assert!(err.starts_with("error: "), "{err}");
+    assert!(err.contains("\nhint: Try: omacloud folders list"), "{err}");
+
+    // `--help` piped is ANSI-free as well.
+    let help = h.run("a", &["--help"]);
+    assert_eq!(code(&help), 0);
+    assert!(!stdout(&help).contains('\x1b'));
+}
+
+#[test]
+fn destructive_commands_refuse_without_yes_saying_nothing_changed() {
+    let h = Home::new();
+    h.create();
+
+    // `compact` refuses without --yes and names the exact retry command.
+    let e = machine_error(
+        &h.run("a", &["compact", "--keep-days", "7"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud compact --keep-days 7 --yes"),
+        "{e}"
+    );
+
+    // `sign-out` refuses without --yes and leaves config untouched.
+    let e = machine_error(&h.run("a", &["sign-out"]), "confirmation_required", "usage");
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"].as_str().unwrap().contains("Try: omacloud sign-out --yes"),
+        "{e}"
+    );
+    assert!(h.path("a.toml").is_file(), "config must stay untouched");
+
+    // `folders remove` refuses without --yes.
+    let e = machine_error(
+        &h.run("a", &["folders", "remove", "Documents"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud folders remove Documents --yes"),
+        "{e}"
+    );
+
+    // `restore-machine` refuses without --yes BEFORE enabling settings or mutating config.
+    let e = machine_error(
+        &h.run("a", &["restore-machine", "--from", "oldpc", "--replacing"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud restore-machine --from oldpc --replacing --yes"),
+        "{e}"
+    );
+    let st = json(&h.run("a", &["settings", "status"]));
+    assert_eq!(
+        st["data"]["on"], false,
+        "settings must stay off after refused restore-machine"
+    );
+
+    // `restore` overwrite refuses without --yes, says nothing was changed, and gives both /tmp copy and --yes hints.
+    let file = h.path("A/Documents/keep.txt");
+    std::fs::write(&file, "v1").unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    let file_arg = file.to_string_lossy().into_owned();
+    let seq = json(&h.run("a", &["versions", &file_arg]))["data"][0]["seq"].to_string();
+    let e = machine_error(
+        &h.run("a", &["restore", &file_arg, "--at", &seq, "--to", &file_arg]),
+        "exists",
+        "usage",
+    );
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("/tmp/keep.txt.v"), "{e}");
+    assert!(hint.contains("--yes"), "{e}");
+}
+
+#[test]
+fn bounded_limits_truncation_footers_and_explicit_empty_states() {
+    let h = Home::new();
+    h.create();
+
+    // Explicit empty states: never silent empty stdout in --styled, and `[]` in --quiet.
+    let empty_deleted_styled = h.run("a", &["deleted", "--styled"]);
+    assert_eq!(code(&empty_deleted_styled), 0);
+    assert!(
+        stdout(&empty_deleted_styled).contains("No deleted files in the last 30 days (0)."),
+        "{}",
+        stdout(&empty_deleted_styled)
+    );
+    assert!(!stdout(&empty_deleted_styled).contains('\x1b'));
+    assert_eq!(json(&h.run("a", &["deleted", "--quiet"])), serde_json::json!([]));
+
+    let empty_conflicts_styled = h.run("a", &["conflicts", "list", "--styled"]);
+    assert_eq!(code(&empty_conflicts_styled), 0);
+    assert!(
+        stdout(&empty_conflicts_styled).contains("No file conflicts (0)."),
+        "{}",
+        stdout(&empty_conflicts_styled)
+    );
+    assert_eq!(json(&h.run("a", &["conflicts", "--quiet"])), serde_json::json!([]));
+
+    // Create 4 versions of a file and verify `--limit 2` returns the 2 most recent in oldest-first order + `showing 2 of 4`.
+    let file = h.path("A/Documents/history.txt");
+    let file_arg = file.to_string_lossy().into_owned();
+    for i in 1..=4 {
+        std::fs::write(&file, format!("content-{i}\n")).unwrap();
+        assert_eq!(code(&h.run("a", &["sync"])), 0);
+    }
+    let all_v = json(&h.run("a", &["versions", &file_arg, "--limit", "0"]));
+    let all_arr = all_v["data"].as_array().unwrap();
+    assert_eq!(all_arr.len(), 4, "{all_v}");
+
+    let lim_v = json(&h.run("a", &["versions", &file_arg, "--limit", "2"]));
+    let lim_arr = lim_v["data"].as_array().unwrap();
+    assert_eq!(lim_arr.len(), 2, "{lim_v}");
+    assert_eq!(lim_arr[0]["seq"], all_arr[2]["seq"]);
+    assert_eq!(lim_arr[1]["seq"], all_arr[3]["seq"]);
+    assert!(lim_v["summary"].as_str().unwrap().contains("showing 2 of 4"), "{lim_v}");
+    let lim_styled = h.run("a", &["versions", &file_arg, "--limit", "2", "--styled"]);
+    assert!(
+        stdout(&lim_styled).contains("showing 2 of 4"),
+        "{}",
+        stdout(&lim_styled)
+    );
+
+    // Create and delete 3 files, then verify `--limit 2` bounds `deleted` with `showing 2 of 3`.
+    for i in 1..=3 {
+        std::fs::write(h.path(&format!("A/Documents/d{i}.txt")), format!("d{i}")).unwrap();
+    }
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    for i in 1..=3 {
+        std::fs::remove_file(h.path(&format!("A/Documents/d{i}.txt"))).unwrap();
+    }
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+
+    let del_lim = json(&h.run("a", &["deleted", "--limit", "2"]));
+    assert_eq!(del_lim["data"].as_array().unwrap().len(), 2, "{del_lim}");
+    assert!(
+        del_lim["summary"].as_str().unwrap().contains("showing 2 of 3"),
+        "{del_lim}"
+    );
+    assert_eq!(json(&h.run("a", &["deleted", "--limit", "2", "--count"])), 3);
+    assert_eq!(
+        json(&h.run("a", &["deleted", "--limit", "0"]))["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Create 3 local conflict copies and verify `--limit 2` bounds `conflicts list` and `--styled` lists them.
+    for i in 1..=3 {
+        std::fs::write(
+            h.path(&format!("A/Documents/c{i}.sync-conflict-20261218-010203-other.txt")),
+            "theirs",
+        )
+        .unwrap();
+    }
+    let conf_lim = json(&h.run("a", &["conflicts", "list", "--limit", "2"]));
+    assert_eq!(conf_lim["data"].as_array().unwrap().len(), 2, "{conf_lim}");
+    assert!(
+        conf_lim["summary"].as_str().unwrap().contains("showing 2 of 3"),
+        "{conf_lim}"
+    );
+    let conf_styled = h.run("a", &["conflicts", "list", "--limit", "2", "--styled"]);
+    assert!(
+        stdout(&conf_styled).contains("showing 2 of 3 file conflicts"),
+        "{}",
+        stdout(&conf_styled)
+    );
+    assert!(
+        stdout(&conf_styled).contains("omacloud conflicts resolve"),
+        "{}",
+        stdout(&conf_styled)
+    );
+
+    // `choose --limit 2` bounds items and reports truncation metadata.
+    let ch_lim = json(&h.run("a", &["choose", "--limit", "2"]));
+    assert_eq!(ch_lim["data"]["items"].as_array().unwrap().len(), 2, "{ch_lim}");
+    assert_eq!(ch_lim["data"]["truncated"], true, "{ch_lim}");
+    assert!(
+        ch_lim["summary"].as_str().unwrap().contains("showing 2 of "),
+        "{ch_lim}"
+    );
+
+    // `folders list --limit 2` bounds both `synced` and `more` and mentions both in summary.
+    for i in 1..=4 {
+        std::fs::create_dir_all(h.path(&format!("A/Extra{i}"))).unwrap();
+    }
+    let fl_lim = json(&h.run("a", &["folders", "list", "--limit", "2"]));
+    assert_eq!(fl_lim["data"]["synced"].as_array().unwrap().len(), 2, "{fl_lim}");
+    assert_eq!(fl_lim["data"]["more"].as_array().unwrap().len(), 2, "{fl_lim}");
+    assert_eq!(fl_lim["data"]["truncated"], true, "{fl_lim}");
+    let fl_sum = fl_lim["summary"].as_str().unwrap();
+    assert!(fl_sum.contains("2 of 3 synced"), "{fl_lim}");
+    assert!(fl_sum.contains("2 of 4 other home folders"), "{fl_lim}");
+
+    // `devices list --limit 1` bounds devices when multiple exist.
+    let h2 = Home::new();
+    let rec2 = h2.create();
+    let _fp_b = join_b(&h2, &rec2);
+    let dev_lim = json(&h2.run("a", &["devices", "list", "--limit", "1"]));
+    assert_eq!(dev_lim["data"]["devices"].as_array().unwrap().len(), 1, "{dev_lim}");
+    assert_eq!(dev_lim["data"]["truncated"], true, "{dev_lim}");
+    assert!(
+        dev_lim["summary"].as_str().unwrap().contains("showing 1 of 2"),
+        "{dev_lim}"
+    );
+    assert_eq!(json(&h2.run("a", &["devices", "list", "--limit", "1", "--count"])), 2);
+
+    // Explicit empty state for `secrets list` (when settings enabled) and `folders list` (0 synced folders).
+    assert_eq!(code(&h.run("a", &["settings", "on"])), 0);
+    let sec_empty_styled = h.run("a", &["secrets", "list", "--styled"]);
+    assert_eq!(code(&sec_empty_styled), 0, "{}", stderr(&sec_empty_styled));
+    assert!(
+        stdout(&sec_empty_styled).contains("No secrets bundles (0)."),
+        "{}",
+        stdout(&sec_empty_styled)
+    );
+    assert_eq!(
+        json(&h.run("a", &["secrets", "list", "--quiet"])),
+        serde_json::json!([])
+    );
+
+    let h3 = Home::new();
+    let init_empty = h3.cmd(
+        "a",
+        &[
+            "init",
+            "--no-settings",
+            "--folders",
+            "",
+            "--repo",
+            h3.path("repo").to_str().unwrap(),
+            "--coordinator",
+            h3.path("coord").to_str().unwrap(),
+            "--device",
+            "a",
+        ],
+    );
+    let (out3, code3) = on_tty(init_empty);
+    assert_eq!(code3, 0, "{out3}");
+    let fl_empty = h3.run("a", &["folders", "list", "--styled"]);
+    assert_eq!(code(&fl_empty), 0, "{}", stderr(&fl_empty));
+    assert!(
+        stdout(&fl_empty).contains("No folders syncing here (0)."),
+        "{}",
+        stdout(&fl_empty)
+    );
+}
+
+#[test]
+fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
+    let h = Home::new();
+    let (repo, coord) = (h.path("repo"), h.path("coord"));
+    let init = |device: &str| {
+        let mut c = h.cmd(device, &["init", "--folders", "Documents", "--device", device]);
+        _ = c.arg("--repo").arg(&repo).arg("--coordinator").arg(&coord);
+        c
+    };
+    let (out, c) = on_tty(init("a"));
+    assert_eq!(c, 0, "{out}");
+    let recovery = out
+        .lines()
+        .find_map(|l| l.strip_prefix("recovery code: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Create a shared setting on a, sync to b, then edit divergently on both to produce a held conflict.
+    let a_cfg = h.path("A/.config/hypr/bindings.lua");
+    let b_cfg = h.path("B/.config/hypr/bindings.lua");
+    std::fs::create_dir_all(a_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&a_cfg, "bind = a\n").unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+
+    let join = init("b").env("OMACLOUD_RECOVERY_CODE", &recovery).output().unwrap();
+    assert_eq!(code(&join), 0, "{}{}", stdout(&join), stderr(&join));
+    assert_eq!(code(&h.run("b", &["sync"])), 0);
+    assert!(b_cfg.is_file(), "bindings.lua should sync to b");
+
+    std::fs::write(&a_cfg, "bind = from-a\n").unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    std::fs::write(&b_cfg, "bind = from-b\n").unwrap();
+    assert_eq!(code(&h.run("b", &["sync"])), 0);
+
+    let st = json(&h.run("b", &["settings", "status"]));
+    assert!(
+        st["data"]["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == ".config/hypr/bindings.lua"),
+        "expected held conflict: {st}"
+    );
+
+    // Without --yes, `settings resolve` refuses, says nothing was changed, and leaves held conflict intact.
+    let e = machine_error(
+        &h.run(
+            "b",
+            &["settings", "resolve", b_cfg.to_str().unwrap(), "--keep", "local"],
+        ),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud settings resolve ~/.config/hypr/bindings.lua --keep local --yes"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_to_string(&b_cfg).unwrap(), "bind = from-b\n");
+
+    // With --yes (and even with a literal unexpanded `~/` path), it resolves cleanly.
+    let ok = json(&h.run(
+        "b",
+        &[
+            "settings",
+            "resolve",
+            "~/.config/hypr/bindings.lua",
+            "--keep",
+            "local",
+            "--yes",
+        ],
+    ));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["data"]["kept"], "local");
 }

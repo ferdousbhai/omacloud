@@ -30,7 +30,10 @@ pub fn storage_gone(kind: &str) -> CliError {
         Kind::Setup,
         format!("this computer was set up on {kind}, which Omacloud no longer uses"),
     )
-    .hint("run `omacloud init` with Google Drive, Dropbox, a bucket or a folder to set it up again (the old config is kept aside); the files here stay as they are")
+    .hint(
+        "Try: omacloud init --provider <omacloud|gdrive|dropbox|r2|hetzner|s3|folder>  \
+         (the old config is kept aside and local files stay untouched)",
+    )
 }
 
 /// A computer set up to sync one folder whole, as the first versions did.
@@ -40,14 +43,17 @@ pub fn whole_folder() -> CliError {
         Kind::Usage,
         "this computer syncs one folder whole, which Omacloud no longer does",
     )
-    .hint("run `omacloud init` again to sync folders of home (`--folders` chooses them); the old config is kept aside, and the files here stay as they are")
+    .hint(
+        "Try: omacloud init --folders Desktop,Documents,Pictures  \
+         (the old config is kept aside and local files stay untouched)",
+    )
 }
 
 /// The storage refusing a key this command was just given.
 pub fn key_refused(message: impl Into<String>) -> CliError {
     setup("key_refused", message).hint(
-        "check the key's id and secret, and that it may read and write this bucket; on Dropbox or Google Drive, \
-         allow Omacloud again",
+        "Check the key id/secret and bucket permissions, or re-allow Dropbox/Google Drive. \
+         Try: omacloud bucket set-key --here-only",
     )
 }
 
@@ -73,11 +79,12 @@ pub fn unavailable(message: impl Into<String>) -> CliError {
 
 pub fn not_set_up() -> CliError {
     setup("not_set_up", "this computer isn't set up with Omacloud")
-        .hint("run `omacloud init` in a terminal, or set it up in the Omacloud app")
+        .hint("Try: omacloud init --help  (run `omacloud init` in a terminal, or open the Omacloud app)")
 }
 
 pub fn recovery_code_rejected(message: impl Into<String>) -> CliError {
-    setup("recovery_code_rejected", message).hint("check the recovery code and try again")
+    setup("recovery_code_rejected", message)
+        .hint("Check the 28-character recovery code in OMACLOUD_RECOVERY_CODE. Try: omacloud init --help")
 }
 
 pub fn settings_off(what: &str) -> CliError {
@@ -85,7 +92,7 @@ pub fn settings_off(what: &str) -> CliError {
         "settings_off",
         format!("{what} travel with settings sync, which is off here"),
     )
-    .hint("turn it on with `omacloud settings on`")
+    .hint("Try: omacloud settings on")
 }
 
 /// A command that prints a secret, asked to print it anywhere but a
@@ -97,14 +104,30 @@ pub fn terminal_required(what: &str) -> CliError {
         format!("this prints {what}, so it only prints to a terminal, never as JSON or into a pipe"),
     )
     .hint(
-        "run it yourself in a terminal (stdin and stdout), without --json, --quiet, --ids-only or --count, and \
-         keep what it shows private",
+        "Ask the owner to run this directly in their own terminal (stdin and stdout TTY, without --json, --quiet, \
+         --ids-only or --count) and keep what it shows private",
     )
 }
 
 /// A destructive command without `--yes`, where nobody can be asked.
+#[allow(dead_code)]
 pub fn confirmation_required(what: &str) -> CliError {
-    CliError::new("confirmation_required", Kind::Usage, format!("{what} needs confirming")).hint("pass --yes")
+    CliError::new(
+        "confirmation_required",
+        Kind::Usage,
+        format!("{what} requires confirmation; nothing was changed"),
+    )
+    .hint("Confirm with the owner first, then re-run with --yes")
+}
+
+/// A destructive command without `--yes`, carrying the exact runnable retry command.
+pub fn confirmation_required_with(what: &str, retry_cmd: &str) -> CliError {
+    CliError::new(
+        "confirmation_required",
+        Kind::Usage,
+        format!("{what} requires confirmation; nothing was changed"),
+    )
+    .hint(format!("Confirm with the owner first, then Try: {retry_cmd}"))
 }
 
 /// The contract's error for `e`: a [`CliError`] it carries, else what its
@@ -116,51 +139,58 @@ pub fn classify(e: &anyhow::Error) -> CliError {
     let message = format!("{e:#}");
     match e.downcast_ref::<Membership>() {
         Some(Membership::NotApproved) => {
-            return setup("not_approved", message)
-                .hint("on a computer that syncs, run `omacloud devices list` and approve this one by its fingerprint");
+            return setup("not_approved", message).hint(
+                "On an approved computer, compare fingerprints with `omacloud devices list`, then \
+                 Try: omacloud devices approve <fingerprint>",
+            );
         }
         Some(Membership::Revoked) => {
-            return setup("removed", message)
-                .hint("its files here stay; to sync it again, move its config and data directory aside and run `omacloud init`");
+            return setup("removed", message).hint(
+                "Local files stay untouched. To re-join, confirm with owner then \
+                 Try: omacloud sign-out --yes && omacloud init --help",
+            );
         }
         None => {}
     }
     if is_waiting(e) {
-        return CliError::new("pending", Kind::Error, message).hint("try again in a minute");
+        return CliError::new("pending", Kind::Error, message)
+            .hint("Key rotation or grant is in progress; wait a minute then Try: omacloud sync");
     }
     if e.downcast_ref::<SyncIncomplete>().is_some() {
-        return CliError::new("pending", Kind::Error, message).hint("try again");
+        return CliError::new("pending", Kind::Error, message).hint("Try: omacloud sync");
     }
     if is_rollback(e) {
         return CliError::new("verification_failed", Kind::Error, message).hint(
-            "the storage's records are older than this computer has seen: it was restored from an old \
-             copy, or someone with its key rolled it back; check the account from another computer",
+            "Storage records are older than this computer saw (rollback or old restore); \
+             check the account from another computer. Try: omacloud status",
         );
     }
     if is_unverified(e) {
-        return CliError::new("verification_failed", Kind::Error, message)
-            .hint("the storage served a history this computer refuses; check the account from another computer");
+        return CliError::new("verification_failed", Kind::Error, message).hint(
+            "Storage served an unverified history; check the account from another computer. Try: omacloud status",
+        );
     }
     if e.downcast_ref::<NoCloudFolder>().is_some() {
-        return not_found(message);
+        return not_found(message).hint("Try: omacloud folders list");
     }
     if e.downcast_ref::<NoCreateOnly>().is_some() {
         return unsupported(message).hint(
-            "use another bucket or provider; on Hetzner a bucket with object lock keeps its records in a second, \
-             plain bucket (--coordination-bucket)",
+            "Use another bucket/provider, or pass --coordination-bucket on Hetzner object-lock buckets. \
+             Try: omacloud init --help",
         );
     }
     if storage_refused_key(e) {
         return key_refused(format!("the storage refused this computer's key: {message}")).hint(
-            "if the account changed its key while this computer was away, get the new key from your provider \
-             and run `omacloud bucket set-key --access-key-id <id> --here-only`; on Dropbox or Google Drive, \
-             `omacloud bucket set-key --here-only` asks you to allow it again",
+            "If the account rotated its storage key, get the new key and \
+             Try: omacloud bucket set-key --access-key-id <id> --here-only  \
+             (or `omacloud bucket set-key --here-only` for Dropbox/Google Drive)",
         );
     }
     if unreachable(e) || e.chain().any(network_failure) {
-        return unavailable(message).hint("check the network connection and that the storage is up, then try again");
+        return unavailable(message).hint("Check network/drive mount or inspect cached state. Try: omacloud status");
     }
     CliError::new("error", Kind::Error, message)
+        .hint("Try: omacloud status  (or inspect `journalctl --user -u omacloud -n 50`)")
 }
 
 /// A key rotation in progress, or a grant not written yet: worth waiting for.

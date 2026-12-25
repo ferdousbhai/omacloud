@@ -371,7 +371,7 @@ match args:
         print(f'Approved Claude (claude.ai): {mode}, all synced folders.')
         print('Return to Claude. Revoke anytime at https://omacloud.computer/mcp/manage.')
         sys.exit(0)
-    case ['versions', path]:
+    case ['versions', *rest]:
         data = [
             {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},
             {'seq': 412, 'time': '2026-12-15T18:45:00Z', 'device': ME, 'size': 52400, 'deleted': False},
@@ -397,7 +397,7 @@ match args:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan, 'interval': 'month'}
     case ['subscription', 'manage']:
         data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
-    case ['deleted']:
+    case ['deleted', *_]:
         data = [
             {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,
              'deleted_at': '2026-12-10T15:30:00Z', 'size': 482133, 'version': 409},

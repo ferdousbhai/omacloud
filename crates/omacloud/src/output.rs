@@ -217,29 +217,120 @@ fn flatten_clap_message(rendered: &str) -> String {
     message.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The hint every usage error carries.
+/// The hint a usage error carries when no more specific suggestion applies.
 pub fn usage_hint(bin: &str) -> String {
-    format!("run `{bin} --help`")
+    format!("Try: {bin} --help")
+}
+
+/// Walks `cmd`'s subcommand tree against `args` (skipping flags and their
+/// values) to recover the matched command prefix (e.g. `omacloud open`) even
+/// when clap omits a `Usage:` line on `InvalidValue` / `UnknownArgument`.
+pub fn subcommand_prefix(cmd: &clap::Command, args: &[String]) -> String {
+    let mut parts = vec![cmd.get_name().to_string()];
+    let mut cur = cmd;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-') {
+            if !arg.contains('=') {
+                let takes_val = cur.get_arguments().chain(cmd.get_arguments()).any(|a| {
+                    let long_match = a.get_long().is_some_and(|l| arg.strip_prefix("--") == Some(l));
+                    let short_match = a
+                        .get_short()
+                        .is_some_and(|s| arg.len() == 2 && arg.starts_with('-') && arg.ends_with(s));
+                    (long_match || short_match) && a.get_action().takes_values()
+                });
+                if takes_val {
+                    _ = iter.next();
+                }
+            }
+            continue;
+        }
+        if let Some(sub) = cur.find_subcommand(arg) {
+            parts.push(sub.get_name().to_string());
+            cur = sub;
+        } else {
+            break;
+        }
+    }
+    parts.join(" ")
+}
+
+/// Extracts the full `Usage: ...` line from clap's rendered error output.
+fn usage_line(rendered: &str) -> Option<&str> {
+    rendered
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Usage: "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Builds a self-healing `Try: ...` hint from a `clap::Error` (suggestions,
+/// valid values, usage line, and subcommand-specific `--help`).
+pub fn clap_usage_hint(e: &clap::Error, prefix: &str) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let rendered = e.render().to_string();
+    let usage = usage_line(&rendered);
+
+    if let Some(ContextValue::Strings(vals)) = e.get(ContextKind::SuggestedSubcommand)
+        && let Some(first) = vals.first()
+    {
+        return format!("Try: {prefix} {first}  (or `{prefix} --help`)");
+    }
+    if let Some(ContextValue::String(s)) = e.get(ContextKind::SuggestedSubcommand) {
+        return format!("Try: {prefix} {s}  (or `{prefix} --help`)");
+    }
+    if let Some(ContextValue::Strings(vals)) = e.get(ContextKind::SuggestedArg)
+        && let Some(first) = vals.first()
+    {
+        return format!("Try: {prefix} {first}  (or `{prefix} --help`)");
+    }
+    if let Some(ContextValue::String(s)) = e.get(ContextKind::SuggestedArg) {
+        return format!("Try: {prefix} {s}  (or `{prefix} --help`)");
+    }
+    if let Some(ContextValue::Strings(vals)) = e.get(ContextKind::ValidValue)
+        && !vals.is_empty()
+    {
+        return format!("Valid values: {}. Try: {prefix} --help", vals.join(", "));
+    }
+    if matches!(
+        e.kind(),
+        ErrorKind::MissingRequiredArgument
+            | ErrorKind::MissingSubcommand
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) && let Some(line) = usage
+    {
+        return format!("Try: {line}  (or `{prefix} --help`)");
+    }
+    usage_hint(prefix)
 }
 
 /// Parses the process arguments. `--help`/`--version` print and give
-/// `Err(EXIT_OK)`; a usage error gives `Err(EXIT_ERROR)` after the contract
-/// error object with a ``run `<bin> --help` `` hint (machine modes) or
-/// `clap`'s own message (text mode).
+/// `Err(EXIT_OK)`; a usage error gives `Err(EXIT_ERROR)` after reporting the
+/// contract error object (machine modes) or ANSI-free `error:`/`hint:` lines
+/// (text mode) with a self-healing `Try: ...` hint.
+#[allow(dead_code)]
 pub fn parse<P: clap::Parser>() -> Result<P, u8> {
+    parse_with(|_, _| None)
+}
+
+/// Like [`parse`], allowing the caller to supply a domain-specific recovery
+/// hint (given the clap error and matched subcommand prefix) before falling
+/// back to [`clap_usage_hint`].
+pub fn parse_with<P: clap::Parser>(suggest: impl Fn(&clap::Error, &str) -> Option<String>) -> Result<P, u8> {
     P::try_parse().map_err(|e| {
         if !e.use_stderr() {
             let _ = e.print();
             return EXIT_OK;
         }
         let mode = argv_mode();
-        if !mode.is_machine() {
-            let _ = e.print();
-            return EXIT_ERROR;
-        }
-        let bin = P::command().get_name().to_string();
+        let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+        let prefix = subcommand_prefix(&P::command(), &args);
+        let hint = suggest(&e, &prefix).unwrap_or_else(|| clap_usage_hint(&e, &prefix));
         CliError::new("usage", Kind::Usage, usage_message(&e))
-            .hint(usage_hint(&bin))
+            .hint(hint)
             .report(mode)
     })
 }
@@ -616,7 +707,53 @@ mod tests {
             "the following required arguments were not provided: <NAME>"
         );
         assert_eq!(flatten_clap_message("no prefix here"), "no prefix here");
-        assert_eq!(usage_hint("omacloud"), "run `omacloud --help`");
+        assert_eq!(usage_hint("omacloud"), "Try: omacloud --help");
+    }
+
+    #[test]
+    fn clap_usage_hint_gives_subcommand_help_and_suggestions() {
+        use clap::{CommandFactory, Parser, Subcommand};
+        #[derive(Parser, Debug)]
+        #[command(name = "t")]
+        struct T {
+            #[command(subcommand)]
+            cmd: Sub,
+        }
+        #[derive(Subcommand, Debug)]
+        enum Sub {
+            Status {
+                #[arg(long)]
+                scope: Option<Scope>,
+            },
+            Add {
+                name: String,
+            },
+        }
+        #[derive(clap::ValueEnum, Clone, Copy, Debug)]
+        enum Scope {
+            Overview,
+            Devices,
+        }
+        let cmd = T::command();
+        let hint_for = |argv: &[&str]| {
+            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let prefix = subcommand_prefix(&cmd, &args);
+            let e = T::try_parse_from(argv).unwrap_err();
+            clap_usage_hint(&e, &prefix)
+        };
+        // Missing required argument names the exact usage + subcommand --help.
+        let hint = hint_for(&["t", "add"]);
+        assert!(hint.contains("Try: t add <NAME>"), "{hint}");
+        assert!(hint.contains("t add --help"), "{hint}");
+
+        // Typo on subcommand suggests the closest subcommand.
+        let hint = hint_for(&["t", "statu"]);
+        assert!(hint.contains("Try: t status"), "{hint}");
+
+        // Invalid enum value lists valid values + subcommand --help.
+        let hint = hint_for(&["t", "status", "--scope", "bogus"]);
+        assert!(hint.contains("overview") && hint.contains("devices"), "{hint}");
+        assert!(hint.contains("Try: t status --help"), "{hint}");
     }
 
     #[test]

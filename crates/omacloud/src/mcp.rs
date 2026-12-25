@@ -292,7 +292,8 @@ pub fn create_pair_code(paths: &McpPaths) -> Result<(String, u64)> {
 /// Mint a long-lived personal Bearer token for MCP clients that use static headers.
 pub fn mint_static_token(paths: &McpPaths, name: &str, read_only: bool) -> Result<(String, TokenRecord)> {
     let cfg = load_config(paths)?.ok_or_else(|| {
-        fail::setup("mcp_not_initialized", "MCP is not set up on this computer").hint("run `omacloud mcp init` first")
+        fail::setup("mcp_not_initialized", "MCP is not set up on this computer")
+            .hint("Try: omacloud mcp init --pair-only --enable")
     })?;
     let now = unix_now();
     let raw = format!("omc_{}", loopback::random_url_safe(32));
@@ -664,7 +665,8 @@ pub fn serve(
     read_only_override: bool,
 ) -> Result<()> {
     let mut cfg = load_config(&paths)?.ok_or_else(|| {
-        fail::setup("mcp_not_initialized", "MCP is not initialized yet").hint("run `omacloud mcp init` first")
+        fail::setup("mcp_not_initialized", "MCP is not initialized yet")
+            .hint("Try: omacloud mcp init --pair-only --enable")
     })?;
     if let Some(b) = bind_override {
         cfg.bind = b;

@@ -2573,7 +2573,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
                 let (ui2, path) = (ui.clone(), path.clone());
                 b.connect_clicked(move |_| {
                     ui2.act(
-                        &["omacloud", "conflicts", "resolve", "--keep", keep, "--", &path],
+                        &["omacloud", "conflicts", "resolve", "--keep", keep, "--yes", "--", &path],
                         &tr("Resolved"),
                     );
                 });
@@ -3108,7 +3108,7 @@ fn show_deleted(ui: &Rc<Ui>) {
     let weak_dialog = dialog.downgrade();
     let focused_first = Rc::new(Cell::new(false));
     let search_weak = search.downgrade();
-    cli_then(&["omacloud", "deleted"], Vec::new(), move |r| {
+    cli_then(&["omacloud", "deleted", "--limit", "0"], Vec::new(), move |r| {
         let files = match r {
             Ok(Value::Array(files)) => files,
             Ok(_) => Vec::new(),
@@ -4276,7 +4276,7 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
                 let (ui, path) = (ui.clone(), path.clone());
                 b.connect_clicked(move |_| {
                     ui.act(
-                        &["omacloud", "settings", "resolve", "--keep", keep, "--", &path],
+                        &["omacloud", "settings", "resolve", "--keep", keep, "--yes", "--", &path],
                         &tr("Resolved"),
                     );
                 });
@@ -4915,48 +4915,52 @@ fn show_versions(ui: &Rc<Ui>) {
             };
             results.set_description(&tr("Looking through your history…"));
             let (ui3, results2, full2) = (ui2.clone(), results.clone(), full.clone());
-            cli_then(&["omacloud", "versions", "--", &full], Vec::new(), move |r| {
-                // Remove any prior version rows
-                if let Some(lb) = children(results2.widget.upcast_ref()).find_map(|c| c.downcast::<gtk::ListBox>().ok())
-                {
-                    omui::clear(&lb);
-                }
-                match r {
-                    Err(e) => results2.set_description(&e.shown()),
-                    Ok(data) => {
-                        let list = data["versions"]
-                            .as_array()
-                            .or_else(|| data.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        if list.is_empty() {
-                            results2.set_description(&tr("No saved versions found for this file."));
-                            return;
-                        }
-                        results2.set_description(&trn!("{n} saved versions", list.len() as u64));
-                        for v in list.into_iter().rev() {
-                            let seq = v["version"].as_u64().or_else(|| v["seq"].as_u64()).unwrap_or(0);
-                            let dev = text(&v["device"]);
-                            let when = deleted_when(&text(&v["time"])).unwrap_or_else(|| tr!("Version {}", seq));
-                            let size_label = v["size"].as_u64().map_or_else(|| tr("Deleted"), human);
-                            let rw = row(&when, &tr!("{0} · {1}", dev, size_label));
-                            if v["size"].as_u64().is_some() {
-                                let copy_btn = button(&tr("Restore Copy"), Some("flat"));
-                                let (ui_c, p_c) = (ui3.clone(), full2.clone());
-                                let seq_s = seq.to_string();
-                                copy_btn.connect_clicked(move |_| {
-                                    let dest = copy_restore_path(&p_c);
-                                    ui_c.act(
-                                        &["omacloud", "restore", "--at", &seq_s, "--to", &dest, "--", &p_c],
-                                        &tr("Restored copy"),
-                                    );
-                                });
-                                rw.add_suffix(&copy_btn);
+            cli_then(
+                &["omacloud", "versions", "--limit", "0", "--", &full],
+                Vec::new(),
+                move |r| {
+                    // Remove any prior version rows
+                    if let Some(lb) =
+                        children(results2.widget.upcast_ref()).find_map(|c| c.downcast::<gtk::ListBox>().ok())
+                    {
+                        omui::clear(&lb);
+                    }
+                    match r {
+                        Err(e) => results2.set_description(&e.shown()),
+                        Ok(data) => {
+                            let list = data["versions"]
+                                .as_array()
+                                .or_else(|| data.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if list.is_empty() {
+                                results2.set_description(&tr("No saved versions found for this file."));
+                                return;
+                            }
+                            results2.set_description(&trn!("{n} saved versions", list.len() as u64));
+                            for v in list.into_iter().rev() {
+                                let seq = v["version"].as_u64().or_else(|| v["seq"].as_u64()).unwrap_or(0);
+                                let dev = text(&v["device"]);
+                                let when = deleted_when(&text(&v["time"])).unwrap_or_else(|| tr!("Version {}", seq));
+                                let size_label = v["size"].as_u64().map_or_else(|| tr("Deleted"), human);
+                                let rw = row(&when, &tr!("{0} · {1}", dev, size_label));
+                                if v["size"].as_u64().is_some() {
+                                    let copy_btn = button(&tr("Restore Copy"), Some("flat"));
+                                    let (ui_c, p_c) = (ui3.clone(), full2.clone());
+                                    let seq_s = seq.to_string();
+                                    copy_btn.connect_clicked(move |_| {
+                                        let dest = copy_restore_path(&p_c);
+                                        ui_c.act(
+                                            &["omacloud", "restore", "--at", &seq_s, "--to", &dest, "--", &p_c],
+                                            &tr("Restored copy"),
+                                        );
+                                    });
+                                    rw.add_suffix(&copy_btn);
 
-                                let repl_btn = button(&tr("Replace"), Some("flat"));
-                                let (ui_r, p_r) = (ui3.clone(), full2.clone());
-                                let seq_s = seq.to_string();
-                                repl_btn.connect_clicked(move |_| {
+                                    let repl_btn = button(&tr("Replace"), Some("flat"));
+                                    let (ui_r, p_r) = (ui3.clone(), full2.clone());
+                                    let seq_s = seq.to_string();
+                                    repl_btn.connect_clicked(move |_| {
                                     let (ui_r2, p_r2, seq_s2) = (ui_r.clone(), p_r.clone(), seq_s.clone());
                                     ui_r.confirm(
                                         || tr("Replace current file?"),
@@ -4973,13 +4977,14 @@ fn show_versions(ui: &Rc<Ui>) {
                                         },
                                     );
                                 });
-                                rw.add_suffix(&repl_btn);
+                                    rw.add_suffix(&repl_btn);
+                                }
+                                results2.add(&rw.widget);
                             }
-                            results2.add(&rw.widget);
                         }
                     }
-                }
-            });
+                },
+            );
         })
     };
     {

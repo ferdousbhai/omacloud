@@ -54,7 +54,11 @@ fn acquire_watch_lock(paths: &Paths) -> Result<fs::File> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::WouldBlock {
-            return Err(fail::usage("another omacloud watch daemon is already running for this config").into());
+            return Err(
+                fail::usage("another omacloud watch daemon is already running for this config")
+                    .hint("Try: omacloud status  (or `systemctl --user status omacloud`)")
+                    .into(),
+            );
         }
         return Err(err).with_context(|| format!("locking {}", lock_path.display()));
     }
