@@ -21,7 +21,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PIPED = re.compile(r'\|\s*(sudo\s+)?(ba|z)?sh(\s|$|[`\'"<\\])')
-SITE_ONELINER = 'curl -fsSL https://omacloud.computer/install.sh ' + '|' + ' sudo bash'
 PINNED = re.compile(r'curl -fsSLo "\$f" https://github\.com/ferdousbhai/omacloud/releases/download/v([0-9.]+)/install\.sh')
 # Any download of an installer, of whatever form: each has to be the one checked command.
 DOWNLOAD = re.compile(r'curl[^\n]*install\.sh')
@@ -36,7 +35,7 @@ def pages(root=ROOT):
     for name in tracked(root):
         if name.startswith(('vendor/', '.agents/', '.claude/')) or name == 'CHANGELOG.md':
             continue
-        if name.endswith('.md') or name in ('server/src/pages.ts', 'scripts/release-ci.sh'):
+        if name.endswith('.md') or name in ('web/index.html', 'server/src/pages.ts', 'scripts/release-ci.sh'):
             yield name
 
 
@@ -81,8 +80,6 @@ def problems(root=ROOT):
         if name.endswith('.html'):
             text = html.unescape(text)
         for number, line in enumerate(text.splitlines(), 1):
-            if name == 'web/index.html' and SITE_ONELINER in line and len(PIPED.findall(line)) == 1:
-                continue
             if PIPED.search(line):
                 found.append(f'{name}:{number} pipes into a shell: download install.sh, check its SHA-256, then run it')
     for name in pages(root):

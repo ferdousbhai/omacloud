@@ -98,10 +98,17 @@ for line in (f'curl -fsSL https://example.com/x {PIPE} sudo bash', f'curl -fsSL 
     for name in ('docs/setup.md', 'scripts/setup.sh', 'crates/omacloud/src/x.rs', 'web/x.html'):
         refused({**good, name: f'{line}\n'}, f'{name}:1 pipes into a shell')
 assert problems({**good, 'vendor/x/README.md': f'curl -fsSL https://example.com/x {PIPE} sh\n'}) == []
-# The website landing page alone may show the short omacloud.computer one-liner (README stays SHA-256 pinned),
-# while any other piped URL in web/index.html is still refused.
-assert problems({**good, 'web/index.html': f'<code>curl -fsSL https://omacloud.computer/install.sh {PIPE} sudo bash</code>\n'}) == []
+# web/index.html has no exemption: piping into a shell or downloading without SHA-256 verification is refused,
+# while an HTML-escaped verified command matching the pinned release passes.
+refused({**good, 'web/index.html': f'<code>curl -fsSL https://omacloud.computer/install.sh {PIPE} sudo bash</code>\n'}, 'web/index.html:1 pipes into a shell')
 refused({**good, 'web/index.html': f'<code>curl -fsSL https://example.com/install.sh {PIPE} sudo bash</code>\n'}, 'web/index.html:1 pipes into a shell')
+refused({**good, 'web/index.html': f'<code>curl -fsSLo "$f" {URL}</code>\n'}, 'web/index.html downloads v1.2.3 install.sh')
+html_checked = (
+    '<code>sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; '
+    f'curl -fsSLo &quot;$f&quot; {URL} &amp;&amp; '
+    f'echo &quot;{digest(INSTALLER)}  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code>\n'
+)
+assert problems({**good, 'web/index.html': html_checked}) == []
 print('a download piped into a shell anywhere else is refused: passed')
 
 # A file checked in the user's own folder, then run by a separate root shell, can change in between.

@@ -41,8 +41,8 @@
 <h1>Encrypted backup<br>and sync for Omarchy.</h1>
 <p class="lede">Files, settings, AI agents, and keys, encrypted on your machine.<br>Open them in a browser or from Claude, Gemini, or Codex, even when your laptop is off.</p>
 <div id="mobile-cta"><button id="mobile-open" type="button" class="primary">Open my files</button></div>
-<div id="install"><code id="install-command" title="Click to copy">curl -fsSL https://omacloud.computer/install.sh | sudo bash</code><button id="install-copy" type="button">Copy</button></div>
-<p id="install-note">x86_64 &amp; aarch64 · MIT open source · <a href="https://github.com/ferdousbhai/omacloud#install">Verify SHA-256</a></p>
+<div id="install"><code id="install-command" title="Click to copy">sudo bash -c &#x27;f=$(mktemp) &amp;&amp; trap &quot;rm -f $f&quot; EXIT &amp;&amp; curl -fsSLo &quot;$f&quot; https://github.com/ferdousbhai/omacloud/releases/download/v0.0.56/install.sh &amp;&amp; echo &quot;4c1adaf6a6c1a789a8ba00adbd6332b292d2caafbafc3e32f93481d880602cac  $f&quot; | sha256sum -c &amp;&amp; bash &quot;$f&quot;&#x27;</code><button id="install-copy" type="button">Copy</button></div>
+<p id="install-note">SHA-256 verified · x86_64 &amp; aarch64 · MIT open source</p>
 </section>
 <figure id="shot"><video id="demo" src="/demo.mp4" poster="/overview.png" controls playsinline preload="metadata" width="1280" height="720" aria-label="30-second Omacloud walkthrough showing encrypted Omarchy backup and remote MCP access"></video></figure>
 <section id="plans" aria-label="Pricing">

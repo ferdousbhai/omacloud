@@ -203,6 +203,9 @@ svg.line {
 	color: var(--ink);
 	cursor: pointer;
 	scrollbar-width: none;
+	/* the long command fades out instead of ending at a hard edge */
+	-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+	mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
 }
 #install-copy,
 .primary {
@@ -225,14 +228,6 @@ svg.line {
 	font: 0.75rem var(--mono);
 	letter-spacing: 0.01em;
 	color: var(--faint);
-}
-#install-note a {
-	color: var(--soft);
-	text-decoration: underline;
-	text-underline-offset: 3px;
-}
-#install-note a:hover {
-	color: var(--ink);
 }
 
 /* the app, framed and matted like a print, with a mark off each corner */
