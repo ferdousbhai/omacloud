@@ -260,6 +260,14 @@ export default {
 			if (url.pathname === "/files" || url.pathname === "/files/") return Response.redirect(`${url.origin}/${url.search}`, 301);
 			if (url.pathname === "/privacy") return secureDocument(pages.privacy(env));
 			if (url.pathname === "/terms") return secureDocument(pages.terms(env));
+			if (url.pathname === "/.well-known/openai-apps-challenge") {
+				const token = env.OPENAI_APPS_CHALLENGE?.trim();
+				if (!token) return new Response("Not found\n", { status: 404, headers: { "cache-control": "no-store" } });
+				return new Response(req.method === "HEAD" ? null : token, {
+					status: 200,
+					headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+				});
+			}
 			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(env));
 			if (url.pathname === "/llms.txt") return pages.llms(env);
 			if (url.pathname === "/health") return new Response("ok", { headers: { "cache-control": "no-store" } });

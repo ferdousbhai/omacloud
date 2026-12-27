@@ -47,6 +47,9 @@ export default defineConfig({
 			// Optional comma-separated account_hash values allowed on hosted /mcp without a Stripe plan
 			// (e.g. operator or directory reviewer test accounts).
 			MCP_ALLOW_ACCOUNTS: bindings.secret(),
+			// Optional OpenAI Apps / Plugins domain-ownership verification token served at
+			// `/.well-known/openai-apps-challenge`.
+			OPENAI_APPS_CHALLENGE: bindings.secret(),
 		},
 	},
 });
