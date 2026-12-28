@@ -999,14 +999,19 @@ function pageScriptHash(): Promise<string> {
 	return pageScriptHashPromise;
 }
 
-function cspFormTarget(rawUrl: string): string | null {
+function cspFormTarget(rawUrl: string): string[] {
+	// Chromium enforces CSP3 `form-action` across every hop of a form-POST redirect chain
+	// (e.g. chatgpt.com -> platform.openai.com or Google OAuth relay -> gemini.google.com).
+	// Allow HTTPS + loopback relays on `/oauth/authorize` (plus any custom URI scheme used by
+	// the validated client redirect_uri), while keeping `/mcp/manage` locked to `'self'`.
+	const targets = ["https:", "http://127.0.0.1:*", "http://localhost:*"];
 	try {
 		const u = new URL(rawUrl);
-		const target = u.origin && u.origin !== "null" ? u.origin : u.protocol;
-		return /^[^\s;,'"]+$/.test(target) ? target : null;
-	} catch {
-		return null;
-	}
+		if (u.protocol !== "https:" && u.protocol !== "http:" && /^[^\s;,'"]+$/.test(u.protocol)) {
+			targets.push(u.protocol);
+		}
+	} catch {}
+	return targets;
 }
 
 async function pageShell(title: string, body: string, extraFormActions: string[] = []): Promise<Response> {
@@ -1753,7 +1758,6 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			const trialCta = subscribeUrl
 				? `<div class="actions"><a href="${escapeHtml(subscribeUrl)}" class="trial-cta">Start 14-day free trial (100 GB + Remote MCP)</a></div>`
 				: "";
-			const redirectTarget = cspFormTarget(redirectUri);
 			return await pageShell(
 				`Connect ${client.clientName}`,
 				`<div class="card">
@@ -1788,7 +1792,7 @@ ${pairBox}
 </div>
 </form>
 </div>`,
-				redirectTarget ? [redirectTarget] : [],
+				cspFormTarget(redirectUri),
 			);
 		};
 
