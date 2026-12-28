@@ -999,7 +999,17 @@ function pageScriptHash(): Promise<string> {
 	return pageScriptHashPromise;
 }
 
-async function pageShell(title: string, body: string): Promise<Response> {
+function cspFormTarget(rawUrl: string): string | null {
+	try {
+		const u = new URL(rawUrl);
+		const target = u.origin && u.origin !== "null" ? u.origin : u.protocol;
+		return /^[^\s;,'"]+$/.test(target) ? target : null;
+	} catch {
+		return null;
+	}
+}
+
+async function pageShell(title: string, body: string, extraFormActions: string[] = []): Promise<Response> {
 	const scriptHash = await pageScriptHash();
 	const html = `<!doctype html>
 <html lang="en">
@@ -1093,13 +1103,14 @@ footer a{color:var(--soft);text-decoration:none;margin:0 .75rem}
 <footer><a href="/">Home</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
 <script>${PAGE_SCRIPT}</script>
 </html>`;
+	const formAction = ["'self'", ...extraFormActions].join(" ");
 	return secureDocument(
 		new Response(html, {
 			status: 200,
 			headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
 		}),
 		{
-			"Content-Security-Policy": `default-src 'none'; script-src '${scriptHash}'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+			"Content-Security-Policy": `default-src 'none'; script-src '${scriptHash}'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
 		},
 	);
 }
@@ -1742,6 +1753,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			const trialCta = subscribeUrl
 				? `<div class="actions"><a href="${escapeHtml(subscribeUrl)}" class="trial-cta">Start 14-day free trial (100 GB + Remote MCP)</a></div>`
 				: "";
+			const redirectTarget = cspFormTarget(redirectUri);
 			return await pageShell(
 				`Connect ${client.clientName}`,
 				`<div class="card">
@@ -1776,6 +1788,7 @@ ${pairBox}
 </div>
 </form>
 </div>`,
+				redirectTarget ? [redirectTarget] : [],
 			);
 		};
 

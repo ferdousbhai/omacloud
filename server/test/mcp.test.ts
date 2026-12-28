@@ -575,6 +575,8 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 		authUrl.searchParams.set("state", "st-pair");
 		const authPage = await handleMcp(deps, new Request(authUrl));
 		assert.equal(authPage?.status, 200);
+		// CSP form-action must allow the validated OAuth redirect_uri origin so Chrome allows 302 form POST redirects.
+		assert.match(authPage!.headers.get("content-security-policy") ?? "", /form-action 'self' https:\/\/claude\.ai;/);
 		const html = await authPage!.text();
 		const codeMatch = html.match(/data-code="([A-Z2-9]{4}-[A-Z2-9]{4})"/);
 		const pollMatch = html.match(/data-poll="([0-9a-f]{64})"/);
