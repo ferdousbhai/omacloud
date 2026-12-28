@@ -5,6 +5,7 @@ import {
 	MCP_FREE_PREVIEW_CALLS,
 	type McpClientRow,
 	type McpCodeRow,
+	type McpDeps,
 	type McpPairingRow,
 	type McpStore,
 	type McpTokenRow,
@@ -1259,4 +1260,93 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 	} finally {
 		globalThis.fetch = origFetch;
 	}
+});
+
+test("MCP OAuth endpoints harden malformed JSON, security headers, and non-duplicate navigation links", async () => {
+	const { store } = memoryMcpStore();
+	const deps: McpDeps = {
+		store,
+		site: "https://omacloud.computer",
+		tokenKey: "test-master-token-key-0123456789abcdef",
+		now: () => 1_750_000_000,
+	};
+
+	const badJson = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/oauth/token", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "{not-json",
+		}),
+	);
+	assert.equal(badJson?.status, 400);
+	assert.equal(badJson?.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(badJson?.headers.get("cache-control"), "no-store");
+
+	const arrayJson = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/oauth/token", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "[]",
+		}),
+	);
+	assert.equal(arrayJson?.status, 400);
+
+	// /mcp HTML renders Manage AI apps once (header only) and carries Permissions-Policy + no-store
+	const mcpPage = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/mcp", { headers: { accept: "text/html" } }),
+	);
+	assert.equal(mcpPage?.status, 200);
+	assert.equal(mcpPage?.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()");
+	const mcpHtml = await mcpPage!.text();
+	assert.equal(mcpHtml.match(/href="\/mcp\/manage"/g)?.length, 1);
+
+	// /mcp/manage links back to /mcp rather than linking to itself
+	const managePage = await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage"));
+	assert.equal(managePage?.status, 200);
+	const manageHtml = await managePage!.text();
+	assert.match(manageHtml, /href="\/mcp"[^>]*>Connect AI<\/a>/);
+	assert.doesNotMatch(manageHtml, /<header>.*href="\/mcp\/manage"/);
+
+	// Deny redirect from /oauth/authorize carries no-store + no-referrer
+	const regRes = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/oauth/register", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }),
+		}),
+	);
+	const reg = (await regRes!.json()) as { client_id: string };
+	const authGet = await handleMcp(
+		deps,
+		new Request(
+			`https://omacloud.computer/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}&response_type=code&code_challenge=abc1234567890123456789012345678901234567890123&code_challenge_method=S256&state=s1`,
+		),
+	);
+	const authHtml = await authGet!.text();
+	assert.equal(authHtml.match(/href="\/mcp\/manage"/g)?.length, 1);
+	const csrf = authHtml.match(/name="csrf" value="([^"]+)"/)![1];
+	const denyRes = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/oauth/authorize", {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				client_id: reg.client_id,
+				redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+				response_type: "code",
+				code_challenge: "abc1234567890123456789012345678901234567890123",
+				code_challenge_method: "S256",
+				state: "s1",
+				csrf,
+				decision: "deny",
+			}).toString(),
+		}),
+	);
+	assert.equal(denyRes?.status, 302);
+	assert.equal(denyRes?.headers.get("cache-control"), "no-store");
+	assert.equal(denyRes?.headers.get("referrer-policy"), "no-referrer");
 });

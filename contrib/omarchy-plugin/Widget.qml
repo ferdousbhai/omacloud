@@ -72,6 +72,7 @@ BarWidget {
     }
     if (root.said.sticky === true) {
       root.fresh = true
+      root.installed = true
       old.stop()
       return
     }
@@ -131,7 +132,7 @@ BarWidget {
 
   function openLocalFolder(dirPath) {
     var clean = String(dirPath || "")
-    if (clean.length === 0 || clean.charAt(0) !== "/" || clean.indexOf("\0") !== -1) return
+    if (clean.length === 0 || clean.charAt(0) !== "/" || /[\x00\r\n]/.test(clean)) return
     root.popupOpen = false
     Quickshell.execDetached(["xdg-open", clean])
   }
@@ -178,9 +179,9 @@ BarWidget {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // The bar's tooltip and Omarchy-owned Button labels may read text as markup:
-  // neutralize angle brackets on any dynamic string.
+  // neutralize angle brackets and control characters on any dynamic string.
   function plain(text) {
-    return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+    return String(text).replace(/[\x00-\x1f\x7f]/g, " ").replace(/</g, "\u2039").replace(/>/g, "\u203a")
   }
 
   function statusGlyph(st) {
@@ -193,12 +194,16 @@ BarWidget {
 
   function statusLine() {
     if (!root.installed) return strings.t("missing")
-    if (root.fresh && root.said.text) return strings.t("daemon." + root.said.text, String(root.said.text))
+    if (root.fresh && typeof root.said.text === "string" && root.said.text.length > 0) {
+      const msg = root.said.text.slice(0, 200)
+      return strings.t("daemon." + msg, msg)
+    }
     return strings.t("daemon.not running")
   }
 
   function formatBytes(bytes) {
-    var b = Number(bytes) || 0
+    var b = Number(bytes)
+    if (!isFinite(b) || b < 0) b = 0
     var units = ["B", "KB", "MB", "GB", "TB"]
     var u = 0
     while (b >= 1000 && u < units.length - 1) {

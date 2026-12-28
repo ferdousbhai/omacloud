@@ -38,6 +38,9 @@ App crate needs `gtk4` (`libgtk-4-dev`). `cargo build -p omacloud` builds the CL
 - **Secrets:** never pass via CLI args. Accept no-echo prompt (`read_secret` in `main.rs`, text+TTY only) or env vars: `OMACLOUD_RECOVERY_CODE`, `OMACLOUD_JOIN_CODE`, `OMACLOUD_SECRET_ACCESS_KEY`, `OMACLOUD_DROPBOX_REFRESH_TOKEN`, `OMACLOUD_DROPBOX_AUTH_CODE`, `OMACLOUD_GDRIVE_CLIENT_SECRET`, `OMACLOUD_GDRIVE_REFRESH_TOKEN` (plus `OMACLOUD_GDRIVE_CLIENT_ID`).
 - **Worker:** TypeScript with tabs, run directly by Node (`--experimental-strip-types`), so imports require `.ts` extensions.
 - **Cloudflare CLI:** use `cf` exclusively (deploys, builds, logs, secrets, D1, R2, Tunnels). Never use Wrangler as command, config, or dependency. Discover commands with `cf cli search "<query>"` and `<cmd> --help`.
+- **Subtractive UI & clean copy:** cut redundant sections, duplicate CTAs or links on the same screen, restating captions, and defensive hedges across GTK4 (`omacloud-app`), `web/`, the QML bar widget (`contrib/omarchy-plugin/`), and docs.
+- **Web/Worker security & caching:** ship security headers (`X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `CSP frame-ancestors`) and explicit `Cache-Control`, never trust raw `X-Forwarded-Host`/`Proto` on cached responses, and verify headless desktop + mobile renders.
+- **Ship verification:** push finished work to `main`, watch GitHub Actions green (`gh run watch`), and note if locally installed `omacloud` or running `omacloud`/`omacloud-mcp` services lag `HEAD` without restarting live services.
 
 ## Gotchas
 

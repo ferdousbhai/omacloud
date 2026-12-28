@@ -376,10 +376,7 @@ export function d1McpStore(db: D1Database): McpStore {
 		},
 		async takeCode(id) {
 			await init();
-			const row = await db.prepare("SELECT * FROM mcp_codes WHERE id = ?").bind(id).first<McpCodeRow>();
-			if (!row) return null;
-			const del = await db.prepare("DELETE FROM mcp_codes WHERE id = ?").bind(id).run();
-			return (del.meta?.changes ?? 1) > 0 ? row : null;
+			return (await db.prepare("DELETE FROM mcp_codes WHERE id = ? RETURNING *").bind(id).first<McpCodeRow>()) ?? null;
 		},
 		async putToken(row) {
 			await init();
@@ -489,10 +486,12 @@ export function d1McpStore(db: D1Database): McpStore {
 		},
 		async takeReadyPairing(id) {
 			await init();
-			const row = await db.prepare("SELECT * FROM mcp_pairings WHERE id = ? AND status = 'ready'").bind(id).first<McpPairingRow>();
-			if (!row) return null;
-			const del = await db.prepare("DELETE FROM mcp_pairings WHERE id = ? AND status = 'ready'").bind(id).run();
-			return (del.meta?.changes ?? 1) > 0 ? row : null;
+			return (
+				(await db
+					.prepare("DELETE FROM mcp_pairings WHERE id = ? AND status = 'ready' RETURNING *")
+					.bind(id)
+					.first<McpPairingRow>()) ?? null
+			);
 		},
 		async getPreviewCalls(accountHash) {
 			await init();
@@ -774,7 +773,24 @@ function corsHeaders(extra: Record<string, string> = {}): Record<string, string>
 function jsonResponse(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
 	return new Response(JSON.stringify(body), {
 		status,
-		headers: corsHeaders({ "content-type": "application/json", "cache-control": "no-store", ...extra }),
+		headers: corsHeaders({
+			"content-type": "application/json",
+			"cache-control": "no-store",
+			"x-content-type-options": "nosniff",
+			...extra,
+		}),
+	});
+}
+
+function noStoreRedirect(location: string): Response {
+	return new Response(null, {
+		status: 302,
+		headers: {
+			location,
+			"cache-control": "no-store",
+			"referrer-policy": "no-referrer",
+			"x-content-type-options": "nosniff",
+		},
 	});
 }
 
@@ -1014,7 +1030,12 @@ function cspFormTarget(rawUrl: string): string[] {
 	return targets;
 }
 
-async function pageShell(title: string, body: string, extraFormActions: string[] = []): Promise<Response> {
+async function pageShell(
+	title: string,
+	body: string,
+	extraFormActions: string[] = [],
+	headerLink: { href: string; label: string } | null = { href: "/mcp/manage", label: "Manage AI apps" },
+): Promise<Response> {
 	const scriptHash = await pageScriptHash();
 	const html = `<!doctype html>
 <html lang="en">
@@ -1091,21 +1112,22 @@ button.danger{border-color:rgba(247,118,142,.5);color:#ffd0d8}
 .client-row .hint{margin:.35rem 0 .5rem}
 .client-row .cmd{padding:.42rem .5rem .42rem .75rem;align-items:flex-start}
 .client-row .cmd::before{line-height:1.45}
-.client-row .cmd code{font-size:.78rem;line-height:1.45;white-space:normal;word-break:break-word;overflow-x:visible}
+.client-row .cmd code{font-size:.78rem;line-height:1.45;white-space:normal;overflow-wrap:break-word;word-break:normal;overflow-x:visible}
 .meta{font-size:.8125rem;color:var(--soft)}
 a{color:var(--accent)}
-footer{text-align:center;padding:1.25rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
-footer a{color:var(--soft);text-decoration:none;margin:0 .75rem}
+footer{display:flex;flex-wrap:wrap;justify-content:center;gap:.75rem 1.5rem;padding:1.25rem;border-top:1px solid var(--line);font-size:.8125rem;color:var(--soft)}
+footer a{color:var(--soft);text-decoration:none}
+footer a:hover{color:var(--ink)}
 @media(max-width:520px){
 .card{padding:1.2rem}
 .cmd{flex-wrap:wrap;gap:.5rem}
-.cmd code{white-space:normal;word-break:break-word}
+.cmd code{white-space:normal;overflow-wrap:break-word;word-break:normal}
 .footer-bar{flex-direction:column-reverse;align-items:flex-start}
 }
 </style>
-<header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a><a href="/mcp/manage" style="font-size:.8125rem;color:var(--soft)">Manage AI apps</a></header>
+<header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a>${headerLink ? `<a href="${escapeHtml(headerLink.href)}" style="font-size:.8125rem;color:var(--soft)">${escapeHtml(headerLink.label)}</a>` : ""}</header>
 <main>${body}</main>
-<footer><a href="/">Home</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a></footer>
+<footer><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 <script>${PAGE_SCRIPT}</script>
 </html>`;
 	const formAction = ["'self'", ...extraFormActions].join(" ");
@@ -1717,7 +1739,14 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 	// OAuth 2.1 Authorization Consent UI
 	if (path === "/oauth/authorize" && (req.method === "GET" || req.method === "POST")) {
 		const isPost = req.method === "POST";
-		const form = isPost ? new URLSearchParams(await req.text()) : url.searchParams;
+		let form: URLSearchParams;
+		if (isPost) {
+			const rawForm = await req.text();
+			if (rawForm.length > 131_072) return oauthError("invalid_request", "Body too large");
+			form = new URLSearchParams(rawForm);
+		} else {
+			form = url.searchParams;
+		}
 		const clientId = form.get("client_id") ?? "";
 		const redirectUri = form.get("redirect_uri") ?? "";
 		const responseType = form.get("response_type") ?? "";
@@ -1793,6 +1822,7 @@ ${pairBox}
 </form>
 </div>`,
 				cspFormTarget(redirectUri),
+				null,
 			);
 		};
 
@@ -1806,7 +1836,7 @@ ${pairBox}
 			const dest = new URL(redirectUri);
 			dest.searchParams.set("error", "access_denied");
 			if (state) dest.searchParams.set("state", state);
-			return Response.redirect(dest.href, 302);
+			return noStoreRedirect(dest.href);
 		}
 		const credInput = form.get("credential") ?? "";
 		const foldersRaw = form.get("folders") ?? "";
@@ -1849,7 +1879,7 @@ ${pairBox}
 				readOnly,
 				subscriberId: access.subscriberId,
 			});
-			return Response.redirect(redirect, 302);
+			return noStoreRedirect(redirect);
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : "Could not open your Omacloud storage with that code.";
 			return renderForm(msg, foldersRaw, readOnly, true);
@@ -1861,9 +1891,23 @@ ${pairBox}
 		const raw = await req.text();
 		if (raw.length > 65_536) return oauthError("invalid_request", "Body too large");
 		const ct = req.headers.get("content-type") ?? "";
-		const params = ct.includes("application/json")
-			? new URLSearchParams(Object.entries(JSON.parse(raw) as Record<string, string>))
-			: new URLSearchParams(raw);
+		let params: URLSearchParams;
+		if (ct.includes("application/json")) {
+			let parsedBody: unknown;
+			try {
+				parsedBody = JSON.parse(raw);
+			} catch {
+				return oauthError("invalid_request", "Invalid JSON body");
+			}
+			if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+				return oauthError("invalid_request", "JSON body must be an object");
+			}
+			params = new URLSearchParams(
+				Object.entries(parsedBody as Record<string, unknown>).map(([k, v]) => [k, typeof v === "string" ? v : String(v ?? "")]),
+			);
+		} else {
+			params = new URLSearchParams(raw);
+		}
 		const grantType = params.get("grant_type") ?? "";
 		if (!allowedResourceParam(params.get("resource"), site)) {
 			return oauthError("invalid_target", "Unsupported resource indicator");
@@ -1995,7 +2039,9 @@ ${pairBox}
 
 	// RFC 7009 Token Revocation
 	if (path === "/oauth/revoke" && req.method === "POST") {
-		const params = new URLSearchParams(await req.text());
+		const rawRevoke = await req.text();
+		if (rawRevoke.length > 65_536) return oauthError("invalid_request", "Body too large");
+		const params = new URLSearchParams(rawRevoke);
 		const token = params.get("token") ?? "";
 		const envAt = parseTokenEnvelope("omc_at", token);
 		const envRt = parseTokenEnvelope("omc_rt", token);
@@ -2054,12 +2100,16 @@ ${pairBox}
 </details>
 </form>
 </div>`,
+				[],
+				{ href: "/mcp", label: "Connect AI" },
 			);
 		};
 
 		if (req.method === "GET") return renderManagePrompt();
 
-		const form = new URLSearchParams(await req.text());
+		const rawManage = await req.text();
+		if (rawManage.length > 131_072) return oauthError("invalid_request", "Body too large");
+		const form = new URLSearchParams(rawManage);
 		const action = form.get("action") ?? "list";
 		const csrf = form.get("csrf") ?? "";
 
@@ -2076,7 +2126,12 @@ ${pairBox}
 		if (action === "revoke" || action === "revoke_all") {
 			const accountHash = form.get("account_hash") ?? "";
 			if (!/^[0-9a-f]{64}$/.test(accountHash) || !(await verifyCsrf(deps.tokenKey, `manage:${accountHash}`, csrf, ts))) {
-				return await pageShell("Session expired", `<div class="card"><div class="err">Session expired. Verify again to continue.</div><a href="/mcp/manage">Back</a></div>`);
+				return await pageShell(
+					"Session expired",
+					`<div class="card"><div class="err">Session expired. Verify again to continue.</div><a href="/mcp/manage">Back</a></div>`,
+					[],
+					{ href: "/mcp", label: "Connect AI" },
+				);
 			}
 			let notice = "";
 			if (action === "revoke_all") {
@@ -2159,7 +2214,6 @@ ${pairBox}
 <p class="hint" style="margin-top:0">When your AI app opens Omacloud, run the shown <code>omacloud mcp approve</code> command or open <strong>Omacloud</strong> &rarr; <strong>Connect AI&hellip;</strong>. Your app connects automatically.</p>
 </div>
 <div class="footer-bar">
-<a href="/mcp/manage">Manage AI apps</a>
 <span class="meta">Local-only: <code>omacloud mcp init --enable</code></span>
 </div>
 </div>`,
@@ -2361,5 +2415,7 @@ ${
 		: `<p>No AI apps are currently connected to this Omacloud account.</p>`
 }
 </div>`,
+		[],
+		{ href: "/mcp", label: "Connect AI" },
 	);
 }

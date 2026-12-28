@@ -2654,7 +2654,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         excl_row.add_row(&rw.widget);
     }
     files.add(&excl_row.widget);
-    if matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox" | "gdrive")) {
+    if !ui.post_setup_ai.get() && matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox" | "gdrive")) {
         let can_write = matches!(s["repo"]["kind"].as_str(), Some("bucket" | "dropbox"));
         let has_paid_plan = matches!(s["storage"]["plan"].as_str(), Some("100gb" | "500gb"));
         let ai = row(&tr("AI apps"), &tr("Gemini, Claude, Codex, or ChatGPT"));

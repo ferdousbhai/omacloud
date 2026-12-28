@@ -46,8 +46,8 @@
 </section>
 <figure id="shot"><video id="demo" src="/demo.mp4" poster="/overview.png" controls playsinline preload="metadata" width="1280" height="720" aria-label="30-second Omacloud walkthrough showing encrypted Omarchy backup and remote MCP access"></video></figure>
 <section id="plans" aria-label="Pricing">
-<div class="plan featured"><div class="plan-top"><span class="plan-name">100&nbsp;GB</span><span class="plan-badge">14-day free trial</span></div><div class="plan-price">$3.99<span>/mo</span><small>$39/yr</small></div><p>Dedicated encrypted storage and unlimited 24/7 MCP access from Claude, Gemini, or Codex.</p></div>
-<div class="plan"><div class="plan-top"><span class="plan-name">500&nbsp;GB</span><span class="plan-badge">14-day free trial</span></div><div class="plan-price">$9.99<span>/mo</span><small>$99/yr</small></div><p>Dedicated encrypted storage and unlimited 24/7 MCP access from Claude, Gemini, or Codex.</p></div>
+<div class="plan featured"><div class="plan-top"><span class="plan-name">100&nbsp;GB</span><span class="plan-badge">14-day free trial</span></div><div class="plan-price">$3.99<span>/mo</span><small>$39/yr</small></div><p>Dedicated encrypted storage and unlimited 24/7 hosted MCP.</p></div>
+<div class="plan"><div class="plan-top"><span class="plan-name">500&nbsp;GB</span><span class="plan-badge">14-day free trial</span></div><div class="plan-price">$9.99<span>/mo</span><small>$99/yr</small></div><p>Dedicated encrypted storage and unlimited 24/7 hosted MCP.</p></div>
 <div class="plan"><div class="plan-top"><span class="plan-name">Free</span></div><div class="plan-price">$0</div><p>1&nbsp;GB hosted (+ 20 remote MCP preview calls), or unlimited on your own Drive, Dropbox, S3, or NAS + local <code>omacloud mcp</code>.</p></div>
 </section>
 <dl id="highlights">
@@ -55,14 +55,6 @@
 <div><dt>Open files anywhere, PC off</dt><dd>Browse and upload files in any browser via WebAssembly, or add <code>omacloud.computer/mcp</code> in Claude, Gemini, or Codex to search, read, and edit files while every laptop is closed.</dd></div>
 <div><dt>Plain restic, zero lock-in</dt><dd>Client-side encrypted before upload. Hosted storage skips CORS/IAM setup, or bring your own Drive, Dropbox, S3, or NAS. Restore anytime with plain <code>restic</code>.</dd></div>
 </dl>
-<section id="compare" aria-labelledby="compare-title">
-<h2 id="compare-title">Why not Syncthing + Tailscale?</h2>
-<dl>
-<div><dt>Works with every laptop closed</dt><dd>Syncthing and Tailscale need a machine awake and online. Omacloud keeps encrypted snapshots in cloud storage.</dd></div>
-<div><dt>30-day undo, not mirrored deletes</dt><dd>Syncthing mirrors accidental deletes to every peer. Omacloud keeps versioned <code>restic</code> snapshots (24h every change, 7d hourly, 30d daily).</dd></div>
-<div><dt>Settings, agents, and keys included</dt><dd>Backs up your Omarchy config, AI skills, browser extensions, Wi-Fi, packages, and sealed SSH/GPG keys alongside your folders.</dd></div>
-</dl>
-</section>
 <footer id="start-links"><a href="/mcp">Remote AI (MCP)</a><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 <dialog id="unlock" aria-labelledby="unlock-title">
 <form id="connect" autocomplete="off">
@@ -168,7 +160,7 @@
 <dialog id="pin-dialog" class="sheet" aria-labelledby="pin-title">
 <form id="pin-form" autocomplete="off">
 <header><h2 id="pin-title">Remember this device</h2><button id="pin-cancel" type="button">Cancel</button></header>
-<p class="note">Encrypts your session in this browser with a PIN you choose. Plaintext keys are never stored.</p>
+<p class="note">Encrypts your session in this browser with a PIN you choose.</p>
 <label>PIN (4+ characters) <input id="pin-first" type="password" inputmode="numeric" minlength="4" required></label>
 <label>Confirm PIN <input id="pin-second" type="password" inputmode="numeric" minlength="4" required></label>
 <footer><p id="pin-error" class="note" role="status"></p><button type="submit" class="primary">Save PIN</button></footer>

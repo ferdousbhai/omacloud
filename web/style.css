@@ -358,45 +358,12 @@ svg.line {
 	line-height: 1.55;
 	color: var(--soft);
 }
-#highlights code,
-#compare code {
+#highlights code {
 	color: var(--ink);
-}
-#compare {
-	width: min(100% - 4rem, 58rem);
-	margin: 2.75rem auto 0;
-	padding-top: 2.25rem;
-	border-top: 1px solid var(--line);
-}
-#compare h2 {
-	margin: 0 0 1.25rem;
-	font-size: 0.8125rem;
-	font-weight: 500;
-	letter-spacing: 0.02em;
-	color: var(--soft);
-}
-#compare dl {
-	display: grid;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
-	gap: 1.5rem 2rem;
-	margin: 0;
-}
-#compare dt {
-	margin-bottom: 0.35rem;
-	font-size: 0.875rem;
-	font-weight: 500;
-	color: var(--ink);
-}
-#compare dd {
-	margin: 0;
-	font-size: 0.8125rem;
-	line-height: 1.55;
-	color: var(--soft);
 }
 @media (max-width: 44rem) {
 	#plans,
-	#highlights,
-	#compare dl {
+	#highlights {
 		grid-template-columns: 1fr;
 		gap: 1.25rem;
 	}
@@ -404,8 +371,9 @@ svg.line {
 
 #start-links {
 	display: flex;
+	flex-wrap: wrap;
 	justify-content: center;
-	gap: 1.75rem;
+	gap: 0.75rem 1.75rem;
 	margin-top: clamp(5rem, 14vh, 8rem);
 	padding: 1.5rem;
 	border-top: 1px solid var(--line);
@@ -565,14 +533,16 @@ svg.line {
 }
 
 @media (max-width: 640px) {
+	#open-files {
+		display: none;
+	}
 	#mobile-cta {
 		display: flex;
 		justify-content: center;
 	}
 	#shot,
 	#plans,
-	#highlights,
-	#compare {
+	#highlights {
 		width: calc(100% - 2.5rem);
 	}
 }

@@ -36,7 +36,7 @@ omacloud init --repo <path> --coordinator <dir>                             # lo
 
 See [docs/providers.md](docs/providers.md) for bucket setup, CORS, delete protection, and [folder/NAS limits](docs/providers.md#a-folder-a-drive-or-a-nas). `init` verifies storage capabilities and prints your **recovery code** once: write it down offline (keep a copy with someone you trust). Losing both the recovery code and all devices locks you out permanently.
 
-**Add another computer:** run `omacloud join-code` on an approved device (or Devices in the app), pass the code privately, then on the new computer:
+To add another computer, run `omacloud join-code` on an approved device (or Devices in the app), pass the code privately, then on the new computer:
 
 ```sh
 read -rs OMACLOUD_JOIN_CODE && export OMACLOUD_JOIN_CODE
@@ -46,7 +46,7 @@ omacloud devices approve <fingerprint> # on an existing computer after comparing
 
 With no existing computer at hand, pass `--provider ...` and set `OMACLOUD_RECOVERY_CODE` to join without approval. Secrets never go on the command line: pass `OMACLOUD_RECOVERY_CODE`, `OMACLOUD_JOIN_CODE`, or `OMACLOUD_SECRET_ACCESS_KEY` via env or no-echo prompt.
 
-**Family and friends:** give each person their own account (their own Drive/Dropbox, or their own bucket and bucket-scoped key; on Hetzner, a separate project per person since keys span a project). Never share one account: every device on an account reads all its files and Wi-Fi keys.
+Give family and friends their own account (their own Drive/Dropbox, or their own bucket and bucket-scoped key; on Hetzner, a separate project per person since keys span a project). Never share one account: every device on an account reads all its files and Wi-Fi keys.
 
 ## Storage at Omacloud
 
@@ -143,7 +143,7 @@ omacloud skill remove
 
 Install before `omacloud` is present: `/plugin install omacloud --marketplace ferdousbhai/omacloud` (Claude Code) or `codex plugin marketplace add ferdousbhai/omacloud && codex plugin add omacloud@omacloud` (Codex).
 
-**Output contract:** terminal output is styled text; piped or `--json` output is `{"ok":true,"data":...,"summary":"..."}` on stdout (exit 0). Failures exit 1 to stderr as `{"ok":false,"error":{"code":"...","kind":"...","message":"...","hint":"..."}}` (one line when piped/`--json`). Flags: `--ids-only > --count > --quiet > --json > --styled`.
+Terminal output is styled text; piped or `--json` output is `{"ok":true,"data":...,"summary":"..."}` on stdout (exit 0). Failures exit 1 to stderr as `{"ok":false,"error":{"code":"...","kind":"...","message":"...","hint":"..."}}` (one line when piped/`--json`). Flags: `--ids-only > --count > --quiet > --json > --styled`.
 
 | `kind` | Meaning |
 |---|---|
@@ -175,7 +175,7 @@ repository = "opendal:s3"
 
 The daemon runs at nice 10 with idle I/O priority. Ignore rules use gitignore syntax from built-in defaults, `~/.config/omacloud/ignore`, and `~/.omacloudignore`.
 
-**Bar widget:** installed automatically by the package (`omacloud bar on` / `off`). Also available standalone as Omarchy plugin `ferdousbhai.omacloud` (`manifest.json`):
+The package installs the bar widget automatically (`omacloud bar on` / `off`). It is also available standalone as Omarchy plugin `ferdousbhai.omacloud` (`manifest.json`):
 
 ```sh
 omarchy plugin add https://github.com/ferdousbhai/omacloud --enable
@@ -184,7 +184,7 @@ omarchy plugin remove ferdousbhai.omacloud
 
 Reads only the daemon's runtime status line and calls `omacloud open` (or opens `#install` if `omacloud` is missing).
 
-**Optional Recall search:** if [Recall](https://ferdousbhai.com/recall) is installed, **Open Recall** appears in Overview. Recall's model weights and partial downloads are excluded from sync.
+If [Recall](https://ferdousbhai.com/recall) is installed, **Open Recall** appears in Overview. Recall's model weights and partial downloads are excluded from sync.
 
 ## Docs
 

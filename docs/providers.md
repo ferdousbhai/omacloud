@@ -52,7 +52,7 @@ Keep buckets private and scope keys to the single bucket when supported.
 - **Requires hard links** for create-only coordination: ext4, btrfs, and NFS work; exFAT, FAT, and most SMB shares are refused at `init`.
 - **Joining:** run the same command on each computer pointing at its local mount path, then approve from an existing computer.
 - **Unmounted drive:** sync pauses cleanly (`omacloud status` reports it missing) and never writes to an empty mount point; resumes automatically when remounted.
-- **Limits:** single physical location (no off-site copy), no browser access, and no storage key to revoke (use `omacloud devices revoke <fingerprint> --rotate` to rotate repo encryption).
+- **Limits:** stays in one physical location without an off-site copy, browser access, or a revocable storage key (use `omacloud devices revoke <fingerprint> --rotate` to rotate repo encryption).
 
 ## Delete protection
 

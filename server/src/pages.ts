@@ -75,7 +75,7 @@ strong { color: var(--ink); font-weight: 500; }
 .lead { font: .75rem var(--mono); letter-spacing: .02em; }
 a { color: var(--accent); }
 code { font: .875em var(--mono); color: var(--ink); }
-footer { display: flex; justify-content: center; gap: 1.75rem; padding: 1.5rem; border-top: 1px solid var(--line); font-size: .8125rem; }
+footer { display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem 1.75rem; padding: 1.5rem; border-top: 1px solid var(--line); font-size: .8125rem; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 </style>
 <header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a></header>
@@ -207,7 +207,11 @@ afford to lose.</p>
 /** /robots.txt: every page may be read, by search engines and agents alike. */
 export const robots = (env: Env) =>
 	new Response(`User-agent: *\nAllow: /\n\nSitemap: ${env.PUBLIC_URL.replace(/\/$/, "")}/sitemap.xml\n`, {
-		headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" },
+		headers: {
+			"content-type": "text/plain; charset=utf-8",
+			"cache-control": "public, max-age=300, stale-while-revalidate=86400",
+			"x-content-type-options": "nosniff",
+		},
 	});
 
 /** /sitemap.xml: the pages a search engine should know. */
@@ -215,7 +219,11 @@ export const sitemap = (env: Env) => {
 	const site = env.PUBLIC_URL.replace(/\/$/, "");
 	const urls = ["/", "/privacy", "/terms"].map((path) => `<url><loc>${site}${path}</loc></url>`).join("");
 	return new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`, {
-		headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=300, stale-while-revalidate=86400" },
+		headers: {
+			"content-type": "application/xml; charset=utf-8",
+			"cache-control": "public, max-age=300, stale-while-revalidate=86400",
+			"x-content-type-options": "nosniff",
+		},
 	});
 };
 
@@ -269,6 +277,12 @@ subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud
 - [Source](${repo}): MIT licensed Rust (sync engine, CLI, GTK app) and the Cloudflare Worker behind this site
 - [Contributing](${repo}/blob/main/CONTRIBUTING.md): building, testing and releases
 `,
-		{ headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300" } },
+		{
+			headers: {
+				"content-type": "text/plain; charset=utf-8",
+				"cache-control": "public, max-age=300",
+				"x-content-type-options": "nosniff",
+			},
+		},
 	);
 };

@@ -10,6 +10,7 @@ export function secureDocument(response: Response, extra?: Record<string, string
 	headers.set("X-Content-Type-Options", "nosniff");
 	headers.set("X-Frame-Options", "DENY");
 	headers.set("Referrer-Policy", "no-referrer");
+	headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
 	headers.set("Strict-Transport-Security", "max-age=31536000");
 	if (!headers.has("Content-Security-Policy")) {
 		headers.set("Content-Security-Policy", "base-uri 'self'; object-src 'none'; frame-ancestors 'none'");
@@ -44,11 +45,15 @@ export function filesCsp(styleHash = ""): string {
 
 // What the page loads (scripts, styles, WebAssembly): served as what it is.
 // Content-hashed assets under /assets/ and versioned WASM are cached immutably.
-export function secureAsset(response: Response, immutable = false): Response {
+export function secureAsset(response: Response, immutable = false, defaultCacheControl?: string): Response {
 	const headers = new Headers(response.headers);
 	headers.set("X-Content-Type-Options", "nosniff");
-	if (immutable && response.status === 200) {
-		headers.set("Cache-Control", "public, max-age=31536000, immutable");
+	if (response.status === 200) {
+		if (immutable) {
+			headers.set("Cache-Control", "public, max-age=31536000, immutable");
+		} else if (defaultCacheControl && !headers.has("Cache-Control")) {
+			headers.set("Cache-Control", defaultCacheControl);
+		}
 	}
 	return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

@@ -14,7 +14,6 @@
   "daemon.stopped: verification failed": "stopped: verification failed",
   "daemon.a computer is asking to join": "a computer is asking to join",
   "daemon.a setting changed on two computers: choose one": "a setting changed on two computers: choose one",
-  "popup.title": "Omacloud",
   "popup.phase.scanning": "Scanning folders…",
   "popup.phase.pushing": "Uploading %1",
   "popup.phase.pulling": "Downloading %1",

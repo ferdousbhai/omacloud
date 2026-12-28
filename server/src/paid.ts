@@ -166,7 +166,15 @@ const hex = (bytes: ArrayBuffer | Uint8Array) => [...new Uint8Array(bytes as Arr
 const sha256 = (bytes: Uint8Array) => crypto.subtle.digest("SHA-256", bytes as BufferSource);
 
 const json = (body: unknown, status = 200) =>
-	new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+	new Response(JSON.stringify(body), {
+		status,
+		headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
+	});
+const noStoreRedirect = (location: string, status = 303) =>
+	new Response(null, {
+		status,
+		headers: { location, "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" },
+	});
 const refuse = (status: number, code: string, message: string) => json({ error: { code, message } }, status);
 
 function same(a: string, b: string): boolean {
@@ -334,7 +342,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	if (subscribing && req.method === "GET") {
 		const id = subscribing[1];
 		const existing = await p.store.subscriber(id);
-		if (active(existing)) return Response.redirect(`${p.site}/subscribed`, 303);
+		if (active(existing)) return noStoreRedirect(`${p.site}/subscribed`, 303);
 		const plan = url.searchParams.get("plan") ?? "100gb";
 		const interval = billingInterval(url.searchParams.get("interval") ?? "month");
 		// storage is sold only where there are the means to give it
@@ -368,7 +376,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			checkoutParams["metadata[trial]"] = "1";
 		}
 		const session = await stripe(p, "checkout/sessions", checkoutParams);
-		return Response.redirect(String(session.url), 303);
+		return noStoreRedirect(String(session.url), 303);
 	}
 	if (!path.startsWith("/api/")) return null;
 	if (path === "/api/stripe" && req.method === "POST") return webhook(p, req);

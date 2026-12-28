@@ -742,7 +742,7 @@ impl HttpRequest {
         if let Some(explicit) = &cfg.public_url {
             return explicit.trim_end_matches('/').to_string();
         }
-        let host = self
+        let raw_host = self
             .header("x-forwarded-host")
             .or_else(|| self.header("host"))
             .unwrap_or(&cfg.bind)
@@ -750,6 +750,16 @@ impl HttpRequest {
             .next()
             .unwrap_or(&cfg.bind)
             .trim();
+        let host = if !raw_host.is_empty()
+            && raw_host.len() <= 253
+            && raw_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        {
+            raw_host
+        } else {
+            &cfg.bind
+        };
         let proto = self
             .header("x-forwarded-proto")
             .and_then(|v| v.split(',').next())
@@ -802,6 +812,7 @@ impl HttpResponse {
         let mut r = Self::new(status, "text/html; charset=utf-8", body.into_bytes());
         r.header("cache-control", "no-store");
         r.header("x-frame-options", "DENY");
+        r.header("referrer-policy", "no-referrer");
         r.header(
             "content-security-policy",
             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'",
@@ -1507,6 +1518,7 @@ fn redirect_with_query(base: &str, params: &[(&str, &str)]) -> HttpResponse {
     let mut r = HttpResponse::empty(302);
     r.header("location", format!("{base}{sep}{qs}"));
     r.header("cache-control", "no-store");
+    r.header("referrer-policy", "no-referrer");
     r
 }
 
@@ -2633,5 +2645,38 @@ mod tests {
             Some("https://evil.example/mcp"),
             "https://example.ts.net"
         ));
+    }
+
+    #[test]
+    fn public_origin_rejects_malformed_forwarded_host() {
+        let cfg = McpConfig {
+            bind: DEFAULT_BIND.to_string(),
+            public_url: None,
+            read_only: false,
+            pass_salt: String::new(),
+            pass_hash: String::new(),
+        };
+        let mut headers = HashMap::new();
+        _ = headers.insert("x-forwarded-host".into(), "evil.example/path\", injected".into());
+        _ = headers.insert("x-forwarded-proto".into(), "https".into());
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: HashMap::new(),
+            headers,
+            body: Vec::new(),
+        };
+        assert_eq!(req.public_origin(&cfg), format!("https://{DEFAULT_BIND}"));
+
+        let mut ok_headers = HashMap::new();
+        _ = ok_headers.insert("x-forwarded-host".into(), "box.tail123.ts.net".into());
+        let ok_req = HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: HashMap::new(),
+            headers: ok_headers,
+            body: Vec::new(),
+        };
+        assert_eq!(ok_req.public_origin(&cfg), "https://box.tail123.ts.net");
     }
 }

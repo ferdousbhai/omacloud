@@ -14,9 +14,11 @@ async function serveVideo(req: Request, env: Env): Promise<Response> {
 	const head = req.method === "HEAD";
 	const response = await env.ASSETS.fetch(new Request(req.url, { headers: req.headers }));
 	if (response.status !== 200) {
-		if (!head) return response;
+		const errHeaders = new Headers(response.headers);
+		errHeaders.set("X-Content-Type-Options", "nosniff");
+		if (!head) return new Response(response.body, { status: response.status, headers: errHeaders });
 		await response.body?.cancel();
-		return new Response(null, { status: response.status, headers: response.headers });
+		return new Response(null, { status: response.status, headers: errHeaders });
 	}
 	const headers = new Headers(response.headers);
 	headers.set("X-Content-Type-Options", "nosniff");
@@ -62,7 +64,11 @@ async function files(req: Request, env: Env, url: URL): Promise<Response> {
 	const response = await env.ASSETS.fetch(req);
 	if (!response.headers.get("content-type")?.includes("text/html")) {
 		const immutable = url.pathname.startsWith("/assets/") || (url.pathname === "/omacloud_web.wasm" && url.searchParams.has("v"));
-		return secureAsset(response, immutable);
+		const defaultCache =
+			url.pathname === "/og-card.png" || url.pathname === "/overview.png" || url.pathname === "/manifest.json"
+				? "public, max-age=3600, stale-while-revalidate=86400"
+				: undefined;
+		return secureAsset(response, immutable, defaultCache);
 	}
 	// the page and what it loads change together: don't keep an old page
 	return secureDocument(response, { "Content-Security-Policy": FILES_DOCUMENT_CSP, "Cache-Control": "no-cache" });
@@ -126,12 +132,12 @@ function loopbackRedirect(uri: string): boolean {
 
 export async function googleToken(req: Request, env: Env, fetcher: typeof fetch = fetch): Promise<Response> {
 	if (!env.GOOGLE_DRIVE_CLIENT_ID || !env.GOOGLE_DRIVE_CLIENT_SECRET) {
-		return new Response("Not found\n", { status: 404 });
+		return new Response("Not found\n", { status: 404, headers: { "x-content-type-options": "nosniff" } });
 	}
 	const bad = (error: string, error_description: string) =>
 		new Response(JSON.stringify({ error, error_description }), {
 			status: 400,
-			headers: { "content-type": "application/json", "cache-control": "no-store" },
+			headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
 		});
 	const contentLength = Number(req.headers.get("content-length") ?? 0);
 	if (contentLength > 8192) return bad("invalid_request", "request body too large");
@@ -174,7 +180,7 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 	} catch {
 		return new Response(JSON.stringify({ error: "temporarily_unavailable", error_description: "Google did not answer" }), {
 			status: 502,
-			headers: { "content-type": "application/json", "cache-control": "no-store" },
+			headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
 		});
 	}
 	return new Response(res.body, {
@@ -182,6 +188,7 @@ export async function googleToken(req: Request, env: Env, fetcher: typeof fetch 
 		headers: {
 			"content-type": res.headers.get("content-type") ?? "application/json",
 			"cache-control": "no-store",
+			"x-content-type-options": "nosniff",
 		},
 	});
 }
@@ -238,10 +245,10 @@ export default {
 				// Stripe or Cloudflare said no: in their words, for the command to show
 				return new Response(JSON.stringify({ error: { code: "unavailable", message: (e as Error).message } }), {
 					status: 502,
-					headers: { "content-type": "application/json", "cache-control": "no-store" },
+					headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
 				});
 			}
-			return new Response("Not found\n", { status: 404 });
+			return new Response("Not found\n", { status: 404, headers: { "x-content-type-options": "nosniff" } });
 		}
 		if (req.method === "GET" || req.method === "HEAD") {
 			if (url.pathname === "/demo.mp4") return serveVideo(req, env);
@@ -256,21 +263,43 @@ export default {
 			) {
 				return files(req, env, url);
 			}
-			// where the page was: a browser keeps a web link's # across the redirect
-			if (url.pathname === "/files" || url.pathname === "/files/") return Response.redirect(`${url.origin}/${url.search}`, 301);
+			// where the page was: a browser keeps a web link's # across the redirect;
+			// always derive the target origin from PUBLIC_URL, never raw Host/X-Forwarded-Host.
+			if (url.pathname === "/files" || url.pathname === "/files/") {
+				const origin = (env.PUBLIC_URL || url.origin).replace(/\/$/, "");
+				return new Response(null, {
+					status: 301,
+					headers: {
+						location: `${origin}/${url.search}`,
+						"cache-control": "public, max-age=86400",
+						"x-content-type-options": "nosniff",
+					},
+				});
+			}
 			if (url.pathname === "/privacy") return secureDocument(pages.privacy(env));
 			if (url.pathname === "/terms") return secureDocument(pages.terms(env));
 			if (url.pathname === "/.well-known/openai-apps-challenge") {
 				const token = env.OPENAI_APPS_CHALLENGE?.trim();
-				if (!token) return new Response("Not found\n", { status: 404, headers: { "cache-control": "no-store" } });
+				if (!token) {
+					return new Response("Not found\n", {
+						status: 404,
+						headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
+					});
+				}
 				return new Response(req.method === "HEAD" ? null : token, {
 					status: 200,
-					headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+					headers: {
+						"content-type": "text/plain; charset=utf-8",
+						"cache-control": "no-store",
+						"x-content-type-options": "nosniff",
+					},
 				});
 			}
 			if (url.pathname === "/subscribed") return secureDocument(pages.subscribed(env));
 			if (url.pathname === "/llms.txt") return pages.llms(env);
-			if (url.pathname === "/health") return new Response("ok", { headers: { "cache-control": "no-store" } });
+			if (url.pathname === "/health") {
+				return new Response("ok", { headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+			}
 			// for search engines: everything may be read, and where the pages are
 			if (url.pathname === "/robots.txt") return pages.robots(env);
 			if (url.pathname === "/sitemap.xml") return pages.sitemap(env);
@@ -286,10 +315,17 @@ export default {
 			// the latest release's installer: what it installs it checks
 			// against the signing key it pins, wherever it came from
 			if (url.pathname === "/install.sh") {
-				return Response.redirect("https://github.com/ferdousbhai/omacloud/releases/latest/download/install.sh", 302);
+				return new Response(null, {
+					status: 302,
+					headers: {
+						location: "https://github.com/ferdousbhai/omacloud/releases/latest/download/install.sh",
+						"cache-control": "no-store",
+						"x-content-type-options": "nosniff",
+					},
+				});
 			}
 		}
-		return new Response("Not found\n", { status: 404 });
+		return new Response("Not found\n", { status: 404, headers: { "x-content-type-options": "nosniff" } });
 	},
 	// the daily check of free storage (cloudflare.config.ts says when)
 	async scheduled(_controller, env): Promise<void> {

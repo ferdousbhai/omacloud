@@ -52,9 +52,38 @@ test("the HTML pages, and only they, carry the security headers", async () => {
 		const r = await get(path);
 		assert.equal(r.headers.get("x-frame-options"), "DENY", path);
 		assert.equal(r.headers.get("referrer-policy"), "no-referrer", path);
+		assert.equal(r.headers.get("permissions-policy"), "camera=(), microphone=(), geolocation=()", path);
 		assert.match(r.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/, path);
 	}
-	for (const path of ["/llms.txt", "/health"]) assert.equal((await get(path)).headers.get("x-frame-options"), null, path);
+	for (const path of ["/llms.txt", "/health", "/robots.txt", "/sitemap.xml"]) {
+		const r = await get(path);
+		assert.equal(r.headers.get("x-frame-options"), null, path);
+		assert.equal(r.headers.get("x-content-type-options"), "nosniff", path);
+	}
+});
+
+test("cached redirects and public pages ignore spoofed Host and X-Forwarded headers", async () => {
+	const spoof = (path: string) =>
+		worker.fetch(
+			new Request(`https://evil.example${path}`, {
+				headers: {
+					"x-forwarded-host": "attacker.example",
+					"x-forwarded-proto": "http",
+				},
+			}) as never,
+			env,
+		);
+	const redir = await spoof("/files/?a=1");
+	assert.equal(redir.status, 301);
+	assert.equal(redir.headers.get("location"), "https://omacloud.computer/?a=1");
+	assert.equal(redir.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(redir.headers.get("cache-control"), "public, max-age=86400");
+
+	for (const path of ["/privacy", "/robots.txt", "/sitemap.xml", "/llms.txt"]) {
+		const body = await (await spoof(path)).text();
+		assert.ok(!body.includes("evil.example") && !body.includes("attacker.example"), path);
+		assert.ok(body.includes("https://omacloud.computer"), path);
+	}
 });
 
 test("/install.sh sends to the latest release's installer", async () => {
@@ -87,12 +116,15 @@ test("Omacloud in a browser is served under a policy that loads only this site's
 	const shot = await get("/overview.png");
 	assert.equal(shot.status, 200);
 	assert.equal(shot.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(shot.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=86400");
 	const ogCard = await get("/og-card.png");
 	assert.equal(ogCard.status, 200);
 	assert.equal(ogCard.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(ogCard.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=86400");
 	const manifest = await get("/manifest.json");
 	assert.equal(manifest.status, 200);
 	assert.equal(manifest.headers.get("x-content-type-options"), "nosniff");
+	assert.equal(manifest.headers.get("cache-control"), "public, max-age=3600, stale-while-revalidate=86400");
 	// /demo.mp4 supports Safari byte ranges (206 Partial Content + 416)
 	const fullVideo = await get("/demo.mp4");
 	assert.equal(fullVideo.status, 200);

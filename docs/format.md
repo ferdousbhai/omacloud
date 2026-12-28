@@ -152,7 +152,7 @@ Plain Ed25519 over domain-separated canonical bytes:
 - Epoch record (`epoch.rs`, declaration order; `keys`/`snapshots` are `BTreeMap`s): `{"domain":"omacloud-epoch-v1","epoch":1,"prev":"...","head":57,"devices":4,"keys":{...},"snapshots":{...},"signer":"..."}`.
 - Bucket key record (`bucket_key.rs`, `json!` -> all keys sorted): `{"devices":4,"domain":"omacloud-bucket-key-v1","keys":{...},"seq":2,"signer":"..."}`.
 
-**Hash chain:** for device entries, heads, and epoch records (`hash()`):
+Hash chain for device entries, heads, and epoch records (`hash()`):
 ```
 hash = hex(SHA-256(signed_bytes || ascii_hex_sig))
 ```
