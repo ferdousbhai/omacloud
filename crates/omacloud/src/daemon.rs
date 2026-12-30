@@ -841,7 +841,14 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         }
         // a folder made in home: offer to sync it, once
         if let Some(a) = alerts.as_mut() {
-            let synced: Vec<String> = engine.folder_list().into_iter().map(|(name, _)| name).collect();
+            let synced: Vec<String> = engine
+                .folder_list()
+                .into_iter()
+                .flat_map(|(name, path)| {
+                    let local = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+                    std::iter::once(name).chain(local)
+                })
+                .collect();
             a.new_folders(&config.folder, &paths.data, &home_folders(&config.folder), &synced);
         }
         let until = held.map_or(wait(active_at, heard), |turn| turn.min(wait(active_at, heard)));

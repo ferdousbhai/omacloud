@@ -1,11 +1,15 @@
-//! Desktop notifications from the daemon, through `notify-send` (libnotify;
-//! mako on Omarchy): a device asking to join, a setting that needs a choice,
-//! this device being removed, the storage refusing this device's key. "Open" starts the Omacloud app on the page the
-//! notification is about. Each thing is announced once per run, so once
-//! more after the daemon restarts (an upgrade, a changed config).
+//! Desktop notifications from the daemon, through `notify-send` (libnotify):
+//! a device asking to join, a setting that needs a choice, a new folder in
+//! home (with Yes / No actions), this device being removed, or the storage
+//! refusing this device's key. Clicking opens the Omacloud app on the relevant
+//! page (refreshing the graphical session environment from `systemd --user`
+//! when the daemon started before the compositor). Each thing is announced
+//! once per run, so once more after the daemon restarts (an upgrade, a changed
+//! config).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -266,18 +270,23 @@ impl Alerts {
         }
         let held = |n: &String| home.join(n).join(omacloud_core::sync::HELD_MARKER).is_file();
         for name in fresh.into_iter().filter(|n| !synced.contains(n) && !held(n)) {
-            self.offer_folder(&name);
+            self.offer_folder(home, &name);
         }
     }
 
-    /// Clicking the notification opens Overview so the user sees the folder's
-    /// size and chooses consciously instead of auto-syncing on a stray click.
-    fn offer_folder(&self, name: &str) {
-        self.show(
-            &format!("Sync {name}?"),
-            &format!("~/{name} is new on this computer. Click to open Omacloud and choose whether to sync it."),
-            "overview",
-        );
+    /// Offer to sync a newly created home folder with explicit Yes / No
+    /// buttons: Yes adds it right away, No (or dismissing) leaves it local,
+    /// and clicking the card body opens Overview.
+    fn offer_folder(&self, home: &Path, name: &str) {
+        if notifications_muted() {
+            return;
+        }
+        let (name, path) = (name.to_string(), home.join(name));
+        let config = self.config.clone();
+        std::thread::spawn(move || {
+            let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
+            handle_offer_folder(Path::new("notify-send"), &me, config.as_deref(), &path, &name);
+        });
     }
 
     /// Say that files came from another device: what iCloud never does and a
@@ -306,12 +315,13 @@ impl Alerts {
                 return;
             };
             if String::from_utf8_lossy(&out.stdout).trim() == "default" {
-                _ = Command::new("xdg-open")
-                    .arg(open)
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(open)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stderr(Stdio::null());
+                apply_desktop_env(&mut cmd);
+                _ = cmd.status();
             }
         });
     }
@@ -336,7 +346,7 @@ impl Alerts {
         let prompt = noisy_prompt(noisy, every);
         let config = self.config.clone();
         std::thread::spawn(move || {
-            let agent = which("omarchy-agent");
+            let agent = which_desktop("omarchy-agent");
             let mut send = Command::new("notify-send");
             send.args(["--app-name=Omacloud", "--icon=omacloud", "--action=default=Open"]);
             if agent.is_some() {
@@ -348,20 +358,15 @@ impl Alerts {
             match String::from_utf8_lossy(&out.stdout).trim() {
                 "agent" => {
                     if let Some(agent) = agent {
-                        _ = Command::new(agent)
-                            .args(["--pick", "--prompt", &prompt])
-                            .stdin(Stdio::null())
-                            .status();
+                        let mut cmd = Command::new(agent);
+                        cmd.args(["--pick", "--prompt", &prompt]).stdin(Stdio::null());
+                        apply_desktop_env(&mut cmd);
+                        _ = cmd.status();
                     }
                 }
                 "default" => {
                     let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
-                    let mut app = Command::new(me);
-                    app.args(["open", "overview"]);
-                    if let Some(config) = config {
-                        app.env("OMACLOUD_CONFIG", config);
-                    }
-                    _ = app.stdin(Stdio::null()).status();
+                    open_app(&me, config.as_deref(), "overview");
                 }
                 _ => {}
             }
@@ -393,15 +398,293 @@ impl Alerts {
             if String::from_utf8_lossy(&out.stdout).trim() == "default" {
                 // `omacloud open`, through this very program, so the window runs the CLI that sent this
                 let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
-                let mut app = Command::new(me);
-                app.args(["open", &page]);
-                if let Some(config) = config {
-                    app.env("OMACLOUD_CONFIG", config);
-                }
-                _ = app.stdin(Stdio::null()).status();
+                open_app(&me, config.as_deref(), &page);
             }
         });
     }
+}
+
+/// Send the new-folder prompt and handle Yes, No, dismiss, or card-body click.
+fn handle_offer_folder(notify_send: &Path, me: &Path, config: Option<&Path>, path: &Path, name: &str) {
+    let Ok(out) = Command::new(notify_send)
+        .args([
+            "--app-name=Omacloud",
+            "--icon=omacloud",
+            "--expire-time=30000",
+            "--action=default=Open",
+            "--action=yes=Yes",
+            "--action=no=No",
+            "--",
+            &format!("Sync {name}?"),
+            &format!("~/{name} is new on this computer."),
+        ])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "yes" => {
+            let (summary, body) = add_offered_folder(me, config, path, name);
+            let mut done = Command::new(notify_send);
+            done.args(["--app-name=Omacloud", "--icon=omacloud", "--", &summary]);
+            if !body.is_empty() {
+                done.arg(&body);
+            }
+            _ = done.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        "default" => open_app(me, config, "overview"),
+        _ => {}
+    }
+}
+
+/// Add a folder confirmed from its notification via `omacloud choose`,
+/// returning the confirmation or error toast text.
+fn add_offered_folder(me: &Path, config: Option<&Path>, path: &Path, name: &str) -> (String, String) {
+    if !path.is_dir() {
+        return (
+            format!("{name} couldn't be added"),
+            format!("~/{name} is no longer there."),
+        );
+    }
+    let mut add = Command::new(me);
+    add.args(["choose", "--json", "--"]).arg(path).arg("sync");
+    if let Some(config) = config {
+        add.env("OMACLOUD_CONFIG", config);
+    }
+    match add.stdin(Stdio::null()).output() {
+        Ok(out) if out.status.success() => (format!("{name} now syncs"), String::new()),
+        Ok(out) => (format!("{name} couldn't be added"), failure(&out.stderr)),
+        Err(e) => (format!("{name} couldn't be added"), e.to_string()),
+    }
+}
+
+/// Launch `omacloud open <page>` in the active graphical session environment.
+fn open_app(me: &Path, config: Option<&Path>, page: &str) {
+    let mut app = Command::new(me);
+    app.args(["open", page]).stdin(Stdio::null());
+    apply_desktop_env(&mut app);
+    if let Some(config) = config {
+        app.env("OMACLOUD_CONFIG", config);
+    }
+    _ = app.status();
+}
+
+/// The message of a failed command's JSON error line on stderr (the last line
+/// after any warnings), falling back to the last non-empty stderr line.
+fn failure(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            serde_json::from_str::<serde_json::Value>(line.trim())
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        })
+        .or_else(|| {
+            text.lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// Desktop session variables that change across logins or compositor restarts
+/// and are absent when `omacloud.service` starts on `default.target` before
+/// the graphical session exports them to `systemd --user`.
+const SESSION_DISPLAY_VARS: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_ID",
+    "XDG_SEAT",
+    "XDG_VTNR",
+];
+
+fn skip_session_var(key: &str) -> bool {
+    key.is_empty()
+        || key.starts_with("OMACLOUD_")
+        || matches!(
+            key,
+            "PWD"
+                | "SHLVL"
+                | "_"
+                | "INVOCATION_ID"
+                | "JOURNAL_STREAM"
+                | "SYSTEMD_EXEC_PID"
+                | "MANAGERPID"
+                | "MANAGERPIDFDID"
+                | "MEMORY_PRESSURE_WATCH"
+                | "MEMORY_PRESSURE_WRITE"
+                | "MALLOC_ARENA_MAX"
+        )
+}
+
+fn is_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+fn has_live_wayland(current: &BTreeMap<String, String>) -> bool {
+    let Some(wd) = current.get("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let path = if Path::new(wd).is_absolute() {
+        PathBuf::from(wd)
+    } else if let Some(dir) = current.get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Path::new(dir).join(wd)
+    } else {
+        return false;
+    };
+    is_socket(&path)
+}
+
+fn has_live_display(current: &BTreeMap<String, String>) -> bool {
+    if has_live_wayland(current) {
+        return true;
+    }
+    current.get("WAYLAND_DISPLAY").is_none_or(String::is_empty) && current.get("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn wayland_socket_in(runtime_dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = fs::read_dir(runtime_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with("wayland-") && !name.ends_with(".lock") && is_socket(&e.path()) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+fn merge_paths(current: Option<&str>, session: Option<&str>) -> Option<OsString> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let mut dirs: Vec<PathBuf> = current.map(std::env::split_paths).into_iter().flatten().collect();
+    let initial = dirs.len();
+    for dir in std::env::split_paths(session) {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    (dirs.len() > initial)
+        .then(|| std::env::join_paths(dirs).ok())
+        .flatten()
+}
+
+/// Parse `busctl --user --json=short get-property ... Environment` output.
+fn parse_systemd_env(json_bytes: &[u8]) -> Vec<(String, String)> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
+        return Vec::new();
+    };
+    val.get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn systemd_user_env() -> Vec<(String, String)> {
+    let Ok(out) = Command::new("busctl")
+        .args([
+            "--user",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "Environment",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_systemd_env(&out.stdout)
+}
+
+fn compute_desktop_env(
+    current: &BTreeMap<String, String>,
+    session: &[(String, String)],
+    runtime_dir: Option<&Path>,
+) -> Vec<(String, OsString)> {
+    let mut out = Vec::new();
+    let live = has_live_display(current);
+    let (mut has_wayland, mut has_x11) = (false, false);
+    for (k, v) in session {
+        if k == "PATH" {
+            if let Some(merged) = merge_paths(current.get("PATH").map(String::as_str), Some(v.as_str())) {
+                out.push(("PATH".to_string(), merged));
+            }
+            continue;
+        }
+        if skip_session_var(k) || live {
+            continue;
+        }
+        if SESSION_DISPLAY_VARS.contains(&k.as_str()) || !current.contains_key(k) {
+            if k == "WAYLAND_DISPLAY" && !v.is_empty() {
+                has_wayland = true;
+            }
+            if k == "DISPLAY" && !v.is_empty() {
+                has_x11 = true;
+            }
+            out.push((k.clone(), v.into()));
+        }
+    }
+    if !live
+        && !has_wayland
+        && !has_x11
+        && let Some(sock) = runtime_dir.and_then(wayland_socket_in)
+    {
+        out.push(("WAYLAND_DISPLAY".to_string(), sock.into()));
+    }
+    out
+}
+
+/// Apply live graphical session env to a desktop command launched from the
+/// daemon (which may have started on `default.target` before Wayland).
+fn apply_desktop_env(cmd: &mut Command) {
+    cmd.env_remove("MALLOC_ARENA_MAX");
+    let current: BTreeMap<String, String> = std::env::vars().collect();
+    if has_live_display(&current) {
+        return;
+    }
+    let session = systemd_user_env();
+    let runtime = current.get("XDG_RUNTIME_DIR").map(PathBuf::from);
+    for (k, v) in compute_desktop_env(&current, &session, runtime.as_deref()) {
+        cmd.env(k, v);
+    }
+}
+
+/// Look up an executable on the daemon's PATH, or on the graphical session's
+/// PATH from `systemd --user` when the daemon started with a minimal PATH.
+fn which_desktop(name: &str) -> Option<PathBuf> {
+    if let Some(found) = which_in(name, std::env::var_os("PATH").as_deref()) {
+        return Some(found);
+    }
+    let session = systemd_user_env();
+    let path = session
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| std::ffi::OsStr::new(v.as_str()));
+    which_in(name, path)
 }
 
 /// Tests set `OMACLOUD_NO_NOTIFY=1` so simulated daemons never send alerts to the user's desktop.
@@ -444,11 +727,11 @@ fn noisy_prompt(noisy: &omacloud_core::Noisy, every: u64) -> String {
     )
 }
 
-/// The executable `name` on PATH, if it's there.
-fn which(name: &str) -> Option<PathBuf> {
+/// The executable `name` on `path`, if it's there.
+fn which_in(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
+    path.and_then(|path| {
+        std::env::split_paths(path)
             .map(|dir| dir.join(name))
             .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     })
@@ -616,5 +899,214 @@ mod tests {
         assert!(!hosted.contains("set-key"), "{hosted}");
         assert!(super::refused_words("bucket").contains("--access-key-id"));
         assert!(super::refused_words("gdrive").starts_with("Google Drive"));
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("omacloud-alerts-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn offer_folder_yes_no_default_and_missing_behave_as_expected() {
+        let dir = scratch_dir("offer");
+        let folder = dir.join("Projects");
+        fs::create_dir_all(&folder).unwrap();
+        let cfg = dir.join("config.toml");
+
+        // 1. Yes: sends Yes/No actions, runs `omacloud choose --json -- <path> sync`, then confirms
+        let notify_log = dir.join("notify-yes.log");
+        let cli_log = dir.join("cli-yes.log");
+        let fake_notify = dir.join("fake-notify-yes");
+        let fake_cli = dir.join("fake-cli-yes");
+        write_script(
+            &fake_notify,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nprintf '===\\n' >> {}\nprintf 'yes\\n'\n",
+                notify_log.display(),
+                notify_log.display()
+            ),
+        );
+        write_script(
+            &fake_cli,
+            &format!(
+                "#!/bin/sh\nprintf 'CFG=%s\\n' \"$OMACLOUD_CONFIG\" >> {}\nprintf '%s\\n' \"$@\" >> {}\n",
+                cli_log.display(),
+                cli_log.display()
+            ),
+        );
+        handle_offer_folder(&fake_notify, &fake_cli, Some(&cfg), &folder, "Projects");
+        let nlog = fs::read_to_string(&notify_log).unwrap();
+        assert!(nlog.contains("--action=yes=Yes"), "{nlog}");
+        assert!(nlog.contains("--action=no=No"), "{nlog}");
+        assert!(nlog.contains("--action=default=Open"), "{nlog}");
+        assert!(nlog.contains("Sync Projects?"), "{nlog}");
+        assert!(nlog.contains("~/Projects is new on this computer."), "{nlog}");
+        assert!(nlog.contains("Projects now syncs"), "{nlog}");
+        let clog = fs::read_to_string(&cli_log).unwrap();
+        assert_eq!(
+            clog.lines().collect::<Vec<_>>(),
+            vec![
+                format!("CFG={}", cfg.display()),
+                "choose".into(),
+                "--json".into(),
+                "--".into(),
+                folder.display().to_string(),
+                "sync".into(),
+            ]
+        );
+
+        // 2. No: does nothing and sends no follow-up toast
+        let notify_no_log = dir.join("notify-no.log");
+        let cli_no_log = dir.join("cli-no.log");
+        let fake_notify_no = dir.join("fake-notify-no");
+        let fake_cli_no = dir.join("fake-cli-no");
+        write_script(
+            &fake_notify_no,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nprintf '===\\n' >> {}\nprintf 'no\\n'\n",
+                notify_no_log.display(),
+                notify_no_log.display()
+            ),
+        );
+        write_script(
+            &fake_cli_no,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", cli_no_log.display()),
+        );
+        handle_offer_folder(&fake_notify_no, &fake_cli_no, Some(&cfg), &folder, "Projects");
+        assert!(!cli_no_log.exists(), "clicking No must not run omacloud");
+        let nlog = fs::read_to_string(&notify_no_log).unwrap();
+        assert_eq!(nlog.matches("===\n").count(), 1, "No must not send a second toast");
+
+        // 2b. Dismissed / expired (empty stdout): does nothing
+        let cli_empty_log = dir.join("cli-empty.log");
+        let fake_notify_empty = dir.join("fake-notify-empty");
+        let fake_cli_empty = dir.join("fake-cli-empty");
+        write_script(&fake_notify_empty, "#!/bin/sh\nexit 0\n");
+        write_script(
+            &fake_cli_empty,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", cli_empty_log.display()),
+        );
+        handle_offer_folder(&fake_notify_empty, &fake_cli_empty, Some(&cfg), &folder, "Projects");
+        assert!(!cli_empty_log.exists(), "dismissing must not run omacloud");
+
+        // 3. Default (body click): opens Overview instead of adding
+        let cli_def_log = dir.join("cli-def.log");
+        let fake_notify_def = dir.join("fake-notify-def");
+        let fake_cli_def = dir.join("fake-cli-def");
+        write_script(&fake_notify_def, "#!/bin/sh\nprintf 'default\\n'\n");
+        write_script(
+            &fake_cli_def,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", cli_def_log.display()),
+        );
+        handle_offer_folder(&fake_notify_def, &fake_cli_def, Some(&cfg), &folder, "Projects");
+        assert_eq!(
+            fs::read_to_string(&cli_def_log).unwrap().lines().collect::<Vec<_>>(),
+            vec!["open", "overview"]
+        );
+
+        // 4. Yes after choose failure extracts JSON error message
+        let notify_err_log = dir.join("notify-err.log");
+        let fake_notify_err = dir.join("fake-notify-err");
+        let fake_cli_err = dir.join("fake-cli-err");
+        write_script(
+            &fake_notify_err,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\nprintf 'yes\\n'\n",
+                notify_err_log.display()
+            ),
+        );
+        write_script(
+            &fake_cli_err,
+            "#!/bin/sh\nprintf '{\"ok\":false,\"error\":{\"message\":\"storage full\"}}\\n' >&2\nexit 1\n",
+        );
+        handle_offer_folder(&fake_notify_err, &fake_cli_err, None, &folder, "Projects");
+        let elog = fs::read_to_string(&notify_err_log).unwrap();
+        assert!(elog.contains("Projects couldn't be added"), "{elog}");
+        assert!(elog.contains("storage full"), "{elog}");
+
+        // 5. Yes after folder vanished reports clearly without invoking choose
+        let gone = dir.join("Gone");
+        let cli_gone_log = dir.join("cli-gone.log");
+        let fake_cli_gone = dir.join("fake-cli-gone");
+        write_script(
+            &fake_cli_gone,
+            &format!("#!/bin/sh\nprintf 'called\\n' >> {}\n", cli_gone_log.display()),
+        );
+        let (summary, body) = add_offered_folder(&fake_cli_gone, None, &gone, "Gone");
+        assert!(!cli_gone_log.exists());
+        assert_eq!(summary, "Gone couldn't be added");
+        assert!(body.contains("no longer there"), "{body}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_env_recovers_missing_or_stale_display_and_preserves_live_session() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = scratch_dir("env");
+        let live_sock = dir.join("wayland-1");
+        let _listener = UnixListener::bind(&live_sock).unwrap();
+        fs::write(dir.join("wayland-1.lock"), b"").unwrap();
+
+        let parsed = parse_systemd_env(
+            br#"{"type":"as","data":["WAYLAND_DISPLAY=wayland-1","DISPLAY=:0","GDK_SCALE=2","PATH=/usr/share/omarchy/bin:/usr/bin","OMACLOUD_CONFIG=/ignored","INVOCATION_ID=drop","FOO=a=b"]}"#,
+        );
+        assert!(parsed.contains(&("WAYLAND_DISPLAY".into(), "wayland-1".into())));
+        assert!(parsed.contains(&("FOO".into(), "a=b".into())));
+
+        // 1. Daemon started before Wayland (no WAYLAND_DISPLAY / DISPLAY, bare PATH)
+        let mut bare = BTreeMap::new();
+        bare.insert("PATH".into(), "/usr/local/bin:/usr/bin".into());
+        bare.insert("XDG_RUNTIME_DIR".into(), dir.display().to_string());
+        let updates: BTreeMap<String, OsString> = compute_desktop_env(&bare, &parsed, Some(&dir)).into_iter().collect();
+        assert_eq!(updates.get("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+        assert_eq!(updates.get("DISPLAY").unwrap(), ":0");
+        assert_eq!(updates.get("GDK_SCALE").unwrap(), "2");
+        assert_eq!(
+            updates.get("PATH").unwrap(),
+            "/usr/local/bin:/usr/bin:/usr/share/omarchy/bin"
+        );
+        assert!(!updates.contains_key("OMACLOUD_CONFIG"));
+        assert!(!updates.contains_key("INVOCATION_ID"));
+
+        // 2. Stale WAYLAND_DISPLAY (socket gone after compositor restart) is refreshed
+        let mut stale = bare.clone();
+        stale.insert("WAYLAND_DISPLAY".into(), "wayland-dead".into());
+        let updates: BTreeMap<String, OsString> =
+            compute_desktop_env(&stale, &parsed, Some(&dir)).into_iter().collect();
+        assert_eq!(updates.get("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+
+        // 3. Live nested Wayland socket is never overwritten by host systemd env
+        let mut live = bare.clone();
+        live.insert("WAYLAND_DISPLAY".into(), "wayland-1".into());
+        let host = vec![
+            ("WAYLAND_DISPLAY".into(), "wayland-9".into()),
+            ("DISPLAY".into(), ":99".into()),
+            ("GDK_SCALE".into(), "3".into()),
+            ("PATH".into(), "/usr/share/omarchy/bin".into()),
+        ];
+        let updates: BTreeMap<String, OsString> = compute_desktop_env(&live, &host, Some(&dir)).into_iter().collect();
+        assert!(!updates.contains_key("WAYLAND_DISPLAY"));
+        assert!(!updates.contains_key("DISPLAY"));
+        assert!(!updates.contains_key("GDK_SCALE"));
+        assert_eq!(
+            updates.get("PATH").unwrap(),
+            "/usr/local/bin:/usr/bin:/usr/share/omarchy/bin"
+        );
+
+        // 4. Non-systemd fallback discovers wayland-* socket in XDG_RUNTIME_DIR, ignoring .lock
+        let updates: BTreeMap<String, OsString> = compute_desktop_env(&bare, &[], Some(&dir)).into_iter().collect();
+        assert_eq!(updates.get("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

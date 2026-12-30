@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New-folder notifications now show **Yes** and **No** action buttons: **Yes** adds the folder straight to Omacloud, **No** leaves it local, and clicking the notification body opens Overview.
+- Notification click actions (`omacloud open`, `xdg-open`, `omarchy-agent`) now pull the active graphical session environment from `systemd --user` when `omacloud.service` started before Wayland (fixing silent `Failed to open display` failures).
 - Cut the CLI from 31 to 27 top-level commands so each change has one way: `sync pause`/`sync resume`, `web link`/`web code`, and `subscription plan <100gb|500gb>` replace `pause`/`resume`, `web-link`/`web-code`, and `subscribe --plan`. `choose <what> sync|off` replaces `settings on|off`, `folders add`, and the hidden `folders skip|unskip|exclude|include` and `settings skip|unskip`; choosing a folder of home not made yet makes it. Old forms get a `Try:` hint.
 
 ## 0.0.56 (2026-12-23)

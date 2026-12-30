@@ -1040,10 +1040,15 @@ fn versions_find_a_folder_another_computer_added() {
     let rules = std::fs::read_to_string(h.path("b.ignore")).unwrap_or_default();
     assert!(!rules.contains("draft.md"), "{rules}");
 
-    // a folder of one's own, by name alone, and a usual one never synced
+    // a folder of one's own, by name alone, by absolute path after `--` (as the
+    // new-folder notification calls `choose`), and a usual one never synced
     std::fs::create_dir_all(h.path("B/Work")).unwrap();
     let s = json(&h.run("b", &["choose", "Work", "sync"]));
     assert_eq!(s["data"]["what"], "Work", "{s}");
+    let dashed = h.path("B/-Notes");
+    std::fs::create_dir_all(&dashed).unwrap();
+    let s = json(&h.run("b", &["choose", "--json", "--", &dashed.to_string_lossy(), "sync"]));
+    assert_eq!(s["data"]["what"], "-Notes", "{s}");
     let s = json(&h.run("b", &["choose", "Music", "sync"]));
     assert_eq!(s["data"]["what"], "Music", "{s}");
 
