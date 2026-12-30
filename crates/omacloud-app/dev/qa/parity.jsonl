@@ -45,11 +45,14 @@
 {"do":"wait","dialog":null}
 {"do":"wait","toasts":["Approved Claude (claude.ai): read + write, all synced folders."]}
 
-# Preferences dialog via Main menu: inspect limits and save.
+# Preferences dialog via Main menu: inspect limits, toggle AI skill, and save.
 {"do":"click","role":"button","name":"Main menu"}
 {"do":"click","role":"menu-item","name":"Preferences…"}
 {"do":"wait","dialog":"Preferences"}
 {"do":"shot","path":"parity-preferences.png"}
+{"do":"set","role":"switch","name":"Install AI agent skill","checked":true}
+{"do":"wait","toasts":["Agent skill installed"]}
+{"do":"wait","role":"switch","name":"Install AI agent skill","checked":true}
 {"do":"click","role":"button","name":"Save"}
 {"do":"wait","dialog":null}
 {"do":"wait","toasts":["Preferences saved"]}

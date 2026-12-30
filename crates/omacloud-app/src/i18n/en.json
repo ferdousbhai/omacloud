@@ -54,6 +54,12 @@
   "Catch up from a computer": "Catch up from a computer",
   "Catching up settings, files and packages…": "Catching up settings, files and packages…",
   "Caught up": "Caught up",
+  "Caught up — background sync didn't start": "Caught up — background sync didn't start",
+  "Caught up — {}": "Caught up — {}",
+  "Caught up. Install {n} AUR packages yourself": {
+    "one": "Caught up. Install {n} AUR package yourself",
+    "other": "Caught up. Install {n} AUR packages yourself"
+  },
   "Changed on two computers": "Changed on two computers",
   "Changed {n} times in an hour": {
     "one": "Changed {n} time in an hour",
@@ -87,6 +93,7 @@
   "Copying your repository and history…": "Copying your repository and history…",
   "Couldn't draw the link": "Couldn't draw the link",
   "Couldn't give the command a terminal: {}": "Couldn't give the command a terminal: {}",
+  "Couldn't install packages: {}": "Couldn't install packages: {}",
   "Couldn't run {}": "Couldn't run {}",
   "Couldn't sync, trying again": "Couldn't sync, trying again",
   "Create Account": "Create Account",
@@ -133,6 +140,7 @@
   "Fill in where your bucket is, and its key": "Fill in where your bucket is, and its key",
   "Filter deleted files…": "Filter deleted files…",
   "Find files by meaning": "Find files by meaning",
+  "Finish in a terminal": "Finish in a terminal",
   "Finish starting your 14-day free trial in your browser. Setting up goes on by itself.": "Finish starting your 14-day free trial in your browser. Setting up goes on by itself.",
   "Folder on it (/run/media/...)": "Folder on it (/run/media/...)",
   "Folders": "Folders",
@@ -156,6 +164,7 @@
   "Included": "Included",
   "Install": "Install",
   "Install AI agent skill": "Install AI agent skill",
+  "Installing packages needs your sudo password. Run this in a terminal to finish.": "Installing packages needs your sudo password. Run this in a terminal to finish.",
   "It stops syncing, and its files stay on it. If it's lost or stolen, or someone else has it, Omacloud also changes your keys so it can't reach anything new. That uploads everything again, so it can take a while.": "It stops syncing, and its files stay on it. If it's lost or stolen, or someone else has it, Omacloud also changes your keys so it can't reach anything new. That uploads everything again, so it can take a while.",
   "It's Lost or Stolen": "It's Lost or Stolen",
   "Its files stay on this computer, and your other computers keep syncing it.": "Its files stay on this computer, and your other computers keep syncing it.",

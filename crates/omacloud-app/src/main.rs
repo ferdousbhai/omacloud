@@ -22,12 +22,15 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{Read, Write},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     process::{Command, Stdio},
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -292,6 +295,109 @@ fn envelope(stdout: &[u8], stderr: &[u8], program: &str) -> Result<Value, Failur
     }
 }
 
+/// A JSON error object on the last non-empty line of `stderr`, if present.
+fn stderr_error(stderr: &[u8], omacloud: bool) -> Option<Failure> {
+    let error = String::from_utf8_lossy(stderr);
+    let last = error.lines().rev().find(|l| !l.trim().is_empty())?;
+    let v: Value = serde_json::from_str(last).ok()?;
+    (v["ok"] == Value::Bool(false)).then(|| Failure {
+        code: text(&v["error"]["code"]),
+        kind: text(&v["error"]["kind"]),
+        omacloud,
+        ..Failure::said(text(&v["error"]["message"]), text(&v["error"]["hint"]))
+    })
+}
+
+/// Result of a `--json` CLI command: its parsed `data` on stdout, plus any
+/// `fell_short` failure printed on stderr beside an `ok: true` result (exit 1).
+#[derive(Debug)]
+struct JsonOutput {
+    data: Value,
+    fell_short: Option<Failure>,
+}
+
+/// Failure of a `--json` CLI command, together with the raw stderr text so
+/// callers can inspect diagnostics printed before the JSON error envelope.
+#[derive(Debug)]
+struct JsonFailure {
+    failure: Failure,
+    stderr: String,
+}
+
+fn parse_json_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    success: bool,
+    program: &str,
+    is_omacloud: bool,
+) -> Result<JsonOutput, Box<JsonFailure>> {
+    let stderr_text = String::from_utf8_lossy(stderr).into_owned();
+    match envelope(stdout, stderr, program) {
+        Ok(data) => {
+            let fell_short = stderr_error(stderr, is_omacloud)
+                .or_else(|| (!success && !stderr_text.trim().is_empty()).then(|| text_failure(stderr, program)));
+            Ok(JsonOutput { data, fell_short })
+        }
+        Err(mut failure) => {
+            failure.omacloud = is_omacloud;
+            Err(Box::new(JsonFailure {
+                failure,
+                stderr: stderr_text,
+            }))
+        }
+    }
+}
+
+/// Run `omacloud ...` with `--json` on pipes (no PTY, detached from any
+/// controlling terminal), stopping its child if `stoppable` is cancelled.
+fn cli_json(
+    argv: &[String],
+    env: &[(String, String)],
+    stoppable: Option<Arc<Stoppable>>,
+) -> Result<JsonOutput, Box<JsonFailure>> {
+    let is_omacloud = argv[0] == "omacloud";
+    let spawn_err = |e: std::io::Error| {
+        Box::new(JsonFailure {
+            failure: Failure::local("app-run", format!("{}: {e}", argv[0])),
+            stderr: String::new(),
+        })
+    };
+    let mut cmd = command(argv, env, true);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Detach from any controlling terminal so `sudo` fails fast instead of
+    // blocking on `/dev/tty` when the app was started from a terminal.
+    // SAFETY: `setsid` is async-signal-safe and runs only in the forked child.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(spawn_err)?;
+    if let Some(s) = &stoppable {
+        s.attach(child.id());
+    }
+    let mut stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut e) = stderr.take() {
+            _ = e.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stdout = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        _ = out.read_to_end(&mut stdout);
+    }
+    let status = child.wait();
+    if let Some(s) = &stoppable {
+        s.clear();
+    }
+    let stderr = errors.join().unwrap_or_default();
+    let status = status.map_err(spawn_err)?;
+    parse_json_output(&stdout, &stderr, status.success(), &argv[0], is_omacloud)
+}
+
 /// A new pseudo-terminal: its controlling side and its terminal side.
 /// Neither descriptor survives an exec (`O_CLOEXEC` from the start, so no
 /// process another thread starts meanwhile gets one either): only the
@@ -342,7 +448,7 @@ fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stop
         .spawn()
         .map_err(|e| Failure::local("app-run", format!("{}: {e}", argv[0])))?;
     if let Some(s) = &stoppable {
-        s.pid.store(child.id(), Ordering::SeqCst);
+        s.attach(child.id());
     }
     // the terminal side closes with the child: reading then ends
     drop(cmd);
@@ -350,12 +456,13 @@ fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stop
     // so a question the CLI would ask ends at once instead of hanging
     _ = master.write_all(b"\x04");
     let mut stderr = child.stderr.take();
+    let stoppable_err = stoppable.clone();
     let errors = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         while let Some(Ok(n @ 1..)) = stderr.as_mut().map(|e| e.read(&mut chunk)) {
             buf.extend_from_slice(&chunk[..n]);
-            if let Some(s) = &stoppable {
+            if let Some(s) = &stoppable_err {
                 s.saw(&buf);
             }
         }
@@ -372,9 +479,11 @@ fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stop
             Err(_) => break,
         }
     }
-    let status = child
-        .wait()
-        .map_err(|e| Failure::local("app-run", format!("{}: {e}", argv[0])))?;
+    let status = child.wait();
+    if let Some(s) = &stoppable {
+        s.clear();
+    }
+    let status = status.map_err(|e| Failure::local("app-run", format!("{}: {e}", argv[0])))?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
         return Ok(String::from_utf8_lossy(&out).replace('\r', ""));
@@ -424,6 +533,27 @@ fn tty_then(argv: &[&str], env: Vec<(String, String)>, then: impl FnOnce(Result<
     stoppable_then(argv, env, None, then);
 }
 
+/// [`cli_json`] in the background.
+fn cli_json_then(
+    argv: &[&str],
+    env: Vec<(String, String)>,
+    stoppable: Option<Arc<Stoppable>>,
+    then: impl FnOnce(Result<JsonOutput, Box<JsonFailure>>) + 'static,
+) {
+    let argv = owned(argv);
+    omui::background(
+        move || cli_json(&argv, &env, stoppable),
+        move |result| {
+            then(result.unwrap_or_else(|_| {
+                Err(Box::new(JsonFailure {
+                    failure: Failure::local("app-crashed", ""),
+                    stderr: String::new(),
+                }))
+            }));
+        },
+    );
+}
+
 /// [`tty_then`] for a command the window may stop.
 fn stoppable_then(
     argv: &[&str],
@@ -440,10 +570,24 @@ fn stoppable_then(
 #[derive(Default)]
 struct Stoppable {
     pid: AtomicU32,
+    cancelled: AtomicBool,
     link: Mutex<Option<String>>,
 }
 
 impl Stoppable {
+    fn attach(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+        if self.cancelled.load(Ordering::SeqCst) {
+            // Cancel arrived before `spawn()` stored the pid.
+            // SAFETY: a signal to the command this window just started, by its pid
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+
+    fn clear(&self) {
+        self.pid.store(0, Ordering::SeqCst);
+    }
+
     fn saw(&self, printed: &[u8]) {
         let mut link = self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if link.is_none() {
@@ -462,6 +606,7 @@ impl Stoppable {
     }
 
     fn stop(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         let pid = self.pid.load(Ordering::SeqCst);
         if pid != 0 {
             // SAFETY: a signal to the command this window started, by its pid
@@ -1683,19 +1828,15 @@ fn waiting(ui: &Rc<Ui>, text: impl Fn() -> String + 'static) -> Dialog {
     dialog
 }
 
-/// Run a long CLI command on a PTY behind a `One Moment` dialog that supports
-/// Cancel and — once the CLI prints a browser link — Open Again.
-fn run_stoppable_waiting(
+fn waiting_cancellable(
     ui: &Rc<Ui>,
-    argv: &[&str],
-    env: Vec<(String, String)>,
     wait: impl Fn() -> String + 'static,
-    on_done: impl FnOnce(Result<String, Failure>) + 'static,
-) {
+    stoppable: &Arc<Stoppable>,
+    browser_link: bool,
+) -> (Dialog, Rc<Cell<bool>>) {
     let busy = waiting(ui, wait);
-    // A payment or a sign-in waits in the browser, for half an hour at most: Cancel stops it, and Open Again goes
-    // back to the page, once the CLI has said where it is.
-    let stoppable = Arc::new(Stoppable::default());
+    // Cancel stops the running command; when `browser_link` is set (OAuth or
+    // Stripe checkout), Open Again re-opens the URL once the CLI prints it.
     let cancelled = Rc::new(Cell::new(false));
     busy.add_response("cancel", "");
     busy.set_response_translated("cancel", "Cancel");
@@ -1714,20 +1855,58 @@ fn run_stoppable_waiting(
         }
         _ => {}
     });
-    let (asked, weak) = (stoppable.clone(), busy.downgrade());
-    glib::timeout_add_local(Duration::from_millis(500), move || match weak.upgrade() {
-        Some(_) if asked.link().is_none() => glib::ControlFlow::Continue,
-        Some(dialog) => {
-            dialog.add_response("open", "");
-            dialog.set_response_translated("open", "Open Again");
-            dialog.set_response_closes("open", false);
-            glib::ControlFlow::Break
-        }
-        None => glib::ControlFlow::Break,
-    });
+    if browser_link {
+        let (asked, weak) = (stoppable.clone(), busy.downgrade());
+        glib::timeout_add_local(Duration::from_millis(500), move || match weak.upgrade() {
+            Some(_) if asked.link().is_none() => glib::ControlFlow::Continue,
+            Some(dialog) => {
+                dialog.add_response("open", "");
+                dialog.set_response_translated("open", "Open Again");
+                dialog.set_response_closes("open", false);
+                glib::ControlFlow::Break
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+    (busy, cancelled)
+}
+
+/// Run a long CLI command on a PTY behind a `One Moment` dialog that supports
+/// Cancel and — once the CLI prints a browser link — Open Again.
+fn run_stoppable_waiting(
+    ui: &Rc<Ui>,
+    argv: &[&str],
+    env: Vec<(String, String)>,
+    wait: impl Fn() -> String + 'static,
+    on_done: impl FnOnce(Result<String, Failure>) + 'static,
+) {
+    let stoppable = Arc::new(Stoppable::default());
+    let (busy, cancelled) = waiting_cancellable(ui, wait, &stoppable, true);
     stoppable_then(argv, env, Some(stoppable), move |r| {
         busy.force_close();
         if r.is_err() && cancelled.get() {
+            return;
+        }
+        on_done(r);
+    });
+}
+
+/// Run a long `--json` CLI command on pipes (no PTY) behind a cancellable
+/// `One Moment` dialog.
+fn run_stoppable_json_waiting(
+    ui: &Rc<Ui>,
+    argv: &[&str],
+    env: Vec<(String, String)>,
+    wait: impl Fn() -> String + 'static,
+    on_done: impl FnOnce(Result<JsonOutput, Box<JsonFailure>>) + 'static,
+) {
+    let stoppable = Arc::new(Stoppable::default());
+    let (busy, cancelled) = waiting_cancellable(ui, wait, &stoppable, false);
+    let ui_cancel = ui.clone();
+    cli_json_then(argv, env, Some(stoppable), move |r| {
+        busy.force_close();
+        if cancelled.get() {
+            ui_cancel.refresh();
             return;
         }
         on_done(r);
@@ -5234,64 +5413,64 @@ fn show_preferences(ui: &Rc<Ui>) {
     column.append(&sync_group.widget);
 
     let desktop_group = Group::new(&tr("Desktop & Agents"), "");
+    let wire_toggle = |sw: &gtk::Switch,
+                       subcmd: &'static str,
+                       on_verb: &'static str,
+                       off_verb: &'static str,
+                       on_done: String,
+                       off_done: String| {
+        let resetting = Rc::new(Cell::new(false));
+        let ui2 = ui.clone();
+        sw.connect_state_set(move |sw, want| {
+            if resetting.get() {
+                return glib::Propagation::Stop;
+            }
+            let verb = if want { on_verb } else { off_verb };
+            let done = if want { on_done.clone() } else { off_done.clone() };
+            let (ui3, sw_weak, resetting2) = (ui2.clone(), sw.downgrade(), resetting.clone());
+            sw.set_sensitive(false);
+            cli_then(&["omacloud", subcmd, verb], Vec::new(), move |r| {
+                if let Some(sw2) = sw_weak.upgrade() {
+                    sw2.set_sensitive(true);
+                    match &r {
+                        Ok(_) => sw2.set_state(want),
+                        Err(_) => {
+                            // Guard against GTK4 re-emitting `state-set(!want)` and firing the reverse command.
+                            resetting2.set(true);
+                            sw2.set_active(!want);
+                            resetting2.set(false);
+                        }
+                    }
+                }
+                match r {
+                    Ok(_) => {
+                        ui3.toast(&done);
+                        ui3.refresh();
+                    }
+                    Err(e) => ui3.toast(&e.shown()),
+                }
+            });
+            glib::Propagation::Stop
+        });
+    };
     let (bar_row, bar_sw) = omui::switch_row(&tr("Show in Omarchy bar"), "", cur_bar);
-    {
-        let ui2 = ui.clone();
-        bar_sw.connect_state_set(move |sw, want| {
-            let verb = if want { "on" } else { "off" };
-            let done = if want {
-                tr("Added to Omarchy bar")
-            } else {
-                tr("Removed from Omarchy bar")
-            };
-            let (ui3, sw2) = (ui2.clone(), sw.clone());
-            sw.set_sensitive(false);
-            cli_then(&["omacloud", "bar", verb], Vec::new(), move |r| {
-                sw2.set_sensitive(true);
-                match r {
-                    Ok(_) => {
-                        sw2.set_state(want);
-                        ui3.toast(&done);
-                        ui3.refresh();
-                    }
-                    Err(e) => {
-                        sw2.set_active(!want);
-                        ui3.toast(&e.shown());
-                    }
-                }
-            });
-            glib::Propagation::Stop
-        });
-    }
+    wire_toggle(
+        &bar_sw,
+        "bar",
+        "on",
+        "off",
+        tr("Added to Omarchy bar"),
+        tr("Removed from Omarchy bar"),
+    );
     let (skill_row, skill_sw) = omui::switch_row(&tr("Install AI agent skill"), "", cur_skill);
-    {
-        let ui2 = ui.clone();
-        skill_sw.connect_state_set(move |sw, want| {
-            let verb = if want { "install" } else { "remove" };
-            let done = if want {
-                tr("Agent skill installed")
-            } else {
-                tr("Agent skill removed")
-            };
-            let (ui3, sw2) = (ui2.clone(), sw.clone());
-            sw.set_sensitive(false);
-            cli_then(&["omacloud", "skill", verb], Vec::new(), move |r| {
-                sw2.set_sensitive(true);
-                match r {
-                    Ok(_) => {
-                        sw2.set_state(want);
-                        ui3.toast(&done);
-                        ui3.refresh();
-                    }
-                    Err(e) => {
-                        sw2.set_active(!want);
-                        ui3.toast(&e.shown());
-                    }
-                }
-            });
-            glib::Propagation::Stop
-        });
-    }
+    wire_toggle(
+        &skill_sw,
+        "skill",
+        "install",
+        "remove",
+        tr("Agent skill installed"),
+        tr("Agent skill removed"),
+    );
     desktop_group.add(&bar_row.widget);
     desktop_group.add(&skill_row.widget);
     column.append(&desktop_group.widget);
@@ -5393,26 +5572,120 @@ fn show_restore_machine(ui: &Rc<Ui>) {
             "omacloud".to_string(),
             "restore-machine".to_string(),
             "--from".to_string(),
-            name,
+            name.clone(),
             "--yes".to_string(),
         ];
-        if repl_sw.is_active() {
+        let replacing = repl_sw.is_active();
+        if replacing {
             argv.push("--replacing".to_string());
         }
         let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
         let ui3 = ui2.clone();
-        run_stoppable_waiting(
+        run_stoppable_json_waiting(
             &ui2,
             &argv_ref,
             Vec::new(),
             || tr("Catching up settings, files and packages…"),
             move |res| {
-                ui3.toast(&res.map_or_else(|e| e.shown(), |_| tr("Caught up")));
+                match res {
+                    Ok(outcome) => ui3.toast(&restore_machine_success(&outcome)),
+                    Err(err) => match restore_machine_failure(&err, &name, replacing) {
+                        RestoreFailure::NeedsSudo(cmd) => {
+                            if ui3.is_open() {
+                                show_text(
+                                    &ui3,
+                                    || tr("Finish in a terminal"),
+                                    || {
+                                        tr(
+                                            "Installing packages needs your sudo password. Run this in a terminal to \
+                                             finish.",
+                                        )
+                                    },
+                                    &cmd,
+                                );
+                            }
+                        }
+                        RestoreFailure::Toast(msg) => ui3.toast(&msg),
+                    },
+                }
                 ui3.refresh();
             },
         );
     });
     dialog.present(&ui.window);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreFailure {
+    /// `sudo` could not prompt without a terminal: show the shell command to run.
+    NeedsSudo(String),
+    /// Any other failure: show in a toast.
+    Toast(String),
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+        })
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn stderr_lines_before_json(stderr: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines
+        .last()
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|v| v["ok"].is_boolean())
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn restore_machine_success(outcome: &JsonOutput) -> String {
+    if let Some(short) = &outcome.fell_short {
+        return tr!("Caught up — {}", short.shown());
+    }
+    if outcome.data["daemon_started"].as_bool() == Some(false) {
+        return tr("Caught up — background sync didn't start");
+    }
+    let aur = array(&outcome.data["packages"]["missing_aur"]).len();
+    if aur > 0 {
+        return trn!("Caught up. Install {n} AUR packages yourself", aur as u64);
+    }
+    tr("Caught up")
+}
+
+fn restore_machine_failure(err: &JsonFailure, from: &str, replacing: bool) -> RestoreFailure {
+    if err.failure.code == "command_failed" {
+        let lines = stderr_lines_before_json(&err.stderr);
+        let needs_sudo = lines.iter().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.starts_with("sudo:") && !lower.contains("command not found")
+        });
+        if needs_sudo {
+            let mut cmd = format!("omacloud restore-machine --from {} --yes", shell_quote(from));
+            if replacing {
+                cmd.push_str(" --replacing");
+            }
+            return RestoreFailure::NeedsSudo(cmd);
+        }
+        let detail = lines
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("error: "))
+            .or_else(|| lines.iter().rev().copied().find(|l| !l.starts_with('[')));
+        if let Some(detail) = detail {
+            return RestoreFailure::Toast(tr!("Couldn't install packages: {}", detail));
+        }
+    }
+    RestoreFailure::Toast(err.failure.shown())
 }
 
 /// Re-authenticate OAuth (Dropbox / Google Drive) or set a new S3 bucket access key.
@@ -5769,6 +6042,160 @@ mod tests {
                 }
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `cli_json` runs without a PTY (and detached from `/dev/tty`), passes `--json`,
+    /// preserves `fell_short` errors alongside `ok: true` stdout, surfaces `sudo` / `pacman`
+    /// diagnostics, and stops promptly on Cancel (including pre-spawn cancellation).
+    #[test]
+    fn cli_json_runs_without_pty_preserves_fell_short_and_cancels() {
+        english();
+        let dir = std::env::temp_dir().join(format!("omacloud-app-json-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("stand-in-json-cli");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ -t 0 ] || [ -t 1 ]; then echo 'error: unexpected tty' >&2; exit 2; fi\n\
+             if sh -c ': </dev/tty' 2>/dev/null; then echo 'error: controlling tty still attached' >&2; exit 2; fi\n\
+             has_json=0\n\
+             for a in \"$@\"; do [ \"$a\" = '--json' ] && has_json=1; done\n\
+             if [ \"$has_json\" -ne 1 ]; then echo 'error: missing --json' >&2; exit 2; fi\n\
+             case \"$1\" in\n\
+               ok)\n\
+                 printf '{\"ok\":true,\"data\":{\"from\":\"pier-desktop\",\"daemon_started\":true,\"packages\":{\"missing\":[],\"missing_aur\":[],\"installed\":true}},\"summary\":\"set up\"}\\n'\n\
+                 exit 0;;\n\
+               aur)\n\
+                 printf '{\"ok\":true,\"data\":{\"from\":\"pier-desktop\",\"daemon_started\":true,\"packages\":{\"missing\":[],\"missing_aur\":[\"yay-bin\",\"paru-bin\"],\"installed\":false}},\"summary\":\"set up\"}\\n'\n\
+                 exit 0;;\n\
+               aur1)\n\
+                 printf '{\"ok\":true,\"data\":{\"from\":\"pier-desktop\",\"daemon_started\":true,\"packages\":{\"missing\":[],\"missing_aur\":[\"yay-bin\"],\"installed\":false}},\"summary\":\"set up\"}\\n'\n\
+                 exit 0;;\n\
+               fell-short)\n\
+                 printf 'resolving dependencies...\\n' >&2\n\
+                 printf '{\"ok\":true,\"data\":{\"from\":\"pier-desktop\",\"daemon_started\":false},\"summary\":\"set up\"}\\n'\n\
+                 printf '{\"ok\":false,\"error\":{\"code\":\"unavailable\",\"kind\":\"unavailable\",\"message\":\"the systemd user unit omacloud did not start\",\"hint\":\"Try: systemctl --user status omacloud\"}}\\n' >&2\n\
+                 exit 1;;\n\
+               sudo-fail)\n\
+                 printf 'sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper\\n' >&2\n\
+                 printf 'sudo: a password is required\\n' >&2\n\
+                 printf '{\"ok\":false,\"error\":{\"code\":\"command_failed\",\"kind\":\"error\",\"message\":\"pacman did not finish\",\"hint\":\"Check pacman output above and retry.\"}}\\n' >&2\n\
+                 exit 1;;\n\
+               pacman-fail)\n\
+                 printf ':: Synchronizing package databases...\\n' >&2\n\
+                 printf 'error: target not found: nonexistent-pkg\\n' >&2\n\
+                 printf '{\"ok\":false,\"error\":{\"code\":\"command_failed\",\"kind\":\"error\",\"message\":\"pacman did not finish\",\"hint\":\"Check pacman output above and retry.\"}}\\n' >&2\n\
+                 exit 1;;\n\
+               slow)\n\
+                 exec sleep 15;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_str = bin.to_string_lossy().into_owned();
+
+        let ok = super::cli_json(&[bin_str.clone(), "ok".into()], &[], None).unwrap();
+        assert!(ok.fell_short.is_none());
+        assert_eq!(super::restore_machine_success(&ok), "Caught up");
+
+        let aur = super::cli_json(&[bin_str.clone(), "aur".into()], &[], None).unwrap();
+        assert_eq!(
+            super::restore_machine_success(&aur),
+            "Caught up. Install 2 AUR packages yourself"
+        );
+        let aur1 = super::cli_json(&[bin_str.clone(), "aur1".into()], &[], None).unwrap();
+        assert_eq!(
+            super::restore_machine_success(&aur1),
+            "Caught up. Install 1 AUR package yourself"
+        );
+
+        let short = super::cli_json(&[bin_str.clone(), "fell-short".into()], &[], None).unwrap();
+        assert_eq!(short.data["from"], "pier-desktop");
+        assert_eq!(short.fell_short.as_ref().unwrap().code, "unavailable");
+        assert_eq!(
+            super::restore_machine_success(&short),
+            "Caught up — the systemd user unit omacloud did not start. Try: systemctl --user status omacloud"
+        );
+
+        let sudo_err = super::cli_json(&[bin_str.clone(), "sudo-fail".into()], &[], None).unwrap_err();
+        assert_eq!(
+            super::restore_machine_failure(&sudo_err, "pier-desktop", true),
+            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from pier-desktop --yes --replacing".into())
+        );
+        assert_eq!(
+            super::restore_machine_failure(&sudo_err, "my laptop", false),
+            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from 'my laptop' --yes".into())
+        );
+
+        let pacman_err = super::cli_json(&[bin_str.clone(), "pacman-fail".into()], &[], None).unwrap_err();
+        assert_eq!(
+            super::restore_machine_failure(&pacman_err, "pier-desktop", false),
+            super::RestoreFailure::Toast("Couldn't install packages: target not found: nonexistent-pkg".into())
+        );
+
+        let daemon_off = super::JsonOutput {
+            data: serde_json::json!({"from": "pier-desktop", "daemon_started": false}),
+            fell_short: None,
+        };
+        assert_eq!(
+            super::restore_machine_success(&daemon_off),
+            "Caught up — background sync didn't start"
+        );
+        assert_eq!(
+            super::restore_machine_failure(&sudo_err, "bob's pc", false),
+            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from 'bob'\\''s pc' --yes".into())
+        );
+        let no_pacman = super::JsonFailure {
+            failure: super::Failure {
+                code: "command_failed".into(),
+                kind: "error".into(),
+                omacloud: true,
+                ..super::Failure::said("pacman did not finish", "Check pacman output above and retry.")
+            },
+            stderr: "sudo: pacman: command not found\n{\"ok\":false,\"error\":{\"code\":\"command_failed\"}}\n".into(),
+        };
+        assert_eq!(
+            super::restore_machine_failure(&no_pacman, "pier-desktop", false),
+            super::RestoreFailure::Toast("Couldn't install packages: sudo: pacman: command not found".into())
+        );
+        let not_found = super::JsonFailure {
+            failure: super::Failure {
+                code: "not_found".into(),
+                kind: "not_found".into(),
+                omacloud: true,
+                ..super::Failure::said("no package list from pier-desktop", "Try: omacloud packages list")
+            },
+            stderr: String::new(),
+        };
+        assert_eq!(
+            super::restore_machine_failure(&not_found, "pier-desktop", false),
+            super::RestoreFailure::Toast("no package list from pier-desktop. Try: omacloud packages list".into())
+        );
+
+        // Active cancellation stops the child promptly and clears `pid`.
+        let stoppable = std::sync::Arc::new(super::Stoppable::default());
+        let s2 = stoppable.clone();
+        let bin2 = bin_str.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || super::cli_json(&[bin2, "slow".into()], &[], Some(s2)));
+        while stoppable.pid.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2), "child never recorded pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stoppable.stop();
+        assert!(handle.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
+        assert_eq!(stoppable.pid.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Pre-spawn cancellation still terminates the child immediately after `spawn()`.
+        let pre = std::sync::Arc::new(super::Stoppable::default());
+        pre.stop();
+        let start = Instant::now();
+        assert!(super::cli_json(&[bin_str, "slow".into()], &[], Some(pre.clone())).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
+        assert_eq!(pre.pid.load(std::sync::atomic::Ordering::SeqCst), 0);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

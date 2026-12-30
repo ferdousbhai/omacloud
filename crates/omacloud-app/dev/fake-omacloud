@@ -114,7 +114,7 @@ def account(hosted=False, extra=None, patch=None):
         made_up.update(extra)
     if patch:
         patch(made_up)
-    for call in (STATE / 'calls.jsonl').read_text().splitlines():
+    for call in ((STATE / 'calls.jsonl').read_text().splitlines() if (STATE / 'calls.jsonl').exists() else []):
         change(made_up, json.loads(call))
     return made_up
 
@@ -312,6 +312,12 @@ def secret(what):
         fail('usage', f'{what} is shown on a terminal only', 'run it in a terminal')
 
 
+def call_count(prefix):
+    if not (STATE / 'calls.log').exists():
+        return 0
+    return sum(1 for line in (STATE / 'calls.log').read_text().splitlines() if line.startswith(prefix))
+
+
 args = sys.argv[1:]
 if args[:1] == ['--config']:
     args = args[2:]
@@ -321,8 +327,7 @@ SECRETS = ('OMACLOUD_RECOVERY_CODE', 'OMACLOUD_JOIN_CODE', 'OMACLOUD_SECRET_ACCE
 secrets = [name for name in SECRETS if name in os.environ]
 with open(STATE / 'calls.log', 'a') as log:
     print(' '.join(['omacloud', *args, *(f'[{name}]' for name in secrets)]), file=log)
-with open(STATE / 'calls.jsonl', 'a') as calls:
-    print(json.dumps(args), file=calls)
+state_name = (STATE / 'state').read_text().strip()
 
 data = {}
 match args:
@@ -381,8 +386,74 @@ match args:
     case ['sign-out', *_]:
         (STATE / 'state').write_text('new')
         data = {'signed_out': True}
+    case ['bar', word] if state_name == 'prefs-fail':
+        if call_count('omacloud bar ') > 1:
+            fail('error', f'unexpected reverse bar call: {word}', '')
+        fail('unavailable', 'bar toggle failed', 'try again')
+    case ['skill', word] if state_name == 'prefs-fail':
+        if call_count('omacloud skill ') > 1:
+            fail('error', f'unexpected reverse skill call: {word}', '')
+        fail('unavailable', 'skill toggle failed', 'try again')
     case ['restore-machine', *rest]:
-        data = {'from': OTHER, 'pulled': 4, 'replacing': '--replacing' in rest}
+        if not JSON or sys.stdin.isatty() or sys.stdout.isatty():
+            fail('usage', 'restore-machine must run with --json and no terminal', 'do not use a PTY')
+        from_dev = rest[rest.index('--from') + 1] if '--from' in rest and rest.index('--from') + 1 < len(rest) else OTHER
+        replacing = '--replacing' in rest
+        if state_name == 'restore-machine':
+            n = call_count('omacloud restore-machine ')
+            if n == 1:
+                time.sleep(30)
+            elif n == 2:
+                data = {
+                    'from': from_dev,
+                    'pulled': 4,
+                    'replacing': replacing,
+                    'daemon_started': True,
+                    'background_files': True,
+                    'packages': {'from': from_dev, 'missing': [], 'missing_aur': [], 'installed': True},
+                }
+            elif n == 3:
+                payload = {
+                    'from': from_dev,
+                    'pulled': 4,
+                    'replacing': replacing,
+                    'daemon_started': False,
+                    'background_files': False,
+                    'packages': {'from': from_dev, 'missing': [], 'missing_aur': [], 'installed': False},
+                }
+                print(json.dumps({'ok': True, 'data': payload}), flush=True)
+                fail(
+                    'unavailable',
+                    'the systemd user unit omacloud did not start',
+                    'Try: systemctl --user status omacloud  (or run `omacloud watch`)',
+                )
+            elif n == 4:
+                print(
+                    'sudo: a terminal is required to read the password; either use the -S option to read from '
+                    'standard input or configure an askpass helper\n'
+                    'sudo: a password is required',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                fail('command_failed', 'pacman did not finish', 'Check pacman output above and retry.')
+            else:
+                data = {
+                    'from': from_dev,
+                    'pulled': 2,
+                    'replacing': replacing,
+                    'daemon_started': True,
+                    'background_files': True,
+                    'packages': {'from': from_dev, 'missing': [], 'missing_aur': ['yay-bin', 'paru-bin'], 'installed': False},
+                }
+        else:
+            data = {
+                'from': from_dev,
+                'pulled': 4,
+                'replacing': replacing,
+                'daemon_started': True,
+                'background_files': True,
+                'packages': {'from': from_dev, 'missing': [], 'missing_aur': [], 'installed': False},
+            }
     case ['bucket', 'set-key', *rest]:
         data = {'seq': 1, 'here_only': '--here-only' in rest}
     case ['compact', *_]:
@@ -407,4 +478,6 @@ match args:
     case ['secrets', 'restore', *rest]:
         data = {'written': 2} if '--yes' in rest else {
             'changes': [{'action': 'replace', 'path': '~/.ssh/id_ed25519'}, {'action': 'new', 'path': '~/.ssh/config'}]}
+with open(STATE / 'calls.jsonl', 'a') as calls:
+    print(json.dumps(args), file=calls)
 print(json.dumps({'ok': True, 'data': data}))

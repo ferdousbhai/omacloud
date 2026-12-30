@@ -1,0 +1,54 @@
+# Catch Up From a Computer runs `restore-machine --json` without a PTY: supports Cancel, full success,
+# `fell_short` warnings, sudo-required terminal handoff, and remaining AUR packages.
+# dev/qa.sh target/debug/omacloud-app dev/qa/restore-machine.jsonl [directory for the shots]
+# state: restore-machine
+
+{"do":"wait","role":"list-item","name":"Documents","visible":true}
+
+# 1. Cancel a running catch-up cleanly without an error toast.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Catch Up From a Computer…"}
+{"do":"wait","dialog":"Catch up from a computer"}
+{"do":"click","role":"button","name":"Catch Up"}
+{"do":"wait","dialog":"One Moment"}
+{"do":"click","role":"button","name":"Cancel"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":[]}
+
+# 2. Normal success via non-PTY `--json`.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Catch Up From a Computer…"}
+{"do":"wait","dialog":"Catch up from a computer"}
+{"do":"click","role":"button","name":"Catch Up"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Caught up"]}
+
+# 3. Partial success (`fell_short`: systemd unit did not start) preserves data and surfaces the warning.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Catch Up From a Computer…"}
+{"do":"wait","dialog":"Catch up from a computer"}
+{"do":"click","role":"button","name":"Catch Up"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Caught up — the systemd user unit omacloud did not start. Try: systemctl --user status omacloud  (or run `omacloud watch`)"]}
+
+# 4. Sudo password required for pacman: shows copyable terminal command (including `--replacing`).
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Catch Up From a Computer…"}
+{"do":"wait","dialog":"Catch up from a computer"}
+{"do":"set","role":"switch","name":"This computer replaces it","checked":true}
+{"do":"click","role":"button","name":"Catch Up"}
+{"do":"wait","dialog":"Finish in a terminal"}
+{"do":"wait","role":"label","name":"omacloud restore-machine --from pier-desktop --yes --replacing","visible":true}
+{"do":"click","role":"button","name":"Copy"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Copied"]}
+
+# 5. Remaining AUR packages are surfaced in the completion toast.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Catch Up From a Computer…"}
+{"do":"wait","dialog":"Catch up from a computer"}
+{"do":"click","role":"button","name":"Catch Up"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Caught up. Install 2 AUR packages yourself"]}
+
+{"do":"quit"}
