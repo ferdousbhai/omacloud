@@ -28,8 +28,14 @@
   "popup.synced.hours": "Synced %1h ago",
   "popup.synced.days": "Synced %1d ago",
   "popup.alert.requests": "%1 waiting for approval",
-  "popup.alert.conflicts": "%1 setting conflict to resolve",
-  "popup.alert.noisy": "%1 file changing often",
+  "popup.alert.conflicts": {
+    "one": "%1 setting conflict to resolve",
+    "other": "%1 setting conflicts to resolve"
+  },
+  "popup.alert.noisy": {
+    "one": "%1 file changing often",
+    "other": "%1 files changing often"
+  },
   "popup.storage.title": "Storage at Omacloud",
   "popup.storage.used": "%1 / %2",
   "popup.recent.title": "Recently arrived",

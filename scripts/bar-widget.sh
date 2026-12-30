@@ -26,10 +26,19 @@ done
 # Every warning is an error here: QML reports a property that does not exist only as the file loads.
 "$qmllint" -W 0 -I "$here/bar-widget" "$plugin/Widget.qml"
 jq -e '.entryPoints.barWidget == "Widget.qml"' "$plugin/manifest.json" >/dev/null
-# Every catalog is a flat object of strings, and English has the tooltip the widget asks for.
+# Every catalog is a flat object of strings or CLDR plural maps (each with "other"), and English has the tooltip the widget asks for.
 for catalog in "$plugin"/i18n/*.json; do
-  jq -e 'type == "object" and all(.[]; type == "string")' "$catalog" >/dev/null \
-    || { echo "bar-widget: $catalog is not a flat catalog" >&2; exit 1; }
+  jq -e '
+    type == "object" and all(.[];
+      type == "string" or (
+        type == "object"
+        and (.other | type == "string" and length > 0)
+        and all(keys[]; IN("zero", "one", "two", "few", "many", "other"))
+        and all(.[]; type == "string" and length > 0)
+      )
+    )
+  ' "$catalog" >/dev/null \
+    || { echo "bar-widget: $catalog is not a valid catalog" >&2; exit 1; }
 done
 jq -e '.tooltip | test("%1")' "$plugin/i18n/en.json" >/dev/null
 # Omarchy's own check of the manifest, where there is an Omarchy.
@@ -64,8 +73,9 @@ cp "$here/bar-widget/qs/Commons/"*.qml "$here/bar-widget/qs/Commons/qmldir" "$wo
 # omacloud while the test wants one installed.
 for tool in sh mkdir; do ln -s "$(command -v "$tool")" "$work/sys/$tool"; done
 printf '#!/bin/sh\n{ for a in "$@"; do printf "[%%s]" "$a"; done; echo; } >>"%s"\n' "$work/browsed" >"$work/sys/xdg-open"
-printf '#!/bin/sh\n' >"$work/bin/omacloud"
-chmod +x "$work/sys/xdg-open" "$work/bin/omacloud"
+printf '#!/bin/sh\necho "systemctl $*" >>"%s"\n' "$work/invoked" >"$work/sys/systemctl"
+printf '#!/bin/sh\necho "omacloud $*" >>"%s"\n' "$work/invoked" >"$work/bin/omacloud"
+chmod +x "$work/sys/xdg-open" "$work/sys/systemctl" "$work/bin/omacloud"
 qs=$(command -v qs)
 
 # A Quickshell built with GTK (Omarchy's, from 0.3.2.r7) exits where GTK finds no display, offscreen or not: it
@@ -154,27 +164,82 @@ shows 5 'synced | Omacloud: up to date'
 printf 'null' >"$work/run/omacloud/bar.json"
 shows 5 'stopped | Omacloud: not running'
 
-# A sticky stop alert stays shown even after oldAfter has passed.
-printf '{"state":"attention","text":"stopped: open Omacloud to see why","at":%s,"sticky":true}' $(($(date +%s) - 300)) \
+# A sticky stop alert stays shown even after oldAfter has passed, hides Sync Now & Pause,
+# suppresses paced_until, ignores runSyncNow/togglePause, and refreshes relative timestamps on popup open.
+popup_cmd() {
+  printf '%s\n' "$1" >"$work/run/omacloud/test-popup.part"
+  mv "$work/run/omacloud/test-popup.part" "$work/run/omacloud/test-popup"
+}
+popup_shows() { # seconds expected
+  local last=
+  for _ in $(seq $(($1 * 10))); do
+    last=$(sed -n 's/.*popup: //p' "$work/log" | tail -n 1)
+    [ "$last" = "$2" ] && return
+    kill -0 "$shell" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "bar-widget: expected popup '$2', got '$last'" >&2
+  cat "$work/log" >&2
+  exit 1
+}
+now=$(date +%s)
+# Non-sticky pacing still displays paced_until in the popup subtitle.
+printf '{"state":"synced","text":"up to date","at":%s,"paced_until":%s,"synced_at":%s}' \
+  "$now" $((now + 600)) $((now - 10)) \
+  >"$work/run/omacloud/bar.json.part"
+mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
+shows 5 'synced | Omacloud: up to date'
+popup_cmd 1
+popup_shows 5 'open=true sticky=false | detail=Changes queued · syncing in ~10 min | alerts= | actions=Sync Now,Pause,Open'
+popup_cmd 0
+popup_shows 5 'open=false sticky=false | detail=Changes queued · syncing in ~10 min | alerts= | actions='
+
+now=$(date +%s)
+printf '{"state":"attention","text":"stopped: open Omacloud to see why","at":%s,"sticky":true,"paced_until":%s,"synced_at":%s}' \
+  $((now - 300)) $((now + 600)) $((now - 56)) \
   >"$work/run/omacloud/bar.json.part"
 mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
 shows 5 'attention | Omacloud: stopped: open Omacloud to see why'
+popup_cmd 1
+popup_shows 5 'open=true sticky=true | detail=Synced just now | alerts= | actions=Open'
+popup_cmd sticky-call
+for _ in $(seq 50); do
+  grep -q 'sticky-call: done' "$work/log" && break
+  sleep 0.1
+done
+grep -q 'sticky-call: done' "$work/log" || { echo "bar-widget: sticky-call did not complete" >&2; cat "$work/log" >&2; exit 1; }
+sleep 0.2
+[ ! -s "$work/invoked" ] || { echo "bar-widget: sticky stop invoked quick action: $(cat "$work/invoked")" >&2; exit 1; }
+popup_cmd 0
+popup_shows 5 'open=false sticky=true | detail=Synced just now | alerts= | actions='
+sleep 5
+popup_cmd 1
+popup_shows 5 'open=true sticky=true | detail=Synced 1m ago | alerts= | actions=Open'
+popup_cmd 0
+popup_shows 5 'open=false sticky=true | detail=Synced 1m ago | alerts= | actions='
 
 # Markup in a line is shown as text, never read as a tag by the bar's tooltip.
 say attention '<img src=x>'
 shows 5 'attention | Omacloud: ‹img src=x›'
-# Rich popover fields (progress, alerts, recent arrivals with markup-shaped filenames) load safely.
+# Rich popover fields (progress, singular/plural alerts, recent arrivals with markup-shaped filenames) load safely.
 now=$(date +%s)
-printf '{"state":"syncing","text":"syncing","at":%s,"progress":{"phase":"pushing","file":"Work/a.pdf","files_done":2,"files_total":5,"bytes_done":4000000,"bytes_total":10000000,"speed_bps":2000000},"requests":1,"conflicts":2,"noisy":1,"storage":{"used":420000000,"quota":1000000000,"plan":"free"},"recent":[{"path":"Docs/<script>.txt","folder":"/tmp/x","from":"pier","at":%s}]}' "$now" "$now" \
+printf '{"state":"syncing","text":"syncing","at":%s,"progress":{"phase":"pushing","file":"Work/a.pdf","files_done":2,"files_total":5,"bytes_done":4000000,"bytes_total":10000000,"speed_bps":2000000},"requests":1,"conflicts":1,"noisy":1,"storage":{"used":420000000,"quota":1000000000,"plan":"free"},"recent":[{"path":"Docs/<script>.txt","folder":"/tmp/x","from":"pier","at":%s}]}' "$now" "$now" \
   >"$work/run/omacloud/bar.json.part"
 mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
 shows 5 'syncing | Omacloud: syncing'
+popup_cmd 1
+popup_shows 5 'open=true sticky=false | detail= | alerts=1 waiting for approval; 1 setting conflict to resolve; 1 file changing often | actions=Sync Now,Pause,Open'
+printf '{"state":"syncing","text":"syncing","at":%s,"progress":{"phase":"pushing","file":"Work/a.pdf","files_done":2,"files_total":5,"bytes_done":4000000,"bytes_total":10000000,"speed_bps":2000000},"requests":1,"conflicts":2,"noisy":3,"storage":{"used":420000000,"quota":1000000000,"plan":"free"},"recent":[{"path":"Docs/<script>.txt","folder":"/tmp/x","from":"pier","at":%s}]}' "$now" "$now" \
+  >"$work/run/omacloud/bar.json.part"
+mv "$work/run/omacloud/bar.json.part" "$work/run/omacloud/bar.json"
+popup_shows 5 'open=true sticky=false | detail= | alerts=1 waiting for approval; 2 setting conflicts to resolve; 3 files changing often | actions=Sync Now,Pause,Open'
 for _ in $(seq 50); do
-  grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=1 | rec=Docs/‹script›.txt' "$work/log" && break
+  grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=3 | rec=Docs/‹script›.txt' "$work/log" && break
   sleep 0.1
 done
-grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=1 | rec=Docs/‹script›.txt' "$work/log" \
+grep -q 'details: Uploading Work/a.pdf \[2 / 5 files · 4 MB / 10 MB · 2 MB/s\] | req=1 conf=2 noisy=3 | rec=Docs/‹script›.txt' "$work/log" \
   || { echo "bar-widget: popover details did not match:" >&2; cat "$work/log" >&2; exit 1; }
+popup_cmd 0
 # The words come from the catalog: a line it knows is shown as the catalog says, and its tooltip too, as the
 # catalog changes.
 jq '.["daemon.up to date"] = "in step" | .tooltip = "Omacloud says: %1"' "$plugin/i18n/en.json" \

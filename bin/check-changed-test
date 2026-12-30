@@ -57,7 +57,7 @@ expect "bar" scripts/bar-widget.sh scripts/bar-widget/qs/Ui/Bar.qml
 expect "" docs/design.md docs/overview.png preview.png AGENTS.md CONTRIBUTING.md CHANGELOG.md LICENSE \
   THIRD_PARTY_NOTICES.md SHARED_SUPPORT.md shared-support.json .claude-plugin/marketplace.json .git-blame-ignore-revs
 expect "" .agents/skills/faster-ci/SKILL.md .agents/skills/faster-ci/scripts/repeat .claude/skills/faster-ci
-expect "" scripts/build-package.sh scripts/dropbox-sync.sh scripts/web-files.sh
+expect "" scripts/build-package.sh scripts/arch-arm-image.sh scripts/dropbox-sync.sh scripts/web-files.sh
 # Several at once run what each would.
 expect "rust app server" docs/design.md crates/omacloud-app/src/main.rs server/src/paid.ts
 expect everything docs/design.md crates/omacloud-app/src/main.rs Cargo.lock

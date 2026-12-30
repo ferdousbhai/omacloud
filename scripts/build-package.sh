@@ -106,9 +106,6 @@ docker run --rm --platform "$platform" \
         cleanup() { \"\$SCCACHE_BIN\" --show-stats || true; \"\$SCCACHE_BIN\" --stop-server >/dev/null 2>&1 || true; }
         trap cleanup EXIT
       fi
-      if command -v ld.lld >/dev/null 2>&1; then
-        export RUSTFLAGS=\"\${RUSTFLAGS:+\$RUSTFLAGS }-C link-arg=-fuse-ld=lld\"
-      fi
       cd /build/pkgbuild && PKGDEST=/output PKGEXT=.pkg.tar.zst makepkg --force
     "
     package=/output/omacloud-$BUILD_VERSION-1-$BUILD_ARCH.pkg.tar.zst

@@ -16,7 +16,7 @@ cd server && npm ci && npm run check                         # Worker types + te
 
 - `omacloud-app` requires `gtk4` (`libgtk-4-dev`) and fetches `omui` at the revision pinned in `crates/omacloud-app/Cargo.toml`.
 - If `/tmp` is small, set `CARGO_TARGET_DIR` under `~/.cache`.
-- OpenDAL builds include S3 and patched Dropbox only (omits REST, rclone, and other backends; see `vendor/rustic_backend/OMACLOUD.md` and `vendor/opendal-service-dropbox/OMACLOUD.md`). Local paths need no remote backend.
+- Remote storage uses native blocking S3, Dropbox (`crates/omacloud-core/src/storage/`), and Google Drive (`gdrive.rs`) backends over system `libcurl.so.4` (`curl.rs`, `http.rs`, `net.rs`). Local paths (`storage/local.rs`) need no remote backend.
 
 ## End-to-end and provider tests
 
@@ -56,10 +56,9 @@ cd server && npm ci && npm run check                         # Worker types + te
 ### Local package build and verification
 
 - `scripts/build-package.sh <arch> <version> [out-dir]` matches CI's container build (needs Docker; ARM needs `ARM_VERIFY_IMAGE`).
-- `scripts/verify-release.sh` needs an Arch Linux ARM Docker image with `pacman` and `archlinuxarm-keyring`:
+- `scripts/verify-release.sh` (and `scripts/build-package.sh aarch64`) needs an Arch Linux ARM Docker image with `pacman` and `archlinuxarm-keyring`, imported only after verifying its detached signature against `packaging/archlinuxarm.asc`:
   ```sh
-  curl -fL https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/omacloud-arch-arm.tar.gz
-  docker import --platform linux/arm64 /tmp/omacloud-arch-arm.tar.gz omacloud-arch-arm
+  scripts/arch-arm-image.sh omacloud-arch-arm
   ```
 - **Reproducibility** (from 0.0.4): binaries are byte-identical across builders (cargo path remapped to `/cargo`; only `.BUILDINFO`/`.MTREE` vary with build dir). Check with `makerepropkg` or:
   ```sh

@@ -79,6 +79,7 @@ scripts/release-ci.sh              packaging  # scripts/tests/release-ci.py
 scripts/omarchy-pkgs.sh            packaging  # scripts/tests/omarchy-pkgs.py, release-ci.py
 scripts/verify-release.sh          packaging  # scripts/tests/verify-release.py
 scripts/build-package.sh           none       # run by CI when a release starts it; its syntax is always checked
+scripts/arch-arm-image.sh          none       # builds the ARM verification Docker image; its syntax is always checked
 scripts/dropbox-sync.sh            none       # needs someone at a browser
 scripts/web-files.sh               none       # run by hand
 

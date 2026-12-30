@@ -114,11 +114,17 @@ All signed records sign canonical bytes rebuilt from known fields (section 3), n
    "upload":{"inbox":"omacloud-inbox","seed":"<b64url 32B>","endorsement":{"key":"<pk>","until":1795000000,"device":"<pk>","sig":"<sig>"}}}
   ```
   `root` and `master` are the current epoch's (`v: 1` used `"password"` instead of `"master"`, still accepted). Dropbox replaces bucket fields with `"dropbox":{"app_key","refresh_token","root"}`; Google Drive uses `"gdrive":{"client_id","client_secret"?,"refresh_token","root","token_url"?,"api_url"?}` (no web link, no `upload`). Links clear on next link, command exit, or > 10 min (`WEB_LINK_VALID` = 5 min presigned URL). URL (never stored): `https://omacloud.computer/#link=<b64url(seed)>.<b64url(address)>`.
-- **Inbox item (`omacloud-inbox/<24 hex>`, `omacloud-web/src/upload.rs`, `inbox.rs`):** always under epoch 0 `root` (`Inbox::beside`). Sealed with current epoch master key. Plaintext: `u32 LE header_len || header JSON || file bytes`, where header is:
-  ```json
-  {"endorsement":{"key":"<pk>","until":1795000000,"device":"<pk>","sig":"<sig>"},"mtime":1794990000000,"path":"Documents/plan.md","sig":"<sig>","v":1}
-  ```
-  `v == 1`; `mtime` (Unix ms) optional; `path` relative, non-empty, no `..`, no dot-prefixed component (`inbox.rs::safe`). Daemon never overwrites an existing file (`uploads.rs::save`). Google Drive has no inbox.
+- **Inbox item (`omacloud-inbox/<24 hex>`, `omacloud-web/src/upload.rs`, `inbox.rs`):** always under epoch 0 `root` (`Inbox::beside`). Sealed with current epoch master key. Plaintext: `u32 LE header_len || header JSON || file bytes` (`file bytes` empty for `v: 2` actions):
+  - **`v: 1` upload (`upload.rs::make`):**
+    ```json
+    {"endorsement":{"key":"<pk>","until":1795000000,"device":"<pk>","sig":"<sig>"},"mtime":1794990000000,"path":"Documents/plan.md","sig":"<sig>","v":1}
+    ```
+    `mtime` (Unix ms) optional; `path` relative, non-empty, no `..`, no dot-prefixed component (`inbox.rs::safe`). Daemon never overwrites an existing file (`uploads.rs::save`).
+  - **`v: 2` file-management action (`upload.rs::make_action`):**
+    ```json
+    {"endorsement":{"key":"<pk>","until":1795000000,"device":"<pk>","sig":"<sig>"},"op":"rename","path":"Documents/a.md","sig":"<sig>","to":"Documents/b.md","v":2}
+    ```
+    `op` is `"delete"`, `"rename"`, or `"mkdir"`. `to` is required for `"rename"` and omitted/empty for `"delete"` and `"mkdir"`. `path` (and `to` for `"rename"`) must pass `inbox.rs::safe_inside_folder` (`safe` with at least two components, so actions cannot touch a top-level synced folder root). Google Drive has no inbox.
 
 ## 3. Cryptography
 
@@ -146,6 +152,7 @@ Plain Ed25519 over domain-separated canonical bytes:
 | Join request | `omacloud-join-v1\n{device}\n{name}\n{root}\n` | `devices.rs`, `JoinRequest::signed_bytes` |
 | Upload key endorsement | `omacloud-upload-key-v1\n{key}\n{until}\n{device}\n` | `inbox.rs`, `Endorsement::signed_bytes` |
 | Upload | `omacloud-upload-v1\n{path}\n{hex(SHA-256(content))}\n` | `inbox.rs`, `upload_signed_bytes` |
+| Inbox action | `omacloud-inbox-v2\n{op}\n{path}\n{to}\n` (`{to}` is `""` unless `op == "rename"`) | `inbox.rs`, `action_signed_bytes` |
 
 **JSON form** (compact `serde_json`, `sig` omitted, `domain` added):
 - Device entry (`devices.rs`, declaration order, action flattened after `prev`): `{"domain":"omacloud-device-v1","seq":2,"prev":"...","action":"add","device":"...","name":"...","signer":"..."}` (no `"name"` for `"revoke"`).
@@ -172,7 +179,7 @@ Bucket key records are not hash-chained.
   key64  = SHA-512("omacloud drive link 1" || seed)    # 32B random seed; no trailing newline (legacy label kept for compatibility)
   object = nonce(16) || AES-256-CTR-Poly1305-AES(key64, nonce, web_code_json)
   ```
-- **Browser uploads (`upload.rs`, `inbox.rs`, `uploads.rs`):** random Ed25519 session key endorsed by a member for 12h (`UPLOAD_KEY_VALID`). Browser signs upload line, frames plaintext, encrypts with current epoch master key + random 16B nonce. Daemon accepts only if: decrypts with current epoch key; `v == 1`; `endorsement.sig` verifies under `endorsement.device`; `endorsement.device` is currently a member; storage object `last_modified <= until`; upload `sig` verifies under `endorsement.key`; `path` is safe.
+- **Browser uploads & actions (`upload.rs`, `inbox.rs`, `uploads.rs`):** random Ed25519 session key endorsed by a member (12h for web links via `UPLOAD_KEY_VALID`; up to 1 year for hosted MCP). Browser signs the upload (`v == 1`) or action (`v == 2`) line, frames plaintext, and encrypts with the current epoch master key + random 16B nonce. Daemon accepts only if: decrypts with current epoch key; `v == 1` (upload) or `v == 2` (`op` in `"delete"`, `"rename"`, `"mkdir"`); `endorsement.sig` verifies under `endorsement.device`; `endorsement.device` is currently a member; storage object `last_modified <= until`; `sig` verifies under `endorsement.key`; and `path` (plus `to` for `"rename"`) is safe (`safe` for uploads, `safe_inside_folder` for `v == 2` actions).
 
 ## 4. Verifying an account by hand
 
@@ -187,8 +194,8 @@ Bucket key records are not hash-chained.
 
 ## 5. Versioning
 
-- **Signed domains** (strict; no fallback to older versions): `omacloud-recovery-v1`, `omacloud-device-v1`, `omacloud-head-v3`, `omacloud-epoch-v1`, `omacloud-grant-v1`, `omacloud-join-v1`, `omacloud-bucket-key-v1`, `omacloud-upload-key-v1`, `omacloud-upload-v1`, `omacloud drive link 1`, and bundle magic `omacloud-secrets-v1\n`.
-- **Explicit versions:** upload header `v` (`1`), web code `v` (`2`, with `1` accepted for legacy password codes), restic config `version` (`2`).
+- **Signed domains** (strict; no fallback to older versions): `omacloud-recovery-v1`, `omacloud-device-v1`, `omacloud-head-v3`, `omacloud-epoch-v1`, `omacloud-grant-v1`, `omacloud-join-v1`, `omacloud-bucket-key-v1`, `omacloud-upload-key-v1`, `omacloud-upload-v1`, `omacloud-inbox-v2`, `omacloud drive link 1`, and bundle magic `omacloud-secrets-v1\n`.
+- **Explicit versions:** inbox header `v` (`1` for uploads, `2` for actions), web code `v` (`2`, with `1` accepted for legacy password codes), restic config `version` (`2`).
 - `Head.epoch` defaults to `0` if absent.
 - Unknown JSON fields are ignored (no `deny_unknown_fields`) and sit outside all signatures; readers must ignore them, and adding a signed field requires a new domain.
 

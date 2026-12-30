@@ -44,6 +44,7 @@ BarWidget {
   readonly property int noisyCount: fresh && Number(said.noisy) > 0 ? Math.min(999, Math.floor(Number(said.noisy))) : 0
   readonly property bool hasAlerts: requestCount > 0 || conflictCount > 0 || noisyCount > 0
   readonly property bool isManualPaused: state_ === "paused" && String(said.text || "") === "paused"
+  readonly property bool isStickyStopped: root.fresh && root.said.sticky === true
   readonly property var recentFiles: {
     if (!fresh || !Array.isArray(said.recent)) return []
     const out = []
@@ -138,12 +139,12 @@ BarWidget {
   }
 
   function runSyncNow() {
-    if (!root.installed) return
+    if (!root.installed || root.isStickyStopped) return
     Quickshell.execDetached(["omacloud", "sync"])
   }
 
   function togglePause() {
-    if (!root.installed) return
+    if (!root.installed || root.isStickyStopped) return
     if (root.state_ === "stopped") {
       Quickshell.execDetached(["systemctl", "--user", "start", "omacloud"])
     } else if (root.isManualPaused) {
@@ -216,11 +217,14 @@ BarWidget {
 
   function detailLine() {
     if (!root.fresh) return ""
-    var paced = Number(root.said.paced_until) || 0
-    var now = Math.floor(Date.now() / 1000)
-    if (paced > now && root.state_ !== "syncing") {
-      const mins = Math.max(1, Math.ceil((paced - now) / 60))
-      return strings.t("popup.paced").arg(Commons.I18n.formatNumber(mins, 0))
+    // Re-evaluate relative timestamps whenever the popup opens.
+    var now = Math.floor((root.popupOpen ? Date.now() : Date.now()) / 1000)
+    if (!root.isStickyStopped) {
+      const paced = Number(root.said.paced_until) || 0
+      if (paced > now && root.state_ !== "syncing") {
+        const mins = Math.max(1, Math.ceil((paced - now) / 60))
+        return strings.t("popup.paced").arg(Commons.I18n.formatNumber(mins, 0))
+      }
     }
     var synced = Number(root.said.synced_at) || 0
     if (synced <= 0) return ""
@@ -451,7 +455,7 @@ BarWidget {
           visible: root.conflictCount > 0
           leftAlign: true
           iconText: "󰀦"
-          text: root.plain(strings.t("popup.alert.conflicts").arg(Commons.I18n.formatNumber(root.conflictCount, 0)))
+          text: root.plain(strings.tn("popup.alert.conflicts", root.conflictCount).arg(Commons.I18n.formatNumber(root.conflictCount, 0)))
           foreground: Commons.Color.warning
           onClicked: root.openPage("settings")
         }
@@ -461,7 +465,7 @@ BarWidget {
           visible: root.noisyCount > 0
           leftAlign: true
           iconText: "󱐋"
-          text: root.plain(strings.t("popup.alert.noisy").arg(Commons.I18n.formatNumber(root.noisyCount, 0)))
+          text: root.plain(strings.tn("popup.alert.noisy", root.noisyCount).arg(Commons.I18n.formatNumber(root.noisyCount, 0)))
           foreground: Commons.Color.popups.text
           onClicked: root.openPage("overview")
         }
@@ -574,6 +578,7 @@ BarWidget {
         spacing: Style.space(6)
 
         Button {
+          visible: !root.isStickyStopped
           width: Math.floor((parent.width - Style.space(12)) / 3)
           bordered: true
           fontSize: Style.font.bodySmall
@@ -583,6 +588,7 @@ BarWidget {
         }
 
         Button {
+          visible: !root.isStickyStopped
           width: Math.floor((parent.width - Style.space(12)) / 3)
           bordered: true
           fontSize: Style.font.bodySmall
@@ -596,7 +602,9 @@ BarWidget {
         }
 
         Button {
-          width: Math.max(0, parent.width - 2 * Math.floor((parent.width - Style.space(12)) / 3) - Style.space(12))
+          width: root.isStickyStopped
+            ? parent.width
+            : Math.max(0, parent.width - 2 * Math.floor((parent.width - Style.space(12)) / 3) - Style.space(12))
           bordered: true
           fontSize: Style.font.bodySmall
           text: root.plain(strings.t("popup.action.open"))

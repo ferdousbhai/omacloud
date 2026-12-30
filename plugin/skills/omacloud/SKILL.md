@@ -20,7 +20,7 @@ Global flags: `--quiet` (bare `data`), `--json` (envelope; piped default), `--st
 | History / restore | `omacloud deleted [--days 30] [--limit N]` · `versions '<path>' [--limit N]` · `restore '<path>' --at <N> --to '/tmp/<file>.vN'` (`--yes` overwrites) |
 | Prefs / compact | `omacloud prefs [--bandwidth R\|none] [--battery N] [--notifications on\|off] [--keep-days N]` · `compact [--keep-days 0] --yes` |
 | Packages / secrets / migrate | `omacloud packages list` · `packages restore --from <dev> [--yes]` · `secrets list\|save\|restore --from <dev> [--yes]` · `restore-machine --from <dev> [--replacing] --yes` |
-| Keys / sign out / MCP / plan | `omacloud bucket status\|set-key [--access-key-id <id>] [--here-only]` · `sign-out --yes` · `mcp status\|revoke <id\|--all>\|init --pair-only --enable` · `bar on\|off` · `subscription [manage]` · `subscription plan 100gb\|500gb [--yearly]` |
+| Keys / sign out / MCP / plan | `omacloud bucket status\|set-key [--access-key-id <id>] [--here-only]` · `sign-out --yes` · `mcp status\|revoke <id\|--all>\|init --pair-only --enable` · `bar on\|off` · `subscription [manage]` · `subscription plan 100gb\|500gb [--yearly] [--yes]` |
 
 ## Safety Rules
 

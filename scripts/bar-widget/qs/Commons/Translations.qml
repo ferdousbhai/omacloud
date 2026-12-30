@@ -17,6 +17,16 @@ QtObject {
     return fallback !== undefined ? fallback : key
   }
 
+  function tn(key, count, fallback) {
+    var value = root.strings[key]
+    if (value && typeof value === "object") {
+      var n = Math.abs(Math.trunc(Number(count) || 0))
+      value = (n === 1 && typeof value.one === "string" && value.one.length > 0) ? value.one : value.other
+    }
+    if (typeof value === "string" && value.length > 0) return value
+    return fallback !== undefined ? fallback : key
+  }
+
   property FileView english: FileView {
     path: String(root.directory).replace(/^file:\/\//, "").replace(/\/+$/, "") + "/en.json"
     watchChanges: true
