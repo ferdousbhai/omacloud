@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.57 (2026-12-30)
 
 - Hardened core engine (`omacloud-core`): Dropbox `presign_read` temporary links and UTF-8 `strip_root` boundary safety; keep-alive retries restricted to idempotent requests (never retrying `POST`/`PATCH` or conditional `If-None-Match` `PUT`); POSIX mode (`chmod`) change detection across rescan, cache diff, `changed_since`, and `base_file_unchanged`; single-folder and machine-own `held_diff` resolution; cross-username `$HOME`/`~/` normalization in travelling agent hooks; batched pre-generated Google Drive IDs with `409 Conflict` dedup and multi-duplicate removal; private `0700`/`0600` SSH/GPG restore backups; and control-character / empty-`to` checks on v2 inbox actions.
 - Hardened CLI, daemon, and local MCP (`omacloud`): user/folder ignore files and deep `.nosync` checks across all MCP tools, FIFO-safe `search_files`, `systemctl enable` + `restart` for `omacloud-mcp.service`, and strict empty/missing/ambiguous `mcp revoke` ID validation; per-item inbox ingestion preventing head-of-line wedges, FIFO hangs, and overwrites of unreadable files; daemon unwatching removed folders, writing hosted markers before unit start, pausing package/quota/upgrade timers when paused, and filtering UDP doorbell wakeups to active peers; real peer counts in `status`, confirmed `restore-machine` package install (`--yes`), interval-aware `subscription plan` with error propagation, strict localhost Google Drive revoke URL parsing, and live `WAYLAND_DISPLAY` socket validation + `PATH` merge + child reaping for action notifications.
@@ -15,6 +15,7 @@
 - New-folder notifications now show **Yes** and **No** action buttons: **Yes** adds the folder straight to Omacloud, **No** leaves it local, and clicking the notification body opens Overview.
 - Notification click actions (`omacloud open`, `xdg-open`, `omarchy-agent`) now pull the active graphical session environment from `systemd --user` when `omacloud.service` started before Wayland (fixing silent `Failed to open display` failures).
 - Cut the CLI from 31 to 27 top-level commands so each change has one way: `sync pause`/`sync resume`, `web link`/`web code`, and `subscription plan <100gb|500gb>` replace `pause`/`resume`, `web-link`/`web-code`, and `subscribe --plan`. `choose <what> sync|off` replaces `settings on|off`, `folders add`, and the hidden `folders skip|unskip|exclude|include` and `settings skip|unskip`; choosing a folder of home not made yet makes it. Old forms get a `Try:` hint.
+- Pinned `install.sh` initial release fetch to `v0.0.57`.
 
 ## 0.0.56 (2026-12-23)
 
