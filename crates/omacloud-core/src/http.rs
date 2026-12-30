@@ -700,7 +700,13 @@ fn read_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Vec<u8>> {
     }
 }
 
-fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>)> {
+struct ResponseHead {
+    is_http11: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+fn parse_response_head(head: &[u8]) -> io::Result<ResponseHead> {
     let text = std::str::from_utf8(head).map_err(|_| bad("non-UTF-8 response head"))?;
     let mut lines = text.split('\n');
     let status_line = lines
@@ -709,9 +715,11 @@ fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>)> 
         .trim_end_matches('\r');
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(bad("malformed HTTP status line"));
-    }
+    let is_http11 = match version {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => false,
+        _ => return Err(bad("malformed HTTP status line")),
+    };
     let status_str = parts.next().ok_or_else(|| bad("missing HTTP status code"))?;
     if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad("invalid HTTP status code"));
@@ -736,7 +744,11 @@ fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>)> 
         }
         headers.push((name.to_ascii_lowercase(), val.trim().to_string()));
     }
-    Ok((status, headers))
+    Ok(ResponseHead {
+        is_http11,
+        status,
+        headers,
+    })
 }
 
 #[must_use]
@@ -1364,15 +1376,19 @@ impl HttpClient {
             let send_and_head = write_request(reader.get_mut(), head.as_bytes(), body).and_then(|()| {
                 loop {
                     let raw = read_head(&mut reader)?;
-                    let (status, resp_headers) = parse_response_head(&raw)?;
-                    if (100..200).contains(&status) && status != 101 {
+                    let parsed = parse_response_head(&raw)?;
+                    if (100..200).contains(&parsed.status) && parsed.status != 101 {
                         continue;
                     }
-                    return Ok((status, resp_headers));
+                    return Ok(parsed);
                 }
             });
 
-            let (status, resp_headers) = match send_and_head {
+            let ResponseHead {
+                is_http11,
+                status,
+                headers: resp_headers,
+            } = match send_and_head {
                 Ok(parsed) => parsed,
                 Err(err) if reused && attempt == 0 && retryable_reuse && is_stale_reuse_error(&err) => {
                     attempt += 1;
@@ -1383,7 +1399,11 @@ impl HttpClient {
 
             let peer_addr = reader.get_ref().socket().peer_addr().ok();
             let framing = determine_framing(method, status, &resp_headers).map_err(HttpError::Io)?;
-            let peer_closes = connection_has(&resp_headers, "close");
+            let peer_closes = if is_http11 {
+                connection_has(&resp_headers, "close")
+            } else {
+                !connection_has(&resp_headers, "keep-alive")
+            };
             let reusable = !peer_closes && !matches!(framing, Framing::UntilClose);
             let reader = if matches!(framing, Framing::Length(0)) {
                 if reusable {
@@ -1574,35 +1594,35 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
-    fn stale_keep_alive_retries_only_idempotent_requests() {
-        fn read_one_request(reader: &mut BufReader<TcpStream>) -> bool {
-            let mut cl = 0usize;
-            let mut any = false;
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => return any,
-                    Ok(_) => {
-                        any = true;
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            cl = v.trim().parse().unwrap_or(0);
-                        }
+    fn read_one_request(reader: &mut BufReader<TcpStream>) -> bool {
+        let mut cl = 0usize;
+        let mut any = false;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return any,
+                Ok(_) => {
+                    any = true;
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        cl = v.trim().parse().unwrap_or(0);
                     }
                 }
             }
-            if cl > 0 {
-                let mut body = vec![0u8; cl];
-                let _ = reader.read_exact(&mut body);
-            }
-            true
         }
+        if cl > 0 {
+            let mut body = vec![0u8; cl];
+            let _ = reader.read_exact(&mut body);
+        }
+        true
+    }
 
+    #[test]
+    fn stale_keep_alive_retries_only_idempotent_requests() {
         // Helper: warms one keep-alive socket with a GET, then reads the next request on
         // that reused socket and closes it without answering. Returns how many times the
         // second logical request was received across connections.
@@ -1684,5 +1704,39 @@ mod tests {
         let (post_res, post_hits) = run_case("POST", &[], Some(b"upload"));
         assert!(post_res.is_err(), "POST must fail instead of retrying");
         assert_eq!(post_hits, 1);
+    }
+
+    #[test]
+    fn http10_closes_by_default_so_subsequent_post_opens_fresh_connection() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for reply in ["first", "second"] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                assert!(read_one_request(&mut reader));
+                writer
+                    .write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).as_bytes())
+                    .unwrap();
+                writer.flush().unwrap();
+                // Delay socket close slightly so a naive pool would have seen it alive on put().
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+
+        let client = HttpClient::new(Duration::from_secs(5));
+        let first = client
+            .request("GET", &format!("http://{addr}/one"), &[], None, None, 1024)
+            .unwrap();
+        assert_eq!(first.body, b"first");
+        let second = client
+            .request("POST", &format!("http://{addr}/two"), &[], Some(b"body"), None, 1024)
+            .unwrap();
+        assert_eq!(second.body, b"second");
+        handle.join().unwrap();
     }
 }
