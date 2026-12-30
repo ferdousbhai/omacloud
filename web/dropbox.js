@@ -4,10 +4,13 @@
 // PKCE), so the token a computer holds works from a page as it does there.
 
 import {
+	ByteLimitError,
 	MAX_CHANGED_BYTES,
 	MAX_HEAD_BYTES,
 	MAX_KEY_BYTES,
 	MAX_LISTING_BYTES,
+	MAX_LISTING_ENTRIES,
+	MAX_LISTING_PAGES,
 	abortError,
 	cancelBody,
 	effectiveReadLimit,
@@ -111,18 +114,42 @@ export class Dropbox {
 		return (await this.listed(folder)).map((file) => file.name);
 	}
 
+	async listFolder(path) {
+		const names = [];
+		let pages = 0;
+		let seen = 0;
+		let page = await this.call("files/list_folder", { path, limit: 2000 });
+		while (page) {
+			pages++;
+			const entries = Array.isArray(page.entries) ? page.entries : [];
+			seen += entries.length;
+			if (seen > MAX_LISTING_ENTRIES) {
+				throw new ByteLimitError(`Dropbox listing exceeded ${MAX_LISTING_ENTRIES}-entry limit.`, {
+					scope: "aggregate",
+					limit: MAX_LISTING_ENTRIES,
+					actual: seen,
+				});
+			}
+			for (const entry of entries) {
+				if (entry[".tag"] === "file") names.push({ name: entry.name, modified: entry.server_modified });
+			}
+			if (!page.has_more) break;
+			if (pages >= MAX_LISTING_PAGES) {
+				throw new ByteLimitError(`Dropbox listing exceeded ${MAX_LISTING_PAGES}-page limit.`, {
+					scope: "aggregate",
+					limit: MAX_LISTING_PAGES,
+					actual: pages + 1,
+				});
+			}
+			page = await this.call("files/list_folder/continue", { cursor: page.cursor });
+		}
+		return names;
+	}
+
 	// the names directly under a folder of the repository, each with when it
 	// was last written
 	async listed(folder) {
-		const names = [];
-		let page = await this.call("files/list_folder", { path: `${this.root}/${folder}`, limit: 2000 });
-		while (page) {
-			for (const entry of page.entries) {
-				if (entry[".tag"] === "file") names.push({ name: entry.name, modified: entry.server_modified });
-			}
-			page = page.has_more ? await this.call("files/list_folder/continue", { cursor: page.cursor }) : null;
-		}
-		return names;
+		return this.listFolder(`${this.root}/${folder}`);
 	}
 
 	// a file of the repository, or `length` bytes of it from `offset`
@@ -196,15 +223,8 @@ export class Dropbox {
 	async latestHeadSnapshot() {
 		try {
 			const dir = `/${this.coordPrefix()}/heads`;
-			const page = await this.call("files/list_folder", { path: dir, limit: 2000 });
-			if (!page) return null;
-			const names = [];
-			let cur = page;
-			while (cur) {
-				for (const entry of cur.entries) if (entry[".tag"] === "file") names.push(entry.name);
-				cur = cur.has_more ? await this.call("files/list_folder/continue", { cursor: cur.cursor }) : null;
-			}
-			const latest = highestSeqFile(names);
+			const entries = await this.listFolder(dir);
+			const latest = highestSeqFile(entries.map((e) => e.name));
 			if (!latest) return null;
 			const response = await this.fetch("https://content.dropboxapi.com/2/files/download", {
 				method: "POST",

@@ -1187,7 +1187,7 @@ function cspFormTarget(rawUrl: string): string[] {
 	// (e.g. chatgpt.com -> platform.openai.com or Google OAuth relay -> gemini.google.com).
 	// Allow HTTPS + loopback relays on `/oauth/authorize` (plus any custom URI scheme used by
 	// the validated client redirect_uri), while keeping `/mcp/manage` locked to `'self'`.
-	const targets = ["https:", "http://127.0.0.1:*", "http://localhost:*"];
+	const targets = ["https:", "http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"];
 	try {
 		const u = new URL(rawUrl);
 		if (u.protocol !== "https:" && u.protocol !== "http:" && /^[^\s;,'"]+$/.test(u.protocol)) {
@@ -1195,6 +1195,18 @@ function cspFormTarget(rawUrl: string): string[] {
 		}
 	} catch {}
 	return targets;
+}
+
+function formatRedirectTarget(rawUrl: string): string {
+	try {
+		const u = new URL(rawUrl);
+		if (u.protocol === "https:" || u.protocol === "http:") {
+			return u.origin;
+		}
+		return u.host ? `${u.protocol}//${u.host}` : u.protocol;
+	} catch {
+		return rawUrl;
+	}
 }
 
 async function pageShell(
@@ -1226,6 +1238,8 @@ p{margin:0 0 1.1rem;color:var(--soft)}
 strong{color:var(--ink);font-weight:500}
 code{font:.875em var(--mono);color:var(--ink)}
 .card{background:var(--side);border:1px solid var(--line-s);border-radius:14px;padding:1.5rem}
+.redirect-dest{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin:.25rem 0 1rem;padding:.35rem .7rem;border:1px solid var(--line-s);border-radius:8px;background:var(--well);font-size:.8125rem;color:var(--soft);max-width:100%}
+.redirect-dest code{color:var(--ink);font-weight:500;min-width:0;overflow-wrap:anywhere}
 .pair-box{margin:1.15rem 0 0;padding:1.1rem 1.15rem;border:1px solid var(--line-s);border-radius:11px;background:var(--well)}
 .pair-label{font-size:.8125rem;font-weight:500;color:var(--soft);margin-bottom:.55rem}
 .step{margin:1.25rem 0 0}
@@ -1999,10 +2013,12 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			const trialCta = subscribeUrl
 				? `<div class="actions"><a href="${escapeHtml(subscribeUrl)}" class="trial-cta">Start 14-day free trial (100 GB + Remote MCP)</a></div>`
 				: "";
+			const redirectTarget = formatRedirectTarget(redirectUri);
 			return await pageShell(
 				`Connect ${client.clientName}`,
 				`<div class="card">
 <h1>Connect ${escapeHtml(client.clientName)}</h1>
+<div class="redirect-dest">Redirects to <code>${escapeHtml(redirectTarget)}</code></div>
 <p>Access your synced files from <strong>${escapeHtml(client.clientName)}</strong>, even when your computers are offline. Try <strong>${MCP_FREE_PREVIEW_CALLS} free preview calls</strong> on any Omacloud account, then unlimited with 100&nbsp;GB ($3.99/mo) or 500&nbsp;GB ($9.99/mo), starting with a 14-day free trial.</p>
 ${errorMsg ? `<div class="err">${escapeHtml(errorMsg)}${trialCta}</div>` : ""}
 ${pairBox}

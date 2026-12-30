@@ -212,6 +212,19 @@ async function lookupNode(readTree, rootTree, segments) {
 	return null;
 }
 
+// Drop pending uploads and newly created folders once they appear in the latest snapshot tree.
+export async function prunePending(pending, rootTree, readTree) {
+	if (!pending.length) return pending;
+	const kept = [];
+	for (const item of pending) {
+		const segments = (item.where ? `${item.where}/${item.name}` : item.name).split("/").filter(Boolean);
+		if (!segments.length) continue;
+		const hit = await lookupNode(readTree, rootTree, segments);
+		if (!hit || (item.type && hit.type !== item.type)) kept.push(item);
+	}
+	return kept;
+}
+
 const contentKey = (node) => (Array.isArray(node?.content) && node.content.length ? node.content.join(",") : "");
 
 // Walk snapshots newest-first to collect distinct historical versions of one file path.

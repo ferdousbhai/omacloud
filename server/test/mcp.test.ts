@@ -19,6 +19,8 @@ import {
 } from "../src/mcp.ts";
 import {
 	MAX_KEY_ATTEMPTS,
+	MAX_READ_BYTES,
+	MAX_WRITE_BYTES,
 	RefusedError,
 	RemoteVault,
 	type StorageBackend,
@@ -653,7 +655,7 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 		const authPage = await handleMcp(deps, new Request(authUrl));
 		assert.equal(authPage?.status, 200);
 		// CSP form-action must allow multi-hop HTTPS/loopback OAuth relay redirects in Chromium.
-		assert.match(authPage!.headers.get("content-security-policy") ?? "", /form-action 'self' https: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*;/);
+		assert.match(authPage!.headers.get("content-security-policy") ?? "", /form-action 'self' https: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\* http:\/\/\[::1\]:\*;/);
 		const html = await authPage!.text();
 		const codeMatch = html.match(/data-code="([A-Z2-9]{4}-[A-Z2-9]{4})"/);
 		const pollMatch = html.match(/data-poll="([0-9a-f]{64})"/);
@@ -2309,4 +2311,222 @@ test("HIGH-10: refresh_token rotation checks revokeToken CAS boolean, blocking c
 	} finally {
 		globalThis.fetch = origFetch;
 	}
+});
+
+test("MED-7 & LOW-4: /oauth/authorize prominently displays HTML-escaped redirect_uri destination and allows http://[::1]:* in CSP form-action", async () => {
+	const { store } = memoryMcpStore();
+	const deps: McpDeps = {
+		store,
+		site: "https://omacloud.computer",
+		tokenKey: "test-token-key-redirect-display-32b!",
+		now: () => 1_800_000_000,
+	};
+	const { challenge } = await pkcePair();
+
+	const registerAndLoad = async (clientName: string, registeredUri: string, requestedUri = registeredUri) => {
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_name: clientName, redirect_uris: [registeredUri] }),
+			}),
+		);
+		assert.equal(regRes?.status, 201, `register ${registeredUri}`);
+		const { client_id } = (await regRes!.json()) as { client_id: string };
+		const u = new URL("https://omacloud.computer/oauth/authorize");
+		u.searchParams.set("response_type", "code");
+		u.searchParams.set("client_id", client_id);
+		u.searchParams.set("redirect_uri", requestedUri);
+		u.searchParams.set("code_challenge", challenge);
+		u.searchParams.set("code_challenge_method", "S256");
+		u.searchParams.set("state", "s1");
+		const res = await handleMcp(deps, new Request(u));
+		assert.equal(res?.status, 200, `authorize ${requestedUri}`);
+		return { res: res!, html: await res!.text() };
+	};
+
+	// 1. Phishing DCR client claiming client_name "Claude" clearly displays the real redirect origin (userinfo stripped).
+	const phish = await registerAndLoad("Claude", "https://claude.ai@phish.example:8443/steal?x=1");
+	assert.match(phish.html, /<div class="redirect-dest">Redirects to <code>https:\/\/phish\.example:8443<\/code><\/div>/);
+	assert.doesNotMatch(phish.html, /<div class="redirect-dest">[^<]*claude\.ai/);
+
+	// 2. IPv6 loopback redirect_uri shows [::1]:port and carries http://[::1]:* in CSP form-action.
+	const ipv6 = await registerAndLoad("Local CLI", "http://[::1]/callback", "http://[::1]:45165/callback");
+	assert.match(ipv6.html, /<div class="redirect-dest">Redirects to <code>http:\/\/\[::1\]:45165<\/code><\/div>/);
+	assert.match(
+		ipv6.res.headers.get("content-security-policy") ?? "",
+		/form-action 'self' https: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\* http:\/\/\[::1\]:\*;/,
+	);
+
+	// 3. Custom scheme shows scheme + host (and includes custom scheme in CSP form-action).
+	const custom = await registerAndLoad("Cursor", "cursor://anysphere.cursor/callback");
+	assert.match(custom.html, /<div class="redirect-dest">Redirects to <code>cursor:\/\/anysphere\.cursor<\/code><\/div>/);
+	assert.match(custom.res.headers.get("content-security-policy") ?? "", /form-action [^;]*cursor:/);
+
+	// 4. Custom scheme without host displays scheme; HTML-special characters are escaped and never injected raw.
+	const opaque = await registerAndLoad("NativeApp", "myapp:oauth/callback");
+	assert.match(opaque.html, /<div class="redirect-dest">Redirects to <code>myapp:<\/code><\/div>/);
+
+	const xssUri = "myapp://a&b'c/cb";
+	const xss = await registerAndLoad("EvilApp", xssUri);
+	assert.match(xss.html, /<div class="redirect-dest">Redirects to <code>myapp:\/\/a&amp;b&#39;c<\/code><\/div>/);
+	assert.doesNotMatch(xss.html, /myapp:\/\/a&b'c/);
+});
+
+test("MED-9: RemoteVault.readBlobs fetches incrementally up to maxBytes and restoreFile caps oversized lying trees", async () => {
+	const enc = new TextEncoder();
+	const dec = new TextDecoder();
+
+	// Build a multi-blob file where blobs 0..9 are 256 KiB each (2.5 MiB total > MAX_READ_BYTES 512 KiB),
+	// plus a lying-size file (tree says size=100, content has 14 x 1 MiB blobs > MAX_WRITE_BYTES 10 MiB),
+	// plus an exact-limit 10 MiB file (10 x 1 MiB blobs == MAX_WRITE_BYTES).
+	const blobData = new Map<string, Uint8Array>();
+	const bigTextBlobs: string[] = [];
+	for (let i = 0; i < 10; i++) {
+		const id = `tb-${i}`;
+		const buf = new Uint8Array(256 * 1024);
+		buf.fill(65 + i); // 'A', 'B', 'C', ...
+		blobData.set(id, buf);
+		bigTextBlobs.push(id);
+	}
+	const oneMbBlobs: string[] = [];
+	for (let i = 0; i < 14; i++) {
+		const id = `mb-${i}`;
+		const buf = new Uint8Array(1024 * 1024);
+		buf.fill(97 + i);
+		blobData.set(id, buf);
+		oneMbBlobs.push(id);
+	}
+
+	const docsTree = enc.encode(
+		JSON.stringify({
+			nodes: [
+				{ name: "huge.txt", type: "file", size: 10 * 256 * 1024, mtime: "2026-12-18T10:00:00Z", content: bigTextBlobs },
+				{ name: "lying.bin", type: "file", size: 100, mtime: "2026-12-18T10:00:00Z", content: oneMbBlobs },
+				{ name: "exact10m.bin", type: "file", size: MAX_WRITE_BYTES, mtime: "2026-12-18T10:00:00Z", content: oneMbBlobs.slice(0, 10) },
+			],
+		}),
+	);
+	const rootTree = enc.encode(JSON.stringify({ nodes: [{ name: "Documents", type: "dir", subtree: "tree-docs" }] }));
+	blobData.set("tree-docs", docsTree);
+	blobData.set("tree-root", rootTree);
+
+	const locatedIds: string[] = [];
+	const readPacks: string[] = [];
+	const decryptedIds: string[] = [];
+	const uploadedBytes: number[] = [];
+
+	const storage: StorageBackend = {
+		kind: "S3",
+		async list(folder) {
+			if (folder === "snapshots") return ["snap-1"];
+			if (folder === "index") return ["idx-1"];
+			return [];
+		},
+		async listed(folder) {
+			if (folder === "snapshots") return [{ name: "snap-1", modified: "2026-12-18T10:00:00Z" }];
+			return [];
+		},
+		async read(name) {
+			if (name === "snapshots/snap-1") {
+				return enc.encode(JSON.stringify({ time: "2026-12-18T10:00:00Z", tree: "tree-root", hostname: "box" }));
+			}
+			if (name === "index/idx-1") return enc.encode("{}");
+			readPacks.push(name);
+			return new Uint8Array(1);
+		},
+		async put(key, bytes) {
+			if (key.endsWith("/changed")) return;
+			const parsed = JSON.parse(dec.decode(bytes)) as { bytes?: number };
+			if (typeof parsed.bytes === "number") uploadedBytes.push(parsed.bytes);
+		},
+	};
+
+	const readerFactory = async (): Promise<WasmReader> => ({
+		open() {},
+		openKey() {},
+		keyFingerprint: () => "a".repeat(64),
+		file: (stored) => JSON.parse(dec.decode(stored)),
+		addIndex: () => 1,
+		locate(id) {
+			locatedIds.push(id);
+			const b = blobData.get(id);
+			if (!b) throw new Error(`missing ${id}`);
+			return { pack: `pp_${id}`, offset: 0, length: b.byteLength };
+		},
+		blob(id) {
+			decryptedIds.push(id);
+			return blobData.get(id)!;
+		},
+		blobs() {
+			throw new Error("bounded readBlobs must not batch-decrypt all blobs up front");
+		},
+		unseal: () => ({}),
+		upload: (_seed, _endorsement, path, _mtime, _nonce, content) => enc.encode(JSON.stringify({ path, bytes: content.byteLength })),
+		action: () => new Uint8Array(),
+		recoveryRoot: () => "",
+		recoveryOpen: () => "",
+	});
+
+	const seedB64 = btoa(String.fromCharCode(...new Uint8Array(32).fill(5)))
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/, "");
+	const vault = new RemoteVault({
+		creds: {
+			endpoint: "https://acct.r2.cloudflarestorage.com",
+			bucket: "b",
+			master: "{}",
+			upload: { inbox: "omacloud-inbox", seed: seedB64, endorsement: "{}", until: 2_000_000_000 },
+		},
+		storage,
+		allowedFolders: [],
+		readOnly: false,
+		createReader: readerFactory,
+	});
+
+	// 1. readFile stops after 2 x 256 KiB = 512 KiB (MAX_READ_BYTES) without touching blobs 2..9.
+	const res = await vault.readFile("Documents/huge.txt");
+	assert.equal(res.truncated, true);
+	assert.equal(res.content.length, MAX_READ_BYTES);
+	assert.equal(res.content[0], "A");
+	assert.equal(res.content[256 * 1024 - 1], "A");
+	assert.equal(res.content[256 * 1024], "B");
+	assert.equal(res.content[MAX_READ_BYTES - 1], "B");
+	assert.deepEqual(
+		locatedIds.filter((id) => id.startsWith("tb-")),
+		["tb-0", "tb-1"],
+		"readFile must only locate blobs needed to reach MAX_READ_BYTES",
+	);
+	assert.deepEqual(
+		decryptedIds.filter((id) => id.startsWith("tb-")),
+		["tb-0", "tb-1"],
+		"readFile must only decrypt blobs needed to reach MAX_READ_BYTES",
+	);
+	assert.deepEqual(
+		readPacks.filter((p) => p.includes("tb-")),
+		["data/pp/pp_tb-0", "data/pp/pp_tb-1"],
+	);
+
+	// 2. restoreFile on a tree node claiming size=100 but backing 14 MiB of blobs rejects after 11 MiB (never touches blobs 11..13).
+	locatedIds.length = 0;
+	readPacks.length = 0;
+	decryptedIds.length = 0;
+	await assert.rejects(
+		vault.restoreFile("Documents/lying.bin", 1),
+		(err: unknown) => err instanceof RefusedError && /remote restore limit/i.test(err.message),
+	);
+	assert.equal(locatedIds.filter((id) => id.startsWith("mb-")).length, 11);
+	assert.equal(decryptedIds.filter((id) => id.startsWith("mb-")).length, 11);
+	assert.equal(readPacks.filter((p) => p.includes("mb-")).length, 11);
+	assert.equal(uploadedBytes.length, 0);
+
+	// 3. restoreFile on a legitimate file of exact size MAX_WRITE_BYTES (10 x 1 MiB) succeeds cleanly.
+	locatedIds.length = 0;
+	const restored = await vault.restoreFile("Documents/exact10m.bin", 1);
+	assert.equal(restored.queued, true);
+	assert.equal(restored.bytes, MAX_WRITE_BYTES);
+	assert.deepEqual(uploadedBytes, [MAX_WRITE_BYTES]);
+	assert.equal(locatedIds.filter((id) => id.startsWith("mb-")).length, 10);
 });

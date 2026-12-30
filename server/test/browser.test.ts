@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 // @ts-ignore: the browser page's own script, plain JavaScript
-import { ByteBudget, ByteLimitError, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, readResponseBytes } from "../../web/bounded.js";
+import { ByteBudget, ByteLimitError, MAX_LISTING_ENTRIES, MAX_LISTING_PAGES, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_TOTAL_BYTES, readResponseBytes } from "../../web/bounded.js";
 // @ts-ignore: plain JavaScript Dropbox client
 import { Dropbox } from "../../web/dropbox.js";
 // @ts-ignore: the browser page's own script, plain JavaScript
-import { allSnapshots, coalesceRanges, fileVersions, newestSnapshot, placeFiles, recentlyDeleted } from "../../web/vault.js";
+import { allSnapshots, coalesceRanges, fileVersions, newestSnapshot, placeFiles, prunePending, recentlyDeleted } from "../../web/vault.js";
 // @ts-ignore: plain JavaScript S3 client
 import { Bucket } from "../../web/s3.js";
 // @ts-ignore: plain JavaScript Google Drive client
@@ -1131,4 +1131,174 @@ test("normal snapshots load, decode, and cache cleanly across S3, Google Drive, 
 	} finally {
 		globalThis.fetch = origFetch;
 	}
+});
+
+test("MED-10: Bucket, Gdrive, and Dropbox enforce listing page and aggregate entry ceilings with ByteLimitError", async () => {
+	const origFetch = globalThis.fetch;
+	try {
+		// 1. S3 / Bucket.listed: page ceiling & entry ceiling
+		let s3Pages = 0;
+		globalThis.fetch = (async () => {
+			s3Pages++;
+			return new Response(
+				`<ListBucketResult><Contents><Key>snapshots/s${s3Pages}</Key><LastModified>2026-12-20T00:00:00Z</LastModified></Contents><NextContinuationToken>tok-${s3Pages}</NextContinuationToken></ListBucketResult>`,
+				{ status: 200 },
+			);
+		}) as typeof fetch;
+		const b = new Bucket({ endpoint: "https://acct.r2.cloudflarestorage.com", bucket: "b", root: "", region: "auto", accessKeyId: "k", secretAccessKey: "s" });
+		await assert.rejects(b.listed("snapshots"), isLimit("aggregate"));
+		assert.equal(s3Pages, MAX_LISTING_PAGES, "S3 must stop before fetching page MAX_LISTING_PAGES + 1");
+
+		// Exactly MAX_LISTING_PAGES pages succeeds cleanly.
+		s3Pages = 0;
+		globalThis.fetch = (async () => {
+			s3Pages++;
+			const next = s3Pages < MAX_LISTING_PAGES ? `<NextContinuationToken>tok-${s3Pages}</NextContinuationToken>` : "";
+			return new Response(
+				`<ListBucketResult><Contents><Key>snapshots/s${s3Pages}</Key><LastModified>2026-12-20T00:00:00Z</LastModified></Contents>${next}</ListBucketResult>`,
+				{ status: 200 },
+			);
+		}) as typeof fetch;
+		assert.equal((await b.listed("snapshots")).length, MAX_LISTING_PAGES);
+
+		// Entry ceiling (2,000 entries/page -> trips on page 26 at entry 50,001).
+		const s3PageBody = (pageIdx: number) => {
+			const items = Array.from({ length: 2000 }, (_, i) => `<Contents><Key>snapshots/p${pageIdx}-${i}</Key><LastModified>2026-12-20T00:00:00Z</LastModified></Contents>`).join("");
+			return `<ListBucketResult>${items}<NextContinuationToken>t-${pageIdx}</NextContinuationToken></ListBucketResult>`;
+		};
+		let s3EntryPages = 0;
+		globalThis.fetch = (async () => new Response(s3PageBody(++s3EntryPages), { status: 200 })) as typeof fetch;
+		await assert.rejects(b.listed("snapshots"), isLimit("aggregate"));
+		assert.equal(s3EntryPages, Math.floor(MAX_LISTING_ENTRIES / 2000) + 1);
+
+		// 2. Google Drive / Gdrive.listQuery: page ceiling, entry ceiling, and bounded latestHeadSnapshot
+		let gdPages = 0;
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			gdPages++;
+			return new Response(JSON.stringify({ files: [{ id: `f-${gdPages}`, name: `n-${gdPages}` }], nextPageToken: `p-${gdPages}` }), { status: 200 });
+		}) as typeof fetch;
+		const g = new Gdrive({ clientId: "c", clientSecret: "s", refreshToken: "r", root: "/Omacloud", apiUrl: "https://drive.test", tokenUrl: "https://drive.test/token" });
+		await assert.rejects(g.listQuery("trashed = false", "nextPageToken,files(id,name)"), isLimit("aggregate"));
+		assert.equal(gdPages, MAX_LISTING_PAGES, "Gdrive must stop before fetching page MAX_LISTING_PAGES + 1");
+
+		// Entry ceiling on Gdrive.listQuery
+		let gdEntryPages = 0;
+		const gdBatch = Array.from({ length: 2000 }, (_, i) => ({ id: `id-${i}`, name: `f-${i}` }));
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			gdEntryPages++;
+			return new Response(JSON.stringify({ files: gdBatch, nextPageToken: `p-${gdEntryPages}` }), { status: 200 });
+		}) as typeof fetch;
+		await assert.rejects(g.listQuery("trashed = false", "nextPageToken,files(id,name)"), isLimit("aggregate"));
+		assert.equal(gdEntryPages, Math.floor(MAX_LISTING_ENTRIES / 2000) + 1);
+
+		// Gdrive.latestHeadSnapshot stops at MAX_LISTING_PAGES on an infinite-pagination heads folder.
+		let gdHeadPages = 0;
+		g.folders.set("omacloud-coordination/heads", ["f-heads"]);
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			gdHeadPages++;
+			return new Response(JSON.stringify({ files: [{ id: `h-${gdHeadPages}`, name: `${gdHeadPages}.json` }], nextPageToken: `p-${gdHeadPages}` }), { status: 200 });
+		}) as typeof fetch;
+		assert.equal(await g.latestHeadSnapshot(), null);
+		assert.equal(gdHeadPages, MAX_LISTING_PAGES, "Gdrive.latestHeadSnapshot must enforce MAX_LISTING_PAGES");
+
+		// 3. Dropbox / listed & latestHeadSnapshot: page ceiling & entry ceiling
+		let dbxPages = 0;
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/oauth2/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			dbxPages++;
+			return new Response(
+				JSON.stringify({
+					entries: [{ ".tag": "file", name: `s${dbxPages}`, server_modified: "2026-12-20T00:00:00Z" }],
+					has_more: true,
+					cursor: `c-${dbxPages}`,
+				}),
+				{ status: 200 },
+			);
+		}) as typeof fetch;
+		const d = new Dropbox({ appKey: "k", refreshToken: "r", root: "/Omacloud" });
+		await assert.rejects(d.listed("snapshots"), isLimit("aggregate"));
+		assert.equal(dbxPages, MAX_LISTING_PAGES, "Dropbox.listed must stop before fetching page MAX_LISTING_PAGES + 1");
+
+		// Dropbox.latestHeadSnapshot stops at MAX_LISTING_PAGES and returns null safely instead of looping forever.
+		dbxPages = 0;
+		assert.equal(await d.latestHeadSnapshot(), null);
+		assert.equal(dbxPages, MAX_LISTING_PAGES, "Dropbox.latestHeadSnapshot must enforce MAX_LISTING_PAGES");
+
+		// Entry ceiling on Dropbox.listed (counts all entries, including non-file entries).
+		let dbxEntryPages = 0;
+		const dbxBatch = Array.from({ length: 2000 }, (_, i) => ({ ".tag": "file", name: `f-${i}`, server_modified: "2026-12-20T00:00:00Z" }));
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			const s = String(input);
+			if (s.includes("/oauth2/token")) return new Response(JSON.stringify({ access_token: "tok", expires_in: 3600 }), { status: 200 });
+			dbxEntryPages++;
+			return new Response(JSON.stringify({ entries: dbxBatch, has_more: true, cursor: `c-${dbxEntryPages}` }), { status: 200 });
+		}) as typeof fetch;
+		await assert.rejects(d.listed("snapshots"), isLimit("aggregate"));
+		assert.equal(dbxEntryPages, Math.floor(MAX_LISTING_ENTRIES / 2000) + 1);
+
+		// Dropbox.latestHeadSnapshot also stops at MAX_LISTING_ENTRIES and returns null safely.
+		dbxEntryPages = 0;
+		assert.equal(await d.latestHeadSnapshot(), null);
+		assert.equal(dbxEntryPages, Math.floor(MAX_LISTING_ENTRIES / 2000) + 1);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("LOW-5: prunePending clears pending folders from #mkdir and pending files once visible in snapshot tree", async () => {
+	const trees: Record<string, Array<{ name: string; type: string; subtree?: string }>> = {
+		root1: [
+			{ name: "Notes", type: "dir", subtree: "notes1" },
+			{ name: "Huge", type: "dir", subtree: "huge" },
+		],
+		notes1: [{ name: "existing.md", type: "file" }],
+		root2: [
+			{ name: "Notes", type: "dir", subtree: "notes2" },
+			{ name: "Huge", type: "dir", subtree: "huge" },
+		],
+		notes2: [
+			{ name: "existing.md", type: "file" },
+			{ name: "Archive", type: "dir", subtree: "empty" },
+			{ name: "Sub", type: "dir", subtree: "sub2" },
+			{ name: "draft.md", type: "file" },
+			{ name: "conflict", type: "file" },
+		],
+		empty: [],
+		sub2: [{ name: "NestedDir", type: "dir", subtree: "empty" }],
+		huge: [{ name: "never-read.bin", type: "file" }],
+	};
+	const readIds: string[] = [];
+	const readTree = async (id: string) => {
+		readIds.push(id);
+		return trees[id] ?? [];
+	};
+
+	const pending = [
+		{ type: "dir", name: "Archive", where: "Notes", pending: true },
+		{ type: "dir", name: "NestedDir", where: "Notes/Sub", pending: true },
+		{ type: "file", name: "draft.md", where: "Notes", pending: true },
+		{ type: "dir", name: "StillPending", where: "Notes", pending: true },
+		{ type: "dir", name: "conflict", where: "Notes", pending: true }, // same name exists as file, not dir
+	];
+
+	// Before sync lands in root1, all items stay pending and unrelated "Huge" subtree is never read.
+	const before = await prunePending(pending, "root1", readTree);
+	assert.equal(before.length, 5);
+	assert.ok(!readIds.includes("huge"), "prunePending must not walk unrelated subtrees");
+
+	// Once empty folder Archive, nested folder NestedDir, and file draft.md land in root2, all 3 are pruned.
+	readIds.length = 0;
+	const after = await prunePending(before, "root2", readTree);
+	assert.deepEqual(
+		after.map((p: { name: string }) => p.name),
+		["StillPending", "conflict"],
+	);
+	assert.ok(!readIds.includes("huge"));
 });

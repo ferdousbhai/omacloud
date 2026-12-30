@@ -3,10 +3,13 @@
 // is uploaded here: an account's computers look in no inbox in Google Drive.
 
 import {
+	ByteLimitError,
 	MAX_CHANGED_BYTES,
 	MAX_HEAD_BYTES,
 	MAX_KEY_BYTES,
 	MAX_LISTING_BYTES,
+	MAX_LISTING_ENTRIES,
+	MAX_LISTING_PAGES,
 	abortError,
 	cancelBody,
 	effectiveReadLimit,
@@ -112,7 +115,15 @@ export class Gdrive {
 	async listQuery(q, fields, orderBy) {
 		const out = [];
 		let pageToken = "";
+		let pages = 0;
 		while (true) {
+			if (pages >= MAX_LISTING_PAGES) {
+				throw new ByteLimitError(`Google Drive listing exceeded ${MAX_LISTING_PAGES}-page limit.`, {
+					scope: "aggregate",
+					limit: MAX_LISTING_PAGES,
+					actual: pages + 1,
+				});
+			}
 			const params = new URLSearchParams({ q, spaces: "drive", pageSize: "1000", fields });
 			if (orderBy) params.set("orderBy", orderBy);
 			if (pageToken) params.set("pageToken", pageToken);
@@ -122,7 +133,16 @@ export class Gdrive {
 				throw new Error(`Google Drive answered ${response.status}.`);
 			}
 			const page = await readResponseJson(response, { maxBytes: MAX_LISTING_BYTES, label: "Google Drive listing" });
-			out.push(...(page.files ?? []));
+			pages++;
+			const batch = Array.isArray(page.files) ? page.files : [];
+			if (out.length + batch.length > MAX_LISTING_ENTRIES) {
+				throw new ByteLimitError(`Google Drive listing exceeded ${MAX_LISTING_ENTRIES}-entry limit.`, {
+					scope: "aggregate",
+					limit: MAX_LISTING_ENTRIES,
+					actual: out.length + batch.length,
+				});
+			}
+			for (const file of batch) out.push(file);
 			if (!page.nextPageToken) break;
 			pageToken = page.nextPageToken;
 		}

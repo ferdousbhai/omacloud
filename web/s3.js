@@ -5,9 +5,12 @@
 // header a browser asks the bucket's permission for first.
 
 import {
+	ByteLimitError,
 	MAX_CHANGED_BYTES,
 	MAX_HEAD_BYTES,
 	MAX_LISTING_BYTES,
+	MAX_LISTING_ENTRIES,
+	MAX_LISTING_PAGES,
 	MAX_META_BYTES,
 	MAX_SYNCED_BYTES,
 	abortError,
@@ -148,13 +151,31 @@ export class Bucket {
 		const prefix = `${this.root}${folder}/`;
 		const names = [];
 		let token;
+		let pages = 0;
+		let seen = 0;
 		do {
+			if (pages >= MAX_LISTING_PAGES) {
+				throw new ByteLimitError(`S3 listing exceeded ${MAX_LISTING_PAGES}-page limit.`, {
+					scope: "aggregate",
+					limit: MAX_LISTING_PAGES,
+					actual: pages + 1,
+				});
+			}
 			const query = { "list-type": "2", prefix };
 			if (token) query["continuation-token"] = token;
 			const response = await this.fetch(await this.url("", query));
 			// read as text, not with the browser's XML reader: a Worker has none
 			const xml = await readResponseText(response, { maxBytes: MAX_LISTING_BYTES, label: "S3 listing" });
+			pages++;
 			for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+				seen++;
+				if (seen > MAX_LISTING_ENTRIES) {
+					throw new ByteLimitError(`S3 listing exceeded ${MAX_LISTING_ENTRIES}-entry limit.`, {
+						scope: "aggregate",
+						limit: MAX_LISTING_ENTRIES,
+						actual: seen,
+					});
+				}
 				// the folder's own marker comes back too
 				const name = said(entry, "Key").slice(prefix.length);
 				const modified = said(entry, "LastModified");
@@ -172,11 +193,13 @@ export class Bucket {
 	}
 
 	// List objects under any raw prefix in the bucket (relative to bucket root).
-	async listRaw(prefix, startAfter, maxPages = Infinity) {
+	async listRaw(prefix, startAfter, maxPages = MAX_LISTING_PAGES) {
 		const clean = prefix ? `${prefix.replace(/^\/+|\/+$/g, "")}/` : "";
+		const pageCap = Math.min(maxPages, MAX_LISTING_PAGES);
 		const names = [];
 		let token;
 		let pages = 0;
+		let seen = 0;
 		do {
 			const query = { "list-type": "2", prefix: clean };
 			if (startAfter && !token) query["start-after"] = startAfter;
@@ -184,13 +207,21 @@ export class Bucket {
 			const response = await this.fetch(await this.url("", query));
 			const xml = await readResponseText(response, { maxBytes: MAX_LISTING_BYTES, label: "S3 listing" });
 			for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+				seen++;
+				if (seen > MAX_LISTING_ENTRIES) {
+					throw new ByteLimitError(`S3 listing exceeded ${MAX_LISTING_ENTRIES}-entry limit.`, {
+						scope: "aggregate",
+						limit: MAX_LISTING_ENTRIES,
+						actual: seen,
+					});
+				}
 				const name = said(entry, "Key").slice(clean.length);
 				const modified = said(entry, "LastModified");
 				if (name && !name.endsWith("/")) names.push({ name, modified });
 			}
 			token = said(xml.replace(/<Contents>[\s\S]*?<\/Contents>/g, ""), "NextContinuationToken") || undefined;
 			pages++;
-		} while (token && pages < maxPages);
+		} while (token && pages < pageCap);
 		return names;
 	}
 

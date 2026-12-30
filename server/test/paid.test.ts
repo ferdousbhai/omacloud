@@ -253,7 +253,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal(yearly500.get("line_items[0][price_data][recurring][interval]"), "year");
 
 	// a subscription from before storage was sold names no plan, and has no storage
-	await subscribe(p);
+	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_0" });
 	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "none");
 	assert.equal((await said(await call(p, "/api/subscription", { key }))).storage, 0);
 	assert.equal((await call(p, "/api/storage", { method: "POST", key })).status, 402);
@@ -908,4 +908,121 @@ test("HIGH-9: concurrent POST /api/storage setup & rotation use CAS, drop losing
 	};
 	await daily(p, () => {});
 	assert.equal(prunedAt, clock.now);
+});
+
+test("MED-8: retried and out-of-order Stripe webhooks do not resurrect canceled subs, revert upgrades, or drop early subscription.updated", async () => {
+	const { p } = freeTier();
+
+	// 1. Out-of-order customer.subscription.updated arriving BEFORE checkout.session.completed upserts the subscriber.
+	await fromStripe(p, "customer.subscription.updated", {
+		id: "sub_early",
+		customer: "cus_early",
+		status: "trialing",
+		trial_end: 1_801_209_600,
+		metadata: { subscriber: id, plan: "100gb" },
+	});
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), {
+		active: true,
+		status: "trialing",
+		until: 1_801_209_600,
+		plan: "100gb",
+		storage: 100e9,
+	});
+	assert.equal((await p.store.subscriber(id))?.customer, "cus_early");
+
+	// Delayed checkout.session.completed for the same subscription does NOT clobber until/status/plan.
+	await fromStripe(p, "checkout.session.completed", {
+		client_reference_id: id,
+		customer: "cus_early",
+		subscription: "sub_early",
+		metadata: { plan: "100gb", trial: "1" },
+	});
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), {
+		active: true,
+		status: "trialing",
+		until: 1_801_209_600,
+		plan: "100gb",
+		storage: 100e9,
+	});
+
+	// 2. Active subscription upgraded from 100gb -> 500gb; retried checkout.session.completed does NOT revert plan, status, or until.
+	await fromStripe(p, "customer.subscription.updated", {
+		id: "sub_early",
+		customer: "cus_early",
+		status: "active",
+		current_period_end: 1_803_000_000,
+		metadata: { subscriber: id, plan: "100gb" },
+	});
+	await call(p, "/api/plan", { method: "POST", key, body: JSON.stringify({ plan: "500gb" }) });
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).plan, "500gb");
+
+	await fromStripe(p, "checkout.session.completed", {
+		client_reference_id: id,
+		customer: "cus_early",
+		subscription: "sub_early",
+		metadata: { plan: "100gb", trial: "1" },
+	});
+	assert.deepEqual(await said(await call(p, "/api/subscription", { key })), {
+		active: true,
+		status: "active",
+		until: 1_803_000_000,
+		plan: "500gb",
+		storage: 500e9,
+	});
+
+	// 3. Canceled subscription; retried checkout.session.completed for the same subscription does NOT resurrect it.
+	await fromStripe(p, "customer.subscription.deleted", { id: "sub_early", status: "canceled" });
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).active, false);
+
+	await fromStripe(p, "checkout.session.completed", {
+		client_reference_id: id,
+		customer: "cus_early",
+		subscription: "sub_early",
+		metadata: { plan: "100gb" },
+	});
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).active, false);
+	assert.equal((await said(await call(p, "/api/subscription", { key }))).status, "canceled");
+
+	// 4. Returning canceled subscriber whose new checkout's subscription.updated arrives first gets new customer + sub ID.
+	await fromStripe(p, "customer.subscription.updated", {
+		id: "sub_return",
+		customer: "cus_return",
+		status: "active",
+		current_period_end: 1_805_000_000,
+		metadata: { subscriber: id, plan: "500gb" },
+	});
+	assert.deepEqual(await p.store.subscriber(id), {
+		id,
+		customer: "cus_return",
+		subscription: "sub_return",
+		status: "active",
+		until: 1_805_000_000,
+		plan: "500gb",
+	});
+
+	// 5. subscription.updated with invalid subscriber ID or missing customer does NOT insert a row;
+	//    subscription.deleted for an unknown subscriber does NOT insert a phantom row.
+	const otherId = "f".repeat(64);
+	await fromStripe(p, "customer.subscription.updated", {
+		id: "sub_no_cust",
+		status: "active",
+		metadata: { subscriber: otherId, plan: "100gb" },
+	});
+	assert.equal(await p.store.subscriber(otherId), null);
+
+	await fromStripe(p, "customer.subscription.updated", {
+		id: "sub_bad_meta",
+		customer: "cus_bad",
+		status: "active",
+		metadata: { subscriber: "not-64-hex", plan: "100gb" },
+	});
+	assert.equal(await p.store.bySubscription("sub_bad_meta"), null);
+
+	await fromStripe(p, "customer.subscription.deleted", {
+		id: "sub_unknown_del",
+		customer: "cus_del",
+		status: "canceled",
+		metadata: { subscriber: otherId, plan: "100gb" },
+	});
+	assert.equal(await p.store.subscriber(otherId), null);
 });

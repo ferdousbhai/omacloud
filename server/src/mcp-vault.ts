@@ -655,9 +655,36 @@ export class RemoteVault {
 	}
 
 	private async readBlobs(blobIds: string[], maxBytes?: number): Promise<Uint8Array> {
-		if (!blobIds.length) return new Uint8Array(0);
+		if (!blobIds.length || (maxBytes !== undefined && maxBytes <= 0)) return new Uint8Array(0);
 		await this.ensureIndexes();
 		const reader = await this.ensureOpen();
+		// When bounded by maxBytes, fetch and decrypt blobs incrementally in file order
+		// and stop immediately once accumulated bytes reach the cap so huge files cannot
+		// exhaust Worker RAM or subrequest budgets.
+		if (maxBytes !== undefined) {
+			const parts: Uint8Array[] = [];
+			let total = 0;
+			for (const id of blobIds) {
+				if (total >= maxBytes) break;
+				const at = reader.locate(id);
+				const stored = await this.storage.read(`data/${at.pack.slice(0, 2)}/${at.pack}`, at.offset, at.length);
+				const plain = reader.blob(id, stored);
+				const take = Math.min(plain.byteLength, maxBytes - total);
+				if (take > 0) {
+					parts.push(take < plain.byteLength ? plain.slice(0, take) : plain);
+					total += take;
+				}
+			}
+			if (!parts.length) return new Uint8Array(0);
+			if (parts.length === 1) return parts[0];
+			const merged = new Uint8Array(total);
+			let pos = 0;
+			for (const p of parts) {
+				merged.set(p, pos);
+				pos += p.byteLength;
+			}
+			return merged;
+		}
 		const located = blobIds.map((id, i) => ({ i, id, ...reader.locate(id) }));
 		const runs = coalesceRanges(located) as Array<{
 			pack: string;
@@ -679,14 +706,11 @@ export class RemoteVault {
 		);
 		let total = 0;
 		for (const c of chunks) total += c.byteLength;
-		const limit = maxBytes !== undefined ? Math.min(total, maxBytes) : total;
-		const merged = new Uint8Array(limit);
+		const merged = new Uint8Array(total);
 		let pos = 0;
 		for (const c of chunks) {
-			if (pos >= limit) break;
-			const take = Math.min(c.byteLength, limit - pos);
-			merged.set(c.subarray(0, take), pos);
-			pos += take;
+			merged.set(c, pos);
+			pos += c.byteLength;
 		}
 		return merged;
 	}
@@ -1015,7 +1039,10 @@ export class RemoteVault {
 		if ((target.size ?? 0) > MAX_WRITE_BYTES) {
 			throw new RefusedError(`File version is ${target.size} bytes (remote restore limit ${MAX_WRITE_BYTES}).`);
 		}
-		const bytes = await this.readBlobs(target.node.content ?? []);
+		const bytes = await this.readBlobs(target.node.content ?? [], MAX_WRITE_BYTES + 1);
+		if (bytes.byteLength > MAX_WRITE_BYTES) {
+			throw new RefusedError(`File version exceeds remote restore limit (${MAX_WRITE_BYTES} bytes).`);
+		}
 		let dest = rel;
 		if (!replace) {
 			const slash = rel.lastIndexOf("/");

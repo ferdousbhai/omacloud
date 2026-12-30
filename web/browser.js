@@ -27,6 +27,7 @@ import {
 	kindOf,
 	newestSnapshot,
 	placeFiles,
+	prunePending,
 	recentlyDeleted,
 	ts,
 } from "./vault.js";
@@ -90,7 +91,7 @@ let bucket;
 let currentSession = null;
 // what lets this session upload / manage files, if a web link brought it (see paste.js)
 let uploader = null;
-// files sent from here that no version has yet: [{ name, where, size, mtime }]
+// files and folders sent from here that no version has yet: [{ type, name, where, ... }]
 let pending = [];
 // the snapshot on show, by name
 let latestName = "";
@@ -523,8 +524,7 @@ async function refresh() {
 		trail.push({ name, tree: next.subtree });
 	}
 	if (pending.length) {
-		const have = new Set((await allFiles()).map((file) => `${file.where}/${file.name}`));
-		pending = pending.filter((file) => !have.has(`${file.where}/${file.name}`));
+		pending = await prunePending(pending, latest.tree, readTree);
 	}
 	await sidebar();
 	if ($("browser").hidden) return true;

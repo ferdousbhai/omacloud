@@ -315,22 +315,33 @@ async function webhook(p: Paid, req: Request): Promise<Response> {
 	const event = JSON.parse(body) as { type: string; data: { object: Record<string, any> } };
 	const o = event.data.object;
 	if (event.type === "checkout.session.completed" && /^[0-9a-f]{64}$/.test(o.client_reference_id ?? "") && o.subscription) {
+		const subId = String(o.subscription);
 		const was = await p.store.subscriber(o.client_reference_id);
-		const plan = sold(o.metadata?.plan) ? o.metadata.plan : undefined;
-		const status = o.metadata?.trial === "1" ? "trialing" : "active";
-		const until = was && was.subscription === String(o.subscription) ? was.until : 0;
-		await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: String(o.subscription), status, until, plan });
+		// Skip overwriting an existing row for the same subscription so retried or delayed
+		// checkout webhooks cannot resurrect canceled plans or revert upgrades/updates.
+		if (!was || was.subscription !== subId) {
+			const plan = sold(o.metadata?.plan) ? o.metadata.plan : undefined;
+			const status = o.metadata?.trial === "1" ? "trialing" : "active";
+			await p.store.putSubscriber({ id: o.client_reference_id, customer: String(o.customer), subscription: subId, status, until: 0, plan });
+		}
 	}
-	if (event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") {
-		const subId = String(o.id);
+	if ((event.type === "customer.subscription.updated" || event.type === "customer.subscription.deleted") && typeof o.id === "string" && o.id) {
+		const subId = o.id;
 		const bySub = await p.store.bySubscription(subId);
-		const s = bySub ?? (o.metadata?.subscriber ? await p.store.subscriber(o.metadata.subscriber) : null);
+		const metaSub = typeof o.metadata?.subscriber === "string" && /^[0-9a-f]{64}$/.test(o.metadata.subscriber) ? o.metadata.subscriber : null;
+		const existing = bySub ?? (metaSub ? await p.store.subscriber(metaSub) : null);
+		const s =
+			existing ??
+			(event.type === "customer.subscription.updated" && metaSub && typeof o.customer === "string" && o.customer
+				? { id: metaSub, customer: o.customer, subscription: subId, status: "", until: 0, plan: undefined }
+				: null);
 		// Never let a stale webhook for an older subscription overwrite or tear down a newer active one.
 		if (s && (bySub || !s.subscription || s.subscription === subId || !active(s))) {
 			const status = event.type.endsWith("deleted") ? "canceled" : String(o.status);
 			const until = Number(o.current_period_end ?? o.trial_end ?? o.items?.data?.[0]?.current_period_end ?? s.until);
 			const plan = sold(o.metadata?.plan) ? o.metadata.plan : s.plan;
-			const now = { ...s, subscription: subId, status, until, plan };
+			const customer = typeof o.customer === "string" && o.customer ? o.customer : s.customer;
+			const now = { ...s, customer, subscription: subId, status, until, plan };
 			await p.store.putSubscriber(now);
 			if (!active(now)) await end(p, s.id);
 		}
