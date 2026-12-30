@@ -204,6 +204,8 @@
 {"do":"click","role":"toggle-button","name":"Devices"}
 {"do":"resize","width":420,"height":640}
 {"do":"wait","role":"toggle-button","name":"Overview","width":16}
+{"do":"wait","role":"toggle-button","name":"Devices","width":16}
+{"do":"wait","role":"toggle-button","name":"Omarchy","width":16}
 {"do":"resize","width":420,"height":640}
 {"do":"wait","size":[420,640]}
 {"do":"shot","path":"devices-narrow.png"}

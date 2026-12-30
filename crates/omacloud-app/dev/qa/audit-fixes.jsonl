@@ -1,0 +1,89 @@
+# Regression QA for MED-20, MED-22, MED-23, MED-24, MED-25, and LOW-12:
+# - Keyword-named folders (`settings`, `apps`) in `folders.more` pass full paths instead of colliding with settings
+# - `folders.more` defers `du -sb` until expanded
+# - Version History resolves relative paths against `$HOME` and guards out-of-order lookups
+# - Export expands leading `~/` before running `omacloud export --to`
+# - Preferences preserves custom non-preset CLI bandwidth/battery values when saving unrelated changes
+# - `upgrade_to_500gb` opens checkout fallback URL instead of falsely toasting upgraded, and `manage` toasts on empty URL
+# dev/qa.sh target/debug/omacloud-app dev/qa/audit-fixes.jsonl [directory for the shots]
+# state: audit-fixes
+
+{"do":"wait","role":"list-item","name":"Documents","visible":true}
+{"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
+
+# MED-22 & MED-23: expand `folders.more`, toggle keyword-named folders `settings` and `apps` without toggling Omarchy settings.
+{"do":"click","role":"list-item","name":"Add a folder from your home"}
+{"do":"wait","role":"switch","name":"settings","visible":true}
+{"do":"wait","role":"switch","name":"apps","visible":true}
+{"do":"set","role":"switch","name":"settings","checked":true}
+{"do":"wait","toasts":["Syncing"]}
+{"do":"wait","role":"switch","name":"settings","checked":true}
+{"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
+{"do":"click","role":"list-item","name":"Add a folder from your home"}
+{"do":"wait","role":"switch","name":"apps","visible":true}
+{"do":"set","role":"switch","name":"apps","checked":true}
+{"do":"wait","toasts":["Syncing"]}
+{"do":"wait","role":"switch","name":"apps","checked":true}
+{"do":"wait","role":"switch","name":"Omarchy settings","checked":true}
+
+# MED-24: Version History resolves relative path against `$HOME` (both `versions` and `restore --to`)
+# and ignores stale out-of-order slow lookup even after it completes while the dialog stays open.
+{"do":"click","role":"button","name":"Browse…"}
+{"do":"wait","dialog":"Version History"}
+{"do":"type","text":"Documents/slow.pdf","role":"text-box","name":"File path"}
+{"do":"click","role":"button","name":"Look Up"}
+{"do":"focus","role":"text-box","name":"File path"}
+{"do":"key","keys":"<Control>a"}
+{"do":"type","text":"Documents/fast.pdf","role":"text-box","name":"File path"}
+{"do":"click","role":"button","name":"Look Up"}
+{"do":"wait","role":"label","name":"3 saved versions","visible":true}
+{"do":"click","role":"button","name":"Restore Copy","in":{"role":"list-item","name":"Version 412"}}
+{"do":"wait","toasts":["Restored copy"]}
+{"do":"wait","role":"label","name":"3 saved versions","visible":true}
+{"do":"wait","role":"label","name":"1 saved version","visible":false}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+
+# MED-25: Preferences displays custom CLI bandwidth (`10MiB/s`) and battery (`15%`) and preserves them when toggling notifications.
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Preferences…"}
+{"do":"wait","dialog":"Preferences"}
+{"do":"wait","role":"label","name":"10MiB/s","visible":true}
+{"do":"wait","role":"label","name":"15%","visible":true}
+{"do":"set","role":"switch","name":"Desktop notifications","checked":false}
+{"do":"click","role":"button","name":"Save"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Preferences saved"]}
+{"do":"click","role":"button","name":"Main menu"}
+{"do":"click","role":"menu-item","name":"Preferences…"}
+{"do":"wait","dialog":"Preferences"}
+{"do":"wait","role":"label","name":"10MiB/s","visible":true}
+{"do":"wait","role":"label","name":"15%","visible":true}
+{"do":"wait","role":"switch","name":"Desktop notifications","checked":false}
+{"do":"click","role":"button","name":"Cancel"}
+{"do":"wait","dialog":null}
+
+# LOW-12: `upgrade_to_500gb` checkout fallback opens browser and toasts payment message (not false "Upgraded to 500 GB").
+{"do":"click","role":"button","name":"500 GB…"}
+{"do":"wait","dialog":"Move to 500 GB?"}
+{"do":"click","role":"button","name":"Upgrade"}
+{"do":"wait","dialog":null}
+{"do":"wait","toasts":["Pay in your browser. Your storage grows within a minute of paying."]}
+
+# LOW-12: `manage` with empty URL toasts an error instead of presenting a dead Open Stripe dialog.
+{"do":"click","role":"button","name":"Manage"}
+{"do":"wait","toasts":["No active subscription to manage."]}
+{"do":"wait","dialog":null}
+
+# MED-24: `manage` -> `Export Copy First…` expands leading `~/` before calling `omacloud export --to`.
+{"do":"click","role":"button","name":"Manage"}
+{"do":"wait","dialog":"Your Subscription"}
+{"do":"click","role":"button","name":"Export Copy First…"}
+{"do":"wait","dialog":"Export a local copy"}
+{"do":"type","text":"~/my-export","role":"text-box","name":"Destination folder"}
+{"do":"click","role":"button","name":"Export"}
+{"do":"wait","dialog":"Export complete"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","dialog":null}
+
+{"do":"quit"}

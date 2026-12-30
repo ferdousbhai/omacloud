@@ -139,10 +139,12 @@ def change(a, call):
         case ['choose', name, word]:
             if word == 'off':
                 a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
-            held = next((h for h in folders.get('held', []) if h['name'] == name), None)
+            held = next((h for h in folders.get('held', []) if h['name'] == name or h['path'] == name), None)
             if held is not None:
                 held['syncing'] = word == 'sync'
-            elif any(g['group'] == name for g in settings.get('groups', [])) or name in settings.get('skipped', []):
+            elif name in ('shell', 'apps', 'agents', 'theme', 'chromium', 'wifi') or any(
+                g['group'] == name for g in settings.get('groups', [])
+            ) or name in settings.get('skipped', []):
                 skipped = settings.setdefault('skipped', [])
                 if word == 'off' and name not in skipped:
                     skipped.append(name)
@@ -204,7 +206,7 @@ def change(a, call):
         case ['sync', 'resume']:
             a['paused'] = False
             a.pop('daemon_says', None)
-        case ['subscription', 'plan', plan, *_] if 'storage' in a:
+        case ['subscription', 'plan', plan, *_] if 'storage' in a and (STATE / 'state').read_text().strip() != 'audit-fixes':
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
         case ['compact', *_] if 'storage' in a:
@@ -292,6 +294,24 @@ def status():
         return account(hosted=True, patch=patch)
     if state == 'gdrive':
         return account(extra={'repo': {'kind': 'gdrive', 'root': 'Omacloud'}})
+    if state == 'audit-fixes':
+        for name, body in [('settings', b'x' * 2048), ('apps', b'y' * 4096), ('Documents', b'z' * 512)]:
+            d = Path(HOME) / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / 'sample.bin').write_bytes(body)
+
+        def patch(m):
+            m['storage'] = {'used': 420_000_000, 'quota': 100_000_000_000, 'plan': '100gb'}
+            m['folders']['more'] = [folder('settings'), folder('apps')]
+            m['limits'] = {
+                'bandwidth': '10MiB',
+                'pause_on_battery_below': 15,
+                'notifications': True,
+                'keep_days': 30,
+                'bar': True,
+                'skill': False,
+            }
+        return account(hosted=True, patch=patch)
     return account()
 
 
@@ -375,14 +395,46 @@ match args:
         print('Return to Claude. Revoke anytime at https://omacloud.computer/mcp/manage.')
         sys.exit(0)
     case ['versions', *rest]:
-        data = [
-            {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},
-            {'seq': 412, 'time': '2026-12-15T18:45:00Z', 'device': ME, 'size': 52400, 'deleted': False},
-        ]
+        target = rest[-1] if rest else ''
+        if state_name == 'audit-fixes':
+            if not target.startswith(f'{HOME}/'):
+                fail('usage', f'expected resolved home path, got: {target}', '')
+            if target.endswith('slow.pdf'):
+                time.sleep(0.35)
+                (STATE / 'slow-versions-done').write_text('1')
+                data = [{'seq': 400, 'time': '', 'device': OTHER, 'size': 1234, 'deleted': False}]
+            elif target.endswith('fast.pdf'):
+                data = [
+                    {'seq': 410, 'time': '', 'device': OTHER, 'size': 48200, 'deleted': False},
+                    {'seq': 411, 'time': '', 'device': ME, 'size': 50100, 'deleted': False},
+                    {'seq': 412, 'time': '', 'device': ME, 'size': 52400, 'deleted': False},
+                ]
+            else:
+                data = []
+        else:
+            data = [
+                {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},
+                {'seq': 412, 'time': '2026-12-15T18:45:00Z', 'device': ME, 'size': 52400, 'deleted': False},
+            ]
+    case ['restore', *rest] if state_name == 'audit-fixes':
+        deadline = time.time() + 1.5
+        while not (STATE / 'slow-versions-done').exists() and time.time() < deadline:
+            time.sleep(0.05)
+        dest = rest[rest.index('--to') + 1] if '--to' in rest and rest.index('--to') + 1 < len(rest) else ''
+        src = rest[-1] if rest else ''
+        if not dest.startswith(f'{HOME}/Documents/fast ') or src != f'{HOME}/Documents/fast.pdf':
+            fail('usage', f'expected home-resolved restore paths, got dest={dest} src={src}', '')
+        data = {'restored': dest}
     case ['export', '--to', dest]:
         secret('the repository password')
+        if state_name == 'audit-fixes' and not dest.startswith(f'{HOME}/'):
+            fail('usage', f'expected expanded tilde path under HOME, got: {dest}', '')
         print(f"RESTIC_PASSWORD='made-up-password' restic -r {dest} restore latest --target <dir>")
         sys.exit(0)
+    case ['prefs', *rest] if state_name == 'audit-fixes':
+        if '--bandwidth' in rest or '--battery' in rest:
+            fail('usage', f'unexpected unchanged prefs flags: {" ".join(rest)}', '')
+        data = {'updated': True}
     case ['sign-out', *_]:
         (STATE / 'state').write_text('new')
         data = {'signed_out': True}
@@ -459,13 +511,19 @@ match args:
     case ['compact', *_]:
         data = {'dropped_versions': 12, 'keep_days': 0}
     case ['subscription', 'plan', plan, '--yes'] | ['subscription', 'plan', plan, '--yearly', '--yes']:
-        data = {'plan': plan, 'changed': True}
+        if state_name == 'audit-fixes':
+            data = {'url': f'https://omacloud.computer/subscribe/fallback?plan={plan}', 'plan': plan, 'interval': 'month'}
+        else:
+            data = {'plan': plan, 'changed': True}
     case ['subscription', 'plan', plan, '--yearly']:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}&interval=year', 'plan': plan, 'interval': 'year'}
     case ['subscription', 'plan', plan]:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan, 'interval': 'month'}
     case ['subscription', 'manage']:
-        data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
+        if state_name == 'audit-fixes' and call_count('omacloud subscription manage') == 1:
+            data = {'active': False, 'status': 'none'}
+        else:
+            data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
     case ['deleted', *_]:
         data = [
             {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,

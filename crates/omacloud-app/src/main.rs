@@ -19,7 +19,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
     os::{
@@ -27,11 +27,8 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Command, Stdio},
-    rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    rc::{Rc, Weak},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -48,7 +45,7 @@ const APP_ID: &str = "com.ferdousbhai.Omacloud";
 const NAME: &str = "omacloud";
 
 const APP_CSS: &str = "\
-.attention-dot { min-width: 6px; min-height: 6px; border-radius: 999px; background-color: @om_accent; margin-left: 4px; }\n\
+.attention-dot { min-width: 6px; min-height: 6px; border-radius: 999px; background-color: @om_accent; }\n\
 .sync-progress trough { min-height: 4px; border-radius: 2px; background-color: alpha(@om_text, 0.14); }\n\
 .sync-progress progress { min-height: 4px; border-radius: 2px; background-color: @om_accent; }\n\
 .storage-warn progress { background-color: @om_warning; }\n\
@@ -373,6 +370,12 @@ fn cli_json(
             Ok(())
         });
     }
+    if stoppable.as_ref().is_some_and(|s| s.is_cancelled()) {
+        return Err(Box::new(JsonFailure {
+            failure: Failure::local("app-crashed", ""),
+            stderr: String::new(),
+        }));
+    }
     let mut child = cmd.spawn().map_err(spawn_err)?;
     if let Some(s) = &stoppable {
         s.attach(child.id());
@@ -389,10 +392,10 @@ fn cli_json(
     if let Some(mut out) = child.stdout.take() {
         _ = out.read_to_end(&mut stdout);
     }
-    let status = child.wait();
     if let Some(s) = &stoppable {
-        s.clear();
+        s.disarm_before_wait();
     }
+    let status = child.wait();
     let stderr = errors.join().unwrap_or_default();
     let status = status.map_err(spawn_err)?;
     parse_json_output(&stdout, &stderr, status.success(), &argv[0], is_omacloud)
@@ -436,6 +439,9 @@ fn pty() -> std::io::Result<(File, OwnedFd)> {
 /// What it printed there, or its error. `stoppable`, when given, learns the
 /// command's pid and the first web address it prints.
 fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stoppable>>) -> Result<String, Failure> {
+    if stoppable.as_ref().is_some_and(|s| s.is_cancelled()) {
+        return Err(Failure::local("app-crashed", ""));
+    }
     let no_terminal = |e: std::io::Error| Failure::local("app-terminal", e.to_string());
     let (mut master, slave) = pty().map_err(no_terminal)?;
     let mut cmd = command(argv, env, false);
@@ -479,10 +485,10 @@ fn cli_tty(argv: &[String], env: &[(String, String)], stoppable: Option<Arc<Stop
             Err(_) => break,
         }
     }
-    let status = child.wait();
     if let Some(s) = &stoppable {
-        s.clear();
+        s.disarm_before_wait();
     }
+    let status = child.wait();
     let status = status.map_err(|e| Failure::local("app-run", format!("{}: {e}", argv[0])))?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
@@ -567,25 +573,50 @@ fn stoppable_then(
 
 /// A command the window can stop: its pid once it started, and the first web
 /// address it printed, where a payment or a sign-in waits, to open again.
+/// Holding `state` across `kill(2)` and disarming `pid` to `0` before `wait()`
+/// guarantees we never signal a recycled PID or miss an early Cancel.
+#[derive(Default)]
+struct StoppableState {
+    pid: u32,
+    cancelled: bool,
+}
+
 #[derive(Default)]
 struct Stoppable {
-    pid: AtomicU32,
-    cancelled: AtomicBool,
+    state: Mutex<StoppableState>,
     link: Mutex<Option<String>>,
 }
 
 impl Stoppable {
+    fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancelled
+    }
+
+    #[cfg(test)]
+    fn pid(&self) -> u32 {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pid
+    }
+
     fn attach(&self, pid: u32) {
-        self.pid.store(pid, Ordering::SeqCst);
-        if self.cancelled.load(Ordering::SeqCst) {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pid = pid;
+        if st.cancelled {
             // Cancel arrived before `spawn()` stored the pid.
-            // SAFETY: a signal to the command this window just started, by its pid
+            // SAFETY: a signal to the unreaped command this window just started, by its pid
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         }
     }
 
-    fn clear(&self) {
-        self.pid.store(0, Ordering::SeqCst);
+    fn disarm_before_wait(&self) {
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pid = std::mem::take(&mut st.pid);
+        if pid != 0 && st.cancelled {
+            // SAFETY: `child.wait()` has not reaped `pid` yet, so it cannot be recycled.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
     }
 
     fn saw(&self, printed: &[u8]) {
@@ -606,21 +637,279 @@ impl Stoppable {
     }
 
     fn stop(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        let pid = self.pid.load(Ordering::SeqCst);
-        if pid != 0 {
-            // SAFETY: a signal to the command this window started, by its pid
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.cancelled = true;
+        if st.pid != 0 {
+            // SAFETY: `st.pid` is cleared before `child.wait()`, so this targets our unreaped child.
+            unsafe { libc::kill(st.pid as libc::pid_t, libc::SIGTERM) };
         }
     }
 }
 
 /// How long a folder size measured by `du` stays fresh before re-measuring.
 const SIZE_TTL: Duration = Duration::from_secs(60);
+/// Maximum concurrent `du -sb` workers, isolated from GLib's shared `gio::spawn_blocking` pool.
+const DU_WORKERS: usize = 2;
+/// Minimum interval between background quiet `omacloud status` refreshes.
+const QUIET_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+
+fn probe_dir_size(path: &str) -> Option<u64> {
+    std::path::Path::new(path)
+        .is_dir()
+        .then(|| {
+            Command::new("du")
+                .args(["-sb", "--", path])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+        })
+        .flatten()
+}
+
+struct SizeQueueState {
+    pending: VecDeque<(String, omui::Sender<Option<u64>>)>,
+    workers: usize,
+    closed: bool,
+}
+
+type SizeProbe = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
+
+/// Dedicated low-concurrency worker pool for `du -sb` folder size probes so disk
+/// scans never saturate GLib's shared `gio::spawn_blocking` pool used by CLI calls.
+struct SizePool {
+    shared: Arc<(Mutex<SizeQueueState>, Condvar)>,
+    max_workers: usize,
+    probe: SizeProbe,
+}
+
+impl SizePool {
+    fn new(max_workers: usize) -> Self {
+        Self::with_probe(max_workers, probe_dir_size)
+    }
+
+    fn with_probe(max_workers: usize, probe: impl Fn(&str) -> Option<u64> + Send + Sync + 'static) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(SizeQueueState {
+                    pending: VecDeque::new(),
+                    workers: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            max_workers: max_workers.max(1),
+            probe: Arc::new(probe),
+        }
+    }
+
+    fn probe(&self, path: String) -> omui::Receiver<Option<u64>> {
+        let (tx, rx) = omui::channel();
+        let spawn_worker = {
+            let mut st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.closed {
+                return rx;
+            }
+            st.pending.push_back((path, tx));
+            if st.workers < self.max_workers {
+                st.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn_worker {
+            let shared = self.shared.clone();
+            let probe = self.probe.clone();
+            let spawned = std::thread::Builder::new().name("omacloud-du".into()).spawn(move || {
+                loop {
+                    let job = {
+                        let mut st = shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if st.closed {
+                                st.workers = st.workers.saturating_sub(1);
+                                return;
+                            }
+                            if let Some(job) = st.pending.pop_front() {
+                                break job;
+                            }
+                            st = shared.1.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+                    let (path, tx) = job;
+                    if !tx.is_closed() {
+                        let _ = tx.send((probe)(&path));
+                    }
+                }
+            });
+            if spawned.is_err() {
+                let mut st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.workers = st.workers.saturating_sub(1);
+            }
+        }
+        self.shared.1.notify_one();
+        rx
+    }
+}
+
+impl Drop for SizePool {
+    fn drop(&mut self) {
+        let mut st = self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.closed = true;
+        st.pending.clear();
+        self.shared.1.notify_all();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshPlan {
+    Now,
+    After(Duration),
+    Defer,
+}
+
+/// Coordinates quiet `omacloud status` refreshes against `bar.json` transitions so
+/// fast syncs and in-flight status queries never drop a transition or regress Overview.
+struct RefreshGate {
+    cooldown: Duration,
+    in_flight: bool,
+    pending: bool,
+    timer_armed: bool,
+    last_at: Option<Instant>,
+    bar_gen: u64,
+    in_flight_bar_gen: u64,
+}
+
+impl Default for RefreshGate {
+    fn default() -> Self {
+        Self::new(QUIET_REFRESH_COOLDOWN)
+    }
+}
+
+impl RefreshGate {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            in_flight: false,
+            pending: false,
+            timer_armed: false,
+            last_at: None,
+            bar_gen: 0,
+            in_flight_bar_gen: 0,
+        }
+    }
+
+    fn on_start_status(&mut self, now: Instant) {
+        self.in_flight = true;
+        self.pending = false;
+        self.last_at = Some(now);
+        self.in_flight_bar_gen = self.bar_gen;
+    }
+
+    fn on_quiet_request(&mut self, now: Instant) -> RefreshPlan {
+        if self.in_flight {
+            return RefreshPlan::Defer;
+        }
+        let cooled = self
+            .last_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.cooldown);
+        if cooled {
+            self.pending = false;
+            RefreshPlan::Now
+        } else {
+            RefreshPlan::Defer
+        }
+    }
+
+    fn on_bar_state_changed(&mut self, now: Instant) -> RefreshPlan {
+        self.bar_gen = self.bar_gen.wrapping_add(1);
+        self.pending = true;
+        self.plan_pending(now)
+    }
+
+    fn on_timer_fired(&mut self, now: Instant) -> RefreshPlan {
+        self.timer_armed = false;
+        self.plan_pending(now)
+    }
+
+    fn on_status_done(&mut self, now: Instant) -> (bool, RefreshPlan) {
+        self.in_flight = false;
+        let stale_bar = self.bar_gen != self.in_flight_bar_gen;
+        if !self.pending {
+            return (stale_bar, RefreshPlan::Defer);
+        }
+        if stale_bar {
+            // A `bar.json` state transition happened while this status query was in flight:
+            // re-query right away instead of waiting out the cooldown on stale state.
+            self.pending = false;
+            return (true, RefreshPlan::Now);
+        }
+        (false, self.plan_pending(now))
+    }
+
+    fn plan_pending(&mut self, now: Instant) -> RefreshPlan {
+        if !self.pending || self.in_flight {
+            return RefreshPlan::Defer;
+        }
+        let wait = self
+            .last_at
+            .and_then(|t| self.cooldown.checked_sub(now.saturating_duration_since(t)))
+            .filter(|d| !d.is_zero());
+        match wait {
+            Some(remaining) => {
+                if self.timer_armed {
+                    RefreshPlan::Defer
+                } else {
+                    self.timer_armed = true;
+                    RefreshPlan::After(remaining)
+                }
+            }
+            None => {
+                self.pending = false;
+                RefreshPlan::Now
+            }
+        }
+    }
+}
+
+/// Apply an updated `bar.json` snapshot to the cached `status` payload.
+/// Returns `(patched, need_full)` — whether `cur` changed and whether a full
+/// `omacloud status` refresh is needed.
+fn apply_bar_update(cur: &mut Value, new_bar: Value) -> (bool, bool) {
+    let (bar_changed, state_changed) = {
+        let old = &cur["daemon_says"];
+        let state_changed = old["state"] != new_bar["state"]
+            || old["text"] != new_bar["text"]
+            || old["sticky"] != new_bar["sticky"]
+            || old["requests"] != new_bar["requests"]
+            || old["conflicts"] != new_bar["conflicts"]
+            || old["noisy"] != new_bar["noisy"]
+            || old["synced_at"] != new_bar["synced_at"];
+        (old != &new_bar, state_changed)
+    };
+    let mut patched = false;
+    let is_stopped = new_bar["state"] == "stopped" || new_bar["sticky"] == Value::Bool(true);
+    if is_stopped && cur["daemon"] != Value::Bool(false) {
+        cur["daemon"] = Value::Bool(false);
+        patched = true;
+    }
+    if bar_changed {
+        cur["daemon_says"] = new_bar;
+        patched = true;
+    }
+    (patched, state_changed)
+}
 
 #[derive(Default)]
 struct InFlight {
-    status: Cell<bool>,
     sync: Cell<bool>,
     web_link: Cell<bool>,
     join_code: Cell<bool>,
@@ -678,13 +967,15 @@ struct Ui {
     rendered: RefCell<RenderedPages>,
     /// Generation counter for `refresh()`, so older out-of-order responses are ignored.
     refresh_gen: Cell<u64>,
-    /// When the status was last asked for.
-    refreshed_at: Cell<Option<Instant>>,
+    /// Coordinates quiet refreshes and `bar.json` transitions without dropping updates.
+    refresh_gate: RefCell<RefreshGate>,
     /// In-flight guards for async actions that shouldn't double-open dialogs or pile up.
     busy: InFlight,
-    /// Each folder's size as `du` last measured it (with timestamp), so that a page drawn
-    /// again shows it at once without re-running `du` on every redraw.
-    sizes: RefCell<HashMap<String, (u64, Instant)>>,
+    /// Dedicated low-concurrency worker pool for `du -sb` folder size probes.
+    size_pool: SizePool,
+    /// Each folder's size (or failed probe `None`) as `du` last measured it, with timestamp,
+    /// so redraws show cached sizes at once and failed probes stay cached for `SIZE_TTL`.
+    sizes: RefCell<HashMap<String, (Option<u64>, Instant)>>,
     /// Rows waiting on a background `du` measurement, keyed by path.
     sizing: RefCell<HashMap<String, Vec<SizeWaiter>>>,
 }
@@ -767,11 +1058,23 @@ fn overview_key(s: &Value, post_setup_ai: bool) -> Value {
     })
 }
 
+/// Keeps `value` alive until `owner` is destroyed, returning a weak handle for child
+/// widget signal closures so they cannot form reference cycles back to their owning group.
+fn own_with<T: 'static>(owner: &impl IsA<gtk::Widget>, value: Rc<T>) -> Weak<T> {
+    let weak = Rc::downgrade(&value);
+    let held = RefCell::new(Some(value));
+    owner.as_ref().connect_destroy(move |_| {
+        held.borrow_mut().take();
+    });
+    weak
+}
+
 fn devices_key(s: &Value) -> Value {
     serde_json::json!({
         "requests": &s["requests"],
         "this_device": &s["this_device"],
         "repo_kind": &s["repo"]["kind"],
+        "hosted": s["storage"].is_object(),
         "devices": &s["devices"],
         "removed": &s["removed"],
     })
@@ -828,15 +1131,26 @@ impl Ui {
     /// What changed while nobody was looking: asked for when the window comes to the front and each minute while
     /// it's there, but not twice in a few seconds, and drawn only when it changed, so an open drop-down stays open.
     fn refresh_quietly(self: &Rc<Self>) {
-        if self.busy.status.get() {
+        let plan = self.refresh_gate.borrow_mut().on_quiet_request(Instant::now());
+        self.apply_refresh_plan(plan);
+    }
+
+    fn apply_refresh_plan(self: &Rc<Self>, plan: RefreshPlan) {
+        if !self.is_open() {
             return;
         }
-        if self
-            .refreshed_at
-            .get()
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
-        {
-            self.ask_status(true);
+        match plan {
+            RefreshPlan::Now => self.ask_status(true),
+            RefreshPlan::After(delay) => {
+                let weak = Rc::downgrade(self);
+                glib::timeout_add_local_once(delay, move || {
+                    if let Some(ui) = weak.upgrade() {
+                        let next = ui.refresh_gate.borrow_mut().on_timer_fired(Instant::now());
+                        ui.apply_refresh_plan(next);
+                    }
+                });
+            }
+            RefreshPlan::Defer => {}
         }
     }
 
@@ -847,8 +1161,7 @@ impl Ui {
         if !self.is_open() {
             return;
         }
-        self.busy.status.set(true);
-        self.refreshed_at.set(Some(Instant::now()));
+        self.refresh_gate.borrow_mut().on_start_status(Instant::now());
         let seq = self.refresh_gen.get().wrapping_add(1);
         self.refresh_gen.set(seq);
         let ui = self.clone();
@@ -856,37 +1169,48 @@ impl Ui {
             if ui.refresh_gen.get() != seq {
                 return;
             }
-            ui.busy.status.set(false);
+            let (stale_bar, follow_up) = ui.refresh_gate.borrow_mut().on_status_done(Instant::now());
             if !ui.is_open() {
                 return;
             }
-            let same = matches!((&*ui.status.borrow(), &status), (Some(Ok(was)), Ok(now)) if was == now);
-            if quietly && same {
-                return;
-            }
-            if let Ok(s) = &status
-                && s["set_up"] == Value::Bool(false)
-            {
-                if let Some(kind) = s["storage_gone"].as_str() {
-                    ui.toast(&tr!(
-                        "This computer was set up on {}, which Omacloud no longer uses. Set it up again: your files \
-                         here stay as they are.",
-                        kind
-                    ));
-                } else if s["whole_folder"] == Value::Bool(true) {
-                    ui.toast(&tr(
-                        "This computer synced one folder whole, which Omacloud no longer does. Set it up again to \
-                         choose folders of your home: your files here stay as they are.",
-                    ));
+            let mut status = status;
+            // If `bar.json` transitioned while `status` was in flight, avoid regressing
+            // Overview back to stale pre-transition state while the follow-up status runs.
+            if stale_bar && let (Some(Ok(cur)), Ok(next)) = (ui.status.borrow().as_ref(), &mut status) {
+                if quietly {
+                    ui.apply_refresh_plan(follow_up);
+                    return;
                 }
+                next["daemon_says"] = cur["daemon_says"].clone();
+                next["daemon"] = cur["daemon"].clone();
             }
-            ui.status.replace(Some(status));
-            ui.render(false);
+            let same = matches!((&*ui.status.borrow(), &status), (Some(Ok(was)), Ok(now)) if was == now);
+            if !(quietly && same) {
+                if let Ok(s) = &status
+                    && s["set_up"] == Value::Bool(false)
+                {
+                    if let Some(kind) = s["storage_gone"].as_str() {
+                        ui.toast(&tr!(
+                            "This computer was set up on {}, which Omacloud no longer uses. Set it up again: your files \
+                             here stay as they are.",
+                            kind
+                        ));
+                    } else if s["whole_folder"] == Value::Bool(true) {
+                        ui.toast(&tr(
+                            "This computer synced one folder whole, which Omacloud no longer does. Set it up again to \
+                             choose folders of your home: your files here stay as they are.",
+                        ));
+                    }
+                }
+                ui.status.replace(Some(status));
+                ui.render(false);
+            }
+            ui.apply_refresh_plan(follow_up);
         });
     }
 
     /// React immediately when the daemon updates `bar.json`: refresh live progress
-    /// in place and trigger a full quiet status refresh when state or counts change.
+    /// in place and schedule a full quiet status refresh when state or counts change.
     fn on_bar_updated(self: &Rc<Self>) {
         let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
             return;
@@ -898,29 +1222,17 @@ impl Ui {
         let Ok(new_bar) = serde_json::from_slice::<Value>(&bytes) else {
             return;
         };
-        let mut need_full = false;
-        let mut patched = false;
-        if let Some(Ok(cur)) = self.status.borrow_mut().as_mut() {
-            let old = &cur["daemon_says"];
-            let state_changed = old["state"] != new_bar["state"]
-                || old["text"] != new_bar["text"]
-                || old["requests"] != new_bar["requests"]
-                || old["conflicts"] != new_bar["conflicts"]
-                || old["noisy"] != new_bar["noisy"]
-                || old["synced_at"] != new_bar["synced_at"];
-            if old != &new_bar {
-                cur["daemon_says"] = new_bar;
-                patched = true;
-            }
-            if state_changed {
-                need_full = true;
-            }
-        }
+        let (patched, need_full) = if let Some(Ok(cur)) = self.status.borrow_mut().as_mut() {
+            apply_bar_update(cur, new_bar)
+        } else {
+            (false, true)
+        };
         if patched {
             self.render(false);
         }
         if need_full {
-            self.refresh_quietly();
+            let plan = self.refresh_gate.borrow_mut().on_bar_state_changed(Instant::now());
+            self.apply_refresh_plan(plan);
         }
     }
 
@@ -944,12 +1256,16 @@ impl Ui {
                 match (existing, show) {
                     (Some(dot), _) => dot.set_visible(show),
                     (None, true) => {
-                        if let Some(box_w) = content.downcast_ref::<gtk::Box>() {
+                        if let Some(box_w) = content.downcast_ref::<gtk::Box>()
+                            && let Some(first) = box_w.first_child()
+                        {
                             let dot = gtk::Box::builder()
                                 .css_classes(["attention-dot"])
                                 .valign(gtk::Align::Center)
                                 .build();
-                            box_w.append(&dot);
+                            // Insert between `image` (first_child) and `label` (last_child) so
+                            // `omui::tabs` keeps finding both for narrow collapse and live i18n.
+                            dot.insert_after(box_w, Some(&first));
                         }
                     }
                     (None, false) => {}
@@ -1406,8 +1722,9 @@ fn build(app: &gtk::Application, page: Option<&str>) {
         status: RefCell::new(None),
         rendered: RefCell::default(),
         refresh_gen: Cell::new(0),
-        refreshed_at: Cell::new(None),
+        refresh_gate: RefCell::default(),
         busy: InFlight::default(),
+        size_pool: SizePool::new(DU_WORKERS),
         sizes: RefCell::default(),
         sizing: RefCell::default(),
     });
@@ -1884,7 +2201,7 @@ fn run_stoppable_waiting(
     let (busy, cancelled) = waiting_cancellable(ui, wait, &stoppable, true);
     stoppable_then(argv, env, Some(stoppable), move |r| {
         busy.force_close();
-        if r.is_err() && cancelled.get() {
+        if cancelled.get() {
             return;
         }
         on_done(r);
@@ -2190,13 +2507,14 @@ fn recovery_env(ui: &Rc<Ui>, entry: &gtk::PasswordEntry) -> Option<Vec<(String, 
 
 fn oauth_step(ui: &Rc<Ui>, nav: &Nav, provider: &'static str, wait: fn() -> String) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui, true);
-    column.append(&what.widget);
+    let (what, sync_args) = choose_what_syncs(ui, &column, true);
+    column.append(&what);
     let (rescue_group, rescue) = recovery_group();
     column.append(&rescue_group.widget);
     let connect = button(&tr("Continue"), Some("suggested-action"));
-    let ui = ui.clone();
+    let (ui, rescue_weak) = (ui.clone(), rescue.downgrade());
     connect.connect_clicked(move |_| {
+        let Some(rescue) = rescue_weak.upgrade() else { return };
         let Some(env) = recovery_env(&ui, &rescue) else {
             return;
         };
@@ -2239,35 +2557,47 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (yearly_row, yearly) = omui::switch_row(&tr("Pay yearly (save 18%)"), "", false);
     storage.add(&yearly_row.widget);
     column.append(&storage.widget);
+    let storage_weak = own_with(&column, storage);
 
-    let (what, set_folders_on, sync_args) = choose_what_syncs_inner(ui, true);
-    column.append(&what.widget);
+    let (what, set_folders_on, sync_args) = choose_what_syncs_inner(ui, &column, true);
+    column.append(&what);
     let (rescue_group, rescue) = recovery_group();
     column.append(&rescue_group.widget);
     let connect = button(&tr("Start 14-Day Free Trial"), Some("suggested-action"));
     {
-        let storage = storage.clone();
-        let yearly_widget = yearly_row.widget.clone();
-        let connect = connect.clone();
+        let yearly_widget = yearly_row.widget.downgrade();
+        let connect_weak = connect.downgrade();
         plan.connect_selected_notify(move |p| {
             let paid = p.selected() != 2;
-            yearly_widget.set_visible(paid);
+            if let Some(yearly_widget) = yearly_widget.upgrade() {
+                yearly_widget.set_visible(paid);
+            }
             set_folders_on(paid);
-            storage.set_description(&if paid {
-                tr("14 days free, then renews until you cancel. Includes dedicated encrypted storage and unlimited 24/7 remote MCP.")
-            } else {
-                tr("1 GB is free for Omarchy settings, agents and small folders (+ 20 remote MCP preview calls). Upgrade anytime from Overview.")
-            });
-            connect.set_label(&if paid {
-                tr("Start 14-Day Free Trial")
-            } else {
-                tr("Continue")
-            });
+            if let Some(storage) = storage_weak.upgrade() {
+                storage.set_description(&if paid {
+                    tr("14 days free, then renews until you cancel. Includes dedicated encrypted storage and unlimited 24/7 remote MCP.")
+                } else {
+                    tr("1 GB is free for Omarchy settings, agents and small folders (+ 20 remote MCP preview calls). Upgrade anytime from Overview.")
+                });
+            }
+            if let Some(connect) = connect_weak.upgrade() {
+                connect.set_label(&if paid {
+                    tr("Start 14-Day Free Trial")
+                } else {
+                    tr("Continue")
+                });
+            }
         });
     }
-    let ui = ui.clone();
+    let (ui, rescue_weak, plan_weak, yearly_weak) =
+        (ui.clone(), rescue.downgrade(), plan.downgrade(), yearly.downgrade());
     let connect_for_click = connect.clone();
     connect_for_click.connect_clicked(move |_| {
+        let (Some(rescue), Some(plan), Some(yearly)) =
+            (rescue_weak.upgrade(), plan_weak.upgrade(), yearly_weak.upgrade())
+        else {
+            return;
+        };
         let Some(env) = recovery_env(&ui, &rescue) else {
             return;
         };
@@ -2303,7 +2633,7 @@ fn hosted_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
 
 fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui, true);
+    let (what, sync_args) = choose_what_syncs(ui, &column, true);
     let create = Rc::new(Group::new(
         &tr("Your bucket"),
         &tr("Make a private bucket and a key that reaches it at your provider, then give them here."),
@@ -2314,50 +2644,75 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (provider_row, provider) = omui::combo_row(&tr("Provider"), "", &gtk::StringList::new(&names), 0);
     create.add(&provider_row.widget);
     let (place_row, place) = omui::entry_row(&provider_words(0).1, "");
-    {
-        let (place_row, place) = (place_row.clone(), place.clone());
-        provider.connect_selected_notify(move |p| {
-            place_row.set_title(&provider_words(provider_at(p.selected())).1);
-            place.set_text("");
-        });
-    }
     create.add(&place_row.widget);
+    let place_row_weak = own_with(&column, Rc::new(place_row));
     let (bucket_row, bucket) = omui::entry_row(&tr("Bucket name"), "");
     create.add(&bucket_row.widget);
     let (key_id_row, key_id) = omui::entry_row(&tr("Access key ID"), "");
     create.add(&key_id_row.widget);
     let (secret_row, secret) = omui::password_row(&tr("Secret access key"));
     create.add(&secret_row.widget);
+    column.append(&create.widget);
+    let create_weak = own_with(&column, create);
     {
         // a folder has no bucket and no key, and isn't called a bucket
-        let create = create.clone();
+        let place_weak = place.downgrade();
         let rows = [
-            bucket_row.widget.clone(),
-            key_id_row.widget.clone(),
-            secret_row.widget.clone(),
+            bucket_row.widget.downgrade(),
+            key_id_row.widget.downgrade(),
+            secret_row.widget.downgrade(),
         ];
         provider.connect_selected_notify(move |p| {
-            let bucket = provider_at(p.selected()) != FOLDER;
-            if bucket {
-                create.set_title(&tr("Your bucket"));
-                create.set_description(&tr(
-                    "Make a private bucket and a key that reaches it at your provider, then give them here.",
-                ));
-            } else {
-                create.set_title(&tr("Your drive or NAS"));
-                create.set_description(&tr(
-                    "Pick a folder on an external drive (ext4 or btrfs) or a mounted NAS share.",
-                ));
+            let idx = provider_at(p.selected());
+            if let Some(place_row) = place_row_weak.upgrade() {
+                place_row.set_title(&provider_words(idx).1);
+            }
+            if let Some(place) = place_weak.upgrade() {
+                place.set_text("");
+            }
+            let bucket = idx != FOLDER;
+            if let Some(create) = create_weak.upgrade() {
+                if bucket {
+                    create.set_title(&tr("Your bucket"));
+                    create.set_description(&tr(
+                        "Make a private bucket and a key that reaches it at your provider, then give them here.",
+                    ));
+                } else {
+                    create.set_title(&tr("Your drive or NAS"));
+                    create.set_description(&tr(
+                        "Pick a folder on an external drive (ext4 or btrfs) or a mounted NAS share.",
+                    ));
+                }
             }
             for row in &rows {
-                row.set_visible(bucket);
+                if let Some(row) = row.upgrade() {
+                    row.set_visible(bucket);
+                }
             }
         });
     }
     let create_button = button(&tr("Create Account"), Some("suggested-action"));
     {
-        let ui = ui.clone();
+        let (ui, place, bucket, key_id, secret, provider, rescue) = (
+            ui.clone(),
+            place.downgrade(),
+            bucket.downgrade(),
+            key_id.downgrade(),
+            secret.downgrade(),
+            provider.downgrade(),
+            rescue.downgrade(),
+        );
         create_button.connect_clicked(move |_| {
+            let (Some(place), Some(bucket), Some(key_id), Some(secret), Some(provider), Some(rescue)) = (
+                place.upgrade(),
+                bucket.upgrade(),
+                key_id.upgrade(),
+                secret.upgrade(),
+                provider.upgrade(),
+                rescue.upgrade(),
+            ) else {
+                return;
+            };
             let (place, bucket, key_id) = (
                 place.text().trim().to_string(),
                 bucket.text().trim().to_string(),
@@ -2402,15 +2757,14 @@ fn bucket_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
             run_init(&ui, args, env, setting_up_text);
         });
     }
-    column.append(&create.widget);
-    column.append(&what.widget);
+    column.append(&what);
     column.append(&rescue_group.widget);
     step(Some(nav), &tr("Your Own Storage"), &page, Some(&create_button))
 }
 
 fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     let (page, column) = page();
-    let (what, sync_args) = choose_what_syncs(ui, true);
+    let (what, sync_args) = choose_what_syncs(ui, &column, true);
     let join = Group::new(
         &tr("Your code"),
         &tr(
@@ -2424,8 +2778,11 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
     join.add(&jcode_row.widget);
     let join_button = button(&tr("Add This Computer"), Some("suggested-action"));
     {
-        let ui = ui.clone();
+        let (ui, jcode, code) = (ui.clone(), jcode.downgrade(), code.downgrade());
         join_button.connect_clicked(move |_| {
+            let (Some(jcode), Some(code)) = (jcode.upgrade(), code.upgrade()) else {
+                return;
+            };
             let j = jcode.text().trim().to_string();
             if j.is_empty() {
                 if !code.text().trim().is_empty() {
@@ -2445,7 +2802,7 @@ fn join_step(ui: &Rc<Ui>, nav: &Nav) -> gtk::Box {
         });
     }
     column.append(&join.widget);
-    column.append(&what.widget);
+    column.append(&what);
     column.append(&rescue_group.widget);
     step(Some(nav), &tr("Add This Computer"), &page, Some(&join_button))
 }
@@ -3063,7 +3420,7 @@ fn upgrade(ui: &Rc<Ui>) {
             },
         );
     };
-    let sw_for_bind = yearly_sw.clone();
+    let sw_for_bind = yearly_sw.downgrade();
     dialog.bind(move |dialog| {
         dialog.set_heading(&tr("Upgrade storage"));
         dialog.set_body(&tr(
@@ -3071,23 +3428,29 @@ fn upgrade(ui: &Rc<Ui>) {
              hosted remote MCP. Renews until you end it; storage holding more than 1 GB is deleted if the \
              subscription ends.",
         ));
-        set_labels(dialog, sw_for_bind.is_active());
+        if let Some(sw) = sw_for_bind.upgrade() {
+            set_labels(dialog, sw.is_active());
+        }
     });
-    let dialog_for_sw = dialog.clone();
-    yearly_sw.connect_active_notify(move |sw| set_labels(&dialog_for_sw, sw.is_active()));
+    let dialog_for_sw = dialog.downgrade();
+    yearly_sw.connect_active_notify(move |sw| {
+        if let Some(dialog) = dialog_for_sw.upgrade() {
+            set_labels(&dialog, sw.is_active());
+        }
+    });
 
-    let ui2 = ui.clone();
+    let (ui2, sw_weak) = (ui.clone(), yearly_sw.downgrade());
     dialog.connect_response(move |_, plan| {
         if plan != "100gb" && plan != "500gb" {
             return;
         }
         let ui = ui2.clone();
         let mut args = vec!["omacloud", "subscription", "plan", plan];
-        if yearly_sw.is_active() {
+        if sw_weak.upgrade().is_some_and(|sw| sw.is_active()) {
             args.push("--yearly");
         }
         cli_then(&args, Vec::new(), move |r| match r {
-            Ok(data) => match data["url"].as_str() {
+            Ok(data) => match plan_checkout_url(&data) {
                 Some(url) => {
                     run_then(&["xdg-open", url], |_| {});
                     ui.toast(&tr(
@@ -3100,6 +3463,10 @@ fn upgrade(ui: &Rc<Ui>) {
         });
     });
     dialog.present(&ui.window);
+}
+
+fn plan_checkout_url(data: &Value) -> Option<&str> {
+    data["url"].as_str().map(str::trim).filter(|u| !u.is_empty())
 }
 
 /// Move an active 100 GB subscription up to 500 GB, preserving the current billing cycle
@@ -3123,17 +3490,32 @@ fn upgrade_to_500gb(ui: &Rc<Ui>) {
     let group = Group::new("", "");
     group.add(&row.widget);
     dialog.set_extra_child(Some(group.widget.upcast_ref()));
-    let ui2 = ui.clone();
+    let (ui2, sw_weak) = (ui.clone(), yearly_sw.downgrade());
     dialog.connect_response(move |_, id| {
         if id != "upgrade" {
             return;
         }
         let mut args = vec!["omacloud", "subscription", "plan", "500gb"];
-        if yearly_sw.is_active() {
+        if sw_weak.upgrade().is_some_and(|sw| sw.is_active()) {
             args.push("--yearly");
         }
         args.push("--yes");
-        ui2.act(&args, &tr("Upgraded to 500 GB"));
+        let ui3 = ui2.clone();
+        cli_then(&args, Vec::new(), move |r| {
+            match r {
+                Ok(data) => match plan_checkout_url(&data) {
+                    Some(url) => {
+                        run_then(&["xdg-open", url], |_| {});
+                        ui3.toast(&tr(
+                            "Pay in your browser. Your storage grows within a minute of paying.",
+                        ));
+                    }
+                    None => ui3.toast(&tr("Upgraded to 500 GB")),
+                },
+                Err(e) => ui3.toast(&e.shown()),
+            }
+            ui3.refresh();
+        });
     });
     dialog.present(&ui.window);
 }
@@ -3144,8 +3526,11 @@ fn manage(ui: &Rc<Ui>) {
     let ui2 = ui.clone();
     cli_then(&["omacloud", "subscription", "manage"], Vec::new(), move |r| {
         let url = match r {
-            Ok(data) => text(&data["url"]),
+            Ok(data) => plan_checkout_url(&data).map(str::to_owned),
             Err(e) => return ui2.toast(&e.shown()),
+        };
+        let Some(url) = url else {
+            return ui2.toast(&tr("No active subscription to manage."));
         };
         let ui3 = ui2.clone();
         ui2.confirm(
@@ -3235,6 +3620,7 @@ fn show_deleted(ui: &Rc<Ui>) {
     column.append(&search);
     let list = Rc::new(Group::new("", ""));
     column.append(&list.widget);
+    let list_weak = own_with(&column, list);
     let dialog = Dialog::new(Some(""), None);
     dialog.set_heading_translated("Recently Deleted");
     dialog.set_extra_child(Some(page.upcast_ref()));
@@ -3248,13 +3634,19 @@ fn show_deleted(ui: &Rc<Ui>) {
     let note: Rc<RefCell<Box<dyn Fn() -> String>>> =
         Rc::new(RefCell::new(Box::new(|| tr("Looking through your history…"))));
     let entries: Rc<RefCell<Vec<DeletedRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let entries_weak = own_with(&column, entries);
     let say = {
-        let (list, note) = (list.clone(), note.clone());
-        move || list.set_description(&note.borrow()())
+        let (list_weak, note) = (list_weak.clone(), note.clone());
+        move || {
+            if let Some(list) = list_weak.upgrade() {
+                list.set_description(&note.borrow()());
+            }
+        }
     };
     {
-        let entries = entries.clone();
+        let entries_weak = entries_weak.clone();
         search.connect_search_changed(move |s| {
+            let Some(entries) = entries_weak.upgrade() else { return };
             let q = s.text().trim().to_ascii_lowercase();
             for e in entries.borrow().iter() {
                 let show = q.is_empty()
@@ -3265,12 +3657,13 @@ fn show_deleted(ui: &Rc<Ui>) {
         });
     }
     {
-        let (say, entries, search_weak) = (say.clone(), entries.clone(), search.downgrade());
+        let (say, entries_weak, search_weak) = (say.clone(), entries_weak.clone(), search.downgrade());
         dialog.bind(move |_| {
             say();
             if let Some(s) = search_weak.upgrade() {
                 s.set_placeholder_text(Some(&tr("Filter deleted files…")));
             }
+            let Some(entries) = entries_weak.upgrade() else { return };
             let put_label = tr("Put Back");
             let putting_label = tr("Putting back…");
             let mut entries = entries.borrow_mut();
@@ -3307,17 +3700,20 @@ fn show_deleted(ui: &Rc<Ui>) {
         if weak_dialog.upgrade().is_none() {
             return;
         }
-        let remaining = Rc::new(RefCell::new(std::collections::VecDeque::from(files)));
+        let remaining = Rc::new(RefCell::new(VecDeque::from(files)));
         let append_chunk = {
-            let (remaining, list, ui, entries, focused_first, search_weak) = (
+            let (remaining, list_weak, ui, entries_weak, focused_first, search_weak) = (
                 remaining.clone(),
-                list.clone(),
+                list_weak.clone(),
                 ui.clone(),
-                entries.clone(),
+                entries_weak.clone(),
                 focused_first.clone(),
                 search_weak.clone(),
             );
             move || -> bool {
+                let (Some(list), Some(entries)) = (list_weak.upgrade(), entries_weak.upgrade()) else {
+                    return false;
+                };
                 let put_label = tr("Put Back");
                 let mut rem = remaining.borrow_mut();
                 for _ in 0..CHUNK {
@@ -3330,8 +3726,8 @@ fn show_deleted(ui: &Rc<Ui>) {
                     let relative = text(&f["relative"]);
                     let rw = row(&relative, &deleted_subtitle(&deleted_at, &device, size));
                     let put = button(&put_label, Some("flat"));
-                    // weak ref to the row avoids a list -> row -> button -> list/row cycle
-                    let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries.clone());
+                    // weak refs to the row and `entries` avoid list/entries -> button -> entries cycles
+                    let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries_weak.clone());
                     let (path, version) = (text(&f["path"]), f["version"].to_string());
                     let busy = Rc::new(Cell::new(false));
                     let (busy2, put_weak) = (busy.clone(), put.downgrade());
@@ -3367,7 +3763,9 @@ fn show_deleted(ui: &Rc<Ui>) {
                                                 lb.remove(&rw);
                                                 lb.set_visible(lb.first_child().is_some());
                                             }
-                                            entries.borrow_mut().retain(|e| e.row.widget != rw);
+                                            if let Some(entries) = entries.upgrade() {
+                                                entries.borrow_mut().retain(|e| e.row.widget != rw);
+                                            }
                                         }
                                         ui.toast(&tr("Put back"));
                                     }
@@ -3513,6 +3911,17 @@ fn human(bytes: u64) -> String {
     }
 }
 
+fn format_folder_subtitle(path: &str, bytes: Option<u64>, peers: u64) -> String {
+    let shown = short_path(path);
+    let peer_suffix = (peers > 0).then(|| trn!("on {n} others", peers));
+    match (bytes, &peer_suffix) {
+        (Some(b), Some(p)) => tr!("{0} · {1} · {2}", shown, human(b), p),
+        (Some(b), None) => tr!("{} · {}", shown, human(b)),
+        (None, Some(p)) => tr!("{} · {}", shown, p),
+        (None, None) => shown,
+    }
+}
+
 /// Show `path`, optional peer count, and once measured, its size as `row`'s subtitle.
 fn subtitle_with_size_and_peers(ui: &Rc<Ui>, row: &Row, path: &str, peers: u64, again: bool) {
     subtitle_with_size_inner(ui, row, path, peers, again, None);
@@ -3526,16 +3935,8 @@ fn subtitle_with_size_inner(
     again: bool,
     on_ready: Option<Rc<dyn Fn()>>,
 ) {
-    let shown = short_path(path);
-    let peer_suffix = (peers > 0).then(|| trn!("on {n} others", peers));
-    let format_sub = move |bytes: Option<u64>| match (bytes, &peer_suffix) {
-        (Some(b), Some(p)) => tr!("{0} · {1} · {2}", shown, human(b), p),
-        (Some(b), None) => tr!("{} · {}", shown, human(b)),
-        (None, Some(p)) => tr!("{} · {}", shown, p),
-        (None, None) => shown.clone(),
-    };
     let cached = ui.sizes.borrow().get(path).copied();
-    row.set_subtitle(&format_sub(cached.map(|(b, _)| b)));
+    row.set_subtitle(&format_folder_subtitle(path, cached.and_then(|(b, _)| b), peers));
     if again || cached.is_some_and(|(_, at)| at.elapsed() < SIZE_TTL) {
         if let Some(cb) = on_ready {
             cb();
@@ -3553,48 +3954,20 @@ fn subtitle_with_size_inner(
         return;
     }
     let (ui, key) = (ui.clone(), path.to_string());
-    let path_owned = path.to_string();
+    let rx = ui.size_pool.probe(path.to_string());
     glib::MainContext::default().spawn_local(async move {
-        let bytes = gio::spawn_blocking(move || {
-            std::path::Path::new(&path_owned)
-                .is_dir()
-                .then(|| {
-                    Command::new("du")
-                        .args(["-sb", "--", &path_owned])
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .and_then(|o| {
-                            String::from_utf8_lossy(&o.stdout)
-                                .split_whitespace()
-                                .next()?
-                                .parse::<u64>()
-                                .ok()
-                        })
-                })
-                .flatten()
-        })
-        .await
-        .ok()
-        .flatten();
+        let bytes = rx.recv().await.flatten();
         let waiters = ui.sizing.borrow_mut().remove(&key).unwrap_or_default();
-        if let Some(bytes) = bytes {
-            ui.sizes.borrow_mut().insert(key.clone(), (bytes, Instant::now()));
-            let shown = short_path(&key);
-            for (row, p, cb) in waiters {
-                if row.widget.root().is_some() {
-                    let sub = if p > 0 {
-                        tr!("{0} · {1} · {2}", shown, human(bytes), trn!("on {n} others", p))
-                    } else {
-                        tr!("{} · {}", shown, human(bytes))
-                    };
-                    row.set_subtitle(&sub);
-                }
-                if let Some(cb) = cb {
-                    cb();
-                }
+        // Cache both successful measurements and failed probes for `SIZE_TTL`.
+        ui.sizes.borrow_mut().insert(key.clone(), (bytes, Instant::now()));
+        for (row, p, cb) in waiters {
+            if let Some(bytes) = bytes
+                && row.widget.root().is_some()
+            {
+                row.set_subtitle(&format_folder_subtitle(&key, Some(bytes), p));
+            }
+            if let Some(cb) = cb {
+                cb();
             }
         }
     });
@@ -3792,6 +4165,27 @@ fn insert_before_suffix(before: &impl IsA<gtk::Widget>, anchor: &impl IsA<gtk::W
     }
 }
 
+/// Target argument for `omacloud choose`: pass the full path whenever the directory
+/// exists on disk (or is already tracked in the account) so home folders named after
+/// settings keywords (`settings`, `apps`, `agents`, `shell`, `theme`, `chromium`, `wifi`)
+/// never collide with settings groups; fall back to bare `name` only for uncreated usual folders.
+fn choose_folder_target(name: &str, path: &str, in_account: bool) -> String {
+    if !path.is_empty() && (in_account || std::path::Path::new(path).is_dir()) {
+        path.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// The `gtk::Revealer` inside an `omui::ExpanderRow`, used to defer `du` probes until expanded.
+fn expander_revealer(expander: &ExpanderRow) -> Option<gtk::Revealer> {
+    expander
+        .widget
+        .first_child()
+        .and_then(|content| content.last_child())
+        .and_downcast::<gtk::Revealer>()
+}
+
 /// The folders every Omarchy computer has, in their usual order. They are
 /// the folders' names in home, so they are shown as they are.
 const OMARCHY_FOLDERS: [&str; 6] = ["Desktop", "Documents", "Pictures", "Music", "Videos", "Downloads"];
@@ -3842,14 +4236,16 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
             insert_before_suffix(&open, &switch);
         }
         let resetting = Rc::new(Cell::new(false));
-        let (ui2, name2, resetting2) = (ui.clone(), name.clone(), resetting.clone());
+        let in_account = state != "off";
+        let (ui2, name2, path2, resetting2) = (ui.clone(), name.clone(), path.clone(), resetting.clone());
         switch.connect_state_set(move |sw, want| {
             if resetting2.get() {
                 return glib::Propagation::Stop;
             }
             let name = name2.clone();
+            let target = choose_folder_target(&name, &path2, in_account);
             if want {
-                ui2.act(&["omacloud", "choose", "--", &name, "sync"], &tr("Syncing"));
+                ui2.act(&["omacloud", "choose", "--", &target, "sync"], &tr("Syncing"));
             } else {
                 let ui3 = ui2.clone();
                 let (sw_weak, resetting3) = (sw.downgrade(), resetting2.clone());
@@ -3870,7 +4266,10 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                 dialog.set_close_response("cancel");
                 dialog.connect_response(move |_, id| {
                     if id == "skip" {
-                        ui3.act(&["omacloud", "choose", "--", &name, "off"], &tr("Stopped syncing here"));
+                        ui3.act(
+                            &["omacloud", "choose", "--", &target, "off"],
+                            &tr("Stopped syncing here"),
+                        );
                     } else if id == "remove" {
                         if let Some(sw) = sw_weak.upgrade() {
                             resetting3.set(true);
@@ -3920,18 +4319,38 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
     for r in rows {
         folders_group.add(&folder_row(r).widget);
     }
-    // every other folder of home, a switch each (with folder sizes)
+    // every other folder of home, a switch each (defer `du` scans until expanded)
     let more = array(&folders["more"]);
     if !more.is_empty() {
         let x = ExpanderRow::new(&tr("Add a folder from your home"), "");
+        let mut deferred_sizes: Vec<(Row, String)> = Vec::with_capacity(more.len());
         for f in more {
             let (name, path, ui2) = (text(&f["name"]), text(&f["path"]), ui.clone());
-            let name2 = name.clone();
+            let (name2, path2) = (name.clone(), path.clone());
             let r = switch_row(&name, false, move |_| {
-                ui2.act(&["omacloud", "choose", "--", &name2, "sync"], &tr("Syncing"));
+                let target = choose_folder_target(&name2, &path2, false);
+                ui2.act(&["omacloud", "choose", "--", &target, "sync"], &tr("Syncing"));
             });
-            subtitle_with_size(ui, &r, &path, again);
+            let cached_bytes = ui.sizes.borrow().get(&path).and_then(|(b, _)| *b);
+            r.set_subtitle(&format_folder_subtitle(&path, cached_bytes, 0));
             x.add_row(&r.widget);
+            deferred_sizes.push((r, path));
+        }
+        if let Some(revealer) = expander_revealer(&x) {
+            let ui_weak = Rc::downgrade(ui);
+            revealer.connect_reveal_child_notify(move |rev| {
+                if rev.reveals_child()
+                    && let Some(ui) = ui_weak.upgrade()
+                {
+                    for (r, path) in &deferred_sizes {
+                        subtitle_with_size(&ui, r, path, false);
+                    }
+                }
+            });
+        } else {
+            for (r, path) in &deferred_sizes {
+                subtitle_with_size(ui, r, path, again);
+            }
         }
         folders_group.add(&x.widget);
     }
@@ -3950,7 +4369,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
             let syncing = h["syncing"].as_bool().unwrap_or(false);
             let parent_synced = h["parent_synced"].as_bool().unwrap_or(true);
             if parent_synced {
-                let (ui2, name2) = (ui.clone(), name.clone());
+                let (ui2, name2, path2) = (ui.clone(), name.clone(), path.clone());
                 let (r, sw) = omui::switch_row(&name, "", syncing);
                 if syncing || std::path::Path::new(&path).is_dir() {
                     let open = open_folder_button(ui, &path, &name);
@@ -3963,18 +4382,24 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                     } else {
                         tr("Stopped syncing here")
                     };
-                    ui2.act(&["omacloud", "choose", "--", &name2, word], &toast);
+                    let target = choose_folder_target(&name2, &path2, false);
+                    ui2.act(&["omacloud", "choose", "--", &target, word], &toast);
                     glib::Propagation::Stop
                 });
                 subtitle_with_size(ui, &r, &path, again);
                 other.add(&r.widget);
             } else {
                 let parent = name.split('/').next().unwrap_or("").to_string();
+                let parent_path = std::path::Path::new(&path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let r = row(&name, &tr!("~/{} isn't synced here", parent));
                 let b = button(&tr!("Sync ~/{}", parent), Some("flat"));
-                let (ui2, parent2) = (ui.clone(), parent);
+                let (ui2, parent2, parent_path2) = (ui.clone(), parent, parent_path);
                 b.connect_clicked(move |_| {
-                    ui2.act(&["omacloud", "choose", "--", &parent2, "sync"], &tr("Syncing"));
+                    let target = choose_folder_target(&parent2, &parent_path2, false);
+                    ui2.act(&["omacloud", "choose", "--", &target, "sync"], &tr("Syncing"));
                 });
                 r.add_suffix(&b);
                 other.add(&r.widget);
@@ -4012,13 +4437,18 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
 /// Returns the group and what to add to `omacloud init`.
 type FolderMode = Rc<dyn Fn(bool)>;
 
-fn choose_what_syncs(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, impl Fn() -> Vec<String> + use<>) {
-    let (g, _, args) = choose_what_syncs_inner(ui, folders_on);
+fn choose_what_syncs(ui: &Rc<Ui>, owner: &gtk::Box, folders_on: bool) -> (gtk::Box, impl Fn() -> Vec<String> + use<>) {
+    let (g, _, args) = choose_what_syncs_inner(ui, owner, folders_on);
     (g, args)
 }
 
-fn choose_what_syncs_inner(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, FolderMode, impl Fn() -> Vec<String> + use<>) {
+fn choose_what_syncs_inner(
+    ui: &Rc<Ui>,
+    owner: &gtk::Box,
+    folders_on: bool,
+) -> (gtk::Box, FolderMode, impl Fn() -> Vec<String> + use<>) {
     let g = Rc::new(Group::new(&tr("What to sync"), ""));
+    let widget = g.widget.clone();
     let home = std::env::var("HOME").unwrap_or_default();
     let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
     let dirs = std::fs::read_to_string(format!("{config_home}/user-dirs.dirs")).unwrap_or_default();
@@ -4040,21 +4470,25 @@ fn choose_what_syncs_inner(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, FolderM
             _ => Some(format!("{home}/{name}")),
         }
     };
-    type FolderSwitch = (&'static str, String, gtk::Switch);
+    type FolderSwitch = (&'static str, String, glib::WeakRef<gtk::Switch>);
     let entries: Rc<RefCell<Vec<FolderSwitch>>> = Rc::new(RefCell::new(Vec::new()));
     let free_limit: Rc<Cell<Option<u64>>> = Rc::new(Cell::new((!folders_on).then_some(1_000_000_000u64)));
+    let g_weak = own_with(owner, g.clone());
     let update_total: Rc<dyn Fn()> = {
-        let g = g.clone();
-        let ui = ui.clone();
+        let g_weak = g_weak.clone();
+        let ui_weak = Rc::downgrade(ui);
         let entries = entries.clone();
         let free_limit = free_limit.clone();
         Rc::new(move || {
+            let (Some(g), Some(ui)) = (g_weak.upgrade(), ui_weak.upgrade()) else {
+                return;
+            };
             let sizes = ui.sizes.borrow();
             let total: u64 = entries
                 .borrow()
                 .iter()
-                .filter(|(_, _, sw)| sw.is_active())
-                .filter_map(|(_, path, _)| sizes.get(path).map(|(b, _)| *b))
+                .filter(|(_, _, sw)| sw.upgrade().is_some_and(|s| s.is_active()))
+                .filter_map(|(_, path, _)| sizes.get(path).and_then(|(b, _)| *b))
                 .sum();
             let desc = match (free_limit.get(), total) {
                 (Some(limit), t) if t > limit => tr!(
@@ -4080,7 +4514,7 @@ fn choose_what_syncs_inner(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, FolderM
             continue;
         };
         let (row, switch) = omui::switch_row(name, "", on);
-        entries.borrow_mut().push((name, path.clone(), switch.clone()));
+        entries.borrow_mut().push((name, path.clone(), switch.downgrade()));
         let cb = update_total.clone();
         switch.connect_active_notify(move |_| cb());
         subtitle_with_size_inner(ui, &row, &path, 0, false, Some(update_total.clone()));
@@ -4096,26 +4530,29 @@ fn choose_what_syncs_inner(ui: &Rc<Ui>, folders_on: bool) -> (Rc<Group>, FolderM
         Rc::new(move |paid: bool| {
             free_limit.set((!paid).then_some(1_000_000_000u64));
             for (name, _, sw) in entries.borrow().iter() {
-                let default_on = paid && matches!(*name, "Desktop" | "Documents" | "Pictures");
-                sw.set_active(default_on);
+                if let Some(sw) = sw.upgrade() {
+                    let default_on = paid && matches!(*name, "Desktop" | "Documents" | "Pictures");
+                    sw.set_active(default_on);
+                }
             }
             update_total();
         })
     };
+    let settings_weak = settings.downgrade();
     let args = move || {
         let chosen: Vec<&str> = entries
             .borrow()
             .iter()
-            .filter(|(_, _, r)| r.is_active())
+            .filter(|(_, _, r)| r.upgrade().is_some_and(|s| s.is_active()))
             .map(|(n, _, _)| *n)
             .collect();
         let mut args = vec!["--folders".to_string(), chosen.join(",")];
-        if !settings.is_active() {
+        if settings_weak.upgrade().is_some_and(|s| !s.is_active()) {
             args.push("--no-settings".into());
         }
         args
     };
-    (g, set_folders_on, args)
+    (widget, set_folders_on, args)
 }
 
 fn devices(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
@@ -5033,6 +5470,27 @@ fn show_web_code(ui: &Rc<Ui>) {
     });
 }
 
+/// Expand leading `~/` (or bare `~`) against `home`; when `relative_to_home` is true,
+/// also resolve non-absolute paths against `home` instead of the app's arbitrary CWD.
+fn expand_home_path(raw: &str, home: &str, relative_to_home: bool) -> String {
+    let home = home.trim_end_matches('/');
+    if raw == "~" && !home.is_empty() {
+        return home.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return if home.is_empty() {
+            raw.to_string()
+        } else {
+            format!("{home}/{rest}")
+        };
+    }
+    if relative_to_home && !home.is_empty() && !std::path::Path::new(raw).is_absolute() {
+        let rel = raw.strip_prefix("./").unwrap_or(raw);
+        return format!("{home}/{rel}");
+    }
+    raw.to_string()
+}
+
 /// Version History browser: pick a synced file (or type its path) and restore any earlier version.
 fn show_versions(ui: &Rc<Ui>) {
     let (page, column) = page();
@@ -5051,6 +5509,8 @@ fn show_versions(ui: &Rc<Ui>) {
         &tr("Enter or choose a file inside a synced folder."),
     ));
     column.append(&results.widget);
+    let results_weak = own_with(&column, results);
+    let latest = omui::Latest::for_widget(&column);
 
     let dialog = Dialog::new(Some(""), None);
     dialog.set_heading_translated("Version History");
@@ -5061,45 +5521,50 @@ fn show_versions(ui: &Rc<Ui>) {
     dialog.set_close_response("close");
 
     {
-        let (ui2, entry) = (ui.clone(), path_entry.clone());
+        let (ui2, entry_weak) = (ui.clone(), path_entry.downgrade());
         choose_btn.connect_clicked(move |_| {
             let chooser = gtk::FileDialog::builder().title(tr("Choose a synced file")).build();
-            let entry2 = entry.clone();
+            let entry2 = entry_weak.clone();
             chooser.open(Some(&ui2.window), gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(p) = file.path()
+                    && let Some(entry) = entry2.upgrade()
                 {
-                    entry2.set_text(&short_path(&p.to_string_lossy()));
+                    entry.set_text(&short_path(&p.to_string_lossy()));
                 }
             });
         });
     }
 
     let lookup = {
-        let (ui2, entry, results, home) = (ui.clone(), path_entry.clone(), results.clone(), home);
+        let (ui2, entry_weak, results_weak, latest, home) =
+            (ui.clone(), path_entry.downgrade(), results_weak, latest, home);
         Rc::new(move || {
+            let (Some(entry), Some(results)) = (entry_weak.upgrade(), results_weak.upgrade()) else {
+                return;
+            };
             let raw = entry.text().trim().to_string();
             if raw.is_empty() {
                 ui2.toast(&tr("Enter or choose a file path"));
                 return;
             }
-            let full = if let Some(rest) = raw.strip_prefix("~/") {
-                format!("{home}/{rest}")
-            } else {
-                raw
-            };
+            let full = expand_home_path(&raw, &home, true);
+            let token = latest.next();
             results.set_description(&tr("Looking through your history…"));
-            let (ui3, results2, full2) = (ui2.clone(), results.clone(), full.clone());
+            let (ui3, results_weak2, full2) = (ui2.clone(), results_weak.clone(), full.clone());
             cli_then(
                 &["omacloud", "versions", "--limit", "0", "--", &full],
                 Vec::new(),
                 move |r| {
-                    // Remove any prior version rows
-                    if let Some(lb) =
-                        children(results2.widget.upcast_ref()).find_map(|c| c.downcast::<gtk::ListBox>().ok())
-                    {
-                        omui::clear(&lb);
+                    if token.is_stale() {
+                        return;
                     }
+                    let Some(results2) = results_weak2.upgrade() else {
+                        return;
+                    };
+                    // Remove any prior version rows
+                    omui::clear(&results2.list);
+                    results2.list.set_visible(false);
                     match r {
                         Err(e) => results2.set_description(&e.shown()),
                         Ok(data) => {
@@ -5330,15 +5795,17 @@ fn show_export_dialog(ui: &Rc<Ui>) {
     dialog.set_response_appearance("export", Appearance::Suggested);
     dialog.set_close_response("cancel");
     let ui2 = ui.clone();
+    let home = std::env::var("HOME").unwrap_or_default();
     dialog.connect_response(move |_, id| {
         if id != "export" {
             return;
         }
-        let dest = entry.text().trim().to_string();
-        if dest.is_empty() {
+        let raw = entry.text().trim().to_string();
+        if raw.is_empty() {
             ui2.toast(&tr("Enter a destination folder"));
             return;
         }
+        let dest = expand_home_path(&raw, &home, false);
         let ui3 = ui2.clone();
         run_stoppable_waiting(
             &ui2,
@@ -5359,6 +5826,91 @@ fn show_export_dialog(ui: &Rc<Ui>) {
     dialog.present(&ui.window);
 }
 
+fn bandwidth_options(current: &str) -> (Vec<String>, Vec<String>, u32) {
+    let mut values: Vec<String> = ["", "1MiB", "5MiB", "20MiB", "50MiB"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut labels = vec![
+        tr("Unlimited"),
+        "1 MiB/s".to_string(),
+        "5 MiB/s".to_string(),
+        "20 MiB/s".to_string(),
+        "50 MiB/s".to_string(),
+    ];
+    let cur = current.trim();
+    let normalized = if cur.eq_ignore_ascii_case("none") || cur.eq_ignore_ascii_case("unlimited") {
+        ""
+    } else {
+        cur
+    };
+    let idx = if let Some(pos) = values.iter().position(|v| v.eq_ignore_ascii_case(normalized)) {
+        pos
+    } else {
+        let label = if normalized.to_ascii_lowercase().ends_with("/s") {
+            normalized.to_string()
+        } else if normalized.ends_with(['b', 'B', 'k', 'K', 'm', 'M', 'g', 'G']) {
+            format!("{normalized}/s")
+        } else {
+            normalized.to_string()
+        };
+        values.push(normalized.to_string());
+        labels.push(label);
+        values.len() - 1
+    };
+    (values, labels, idx as u32)
+}
+
+fn battery_options(current: u64) -> (Vec<u8>, Vec<String>, u32) {
+    let mut values: Vec<u8> = vec![0, 10, 20, 30, 50];
+    let mut labels = vec![
+        tr("Never"),
+        "10%".to_string(),
+        "20%".to_string(),
+        "30%".to_string(),
+        "50%".to_string(),
+    ];
+    let idx = if let Some(pos) = values.iter().position(|&v| u64::from(v) == current) {
+        pos
+    } else if let Ok(v) = u8::try_from(current)
+        && v <= 100
+    {
+        values.push(v);
+        labels.push(format!("{v}%"));
+        values.len() - 1
+    } else {
+        2
+    };
+    (values, labels, idx as u32)
+}
+
+fn prefs_save_args(
+    bw_changed: bool,
+    bw_value: &str,
+    bat_changed: bool,
+    bat_value: u8,
+    notify_changed: bool,
+    notify_value: bool,
+) -> Option<Vec<String>> {
+    if !(bw_changed || bat_changed || notify_changed) {
+        return None;
+    }
+    let mut argv = vec!["omacloud".to_string(), "prefs".to_string()];
+    if bw_changed {
+        argv.push("--bandwidth".to_string());
+        argv.push(if bw_value.is_empty() { "none" } else { bw_value }.to_string());
+    }
+    if bat_changed {
+        argv.push("--battery".to_string());
+        argv.push(bat_value.to_string());
+    }
+    if notify_changed {
+        argv.push("--notifications".to_string());
+        argv.push(if notify_value { "on" } else { "off" }.to_string());
+    }
+    Some(argv)
+}
+
 /// Preferences dialog: bandwidth cap, battery pause threshold, notifications, bar widget, and agent skill.
 fn show_preferences(ui: &Rc<Ui>) {
     let status = ui.status.borrow().as_ref().and_then(|r| r.as_ref().ok()).cloned();
@@ -5367,31 +5919,12 @@ fn show_preferences(ui: &Rc<Ui>) {
     };
     let limits = &s["limits"];
     let cur_bw = limits["bandwidth"].as_str().unwrap_or("");
-    let bw_values = ["", "1MiB", "5MiB", "20MiB", "50MiB"];
-    let bw_labels = [
-        tr("Unlimited"),
-        "1 MiB/s".to_string(),
-        "5 MiB/s".to_string(),
-        "20 MiB/s".to_string(),
-        "50 MiB/s".to_string(),
-    ];
+    let (bw_values, bw_labels, bw_idx) = bandwidth_options(cur_bw);
     let bw_refs: Vec<&str> = bw_labels.iter().map(String::as_str).collect();
-    let bw_idx = bw_values
-        .iter()
-        .position(|v| v.eq_ignore_ascii_case(cur_bw))
-        .unwrap_or(0) as u32;
 
     let cur_bat = limits["pause_on_battery_below"].as_u64().unwrap_or(20);
-    let bat_values: [u8; 5] = [0, 10, 20, 30, 50];
-    let bat_labels = [
-        tr("Never"),
-        "10%".to_string(),
-        "20%".to_string(),
-        "30%".to_string(),
-        "50%".to_string(),
-    ];
+    let (bat_values, bat_labels, bat_idx) = battery_options(cur_bat);
     let bat_refs: Vec<&str> = bat_labels.iter().map(String::as_str).collect();
-    let bat_idx = bat_values.iter().position(|&v| u64::from(v) == cur_bat).unwrap_or(2) as u32;
 
     let cur_notify = limits["notifications"].as_bool().unwrap_or(true);
     let cur_bar = limits["bar"].as_bool().unwrap_or(false);
@@ -5492,27 +6025,24 @@ fn show_preferences(ui: &Rc<Ui>) {
         if id != "save" {
             return;
         }
-        let bw = bw_values.get(bw_drop.selected() as usize).copied().unwrap_or("");
-        let bw_arg = if bw.is_empty() { "none" } else { bw };
-        let bat = bat_values
-            .get(bat_drop.selected() as usize)
-            .copied()
-            .unwrap_or(20)
-            .to_string();
-        let notify = if notify_sw.is_active() { "on" } else { "off" };
-        ui2.act(
-            &[
-                "omacloud",
-                "prefs",
-                "--bandwidth",
-                bw_arg,
-                "--battery",
-                &bat,
-                "--notifications",
-                notify,
-            ],
-            &tr("Preferences saved"),
-        );
+        let bw_sel = bw_drop.selected();
+        let bat_sel = bat_drop.selected();
+        let bw = bw_values.get(bw_sel as usize).map(String::as_str).unwrap_or("");
+        let bat = bat_values.get(bat_sel as usize).copied().unwrap_or(20);
+        let notify = notify_sw.is_active();
+        let Some(argv) = prefs_save_args(
+            bw_sel != bw_idx,
+            bw,
+            bat_sel != bat_idx,
+            bat,
+            notify != cur_notify,
+            notify,
+        ) else {
+            ui2.toast(&tr("Preferences saved"));
+            return;
+        };
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        ui2.act(&argv_refs, &tr("Preferences saved"));
     });
     dialog.present(&ui.window);
 }
@@ -6179,24 +6709,317 @@ mod tests {
         let bin2 = bin_str.clone();
         let start = Instant::now();
         let handle = std::thread::spawn(move || super::cli_json(&[bin2, "slow".into()], &[], Some(s2)));
-        while stoppable.pid.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        while stoppable.pid() == 0 {
             assert!(start.elapsed() < Duration::from_secs(2), "child never recorded pid");
             std::thread::sleep(Duration::from_millis(10));
         }
         stoppable.stop();
         assert!(handle.join().unwrap().is_err());
         assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
-        assert_eq!(stoppable.pid.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(stoppable.pid(), 0);
 
-        // Pre-spawn cancellation still terminates the child immediately after `spawn()`.
+        // Pre-spawn cancellation returns immediately without leaving a running child or pid.
         let pre = std::sync::Arc::new(super::Stoppable::default());
         pre.stop();
         let start = Instant::now();
         assert!(super::cli_json(&[bin_str, "slow".into()], &[], Some(pre.clone())).is_err());
         assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
-        assert_eq!(pre.pid.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(pre.pid(), 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `Stoppable` across `cli_tty`, post-spawn `attach()` after early cancel, and
+    /// `disarm_before_wait()` clearing `pid` to `0` prior to `child.wait()`.
+    #[test]
+    fn stoppable_cancels_cli_tty_and_disarms_before_wait() {
+        let dir = std::env::temp_dir().join(format!("omacloud-app-stop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("stand-in-tty-slow");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 15\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_str = bin.to_string_lossy().into_owned();
+
+        // Active cancellation stops a `cli_tty` child promptly and clears `pid`.
+        let stoppable = std::sync::Arc::new(super::Stoppable::default());
+        let s2 = stoppable.clone();
+        let bin2 = bin_str.clone();
+        let start = Instant::now();
+        let handle = std::thread::spawn(move || super::cli_tty(&[bin2], &[], Some(s2)));
+        while stoppable.pid() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2), "tty child never recorded pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stoppable.stop();
+        assert!(handle.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
+        assert_eq!(stoppable.pid(), 0);
+
+        // Pre-spawn cancellation on `cli_tty` returns immediately with `pid == 0`.
+        let pre = std::sync::Arc::new(super::Stoppable::default());
+        pre.stop();
+        let start = Instant::now();
+        assert!(super::cli_tty(std::slice::from_ref(&bin_str), &[], Some(pre.clone())).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(pre.pid(), 0);
+
+        // Cancel arriving between `spawn()` and `attach()` still terminates the child,
+        // and `disarm_before_wait()` zeroes `pid` before reaping via `child.wait()`.
+        let race = super::Stoppable::default();
+        race.stop();
+        let mut child = std::process::Command::new(&bin_str).spawn().unwrap();
+        race.attach(child.id());
+        race.disarm_before_wait();
+        assert_eq!(race.pid(), 0);
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_gate_and_bar_updates_handle_fast_syncs_races_and_stopped_state() {
+        let mut cur = serde_json::json!({
+            "daemon": true,
+            "daemon_says": { "state": "syncing", "text": "syncing", "at": 100 }
+        });
+        // Live progress tick patches in place without triggering a full status refresh.
+        let (patched, need_full) = super::apply_bar_update(
+            &mut cur,
+            serde_json::json!({
+                "state": "syncing",
+                "text": "syncing",
+                "at": 101,
+                "progress": { "phase": "pushing", "bytes_done": 10, "bytes_total": 100 }
+            }),
+        );
+        assert!(patched);
+        assert!(!need_full);
+        assert_eq!(cur["daemon"], serde_json::json!(true));
+
+        // Clean daemon stop marks `daemon: false` immediately and schedules full refresh.
+        let (patched, need_full) = super::apply_bar_update(
+            &mut cur,
+            serde_json::json!({ "state": "stopped", "text": "not running", "at": 102 }),
+        );
+        assert!(patched);
+        assert!(need_full);
+        assert_eq!(cur["daemon"], serde_json::json!(false));
+
+        // Sticky stop also marks `daemon: false`.
+        cur["daemon"] = serde_json::json!(true);
+        let (patched, need_full) = super::apply_bar_update(
+            &mut cur,
+            serde_json::json!({
+                "state": "attention",
+                "text": "stopped: verification failed",
+                "sticky": true,
+                "at": 103
+            }),
+        );
+        assert!(patched);
+        assert!(need_full);
+        assert_eq!(cur["daemon"], serde_json::json!(false));
+
+        // RefreshGate: fast (<5s) transition is deferred until cooldown, never dropped.
+        let t0 = Instant::now();
+        let mut gate = super::RefreshGate::new(Duration::from_secs(5));
+        assert_eq!(gate.on_bar_state_changed(t0), super::RefreshPlan::Now);
+        gate.on_start_status(t0);
+        assert_eq!(
+            gate.on_status_done(t0 + Duration::from_millis(200)),
+            (false, super::RefreshPlan::Defer)
+        );
+        let plan = gate.on_bar_state_changed(t0 + Duration::from_secs(2));
+        assert_eq!(plan, super::RefreshPlan::After(Duration::from_secs(3)));
+        // Duplicate transition while timer is armed doesn't stack timers.
+        assert_eq!(
+            gate.on_bar_state_changed(t0 + Duration::from_secs(3)),
+            super::RefreshPlan::Defer
+        );
+        assert_eq!(
+            gate.on_timer_fired(t0 + Duration::from_secs(5)),
+            super::RefreshPlan::Now
+        );
+
+        // RefreshGate: transition arriving while `ask_status` is in flight flags `stale_bar`
+        // and immediately flushes a follow-up status on completion.
+        let t1 = t0 + Duration::from_secs(10);
+        gate.on_start_status(t1);
+        assert_eq!(
+            gate.on_bar_state_changed(t1 + Duration::from_millis(100)),
+            super::RefreshPlan::Defer
+        );
+        assert_eq!(
+            gate.on_status_done(t1 + Duration::from_millis(250)),
+            (true, super::RefreshPlan::Now)
+        );
+
+        // Window focus quiet refresh respects cooldown without arming a spurious timer.
+        gate.on_start_status(t1 + Duration::from_millis(250));
+        assert_eq!(
+            gate.on_status_done(t1 + Duration::from_millis(300)),
+            (false, super::RefreshPlan::Defer)
+        );
+        assert_eq!(
+            gate.on_quiet_request(t1 + Duration::from_secs(2)),
+            super::RefreshPlan::Defer
+        );
+        assert_eq!(
+            gate.on_quiet_request(t1 + Duration::from_secs(6)),
+            super::RefreshPlan::Now
+        );
+    }
+
+    #[test]
+    fn size_pool_bounds_concurrency_and_probes_dirs() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (a2, p2) = (active.clone(), peak.clone());
+        let pool = super::SizePool::with_probe(2, move |path| {
+            let cur = a2.fetch_add(1, Ordering::SeqCst) + 1;
+            p2.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            a2.fetch_sub(1, Ordering::SeqCst);
+            path.parse::<u64>().ok()
+        });
+        let rxs: Vec<_> = ["10", "20", "bad", "40", "50", "60"]
+            .into_iter()
+            .map(|p| pool.probe(p.to_string()))
+            .collect();
+        let results: Vec<Option<u64>> = rxs.into_iter().map(|rx| rx.recv_blocking().flatten()).collect();
+        assert_eq!(results, vec![Some(10), Some(20), None, Some(40), Some(50), Some(60)]);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "peak concurrency was {}",
+            peak.load(Ordering::SeqCst)
+        );
+
+        // Real directory probe returns Some; missing path returns None.
+        let dir = std::env::temp_dir().join(format!("omacloud-app-du-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        assert!(super::probe_dir_size(&dir.to_string_lossy()).is_some_and(|n| n >= 5));
+        assert!(super::probe_dir_size(&dir.join("missing").to_string_lossy()).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn choose_folder_target_avoids_settings_keyword_collisions() {
+        let dir = std::env::temp_dir().join(format!("omacloud-app-choose-test-{}", std::process::id()));
+        for kw in ["settings", "apps", "agents", "shell", "theme", "chromium", "wifi"] {
+            let p = dir.join(kw);
+            std::fs::create_dir_all(&p).unwrap();
+            let p_str = p.to_string_lossy().into_owned();
+            assert_eq!(super::choose_folder_target(kw, &p_str, false), p_str);
+        }
+        // Uncreated usual folder falls back to bare name; already-tracked folder keeps full path.
+        let missing = dir.join("Videos").to_string_lossy().into_owned();
+        assert_eq!(super::choose_folder_target("Videos", &missing, false), "Videos");
+        let skipped_kw = dir.join("skipped-apps").to_string_lossy().into_owned();
+        assert_eq!(super::choose_folder_target("apps", &skipped_kw, true), skipped_kw);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_home_path_handles_tilde_relative_and_absolute() {
+        assert_eq!(
+            super::expand_home_path("~/Documents/a.pdf", "/home/alice", true),
+            "/home/alice/Documents/a.pdf"
+        );
+        assert_eq!(
+            super::expand_home_path("Documents/a.pdf", "/home/alice/", true),
+            "/home/alice/Documents/a.pdf"
+        );
+        assert_eq!(
+            super::expand_home_path("./Documents/a.pdf", "/home/alice", true),
+            "/home/alice/Documents/a.pdf"
+        );
+        assert_eq!(
+            super::expand_home_path("/var/tmp/a.pdf", "/home/alice", true),
+            "/var/tmp/a.pdf"
+        );
+        assert_eq!(
+            super::expand_home_path("~/backup/repo", "/home/alice", false),
+            "/home/alice/backup/repo"
+        );
+        assert_eq!(super::expand_home_path("~", "/home/alice", false), "/home/alice");
+        assert_eq!(
+            super::expand_home_path("/run/media/usb/backup", "/home/alice", false),
+            "/run/media/usb/backup"
+        );
+    }
+
+    #[test]
+    fn preferences_preserve_custom_cli_values_and_send_only_changed_flags() {
+        english();
+        let (vals, labels, idx) = super::bandwidth_options("10MiB");
+        assert_eq!(idx, 5);
+        assert_eq!(vals[5], "10MiB");
+        assert_eq!(labels[5], "10MiB/s");
+
+        let (vals_preset, _, idx_preset) = super::bandwidth_options("5mib");
+        assert_eq!(vals_preset.len(), 5);
+        assert_eq!(idx_preset, 2);
+
+        let (_, _, idx_none) = super::bandwidth_options("none");
+        assert_eq!(idx_none, 0);
+
+        let (bvals, blabels, bidx) = super::battery_options(15);
+        assert_eq!(bidx, 5);
+        assert_eq!(bvals[5], 15);
+        assert_eq!(blabels[5], "15%");
+
+        let (bvals_p, _, bidx_p) = super::battery_options(20);
+        assert_eq!(bvals_p.len(), 5);
+        assert_eq!(bidx_p, 2);
+
+        // No changes -> None (no CLI clobber).
+        assert_eq!(super::prefs_save_args(false, "10MiB", false, 15, false, true), None);
+        // Only notifications changed -> custom bandwidth and battery are not sent.
+        assert_eq!(
+            super::prefs_save_args(false, "10MiB", false, 15, true, false),
+            Some(vec![
+                "omacloud".into(),
+                "prefs".into(),
+                "--notifications".into(),
+                "off".into(),
+            ])
+        );
+        // Clearing bandwidth sends `--bandwidth none`.
+        assert_eq!(
+            super::prefs_save_args(true, "", true, 30, false, true),
+            Some(vec![
+                "omacloud".into(),
+                "prefs".into(),
+                "--bandwidth".into(),
+                "none".into(),
+                "--battery".into(),
+                "30".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_checkout_url_detects_checkout_and_empty_manage_url() {
+        assert_eq!(
+            super::plan_checkout_url(&serde_json::json!({"url": "https://omacloud.computer/subscribe/abc"})),
+            Some("https://omacloud.computer/subscribe/abc")
+        );
+        assert_eq!(
+            super::plan_checkout_url(&serde_json::json!({"plan": "500gb", "changed": true})),
+            None
+        );
+        assert_eq!(super::plan_checkout_url(&serde_json::json!({"url": "   "})), None);
+        assert_eq!(
+            super::plan_checkout_url(&serde_json::json!({"active": false, "status": "none"})),
+            None
+        );
     }
 
     /// README.md's table of shortcuts lists every key the app takes, and so
@@ -6336,6 +7159,15 @@ mod tests {
         );
         assert_eq!(super::settings_key(&base), super::settings_key(&new_device));
         assert_eq!(super::secrets_key(&base), super::secrets_key(&new_device));
+
+        // Transitioning between non-hosted and hosted storage invalidates `devices_key` so
+        // Devices updates `StorageKind::Hosted`, while quota usage ticks do not.
+        let mut hosted = base.clone();
+        hosted["storage"] = serde_json::json!({ "used": 100, "quota": 1_000_000_000, "plan": "free" });
+        assert_ne!(super::devices_key(&base), super::devices_key(&hosted));
+        let mut hosted_used = hosted.clone();
+        hosted_used["storage"]["used"] = serde_json::json!(200);
+        assert_eq!(super::devices_key(&hosted), super::devices_key(&hosted_used));
 
         // 30s bar heartbeats (`at`) and live `progress` ticks do not invalidate `overview_key`.
         let mut heartbeat = base.clone();
