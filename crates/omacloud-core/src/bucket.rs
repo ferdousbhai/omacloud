@@ -118,11 +118,12 @@ impl Links {
     }
 
     /// Where a browser reads the link named `name` without the key, for
-    /// `valid` and no longer: an address the storage signs.
+    /// `valid` and no longer: an address the storage signs (or, on Dropbox, a
+    /// temporary link that lasts until the file is removed).
     ///
     /// # Errors
     ///
-    /// If this storage can't sign one.
+    /// If this storage can't make one.
     pub fn address(&self, name: &str, valid: Duration) -> Result<String> {
         self.store
             .presign_read(name, valid)

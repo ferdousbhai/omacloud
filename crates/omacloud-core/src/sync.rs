@@ -627,6 +627,7 @@ impl RescanCtx<'_> {
                         m.is_file()
                             && b.size == m.len()
                             && m.modified().ok().and_then(|t| Timestamp::try_from(t).ok()) == b.mtime
+                            && b.mode.is_none_or(|bm| (bm & 0o777) == (m.mode() & 0o777))
                     })
                 } else {
                     false
@@ -2535,9 +2536,19 @@ impl Engine {
     /// for a held setting conflict (`rel` relative to home).
     #[must_use]
     pub fn held_diff(&self, rel: &Path) -> Option<String> {
-        let key = Path::new(settings::PREFIX).join(rel);
-        let parked = self.state.held.get(&key)?;
-        let local_path = self.folder.join(rel);
+        let own = self.setting_path(rel);
+        let tree_path = if self.state.held.contains_key(&own) {
+            own
+        } else {
+            let shared = Path::new(SETTINGS).join(rel);
+            if self.state.held.contains_key(&shared) {
+                shared
+            } else {
+                self.own_machine().join(rel)
+            }
+        };
+        let parked = self.state.held.get(&tree_path)?;
+        let local_path = self.local(&tree_path)?;
         let read_capped = |p: &Path| -> Option<String> {
             let bytes = fs::read(p).ok()?;
             if bytes.len() > 64 * 1024 || bytes.contains(&0) {
@@ -4673,9 +4684,12 @@ impl Engine {
                 {
                     continue;
                 }
-                let matched_base = cache
-                    .lookup(&path)
-                    .is_some_and(|b| b.is_file() && b.size == meta.len() && b.mtime == Some(mtime));
+                let matched_base = cache.lookup(&path).is_some_and(|b| {
+                    b.is_file()
+                        && b.size == meta.len()
+                        && b.mtime == Some(mtime)
+                        && b.mode.is_none_or(|bm| (bm & 0o777) == (meta.mode() & 0o777))
+                });
                 if matched_base {
                     let need_check = self.state.racy.contains(&path)
                         || (!rejoining.is_empty() && rejoining.iter().any(|n| path.starts_with(n)));
@@ -6007,7 +6021,10 @@ fn changed_since(path: &Path, base: Option<&Node>) -> bool {
             || fs::read_link(path).map_or(true, |t| t.as_path() != b.node_type.to_link())
     } else if m.is_file() {
         let mtime = m.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
-        !(b.is_file() && b.meta.size == m.len() && b.meta.mtime == mtime)
+        !(b.is_file()
+            && b.meta.size == m.len()
+            && b.meta.mtime == mtime
+            && b.meta.mode.is_none_or(|bm| (bm & 0o777) == (m.mode() & 0o777)))
     } else {
         !(m.is_dir() && b.is_dir())
     }
@@ -7093,5 +7110,26 @@ mod tests {
         assert!(diff.contains("+ B\n"));
         assert!(diff.ends_with("+ d"));
         assert_eq!(unified_diff("same\n", "same\n"), "Files are identical.");
+    }
+
+    #[test]
+    fn changed_since_detects_mode_only_chmod() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("run.sh");
+        fs::write(&path, "#!/bin/sh\necho hi\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let meta = fs::symlink_metadata(&path)?;
+        let mtime = Timestamp::try_from(meta.modified()?)?;
+        let base = Node::new_node(OsStr::new("run.sh"), NodeType::File, node_meta(&meta, mtime));
+        assert!(!changed_since(&path, Some(&base)));
+
+        // chmod +x leaves size and mtime unchanged, but changes mode.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        assert!(changed_since(&path, Some(&base)));
+
+        // Restoring original mode makes it unchanged again.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(!changed_since(&path, Some(&base)));
+        Ok(())
     }
 }

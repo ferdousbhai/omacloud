@@ -159,7 +159,8 @@ pub trait ObjectStore: Send + Sync + std::fmt::Debug {
     /// List objects under `dir` (relative to root).
     fn list(&self, dir: &str, recursive: bool, start_after: Option<&str>) -> Result<Vec<ListEntry>, StorageError>;
 
-    /// Create a presigned GET URL valid for `valid` (S3 only).
+    /// Create a temporary read URL usable by a browser without credentials
+    /// (S3 presigned GET valid for `valid`, or Dropbox temporary link).
     fn presign_read(&self, path: &str, valid: Duration) -> Result<String, StorageError>;
 }
 

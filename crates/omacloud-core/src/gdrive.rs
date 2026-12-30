@@ -281,6 +281,8 @@ pub(crate) struct GdriveClient {
     create_dir_lock: Arc<Mutex<()>>,
     /// `(parent_folder_id, file_name)` -> Drive file ID.
     files: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// Pool of pre-generated Drive file IDs for deduplicated `write_bytes` retries.
+    next_ids: Arc<Mutex<Vec<String>>>,
 }
 
 impl GdriveClient {
@@ -329,6 +331,7 @@ impl GdriveClient {
             folders: folder_cache(&folder_key),
             create_dir_lock: Arc::new(Mutex::new(())),
             files: Arc::new(Mutex::new(HashMap::new())),
+            next_ids: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -862,6 +865,21 @@ impl GdriveClient {
         Ok(generated.ids)
     }
 
+    /// Take one pre-generated Drive file ID from the pool, refilling in batches
+    /// so retried repository uploads reuse the same ID instead of creating duplicates.
+    pub(crate) fn take_generated_id(&self) -> Result<String, GdriveError> {
+        if let Some(id) = self.next_ids.lock().unwrap().pop() {
+            return Ok(id);
+        }
+        let mut fresh = self.generate_ids(20)?;
+        let id = fresh.pop().ok_or_else(|| GdriveError::Api {
+            status: 200,
+            body: "generateIds returned no IDs".into(),
+        })?;
+        self.next_ids.lock().unwrap().extend(fresh);
+        Ok(id)
+    }
+
     /// Create a file. When `id` is `Some(...)` and `retry_transient` is `false`,
     /// this is a create-only write: Google Drive enforces uniqueness on `id` and
     /// returns `GdriveError::Conflict` (409) if another device took it first.
@@ -984,6 +1002,14 @@ impl GdriveClient {
             Err(GdriveError::NotFound(_)) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    fn cache_file_id(&self, parent_id: &str, name: &str, file_id: &str) {
+        _ = self
+            .files
+            .lock()
+            .unwrap()
+            .insert((parent_id.to_string(), name.to_string()), file_id.to_string());
     }
 
     fn cached_file_id(&self, parent_ids: &[String], name: &str) -> Option<String> {
@@ -1229,11 +1255,35 @@ impl WriteBackend for GdriveBackend {
                 return Ok(());
             }
         }
-        _ = self
+        let file_id = self
             .client
-            .create_file(&parent_id, &name, None, None, &bytes, true)
-            .map_err(|e| backend_err("Writing file to Google Drive failed.", e))?;
-        Ok(())
+            .take_generated_id()
+            .map_err(|e| backend_err("Generating file ID in Google Drive failed.", e))?;
+        match self
+            .client
+            .create_file(&parent_id, &name, Some(&file_id), None, &bytes, true)
+        {
+            Ok(_) => Ok(()),
+            // A retry after a post-commit disconnect gets 409 on our private
+            // pre-generated ID: verify the committed object and avoid a duplicate.
+            Err(GdriveError::Conflict(body)) => {
+                let meta = self
+                    .client
+                    .get_metadata(&file_id)
+                    .map_err(|e| backend_err("Verifying retried upload in Google Drive failed.", e))?;
+                let committed_len = meta.size.as_deref().and_then(|s| s.parse::<usize>().ok());
+                if !meta.trashed && committed_len == Some(bytes.len()) {
+                    self.client.cache_file_id(&parent_id, &name, &file_id);
+                    Ok(())
+                } else {
+                    Err(backend_err(
+                        "Writing file to Google Drive failed.",
+                        GdriveError::Conflict(body),
+                    ))
+                }
+            }
+            Err(e) => Err(backend_err("Writing file to Google Drive failed.", e)),
+        }
     }
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
@@ -1246,21 +1296,25 @@ impl WriteBackend for GdriveBackend {
         else {
             return Ok(());
         };
-        if let Some(cached_id) = self.client.cached_file_id(&parent_ids, &name) {
-            self.client.evict_file_id(&parent_ids, &name);
-            self.client
-                .delete_file(&cached_id)
-                .map_err(|e| backend_err("Deleting file in Google Drive failed.", e))?;
-            return Ok(());
-        }
+        let cached = self.client.cached_file_id(&parent_ids, &name);
         let found = self
             .client
             .find_files(&parent_ids, &name, false)
             .map_err(|e| backend_err("Finding file to delete in Google Drive failed.", e))?;
         self.client.evict_file_id(&parent_ids, &name);
+        let mut deleted = HashSet::new();
         for file in found {
+            if deleted.insert(file.id.clone()) {
+                self.client
+                    .delete_file(&file.id)
+                    .map_err(|e| backend_err("Deleting file in Google Drive failed.", e))?;
+            }
+        }
+        if let Some(cached_id) = cached
+            && deleted.insert(cached_id.clone())
+        {
             self.client
-                .delete_file(&file.id)
+                .delete_file(&cached_id)
                 .map_err(|e| backend_err("Deleting file in Google Drive failed.", e))?;
         }
         Ok(())
@@ -2179,5 +2233,186 @@ mod tests {
             "unexpected err: {err}"
         );
         h.join().unwrap();
+    }
+
+    fn test_backend(api_url: &str, root: &str, retries: &str) -> GdriveBackend {
+        let mut opts = BTreeMap::new();
+        opts.insert("client_id".into(), "cid".into());
+        opts.insert("refresh_token".into(), format!("rt-{api_url}"));
+        opts.insert("api_url".into(), api_url.into());
+        opts.insert("token_url".into(), format!("{api_url}/token"));
+        opts.insert("root".into(), root.into());
+        opts.insert("retry".into(), retries.into());
+        let backend = GdriveBackend::new(&opts).unwrap();
+        *token_slot(&backend.client.token_key()).lock().unwrap() = Some(CachedToken {
+            access: "tok".into(),
+            until: Instant::now() + Duration::from_secs(300),
+        });
+        backend
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        let mut cl = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                cl = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; cl];
+        if cl > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        (method, path, body)
+    }
+
+    fn send_json(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        use std::io::Write;
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn gdrive_backend_remove_deletes_all_duplicate_ids_even_when_cached() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id: Id = "ab".repeat(32).parse().unwrap();
+        let name = id.to_hex().to_string();
+        let name_srv = name.clone();
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_srv = Arc::clone(&deleted);
+
+        let handle = std::thread::spawn(move || {
+            // 1. find_files returns two duplicate file IDs for the same snapshot name.
+            // 2-3. DELETE is called for BOTH file IDs.
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (method, path, _) = read_http_request(&mut stream);
+                if method == "GET" && path.starts_with("/drive/v3/files?") {
+                    let body = serde_json::json!({
+                        "files": [
+                            {"id": "dup-1", "name": name_srv, "parents": ["snaps-folder"]},
+                            {"id": "dup-2", "name": name_srv, "parents": ["snaps-folder"]}
+                        ]
+                    })
+                    .to_string();
+                    send_json(&mut stream, "200 OK", &body);
+                } else if method == "DELETE" && path.starts_with("/drive/v3/files/") {
+                    let fid = path.trim_start_matches("/drive/v3/files/").to_string();
+                    deleted_srv.lock().unwrap().push(fid);
+                    send_json(&mut stream, "204 No Content", "");
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                }
+            }
+        });
+
+        let backend = test_backend(&format!("http://{addr}"), "/Repo", "off");
+        // Pre-populate folder and file caches (simulating a cached single ID after list/write).
+        backend
+            .client
+            .folders
+            .lock()
+            .unwrap()
+            .insert("Repo/snapshots".into(), vec!["snaps-folder".into()]);
+        backend.client.cache_file_id("snaps-folder", &name, "dup-1");
+
+        backend.remove(FileType::Snapshot, &id, false).unwrap();
+        handle.join().unwrap();
+
+        let got = deleted.lock().unwrap().clone();
+        assert_eq!(got, vec!["dup-1".to_string(), "dup-2".to_string()]);
+        assert!(backend.client.cached_file_id(&["snaps-folder".into()], &name).is_none());
+    }
+
+    #[test]
+    fn gdrive_backend_write_bytes_uses_pregenerated_id_and_handles_retry_conflict() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id: Id = "cd".repeat(32).parse().unwrap();
+        let name = id.to_hex().to_string();
+        let payload = b"encrypted-snapshot-bytes".to_vec();
+        let payload_len = payload.len();
+        let seen_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_ids_srv = Arc::clone(&seen_ids);
+
+        let handle = std::thread::spawn(move || {
+            // 1. GET /drive/v3/files/generateIds -> return pre-generated IDs
+            // 2. First POST /upload/drive/v3/files -> commits "gen-1" on Drive, answers 503
+            // 3. Retried POST /upload/drive/v3/files -> same "gen-1", answers 409 Conflict
+            // 4. GET /drive/v3/files/gen-1 -> confirms committed size & not trashed
+            let mut upload_attempt = 0usize;
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (method, path, body) = read_http_request(&mut stream);
+                if method == "GET" && path.starts_with("/drive/v3/files/generateIds") {
+                    let ids: Vec<String> = (1..=20).rev().map(|n| format!("gen-{n}")).collect();
+                    send_json(&mut stream, "200 OK", &serde_json::json!({ "ids": ids }).to_string());
+                } else if method == "POST" && path.starts_with("/upload/drive/v3/files") {
+                    upload_attempt += 1;
+                    let text = String::from_utf8_lossy(&body);
+                    let id_start = text.find("\"id\":\"").expect("pre-generated id in metadata") + 6;
+                    let id_end = text[id_start..].find('"').unwrap() + id_start;
+                    seen_ids_srv.lock().unwrap().push(text[id_start..id_end].to_string());
+                    if upload_attempt == 1 {
+                        send_json(&mut stream, "503 Service Unavailable", r#"{"error":{"code":503}}"#);
+                    } else {
+                        send_json(
+                            &mut stream,
+                            "409 Conflict",
+                            r#"{"error":{"code":409,"message":"A file already exists with the provided ID."}}"#,
+                        );
+                    }
+                } else if method == "GET" && path.starts_with("/drive/v3/files/gen-1") {
+                    let meta = serde_json::json!({
+                        "id": "gen-1",
+                        "name": name,
+                        "size": payload_len.to_string(),
+                        "trashed": false
+                    })
+                    .to_string();
+                    send_json(&mut stream, "200 OK", &meta);
+                } else {
+                    panic!("unexpected request: {method} {path}");
+                }
+            }
+        });
+
+        let backend = test_backend(&format!("http://{addr}"), "/Repo", "2");
+        backend
+            .client
+            .folders
+            .lock()
+            .unwrap()
+            .insert("Repo/snapshots".into(), vec!["snaps-folder".into()]);
+
+        backend
+            .write_bytes(FileType::Snapshot, &id, false, Bytes::from(payload).into())
+            .unwrap();
+        handle.join().unwrap();
+
+        let ids = seen_ids.lock().unwrap().clone();
+        assert_eq!(ids, vec!["gen-1".to_string(), "gen-1".to_string()]);
+        assert_eq!(
+            backend.client.cached_file_id(&["snaps-folder".into()], &id.to_hex()),
+            Some("gen-1".into())
+        );
     }
 }

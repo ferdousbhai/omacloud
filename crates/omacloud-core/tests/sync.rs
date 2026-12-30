@@ -4995,3 +4995,91 @@ fn aborted_rotate_resumes_from_pending_epoch_without_wedging() -> Result<()> {
     assert_eq!(a_mem2.rotate()?.epoch, 3);
     Ok(())
 }
+
+/// MED-3: POSIX mode-only (`chmod`) changes leave size and mtime unchanged,
+/// yet must be detected by both `notice()` (cache path) and `rescan()` and
+/// propagate to other peers.
+#[test]
+fn chmod_mode_only_changes_propagate_via_notice_and_rescan() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    let rel = write(&da, "tool.sh", "#!/bin/sh\necho ok\n");
+    let script_a = da.join(&rel);
+    fs::set_permissions(&script_a, fs::Permissions::from_mode(0o644))?;
+    a.sync()?;
+    b.sync()?;
+    let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_of(&db.join(&rel)), 0o644);
+
+    // 1. Live watcher `notice()` path (`local_changes_from_cache`): chmod 0755 without altering mtime.
+    let mtime_before = fs::metadata(&script_a)?.modified()?;
+    fs::set_permissions(&script_a, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(fs::metadata(&script_a)?.modified()?, mtime_before);
+    a.notice([rel.clone()]);
+    let st = a.sync()?;
+    assert_eq!(st.pushed, 1, "notice chmod should push");
+    b.sync()?;
+    assert_eq!(mode_of(&db.join(&rel)), 0o755);
+
+    // 2. Full `request_rescan()` path (`RescanCtx::rescan_dir`): chmod 0600 without calling `notice()`.
+    fs::set_permissions(&script_a, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(fs::metadata(&script_a)?.modified()?, mtime_before);
+    a.request_rescan();
+    let st = a.sync()?;
+    assert_eq!(st.pushed, 1, "rescan chmod should push");
+    b.sync()?;
+    assert_eq!(mode_of(&db.join(&rel)), 0o600);
+    Ok(())
+}
+
+/// MED-4: `Engine::held_diff` resolves settings from `settings.home` (even in
+/// single-folder sync mode where `folder != home`) and finds both shared and
+/// machine-own held setting conflicts.
+#[test]
+fn held_diff_works_in_single_folder_mode_and_for_machine_own_conflicts() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (ha, hb) = (w.home("a"), w.home("b"));
+    assert_ne!(w.dir("b"), hb, "single-folder mode has folder != home");
+
+    // 1. Shared setting conflict in single-folder mode.
+    let bindings = ".config/hypr/bindings.lua";
+    write(&ha, bindings, "bind 1\n");
+    let (mut a, mut b) = (w.engine_with_settings("a")?, w.engine_with_settings("b")?);
+    a.sync()?;
+    b.sync()?;
+
+    write(&ha, bindings, "bind a\n");
+    write(&hb, bindings, "bind b\n");
+    a.notice([ha.join(bindings)]);
+    b.notice([hb.join(bindings)]);
+    a.sync()?;
+    assert_eq!(b.sync()?.conflicts, 1);
+    let shared_diff = b
+        .held_diff(Path::new(bindings))
+        .expect("shared setting held_diff must resolve from settings.home");
+    assert!(shared_diff.contains("- bind b"), "{shared_diff}");
+    assert!(shared_diff.contains("+ bind a"), "{shared_diff}");
+
+    // 2. Machine-own setting conflict (keyed under `.omacloud/machines/<device>/...`).
+    let w2 = World::new(&["a", "b"])?;
+    let hb2 = w2.home("b");
+    let monitors = ".config/hypr/monitors.lua";
+    let manifest = format!("machine {monitors}\n");
+    write(&hb2, monitors, "monitor old\n");
+    w2.engine_with_manifest("b", &manifest)?.sync()?;
+
+    fs::remove_file(w2.tmp.path().join("b.state.json"))?;
+    write(&hb2, monitors, "monitor local\n");
+    let mut b2 = w2.engine_with_manifest("b", &manifest)?;
+    b2.sync()?;
+    assert_eq!(b2.settings_status().held, [PathBuf::from(monitors)]);
+    let own_diff = b2
+        .held_diff(Path::new(monitors))
+        .expect("machine-own setting held_diff must resolve via setting_path");
+    assert!(own_diff.contains("- monitor local"), "{own_diff}");
+    assert!(own_diff.contains("+ monitor old"), "{own_diff}");
+    Ok(())
+}

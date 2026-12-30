@@ -66,12 +66,108 @@ const PI_LOCAL: &[&str] = &["lastChangelogVersion", "deviceId"];
 /// Where Claude Code's and Gemini's settings keep their hooks.
 const HOOKS: &str = "hooks";
 
+/// JSON keys that hold a hook handler's shell command.
+const COMMAND_KEYS: &[&str] = &["command", "bash"];
+
 /// What a hook runs, if `v` is a hook's handler: its command, as the
 /// agents spell it.
 fn command(v: &Value) -> Option<&str> {
-    ["command", "bash"]
-        .iter()
-        .find_map(|k| v.get(*k).and_then(Value::as_str))
+    COMMAND_KEYS.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
+}
+
+fn is_hook_delim(c: char) -> bool {
+    c.is_whitespace() || "'\"`;|&<>()=".contains(c)
+}
+
+/// Shell-safe path characters that need no quotes after `~/`.
+fn is_unquoted_path_safe(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| !c.is_whitespace() && !"'\"`;|&<>()=$*?[]\\#!~{}".contains(c))
+}
+
+/// Rewrite leading `<home>/` prefixes in a travelling hook command to `~/`
+/// (or `"$HOME/..."` when a quoted path contains whitespace or shell metachars)
+/// so usernames never leak into synced JSON and hooks stay portable and
+/// executable across computers with different usernames.
+fn normalize_home_command(cmd: &str, home: &Path) -> String {
+    let home_str = home.to_string_lossy();
+    let trimmed = home_str.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return cmd.to_string();
+    }
+    let prefix = format!("{trimmed}/");
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0;
+    while i < cmd.len() {
+        let rest = &cmd[i..];
+        let ch = rest.chars().next().expect("non-empty");
+        if (ch == '\'' || ch == '"')
+            && (i == 0 || cmd[..i].chars().next_back().is_some_and(is_hook_delim))
+            && let Some(inner_and_after) = rest[1..].strip_prefix(&prefix)
+            && let Some(close) = inner_and_after.find(ch)
+        {
+            let rel = &inner_and_after[..close];
+            if is_unquoted_path_safe(rel) {
+                out.push_str("~/");
+                out.push_str(rel);
+            } else if ch == '"' || !rel.contains(['"', '$', '`', '\\']) {
+                out.push_str("\"$HOME/");
+                out.push_str(rel);
+                out.push('"');
+            } else {
+                out.push(ch);
+                out.push_str("~/");
+                out.push_str(rel);
+                out.push(ch);
+            }
+            i += 1 + prefix.len() + close + 1;
+            continue;
+        }
+        if !is_hook_delim(ch) {
+            let word_end = rest.find(is_hook_delim).unwrap_or(rest.len());
+            let word = &rest[..word_end];
+            if let Some(rel) = word.strip_prefix(&prefix) {
+                out.push_str("~/");
+                out.push_str(rel);
+            } else {
+                out.push_str(word);
+            }
+            i += word_end;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Normalize leading `<home>/` prefixes in every hook handler command inside `v`.
+fn normalize_hooks(v: &mut Value, home: &Path) {
+    match v {
+        Value::Object(m) => {
+            if COMMAND_KEYS.iter().any(|k| m.get(*k).and_then(Value::as_str).is_some()) {
+                for key in COMMAND_KEYS {
+                    if let Some(Value::String(cmd)) = m.get_mut(*key) {
+                        let normalized = normalize_home_command(cmd, home);
+                        if normalized != *cmd {
+                            *cmd = normalized;
+                        }
+                    }
+                }
+            } else {
+                for child in m.values_mut() {
+                    normalize_hooks(child, home);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_hooks(item, home);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Whether a hook's handler travels (see [`Agents::travels`]), for the
@@ -82,7 +178,7 @@ fn handler_travels(manifest: &Manifest, home: &Path, handler: &Value) -> bool {
     };
     let at_home = home.to_string_lossy();
     command
-        .split(|c: char| c.is_whitespace() || "'\"`;|&<>()=".contains(c))
+        .split(is_hook_delim)
         .filter_map(|word| {
             let rest = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|p| word.strip_prefix(p));
             match rest {
@@ -414,15 +510,18 @@ impl Group for Agents {
             Kind::Hooked => serde_json::from_str::<Value>(&text).ok().map(|mut v| {
                 if let Some(m) = v.as_object_mut()
                     && let Some(hooks) = m.remove(HOOKS)
-                    && let (Some(shared), _) = split_hooks(&hooks, &|h| self.travels(h))
+                    && let (Some(mut shared), _) = split_hooks(&hooks, &|h| self.travels(h))
                 {
+                    normalize_hooks(&mut shared, &self.home);
                     _ = m.insert(HOOKS.to_string(), shared);
                 }
                 v
             }),
-            Kind::Hooks => serde_json::from_str::<Value>(&text)
-                .ok()
-                .map(|v| split_hooks(&v, &|h| self.travels(h)).0.unwrap_or_else(|| json!({}))),
+            Kind::Hooks => serde_json::from_str::<Value>(&text).ok().map(|v| {
+                let mut shared = split_hooks(&v, &|h| self.travels(h)).0.unwrap_or_else(|| json!({}));
+                normalize_hooks(&mut shared, &self.home);
+                shared
+            }),
         })
     }
 
@@ -757,11 +856,12 @@ trust_level = "trusted"
         fs::write(&file, serde_json::to_string(&here)?)?;
         let g = Agents::new(home.path());
         let shared = g.capture("claude/settings.json", None)?.unwrap();
+        let mine_portable = hook("bash ~/.claude/hooks/mine.sh stop");
         assert_eq!(
             shared,
             json!({
                 "model": "opus",
-                "hooks": { "Stop": [{ "hooks": [mine] }, { "matcher": "x", "hooks": [bare, prompt] }] },
+                "hooks": { "Stop": [{ "hooks": [mine_portable] }, { "matcher": "x", "hooks": [bare, prompt] }] },
             })
         );
         // another computer's model and a hook of its person's own arrive:
@@ -834,6 +934,88 @@ trust_level = "trusted"
             join_hooks(split_hooks(&cursor, &|h| g.travels(h)).0, stay).unwrap(),
             cursor
         );
+        Ok(())
+    }
+
+    #[test]
+    fn travelling_hooks_normalize_home_prefix_and_survive_across_usernames() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let alice = root.path().join("alice");
+        let bob = root.path().join("bob");
+        fs::create_dir_all(alice.join(".claude/hooks"))?;
+        fs::create_dir_all(alice.join(".gemini/config/hooks"))?;
+        fs::create_dir_all(bob.join(".claude/hooks"))?;
+        fs::create_dir_all(bob.join(".gemini/config/hooks"))?;
+        fs::write(alice.join(".claude/hooks/mine.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::write(alice.join(".claude/hooks/my hook.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::write(alice.join(".gemini/config/hooks/run.sh"), "#!/bin/sh\necho ok\n")?;
+
+        let ah = alice.to_string_lossy().into_owned();
+        let claude_in = json!({
+            "hooks": {
+                "Stop": [{
+                    "hooks": [
+                        { "type": "command", "command": format!("bash {ah}/.claude/hooks/mine.sh stop") },
+                        { "type": "command", "command": format!("bash '{ah}/.claude/hooks/mine.sh' quoted") },
+                        { "type": "command", "command": format!("bash \"{ah}/.claude/hooks/mine.sh\" dquoted") },
+                        { "type": "command", "command": format!("bash '{ah}/.claude/hooks/my hook.sh' space") },
+                        { "type": "command", "bash": format!("{ah}/.claude/hooks/mine.sh bashkey") },
+                    ]
+                }]
+            }
+        });
+        fs::write(alice.join(".claude/settings.json"), serde_json::to_string(&claude_in)?)?;
+        let agy_in = json!({
+            "mine": {
+                "Stop": [{ "type": "command", "command": format!("sh '{ah}/.gemini/config/hooks/run.sh'") }]
+            }
+        });
+        fs::write(alice.join(".gemini/config/hooks.json"), serde_json::to_string(&agy_in)?)?;
+
+        let ga = Agents::new(&alice);
+        let gb = Agents::new(&bob);
+
+        // Capture normalizes `<home>/` so Alice's path never leaks into synced JSON.
+        let shared_claude = ga.capture("claude/settings.json", None)?.unwrap();
+        let shared_claude_str = shared_claude.to_string();
+        assert!(
+            !shared_claude_str.contains(&ah),
+            "leaked home path: {shared_claude_str}"
+        );
+        let cmds: Vec<&str> = shared_claude["hooks"]["Stop"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| command(h).unwrap())
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "bash ~/.claude/hooks/mine.sh stop",
+                "bash ~/.claude/hooks/mine.sh quoted",
+                "bash ~/.claude/hooks/mine.sh dquoted",
+                "bash \"$HOME/.claude/hooks/my hook.sh\" space",
+                "~/.claude/hooks/mine.sh bashkey",
+            ]
+        );
+
+        // Applying on Bob's machine preserves every travelling hook and round-trips cleanly.
+        gb.apply("claude/settings.json", &shared_claude, None, &bob.join("backups"))?;
+        let bob_claude: Value = serde_json::from_str(&fs::read_to_string(bob.join(".claude/settings.json"))?)?;
+        assert_eq!(bob_claude, shared_claude);
+        assert_eq!(gb.capture("claude/settings.json", None)?.unwrap(), shared_claude);
+
+        // Same for hooks-only files (`Kind::Hooks`).
+        let shared_agy = ga.capture("agy/hooks.json", None)?.unwrap();
+        assert!(!shared_agy.to_string().contains(&ah));
+        assert_eq!(
+            shared_agy["mine"]["Stop"][0]["command"],
+            "sh ~/.gemini/config/hooks/run.sh"
+        );
+        gb.apply("agy/hooks.json", &shared_agy, None, &bob.join("backups"))?;
+        let bob_agy: Value = serde_json::from_str(&fs::read_to_string(bob.join(".gemini/config/hooks.json"))?)?;
+        assert_eq!(bob_agy, shared_agy);
+        assert_eq!(gb.capture("agy/hooks.json", None)?.unwrap(), shared_agy);
         Ok(())
     }
 }

@@ -116,8 +116,11 @@ pub enum InboxItem {
 }
 
 /// A path a browser may name: inside the folder, through no `..`, nothing
-/// hidden, and never Omacloud's own files.
+/// hidden, no ASCII control characters, and never Omacloud's own files.
 fn safe(path: &str) -> Option<PathBuf> {
+    if path.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return None;
+    }
     let path = Path::new(path);
     let plain = path.components().all(|c| match c {
         Component::Normal(name) => !name.to_string_lossy().starts_with('.'),
@@ -187,8 +190,14 @@ pub fn open_item(plain: &[u8], written: u64, member: impl Fn(&str) -> bool) -> R
             let path = safe_inside_folder(&header.path)
                 .with_context(|| format!("an inbox action may not touch {:?}", header.path))?;
             match op {
-                "delete" => Ok(InboxItem::Delete { path }),
-                "mkdir" => Ok(InboxItem::Mkdir { path }),
+                "delete" => {
+                    ensure!(to_raw.is_empty(), "an inbox delete may not carry a destination");
+                    Ok(InboxItem::Delete { path })
+                }
+                "mkdir" => {
+                    ensure!(to_raw.is_empty(), "an inbox mkdir may not carry a destination");
+                    Ok(InboxItem::Mkdir { path })
+                }
                 "rename" => {
                     let to = safe_inside_folder(to_raw)
                         .with_context(|| format!("an inbox rename may not target {to_raw:?}"))?;
@@ -332,5 +341,52 @@ mod tests {
                 "{bad}"
             );
         }
+
+        // Control characters in paths are rejected for both v1 uploads and v2 actions.
+        for bad in [
+            "Work/dir\nfile.txt",
+            "Work/a\rb.txt",
+            "Work/a\0b.txt",
+            "Work/a\tb.txt",
+            "Work/a\x1fb.txt",
+            "Work/a\x7fb.txt",
+        ] {
+            let up = upload(&session, &endorsement, bad, b"x");
+            assert!(open(&up, 900, |d| d == member).is_err(), "upload {bad:?}");
+            assert!(
+                open_item(&make("delete", bad, ""), 900, |d| d == member).is_err(),
+                "delete {bad:?}"
+            );
+            assert!(
+                open_item(&make("mkdir", bad, ""), 900, |d| d == member).is_err(),
+                "mkdir {bad:?}"
+            );
+            assert!(
+                open_item(&make("rename", "Work/ok.md", bad), 900, |d| d == member).is_err(),
+                "rename to {bad:?}"
+            );
+        }
+
+        // Non-empty `to` must be rejected for `delete` and `mkdir`, including a
+        // malleable header crafted from a signed newline-bearing path.
+        assert!(open_item(&make("delete", "Work/old.md", "Work/other.md"), 900, |d| d == member).is_err());
+        assert!(open_item(&make("mkdir", "Work/Archive", "Work/other"), 900, |d| d == member).is_err());
+        let orig_sig = hex::encode(
+            session
+                .sign(&action_signed_bytes("delete", "Work/dir\nfile.txt", ""))
+                .to_bytes(),
+        );
+        let retargeted_header = serde_json::json!({
+            "v": 2,
+            "op": "delete",
+            "path": "Work/dir",
+            "to": "file.txt\n",
+            "endorsement": endorsement,
+            "sig": orig_sig,
+        })
+        .to_string();
+        let mut retargeted = u32::try_from(retargeted_header.len()).unwrap().to_le_bytes().to_vec();
+        retargeted.extend_from_slice(retargeted_header.as_bytes());
+        assert!(open_item(&retargeted, 900, |d| d == member).is_err());
     }
 }

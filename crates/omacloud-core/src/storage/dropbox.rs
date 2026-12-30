@@ -277,7 +277,10 @@ impl DropboxStore {
             return Some(trimmed);
         }
         let prefix = format!("{}/", self.root);
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
             Some(&trimmed[prefix.len()..])
         } else {
             None
@@ -534,8 +537,29 @@ impl ObjectStore for DropboxStore {
         Ok(out)
     }
 
-    fn presign_read(&self, _path: &str, _valid: Duration) -> Result<String, StorageError> {
-        Err(StorageError::unsupported("Dropbox does not support S3 presigned URLs"))
+    fn presign_read(&self, path: &str, _valid: Duration) -> Result<String, StorageError> {
+        let args = PathArgs {
+            path: self.build_path(path),
+        };
+        retry(self.retries, || {
+            let resp = self.api_json("/2/files/get_temporary_link", &args)?;
+            if resp.is_success() {
+                let parsed: TemporaryLinkResponse = serde_json::from_slice(&resp.body).map_err(|e| {
+                    StorageError::new(
+                        StorageErrorKind::Unexpected,
+                        format!("bad Dropbox temporary link JSON: {e}"),
+                    )
+                })?;
+                if parsed.link.is_empty() {
+                    return Err(StorageError::new(
+                        StorageErrorKind::Unexpected,
+                        "Dropbox temporary link response had no link",
+                    ));
+                }
+                return Ok(parsed.link);
+            }
+            Err(parse_dropbox_error(&resp))
+        })
     }
 }
 
@@ -671,6 +695,12 @@ struct ListResponse {
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
+struct TemporaryLinkResponse {
+    link: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct DropboxErrorBody {
     error_summary: String,
 }
@@ -770,6 +800,95 @@ mod tests {
         let store = DropboxStore::new(&opts, Some(0)).unwrap();
         assert!(store.write_if_not_exists("a.json", b"hi".to_vec()).unwrap());
         assert!(!store.write_if_not_exists("a.json", b"hi".to_vec()).unwrap());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn strip_root_handles_multibyte_utf8_boundaries() {
+        let opts: BTreeMap<String, String> =
+            [("root".into(), "/ab".into()), ("access_token".into(), "tok".into())].into();
+        let store = DropboxStore::new(&opts, Some(0)).unwrap();
+        // `prefix` is "ab/" (3 bytes); "éé" has char boundaries at 0, 2, 4 (NOT 3).
+        assert_eq!(store.strip_root("/éé/file.txt"), None);
+        assert_eq!(store.strip_root("/日本語/file.txt"), None);
+        assert_eq!(store.strip_root("/AB/heads/001.json"), Some("heads/001.json"));
+        assert_eq!(store.strip_root("/ab/café.txt"), Some("café.txt"));
+    }
+
+    #[test]
+    fn presign_read_uses_dropbox_temporary_link_and_works_through_links() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut cl = 0usize;
+                let mut api_arg = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("dropbox-api-arg") {
+                            api_arg = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let (status, resp_body) = match idx {
+                    0 => {
+                        assert!(req_line.starts_with("POST /2/files/upload "), "{req_line}");
+                        assert!(api_arg.contains("/Omacloud/omacloud-links/"), "{api_arg}");
+                        ("200 OK", r#"{"name":"blob"}"#)
+                    }
+                    _ => {
+                        assert!(req_line.starts_with("POST /2/files/get_temporary_link "), "{req_line}");
+                        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let path = parsed["path"].as_str().unwrap();
+                        assert!(path.starts_with("/Omacloud/omacloud-links/"), "{path}");
+                        (
+                            "200 OK",
+                            r#"{"link":"https://dl.dropboxusercontent.com/apitl/1/test-link"}"#,
+                        )
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                writer.write_all(head.as_bytes()).unwrap();
+                writer.write_all(resp_body.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let repo = crate::RepoSpec {
+            repository: "opendal:dropbox".into(),
+            options: [
+                ("root".into(), "/Omacloud".into()),
+                ("access_token".into(), "tok".into()),
+                ("api_url".into(), base.clone()),
+                ("content_url".into(), base),
+                ("retry".into(), "off".into()),
+            ]
+            .into(),
+        };
+        assert!(repo.supports_web_link());
+        let links = crate::Links::beside(&repo).unwrap();
+        let name = links.leave(b"sealed-payload".to_vec()).unwrap();
+        let url = links.address(&name, Duration::from_secs(600)).unwrap();
+        assert_eq!(url, "https://dl.dropboxusercontent.com/apitl/1/test-link");
         handle.join().unwrap();
     }
 }

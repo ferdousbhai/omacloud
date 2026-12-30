@@ -874,6 +874,22 @@ fn is_stale_reuse_error(err: &io::Error) -> bool {
     )
 }
 
+/// Whether retrying a request on a fresh socket after a stale keep-alive
+/// disconnect cannot double-apply side effects or turn a committed create-only
+/// write (`PUT` with `If-None-Match: *`) into a false conflict.
+fn is_idempotent_for_reuse_retry(method: &str, headers: &[(&str, &str)]) -> bool {
+    match method {
+        "GET" | "HEAD" | "OPTIONS" => true,
+        "PUT" | "DELETE" => !headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("if-none-match")
+                || k.eq_ignore_ascii_case("if-match")
+                || k.eq_ignore_ascii_case("if-unmodified-since")
+                || k.eq_ignore_ascii_case("if-modified-since")
+        }),
+        _ => false,
+    }
+}
+
 // ── Connection Pool ─────────────────────────────────────────────────────
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1320,6 +1336,7 @@ impl HttpClient {
             port,
             tls: url.is_tls(),
         };
+        let retryable_reuse = is_idempotent_for_reuse_retry(method, headers);
 
         let mut attempt = 0;
         loop {
@@ -1357,7 +1374,7 @@ impl HttpClient {
 
             let (status, resp_headers) = match send_and_head {
                 Ok(parsed) => parsed,
-                Err(err) if reused && attempt == 0 && is_stale_reuse_error(&err) => {
+                Err(err) if reused && attempt == 0 && retryable_reuse && is_stale_reuse_error(&err) => {
                     attempt += 1;
                     continue;
                 }
@@ -1555,5 +1572,117 @@ mod tests {
             "redirect target must never be contacted when redirects are disabled"
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn stale_keep_alive_retries_only_idempotent_requests() {
+        fn read_one_request(reader: &mut BufReader<TcpStream>) -> bool {
+            let mut cl = 0usize;
+            let mut any = false;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return any,
+                    Ok(_) => {
+                        any = true;
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if cl > 0 {
+                let mut body = vec![0u8; cl];
+                let _ = reader.read_exact(&mut body);
+            }
+            true
+        }
+
+        // Helper: warms one keep-alive socket with a GET, then reads the next request on
+        // that reused socket and closes it without answering. Returns how many times the
+        // second logical request was received across connections.
+        let run_case =
+            |method: &'static str, headers: &'static [(&'static str, &'static str)], body: Option<&'static [u8]>| {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let second_hits = Arc::new(AtomicUsize::new(0));
+                let hits_srv = Arc::clone(&second_hits);
+                listener.set_nonblocking(false).unwrap();
+                let handle = std::thread::spawn(move || {
+                    // Connection 1: answer warmup GET with keep-alive, then read the reused
+                    // request and drop the socket without replying (simulating post-commit close).
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    assert!(read_one_request(&mut reader));
+                    writer
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .unwrap();
+                    writer.flush().unwrap();
+                    if read_one_request(&mut reader) {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(writer);
+                    drop(reader);
+
+                    // Connection 2: accept a retry if the client opens one.
+                    let _ = listener.set_nonblocking(true);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(200) {
+                        match listener.accept() {
+                            Ok((stream2, _)) => {
+                                let mut writer2 = stream2.try_clone().unwrap();
+                                let mut reader2 = BufReader::new(stream2);
+                                if read_one_request(&mut reader2) {
+                                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    writer2
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nretried",
+                                        )
+                                        .unwrap();
+                                    writer2.flush().unwrap();
+                                }
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let client = HttpClient::new(Duration::from_secs(5));
+                let warm = client
+                    .request("GET", &format!("http://{addr}/warm"), &[], None, None, 1024)
+                    .unwrap();
+                assert_eq!(warm.body, b"ok");
+                let res = client.request(method, &format!("http://{addr}/op"), headers, body, None, 1024);
+                handle.join().unwrap();
+                (res, second_hits.load(Ordering::SeqCst))
+            };
+
+        // Idempotent GET and unconditional PUT retry once on stale keep-alive EOF.
+        let (get_res, get_hits) = run_case("GET", &[], None);
+        assert_eq!(get_res.unwrap().body, b"retried");
+        assert_eq!(get_hits, 2);
+
+        let (put_res, put_hits) = run_case("PUT", &[], Some(b"data"));
+        assert_eq!(put_res.unwrap().body, b"retried");
+        assert_eq!(put_hits, 2);
+
+        // Conditional create-only PUT (If-None-Match: *) and POST MUST NOT retry.
+        let (cas_res, cas_hits) = run_case("PUT", &[("if-none-match", "*")], Some(b"head"));
+        assert!(cas_res.is_err(), "create-only PUT must fail instead of retrying");
+        assert_eq!(cas_hits, 1);
+
+        let (post_res, post_hits) = run_case("POST", &[], Some(b"upload"));
+        assert!(post_res.is_err(), "POST must fail instead of retrying");
+        assert_eq!(post_hits, 1);
     }
 }

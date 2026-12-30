@@ -18,7 +18,7 @@ use ed25519_dalek::SigningKey;
 
 use crate::{
     devices::{open_with, seal_to},
-    head::write_atomic,
+    head::{write_atomic, write_private},
 };
 
 /// What a bundle holds unless `~/.config/omacloud/secrets` lists otherwise.
@@ -238,8 +238,10 @@ pub fn restore(home: &Path, entries: &[Entry], backups: &Path) -> Result<Vec<Pat
             }
             Ok(_) => {
                 let backup = backups.join(&e.path);
-                fs::create_dir_all(backup.parent().unwrap_or(backups))?;
-                fs::copy(&dest, &backup)?;
+                let backup_dir = backup.parent().unwrap_or(backups);
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(backup_dir)?;
+                fs::set_permissions(backups, fs::Permissions::from_mode(0o700))?;
+                write_private(&backup, &fs::read(&dest)?)?;
             }
             Err(_) => {}
         }
@@ -344,6 +346,51 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(collected_unreadable.is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_backups_use_private_dir_and_file_permissions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let h = home.path();
+        fs::create_dir_all(h.join(".ssh"))?;
+        fs::write(h.join(".ssh/id_ed25519"), "old-private-key\n")?;
+        // Even if the existing file or pre-existing backups dir had loose modes,
+        // restored backups must be strictly owner-only (0700 dirs, 0600 files).
+        fs::set_permissions(h.join(".ssh/id_ed25519"), fs::Permissions::from_mode(0o644))?;
+        let backups = h.join("backups");
+        fs::create_dir(&backups)?;
+        fs::set_permissions(&backups, fs::Permissions::from_mode(0o755))?;
+
+        let entry = Entry {
+            path: ".ssh/id_ed25519".into(),
+            mode: 0o600,
+            data: b"new-private-key\n".to_vec(),
+        };
+        assert_eq!(restore(h, &[entry], &backups)?, [PathBuf::from(".ssh/id_ed25519")]);
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(backups.clone()), 0o700);
+        assert_eq!(mode(backups.join(".ssh")), 0o700);
+        assert_eq!(mode(backups.join(".ssh/id_ed25519")), 0o600);
+        assert_eq!(
+            fs::read_to_string(backups.join(".ssh/id_ed25519"))?,
+            "old-private-key\n"
+        );
+
+        // Fresh (non-existent) nested backups root is also created 0700 all the way down.
+        let fresh_backups = h.join("nested/fresh-backups");
+        let entry2 = Entry {
+            path: ".ssh/id_ed25519".into(),
+            mode: 0o600,
+            data: b"newest-private-key\n".to_vec(),
+        };
+        assert_eq!(
+            restore(h, &[entry2], &fresh_backups)?,
+            [PathBuf::from(".ssh/id_ed25519")]
+        );
+        assert_eq!(mode(fresh_backups.clone()), 0o700);
+        assert_eq!(mode(fresh_backups.join(".ssh")), 0o700);
+        assert_eq!(mode(fresh_backups.join(".ssh/id_ed25519")), 0o600);
         Ok(())
     }
 }
