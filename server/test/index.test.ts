@@ -79,6 +79,17 @@ test("cached redirects and public pages ignore spoofed Host and X-Forwarded head
 	assert.equal(redir.headers.get("x-content-type-options"), "nosniff");
 	assert.equal(redir.headers.get("cache-control"), "public, max-age=86400");
 
+	const wwwRedir = await worker.fetch(
+		new Request("https://www.omacloud.computer/privacy?a=1", {
+			headers: { "x-forwarded-host": "attacker.example", "x-forwarded-proto": "http" },
+		}) as never,
+		env,
+	);
+	assert.equal(wwwRedir.status, 301);
+	assert.equal(wwwRedir.headers.get("location"), "https://omacloud.computer/privacy?a=1");
+	assert.equal(wwwRedir.headers.get("cache-control"), "public, max-age=86400");
+	assert.equal(wwwRedir.headers.get("x-content-type-options"), "nosniff");
+
 	for (const path of ["/privacy", "/robots.txt", "/sitemap.xml", "/llms.txt"]) {
 		const body = await (await spoof(path)).text();
 		assert.ok(!body.includes("evil.example") && !body.includes("attacker.example"), path);

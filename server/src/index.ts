@@ -207,6 +207,17 @@ function parseAllowAccounts(raw?: string): Set<string> | undefined {
 export default {
 	async fetch(req, env, ctx?: ExecutionContext): Promise<Response> {
 		const url = new URL(req.url);
+		const canonicalOrigin = (env.PUBLIC_URL || "https://omacloud.computer").replace(/\/$/, "");
+		if (url.hostname.toLowerCase() === `www.${new URL(canonicalOrigin).hostname.toLowerCase()}`) {
+			return new Response(null, {
+				status: 301,
+				headers: {
+					location: `${canonicalOrigin}${url.pathname}${url.search}`,
+					"cache-control": "public, max-age=86400",
+					"x-content-type-options": "nosniff",
+				},
+			});
+		}
 		if (url.pathname === "/google/token" && req.method === "POST") {
 			return googleToken(req, env);
 		}

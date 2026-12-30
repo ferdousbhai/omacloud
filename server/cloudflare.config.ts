@@ -11,7 +11,7 @@ export default defineConfig({
 		observability: {
 			enabled: false,
 		},
-		domains: ["omacloud.computer"],
+		domains: ["omacloud.computer", "www.omacloud.computer"],
 		// the daily check of free storage (`daily` in src/paid.ts)
 		triggers: [triggers.scheduled({ schedule: "17 4 * * *" })],
 		// the browser page (public, put there by build-files.sh). The
