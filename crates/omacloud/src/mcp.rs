@@ -153,6 +153,18 @@ impl McpPaths {
     pub fn state_lock_file(&self) -> PathBuf {
         self.dir.join("state.lock")
     }
+
+    /// Path to the Omacloud user ignore rules file (`~/.config/omacloud/ignore`
+    /// for the default config, or `<config>.ignore` for a custom `--config`).
+    pub fn ignore_file(&self) -> Option<PathBuf> {
+        if let Some(cfg) = &self.omacloud_config {
+            return Some(cfg.with_extension("ignore"));
+        }
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|c| c.join("omacloud/ignore"))
+    }
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -383,22 +395,59 @@ pub fn mint_static_token(paths: &McpPaths, name: &str, read_only: bool) -> Resul
     Ok((raw, record))
 }
 
-/// Revoke one token by ID prefix or all tokens. Returns number revoked.
+/// Revoke one token by unique ID (or unique ID prefix) or all tokens. Returns number revoked.
 pub fn revoke_tokens(paths: &McpPaths, id: Option<&str>, all: bool) -> Result<usize> {
+    let target = if all {
+        None
+    } else {
+        let t = id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+            fail::usage("give a token id from `omacloud mcp status`, or `--all`")
+                .hint("Try: omacloud mcp status  (then `omacloud mcp revoke <id>` or `omacloud mcp revoke --all`)")
+        })?;
+        Some(t)
+    };
     let _lock = lock_state_file(paths)?;
     let mut state = load_state(paths)?;
-    let before = state.tokens.len();
     if all {
+        let removed = state.tokens.len();
         state.tokens.clear();
         state.codes.clear();
-    } else if let Some(target) = id {
-        state.tokens.retain(|t| t.id != target && !t.id.starts_with(target));
-    }
-    let removed = before.saturating_sub(state.tokens.len());
-    if removed > 0 || all {
         save_state(paths, &state)?;
+        return Ok(removed);
     }
-    Ok(removed)
+    let target = target.expect("validated above");
+    let matches: Vec<usize> = state
+        .tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.id.starts_with(target))
+        .map(|(i, _)| i)
+        .collect();
+    let idx = match matches.as_slice() {
+        [] => {
+            return Err(fail::not_found(format!("no MCP token with id {target}"))
+                .hint("Try: omacloud mcp status")
+                .into());
+        }
+        [idx] => *idx,
+        many => {
+            let exact: Vec<usize> = many.iter().copied().filter(|&i| state.tokens[i].id == target).collect();
+            if exact.len() == 1 {
+                exact[0]
+            } else {
+                return Err(fail::CliError::new(
+                    "ambiguous",
+                    crate::output::Kind::Usage,
+                    format!("{target} matches {} MCP tokens", many.len()),
+                )
+                .hint("Try: omacloud mcp status  (then pass a longer token id)")
+                .into());
+            }
+        }
+    };
+    _ = state.tokens.remove(idx);
+    save_state(paths, &state)?;
+    Ok(1)
 }
 
 /// Install a systemd user unit `omacloud-mcp.service` pointing to the current `omacloud` binary.
@@ -469,18 +518,31 @@ pub fn remove_systemd_unit() -> Result<Option<PathBuf>> {
     }
 }
 
-/// Enable and start `omacloud-mcp.service` via `systemctl --user`.
+/// Enable and restart `omacloud-mcp.service` via `systemctl --user` so updated
+/// config (`--read-only`, `--pair-only`, rotated codes) takes effect immediately.
 pub fn enable_systemd_unit() -> Result<()> {
-    let status = Command::new("systemctl")
-        .args(["--user", "enable", "--now", "omacloud-mcp.service"])
+    enable_systemd_unit_with(Path::new("systemctl"))
+}
+
+fn enable_systemd_unit_with(systemctl: &Path) -> Result<()> {
+    let enabled = Command::new(systemctl)
+        .args(["--user", "enable", "omacloud-mcp.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .context("running systemctl --user")?;
+        .context("running systemctl --user enable")?;
+    ensure!(enabled.success(), "systemctl --user enable omacloud-mcp.service failed");
+    let restarted = Command::new(systemctl)
+        .args(["--user", "restart", "omacloud-mcp.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("running systemctl --user restart")?;
     ensure!(
-        status.success(),
-        "systemctl --user enable --now omacloud-mcp.service failed"
+        restarted.success(),
+        "systemctl --user restart omacloud-mcp.service failed"
     );
     Ok(())
 }
@@ -530,12 +592,24 @@ fn shell_escape(s: &str) -> String {
     }
 }
 
-/// Cached view of the synced folder roots, excluded subfolders, and opted-in held folders.
+type FileStamp = Option<(Option<SystemTime>, u64, u64)>;
+
+fn path_stamp(path: &Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len(), m.ino()))
+}
+
+/// Cached view of the synced folder roots, excluded subfolders, opted-in held
+/// folders, and `omacloud_core` ignore rules (`~/.config/omacloud/ignore` +
+/// `.omacloudignore` + built-in defaults).
 #[derive(Clone, Debug)]
 struct Sandbox {
+    folder_root: Option<PathBuf>,
     synced: BTreeMap<String, PathBuf>,
     excluded: Vec<PathBuf>,
     include_held: HashSet<PathBuf>,
+    ignores: omacloud_core::Ignores,
+    ignore_stamps: (FileStamp, FileStamp),
     loaded_at: Instant,
 }
 
@@ -546,6 +620,44 @@ impl Sandbox {
 
     fn is_held_dir(&self, rel: &Path, disk: &Path) -> bool {
         !self.include_held.contains(rel) && fs::symlink_metadata(disk.join(HELD_MARKER)).is_ok()
+    }
+
+    fn load_ignores(
+        paths: &McpPaths,
+        folder_root: Option<&Path>,
+    ) -> Result<(omacloud_core::Ignores, (FileStamp, FileStamp))> {
+        let user_file = paths.ignore_file();
+        let user_stamp = user_file.as_deref().and_then(path_stamp);
+        let folder_file = folder_root.map(|r| r.join(".omacloudignore"));
+        let folder_stamp = folder_file.as_deref().and_then(path_stamp);
+        let extra: Vec<String> = match &user_file {
+            Some(path) => match fs::read_to_string(path) {
+                Ok(text) => text.lines().map(str::to_string).collect(),
+                Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).with_context(|| format!("reading ignore rules {}", path.display())),
+            },
+            None => Vec::new(),
+        };
+        let ignores = match folder_root {
+            Some(root) => omacloud_core::Ignores::load(root, &extra)?,
+            None if extra.is_empty() => omacloud_core::Ignores::defaults(),
+            None => omacloud_core::Ignores::load(Path::new("/nonexistent"), &extra)?,
+        };
+        Ok((ignores, (user_stamp, folder_stamp)))
+    }
+
+    fn is_ignored_path(&self, rel: &Path, disk: &Path, is_dir: bool) -> bool {
+        if self.ignores.is_ignored(rel, is_dir) {
+            return true;
+        }
+        if let Some(root) = &self.folder_root
+            && let Ok(disk_rel) = disk.strip_prefix(root)
+            && disk_rel != rel
+            && self.ignores.is_ignored(disk_rel, is_dir)
+        {
+            return true;
+        }
+        false
     }
 
     fn accepts_path(&self, rel: &Path, disk: &Path, is_dir: bool) -> bool {
@@ -565,6 +677,9 @@ impl Sandbox {
             return false;
         }
         if is_dir && self.is_held_dir(rel, disk) {
+            return false;
+        }
+        if self.is_ignored_path(rel, disk, is_dir) {
             return false;
         }
         true
@@ -612,7 +727,16 @@ impl ServerState {
             if let Some(sb) = guard.as_ref()
                 && sb.loaded_at.elapsed() < Duration::from_secs(10)
             {
-                return Ok(sb.clone());
+                let cur_user = self.paths.ignore_file().as_deref().and_then(path_stamp);
+                let cur_folder = sb
+                    .folder_root
+                    .as_deref()
+                    .map(|r| r.join(".omacloudignore"))
+                    .as_deref()
+                    .and_then(path_stamp);
+                if sb.ignore_stamps == (cur_user, cur_folder) {
+                    return Ok(sb.clone());
+                }
             }
         }
         let data = self.run_self_json(&["status"])?;
@@ -624,6 +748,11 @@ impl ServerState {
                 }
             }
         }
+        let folder_root = data["folder"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| synced.values().next().and_then(|p| p.parent()).map(Path::to_path_buf));
         let mut excluded: Vec<PathBuf> = data["folders"]["excluded"]
             .as_array()
             .into_iter()
@@ -644,10 +773,14 @@ impl ServerState {
                 }
             }
         }
+        let (ignores, ignore_stamps) = Sandbox::load_ignores(&self.paths, folder_root.as_deref())?;
         let sb = Sandbox {
+            folder_root,
             synced,
             excluded,
             include_held,
+            ignores,
+            ignore_stamps,
             loaded_at: Instant::now(),
         };
         *lock_unpoisoned(&self.sandbox) = Some(sb.clone());
@@ -678,8 +811,18 @@ impl ServerState {
 
     /// Resolve a user-supplied relative path (e.g. `Documents/notes.md`) inside the synced sandbox.
     /// Rejects `..`, absolute paths, hidden segments (`.ssh`, `.omacloud`, `.git`), `*.nosync` names,
-    /// excluded subfolders, `.nosync`-held directories, and any symlink along the path.
+    /// excluded subfolders, `.nosync`-held directories, `omacloud_core` ignore rules
+    /// (`~/.config/omacloud/ignore` and `.omacloudignore`), and any symlink along the path.
     fn resolve_path(&self, raw: &str, require_inside_folder: bool) -> Result<(String, PathBuf, PathBuf)> {
+        self.resolve_path_with(raw, require_inside_folder, false)
+    }
+
+    fn resolve_path_with(
+        &self,
+        raw: &str,
+        require_inside_folder: bool,
+        expect_dir: bool,
+    ) -> Result<(String, PathBuf, PathBuf)> {
         let trimmed = raw.trim().trim_start_matches("~/").trim_matches('/');
         ensure!(!trimmed.is_empty(), "path is required");
         let rel = Path::new(trimmed);
@@ -724,6 +867,7 @@ impl ServerState {
             !sb.is_held_dir(&cur_rel, &cur),
             "folder `{root_name}` is held out by `.nosync`"
         );
+        let mut target_is_dir = expect_dir || parts.len() == 1;
         for seg in &parts[1..] {
             cur_rel.push(seg);
             cur.push(seg);
@@ -734,8 +878,16 @@ impl ServerState {
                 if meta.is_dir() && sb.is_held_dir(&cur_rel, &cur) {
                     bail!("path `{}` is inside a `.nosync`-held folder", clean_rel.display());
                 }
+                if cur_rel == clean_rel && meta.is_dir() {
+                    target_is_dir = true;
+                }
             }
         }
+        ensure!(
+            !sb.is_ignored_path(&clean_rel, &cur, target_is_dir),
+            "path `{}` is ignored by Omacloud ignore rules",
+            clean_rel.display()
+        );
         Ok((clean_rel.display().to_string(), root_disk, cur))
     }
 
@@ -2592,8 +2744,9 @@ fn tool_list_files(raw_path: &str, state: &ServerState, read_only: bool) -> Resu
         let sb = state.resolve_sandbox()?;
         let items: Vec<Value> = sb
             .synced
-            .keys()
-            .map(|name| json!({ "name": name, "type": "dir", "path": name }))
+            .iter()
+            .filter(|(name, root)| sb.accepts_path(Path::new(name), root, true))
+            .map(|(name, _)| json!({ "name": name, "type": "dir", "path": name }))
             .collect();
         let mut out = json!({
             "path": "",
@@ -2609,7 +2762,7 @@ fn tool_list_files(raw_path: &str, state: &ServerState, read_only: bool) -> Resu
         }
         return Ok(serde_json::to_string_pretty(&out)?);
     }
-    let (clean_rel, _, disk) = state.resolve_path(trimmed, false)?;
+    let (clean_rel, _, disk) = state.resolve_path_with(trimmed, false, true)?;
     ensure!(disk.is_dir(), "`{clean_rel}` is not a directory");
     let sb = state.resolve_sandbox()?;
     let mut items = Vec::new();
@@ -2743,7 +2896,7 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
         .synced
         .iter()
         .filter(|(name, _)| folder_filter.is_none_or(|f| *name == f))
-        .filter(|(name, root)| !sb.is_held_dir(Path::new(name), root))
+        .filter(|(name, root)| sb.accepts_path(Path::new(name), root, true))
         .map(|(name, root)| (PathBuf::from(name), root.clone()))
         .collect();
 
@@ -3077,7 +3230,7 @@ fn rename_dir_entries(
 fn tool_manage_path(args: &Value, state: &ServerState) -> Result<String> {
     let op = args["op"].as_str().context("missing op")?;
     let raw = args["path"].as_str().context("missing path")?;
-    let (clean_rel, src_root, disk) = state.resolve_path(raw, true)?;
+    let (clean_rel, src_root, disk) = state.resolve_path_with(raw, true, op == "mkdir")?;
     let sb = state.resolve_sandbox()?;
     match op {
         "mkdir" => {
@@ -3180,9 +3333,12 @@ mod tests {
             store_lock: Mutex::new(()),
             sandbox: Mutex::new(None),
             test_sandbox: Some(Sandbox {
+                folder_root: docs.parent().map(Path::to_path_buf),
                 synced,
                 excluded: vec![PathBuf::from("Documents/Private")],
                 include_held: HashSet::new(),
+                ignores: omacloud_core::Ignores::defaults(),
+                ignore_stamps: (None, None),
                 loaded_at: Instant::now(),
             }),
         });
@@ -3617,12 +3773,15 @@ mod tests {
             store_lock: Mutex::new(()),
             sandbox: Mutex::new(None),
             test_sandbox: Some(Sandbox {
+                folder_root: docs.parent().map(Path::to_path_buf),
                 synced,
                 excluded: vec![
                     PathBuf::from("Documents/Private"),
                     PathBuf::from("Documents/Project/ExcludedSub"),
                 ],
                 include_held: HashSet::new(),
+                ignores: omacloud_core::Ignores::defaults(),
+                ignore_stamps: (None, None),
                 loaded_at: Instant::now(),
             }),
         };
@@ -3715,12 +3874,15 @@ mod tests {
             store_lock: Mutex::new(()),
             sandbox: Mutex::new(None),
             test_sandbox: Some(Sandbox {
+                folder_root: docs.parent().map(Path::to_path_buf),
                 synced,
                 excluded: vec![
                     PathBuf::from("Documents/Project/ExcludedSub"),
                     PathBuf::from("Documents/Archive/TargetBlocked"),
                 ],
                 include_held: HashSet::new(),
+                ignores: omacloud_core::Ignores::defaults(),
+                ignore_stamps: (None, None),
                 loaded_at: Instant::now(),
             }),
         };
@@ -4376,5 +4538,300 @@ mod tests {
             state.consume_csrf(issued.last().unwrap()),
             "newest CSRF token must remain valid"
         );
+    }
+
+    #[test]
+    fn sandbox_enforces_user_ignore_folder_ignore_and_deep_nosync_across_all_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let docs = home.join("Documentos"); // localized on-disk name mapped from account `Documents`
+        fs::create_dir_all(docs.join("Project/A/B/DeepHeld")).unwrap();
+        fs::create_dir_all(docs.join("Project/Build")).unwrap();
+        fs::create_dir_all(docs.join("Project/Keep")).unwrap();
+        fs::write(docs.join("Project/allowed.txt"), "visible needle").unwrap();
+        fs::write(docs.join("Project/chosen-off.txt"), "chosen off needle").unwrap();
+        fs::write(docs.join("Project/debug.log"), "log needle").unwrap();
+        fs::write(docs.join("Project/keep.log"), "keep log needle").unwrap();
+        fs::write(docs.join("Project/local-disk.txt"), "localized needle").unwrap();
+        fs::write(docs.join("Project/Build/out.o"), "build needle").unwrap();
+        fs::write(docs.join("Project/Keep/sub.txt"), "nested ok").unwrap();
+        fs::write(docs.join("Project/A/B/DeepHeld/.nosync"), "").unwrap();
+        fs::write(docs.join("Project/A/B/DeepHeld/secret.txt"), "deep held needle").unwrap();
+
+        // User ignore file (`choose <file> off` writes anchored rules to `<config>.ignore`)
+        let cfg_path = tmp.path().join("acct.toml");
+        let mcp_paths = McpPaths::new(&tmp.path().join("acct.d"), Some(cfg_path.clone()));
+        fs::write(
+            mcp_paths.ignore_file().unwrap(),
+            "/Documents/Project/chosen-off.txt\n/Documents/IgnoredNewDir/\n",
+        )
+        .unwrap();
+        // Folder `.omacloudignore` in home root
+        fs::write(
+            home.join(".omacloudignore"),
+            "*.log\n!keep.log\nBuild/\nDocumentos/Project/local-disk.txt\n",
+        )
+        .unwrap();
+
+        let (cfg, _) = init_mcp(&mcp_paths, Some("127.0.0.1:0".into()), None, Some(false), true).unwrap();
+        let (ignores, ignore_stamps) = Sandbox::load_ignores(&mcp_paths, Some(&home)).unwrap();
+        let mut synced = BTreeMap::new();
+        _ = synced.insert("Documents".to_string(), docs.clone());
+        let state = ServerState {
+            paths: mcp_paths,
+            config: cfg,
+            csrf: Mutex::new(VecDeque::new()),
+            auth_failures: Mutex::new(VecDeque::new()),
+            dcr_requests: Mutex::new(VecDeque::new()),
+            cimd_cache: Mutex::new(HashMap::new()),
+            store_lock: Mutex::new(()),
+            sandbox: Mutex::new(None),
+            test_sandbox: Some(Sandbox {
+                folder_root: Some(home.clone()),
+                synced,
+                excluded: Vec::new(),
+                include_held: HashSet::new(),
+                ignores,
+                ignore_stamps,
+                loaded_at: Instant::now(),
+            }),
+        };
+
+        // 1. resolve_path blocks user-ignored, .omacloudignore-matched, localized-disk-ignored, and deep .nosync paths
+        for blocked in [
+            "Documents/Project/chosen-off.txt",
+            "Documents/Project/debug.log",
+            "Documents/Project/Build",
+            "Documents/Project/Build/out.o",
+            "Documents/Project/local-disk.txt",
+            "Documents/Project/A/B/DeepHeld",
+            "Documents/Project/A/B/DeepHeld/secret.txt",
+        ] {
+            assert!(
+                state.resolve_path(blocked, true).is_err(),
+                "resolve_path must block {blocked}"
+            );
+        }
+        // Negated `!keep.log` and normal files remain accessible.
+        assert!(state.resolve_path("Documents/Project/keep.log", true).is_ok());
+        assert!(state.resolve_path("Documents/Project/allowed.txt", true).is_ok());
+        // mkdir into an ignored directory pattern (`/Documents/IgnoredNewDir/`) is blocked too.
+        assert!(
+            tool_manage_path(&json!({ "op": "mkdir", "path": "Documents/IgnoredNewDir" }), &state).is_err(),
+            "mkdir must reject directory-only ignore rule"
+        );
+        assert!(!docs.join("IgnoredNewDir").exists());
+
+        // 2. tool_list_files hides ignored files, ignored dirs, and deep .nosync dirs
+        let listed: Value =
+            serde_json::from_str(&tool_list_files("Documents/Project", &state, false).unwrap()).unwrap();
+        let names: Vec<&str> = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["name"].as_str())
+            .collect();
+        assert!(names.contains(&"allowed.txt"), "{names:?}");
+        assert!(names.contains(&"keep.log"), "{names:?}");
+        assert!(!names.contains(&"chosen-off.txt"), "{names:?}");
+        assert!(!names.contains(&"debug.log"), "{names:?}");
+        assert!(!names.contains(&"Build"), "{names:?}");
+        assert!(!names.contains(&"local-disk.txt"), "{names:?}");
+        let deep_list: Value =
+            serde_json::from_str(&tool_list_files("Documents/Project/A/B", &state, false).unwrap()).unwrap();
+        assert!(
+            deep_list["items"].as_array().unwrap().is_empty(),
+            "deep .nosync dir must be hidden from list_files"
+        );
+
+        // 3. tool_search_files skips ignored files, ignored dirs, and deep .nosync dirs
+        let searched: Value = serde_json::from_str(
+            &tool_search_files(&json!({ "query": "needle", "folder": "Documents" }), &state).unwrap(),
+        )
+        .unwrap();
+        let hit_paths: Vec<&str> = searched["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert!(hit_paths.contains(&"Documents/Project/allowed.txt"), "{hit_paths:?}");
+        assert!(hit_paths.contains(&"Documents/Project/keep.log"), "{hit_paths:?}");
+        assert_eq!(
+            hit_paths.len(),
+            2,
+            "must not leak ignored or deep .nosync hits: {hit_paths:?}"
+        );
+
+        // 4. rename_subtree leaves ignored and deep .nosync entries behind (never moves them out of rules)
+        let ren: Value = serde_json::from_str(
+            &tool_manage_path(
+                &json!({ "op": "rename", "path": "Documents/Project", "to": "Documents/Moved" }),
+                &state,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ren["partial"], true);
+        assert!(docs.join("Moved/allowed.txt").is_file());
+        assert!(docs.join("Moved/keep.log").is_file());
+        assert!(docs.join("Moved/Keep/sub.txt").is_file());
+        for stayed in [
+            "Project/chosen-off.txt",
+            "Project/debug.log",
+            "Project/Build/out.o",
+            "Project/local-disk.txt",
+            "Project/A/B/DeepHeld/secret.txt",
+        ] {
+            assert!(docs.join(stayed).is_file(), "{stayed} must stay in place");
+        }
+        for absent in [
+            "Moved/chosen-off.txt",
+            "Moved/debug.log",
+            "Moved/Build",
+            "Moved/local-disk.txt",
+            "Moved/A/B/DeepHeld",
+        ] {
+            assert!(!docs.join(absent).exists(), "{absent} must not move into Moved/");
+        }
+
+        // 5. delete_subtree preserves ignored and deep .nosync entries
+        fs::write(docs.join("Project/disposable.txt"), "rm me").unwrap();
+        let del: Value = serde_json::from_str(
+            &tool_manage_path(&json!({ "op": "delete", "path": "Documents/Project" }), &state).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del["partial"], true);
+        assert!(!docs.join("Project/disposable.txt").exists());
+        for preserved in [
+            "Project/chosen-off.txt",
+            "Project/debug.log",
+            "Project/Build/out.o",
+            "Project/local-disk.txt",
+            "Project/A/B/DeepHeld/secret.txt",
+        ] {
+            assert!(docs.join(preserved).is_file(), "{preserved} must survive delete");
+        }
+    }
+
+    #[test]
+    fn search_files_skips_fifos_without_hanging() {
+        use std::ffi::CString;
+
+        let (_tmp, docs, state, _) = test_server();
+        let fifo_nonmatch = docs.join("zebra.fifo");
+        let fifo_match = docs.join("omacloud.fifo");
+        for fifo in [&fifo_nonmatch, &fifo_match] {
+            let c_path = CString::new(fifo.to_str().unwrap()).unwrap();
+            // SAFETY: valid NUL-terminated path with mode 0600
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        }
+
+        let res: Value = serde_json::from_str(
+            &tool_search_files(&json!({ "query": "omacloud", "folder": "Documents" }), &state).unwrap(),
+        )
+        .unwrap();
+        let hits: Vec<&str> = res["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert_eq!(hits, vec!["Documents/notes.md"]);
+    }
+
+    #[test]
+    fn enable_systemd_unit_runs_enable_then_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("systemctl.log");
+        let fake_ok = tmp.path().join("fake-systemctl-ok");
+        fs::write(
+            &fake_ok,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        enable_systemd_unit_with(&fake_ok).unwrap();
+        let calls: Vec<String> = fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(
+            calls,
+            vec![
+                "--user enable omacloud-mcp.service",
+                "--user restart omacloud-mcp.service",
+            ]
+        );
+
+        // Failing restart returns Err.
+        let fake_fail_restart = tmp.path().join("fake-systemctl-fail-restart");
+        fs::write(
+            &fake_fail_restart,
+            "#!/bin/sh\nif [ \"$2\" = \"restart\" ]; then exit 1; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_fail_restart, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(enable_systemd_unit_with(&fake_fail_restart).is_err());
+    }
+
+    #[test]
+    fn revoke_tokens_rejects_empty_missing_and_ambiguous_ids() {
+        let (_tmp, _docs, state, _) = test_server();
+        // Insert two tokens sharing a prefix ("ab") and a third distinct token ("cd").
+        {
+            let _lock = state.lock_state().unwrap();
+            let mut st = load_state(&state.paths).unwrap();
+            let now = unix_now();
+            for (id, name) in [("ab110000", "App 1"), ("ab220000", "App 2"), ("cd330000", "App 3")] {
+                st.tokens.push(TokenRecord {
+                    id: id.into(),
+                    client_id: "personal".into(),
+                    client_name: name.into(),
+                    access_hash: sha256_hex(id.as_bytes()),
+                    refresh_hash: None,
+                    access_expires_at: now + 3600,
+                    refresh_expires_at: now + 3600,
+                    created_at: now,
+                    last_used_at: now,
+                    read_only: false,
+                    client_secret_hash: None,
+                });
+            }
+            save_state(&state.paths, &st).unwrap();
+        }
+
+        // Empty / whitespace / None id without --all must fail with usage and touch 0 tokens.
+        for bad in [None, Some(""), Some("   ")] {
+            let err = revoke_tokens(&state.paths, bad, false).unwrap_err();
+            assert_eq!(fail::classify(&err).code, "usage");
+        }
+        assert_eq!(load_state(&state.paths).unwrap().tokens.len(), 3);
+
+        // Missing token id fails with not_found.
+        let err = revoke_tokens(&state.paths, Some("zzzz"), false).unwrap_err();
+        assert_eq!(fail::classify(&err).code, "not_found");
+        assert_eq!(load_state(&state.paths).unwrap().tokens.len(), 3);
+
+        // Ambiguous prefix fails with ambiguous (Kind::Usage) and touches 0 tokens.
+        let err = revoke_tokens(&state.paths, Some("ab"), false).unwrap_err();
+        let classified = fail::classify(&err);
+        assert_eq!(classified.code, "ambiguous");
+        assert_eq!(classified.kind, crate::output::Kind::Usage);
+        assert_eq!(load_state(&state.paths).unwrap().tokens.len(), 3);
+
+        // Unique prefix revokes exactly that token.
+        assert_eq!(revoke_tokens(&state.paths, Some("ab11"), false).unwrap(), 1);
+        let ids: Vec<String> = load_state(&state.paths)
+            .unwrap()
+            .tokens
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec!["ab220000", "cd330000"]);
+
+        // --all revokes all remaining tokens.
+        assert_eq!(revoke_tokens(&state.paths, None, true).unwrap(), 2);
+        assert!(load_state(&state.paths).unwrap().tokens.is_empty());
     }
 }

@@ -2500,8 +2500,54 @@ fn start_unit() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Hosted storage state written during `init` BEFORE the systemd daemon starts
+/// so the daemon's first loop sees `hosted`, `subscription.key`, `subscribing`,
+/// and initial `storage.json` right away.
+struct HostedInit<'a> {
+    site_key: Option<&'a str>,
+    is_hosted: bool,
+    initial: Option<(&'a str, u64)>,
+    recovering: bool,
+}
+
+fn write_hosted_markers(paths: &Paths, hosted: &HostedInit<'_>) {
+    if let Some(key) = hosted.site_key {
+        _ = plan::Plan::adopt(&paths.subscription(), key);
+        _ = fs::write(paths.subscribing(), "");
+    }
+    if hosted.is_hosted || hosted.site_key.is_some() {
+        _ = fs::write(paths.hosted(), "");
+        if let Some((plan_name, quota)) = hosted.initial {
+            if hosted.recovering {
+                refresh_storage_standing(paths);
+            } else if quota > 0 {
+                _ = save_storage_standing(paths, 0, quota, plan_name);
+            }
+        } else {
+            refresh_storage_standing(paths);
+        }
+    }
+}
+
 /// `account`: the account a join code named, which the bucket must hold.
-fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Option<String>) -> Out {
+fn init(
+    paths: &Paths,
+    config: Config,
+    recovery: Option<String>,
+    account: Option<String>,
+    hosted: &HostedInit<'_>,
+) -> Out {
+    init_with_starter(paths, config, recovery, account, hosted, start_unit)
+}
+
+fn init_with_starter(
+    paths: &Paths,
+    mut config: Config,
+    recovery: Option<String>,
+    account: Option<String>,
+    hosted: &HostedInit<'_>,
+    starter: impl FnOnce() -> bool,
+) -> Out {
     // the refusals that need no account come before anything is made here:
     // no folder, device key or coordination skeleton is left behind. A
     // shared directory is only looked at, as opening it makes its skeleton
@@ -2594,9 +2640,12 @@ fn init(paths: &Paths, mut config: Config, recovery: Option<String>, account: Op
         "asked_to_join"
     };
     save(paths, &config)?;
+    // Write hosted markers and initial storage standing BEFORE starting the daemon
+    // so its first pass sees `hosted` and `storage.json` immediately.
+    write_hosted_markers(paths, hosted);
     say!(out, "\naccount root: {}", fingerprint(&config.root));
     if paths.is_default() {
-        if start_unit() {
+        if starter() {
             say!(out, "\nsyncing from now on (systemd user unit omacloud)");
         } else {
             say!(out, "\nstart syncing now: systemctl --user start omacloud");
@@ -3121,12 +3170,13 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
             Ok(Response::new(data, summary).human(out.trim_end()).count(total_clients))
         }
         McpCmd::Revoke { id, all } => {
+            let id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if !all && id.is_none() {
                 return Err(fail::usage("give a token id from `omacloud mcp status`, or `--all`")
                     .hint("Try: omacloud mcp status  (then `omacloud mcp revoke <id>` or `omacloud mcp revoke --all`)")
                     .into());
             }
-            let removed = mcp::revoke_tokens(&mcp_paths, id.as_deref(), all)?;
+            let removed = mcp::revoke_tokens(&mcp_paths, id, all)?;
             let summary = if all {
                 format!("revoked all ({removed}) MCP token(s)")
             } else {
@@ -3287,27 +3337,13 @@ fn run(cli: Cli) -> Out {
                 coordination_bucket: target.coordination_bucket,
                 bucket_key_seq: 0,
             };
-            let done = init(&paths, config, recovery_code, target.account);
-            // storage at Omacloud, set up here or named by a join code: this
-            // computer is the account's subscriber too, and asks how full it is
-            if done.is_ok() {
-                if let Some(key) = &site_key {
-                    _ = plan::Plan::adopt(&paths.subscription(), key);
-                    _ = fs::write(paths.subscribing(), "");
-                }
-                if hosted_plan.is_some() || site_key.is_some() {
-                    _ = fs::write(paths.hosted(), "");
-                    if let Some((plan_name, quota)) = &hosted_initial {
-                        if recovering {
-                            refresh_storage_standing(&paths);
-                        } else if *quota > 0 {
-                            _ = save_storage_standing(&paths, 0, *quota, plan_name);
-                        }
-                    } else {
-                        refresh_storage_standing(&paths);
-                    }
-                }
-            }
+            let hosted_init = HostedInit {
+                site_key: site_key.as_deref(),
+                is_hosted: hosted_plan.is_some(),
+                initial: hosted_initial.as_ref().map(|(p, q)| (p.as_str(), *q)),
+                recovering,
+            };
+            let done = init(&paths, config, recovery_code, target.account, &hosted_init);
             // a new account in storage at Omacloud: its key there is left
             // with the site, sealed for the recovery code, or that code
             // alone couldn't get back into the storage
@@ -3578,16 +3614,22 @@ fn run(cli: Cli) -> Out {
             let (name, size, monthly, yearly_price) = storage_plan(Some(&plan_name))?;
             let (price, period) = plan_terms(monthly, yearly_price, yearly);
             let plan = plan::Plan::make(&paths.subscription())?;
+            let standing = plan.status()?;
             fs::write(paths.subscribing(), "")?;
-            let standing = plan.status().ok();
-            let is_active = standing.as_ref().is_some_and(|s| s["active"] == json!(true));
+            let is_active = standing["active"] == json!(true);
             // subscribed already: move to the plan or yearly interval named
             if is_active {
-                if !yearly && standing.as_ref().is_some_and(|s| s["plan"] == json!(name)) {
-                    return Ok(
-                        Response::new(json!({ "plan": name, "changed": false }), "already on that plan")
-                            .human(format!("You're on the {size} plan already.")),
-                    );
+                if already_on_plan(&standing, name, yearly) {
+                    let mut data = json!({ "plan": name, "changed": false });
+                    if let Some(interval) = standing["interval"].as_str() {
+                        data["interval"] = json!(interval);
+                    }
+                    let human = if yearly {
+                        format!("You're on the {size} yearly plan already.")
+                    } else {
+                        format!("You're on the {size} plan already.")
+                    };
+                    return Ok(Response::new(data, "already on that plan").human(human));
                 }
                 let prompt = if yearly {
                     format!(
@@ -3609,6 +3651,14 @@ fn run(cli: Cli) -> Out {
                 confirm_cmd(yes, "changing the subscription plan", &prompt, &retry)?;
                 let said = plan.change(name, yearly)?;
                 refresh_storage_standing(&paths);
+                if said["changed"] == json!(false) {
+                    let human = if yearly {
+                        format!("You're on the {size} yearly plan already.")
+                    } else {
+                        format!("You're on the {size} plan already.")
+                    };
+                    return Ok(Response::new(said, "already on that plan").human(human));
+                }
                 let actual_yearly = said["interval"].as_str() == Some("year") || yearly;
                 let (actual_price, actual_period) = plan_terms(monthly, yearly_price, actual_yearly);
                 return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
@@ -3976,7 +4026,7 @@ fn run(cli: Cli) -> Out {
                 PackagesCmd::Restore {
                     from: from.clone(),
                     limit: DEFAULT_LIMIT,
-                    yes,
+                    yes: true,
                 },
             )?;
             say!(out, "{}", packages.text());
@@ -6007,21 +6057,34 @@ fn secrets_preview_list(paths: &Paths, folder: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn build_folders_json(config: &Config, e: &Engine, me: &str, synced: &[(String, PathBuf)]) -> Value {
-    let peer_counts = {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (dev_key, val) in e.choices() {
-            if dev_key == me {
-                continue;
-            }
-            if let Some(arr) = val["folders"].as_array() {
-                for name in arr.iter().filter_map(Value::as_str) {
-                    *counts.entry(name.to_string()).or_insert(0) += 1;
+fn already_on_plan(standing: &Value, plan: &str, yearly: bool) -> bool {
+    standing["plan"].as_str() == Some(plan) && (!yearly || standing["interval"].as_str() == Some("year"))
+}
+
+fn peer_folder_counts(
+    choices: &BTreeMap<String, Value>,
+    valid_members: &BTreeMap<String, String>,
+    me: &str,
+) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (dev_key, val) in choices {
+        if dev_key == me || (!valid_members.is_empty() && !valid_members.contains_key(dev_key)) {
+            continue;
+        }
+        if let Some(obj) = val["folders"].as_object() {
+            for (name, choice) in obj {
+                if choice.as_str() == Some("sync") {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
                 }
             }
         }
-        counts
-    };
+    }
+    counts
+}
+
+fn build_folders_json(config: &Config, e: &Engine, me: &str, synced: &[(String, PathBuf)]) -> Value {
+    let valid_members = e.state().devices.members().valid;
+    let peer_counts = peer_folder_counts(&e.choices(), &valid_members, me);
     let f = &config.folders;
     let dirs = UserDirs::load(&config.folder);
     let here = |name: &str| folder_here(&config.folder, &dirs.names, name);
@@ -7359,6 +7422,122 @@ mod tests {
         assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 5).is_some());
         fs::write(&cfg_path, "device = \"a\"\nnotifications = false\n")?;
         assert!(read_fresh_status_cache(&paths, Some(5), Some(&["Documents".into()]), now + 5).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn peer_folder_counts_reads_choices_object_and_skips_self_and_off() {
+        let mut choices = BTreeMap::new();
+        _ = choices.insert(
+            "me-key".into(),
+            json!({ "folders": { "Documents": "sync", "Pictures": "sync" } }),
+        );
+        _ = choices.insert(
+            "peer-a".into(),
+            json!({ "folders": { "Documents": "sync", "Pictures": "off", "Work": "sync" } }),
+        );
+        _ = choices.insert(
+            "peer-b".into(),
+            json!({ "folders": { "Documents": "sync", "Music": "off" } }),
+        );
+        _ = choices.insert(
+            "revoked-peer".into(),
+            json!({ "folders": { "Documents": "sync", "Pictures": "sync" } }),
+        );
+        let valid = BTreeMap::from([
+            ("me-key".into(), "me".into()),
+            ("peer-a".into(), "laptop".into()),
+            ("peer-b".into(), "desktop".into()),
+        ]);
+        let counts = peer_folder_counts(&choices, &valid, "me-key");
+        assert_eq!(counts.get("Documents"), Some(&2));
+        assert_eq!(counts.get("Work"), Some(&1));
+        assert_eq!(counts.get("Pictures"), None);
+        assert_eq!(counts.get("Music"), None);
+    }
+
+    #[test]
+    fn already_on_plan_checks_both_plan_and_yearly_interval() {
+        let monthly_100 = json!({ "active": true, "plan": "100gb", "interval": "month" });
+        let yearly_100 = json!({ "active": true, "plan": "100gb", "interval": "year" });
+        let no_interval_100 = json!({ "active": true, "plan": "100gb" });
+
+        assert!(already_on_plan(&monthly_100, "100gb", false));
+        assert!(!already_on_plan(&monthly_100, "100gb", true));
+        assert!(!already_on_plan(&monthly_100, "500gb", false));
+
+        assert!(already_on_plan(&yearly_100, "100gb", true));
+        assert!(already_on_plan(&yearly_100, "100gb", false));
+        assert!(!already_on_plan(&yearly_100, "500gb", true));
+
+        assert!(already_on_plan(&no_interval_100, "100gb", false));
+        assert!(!already_on_plan(&no_interval_100, "100gb", true));
+    }
+
+    #[test]
+    fn init_writes_hosted_markers_and_storage_standing_before_starting_unit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home)?;
+        let coord_dir = tmp.path().join("coord");
+        let repo_dir = tmp.path().join("repo");
+        let repo = RepoSpec {
+            repository: repo_dir.to_string_lossy().into_owned(),
+            options: BTreeMap::new(),
+        };
+        let coord = DirCoordinator::new(&coord_dir)?;
+        let creator_key = load_or_create_key(&tmp.path().join("creator.key"))?;
+        let created = account::create(&coord, &repo, &creator_key, "first")?;
+
+        // Use a default-mode Paths rooted inside our isolated tempdir.
+        let paths = Paths::resolve(None, &home, None, None)?;
+        assert!(paths.is_default());
+        let site_key = "a".repeat(64);
+        let config = Config {
+            device: "second".into(),
+            folder: home.clone(),
+            coordinator: coord_dir.to_string_lossy().into_owned(),
+            repo,
+            root: String::new(),
+            limits: Limits::default(),
+            settings: false,
+            settings_skip: std::collections::BTreeSet::new(),
+            settings_files: BTreeMap::new(),
+            notifications: false,
+            keep_days: None,
+            folders: FolderChoice::default(),
+            coordination_bucket: None,
+            bucket_key_seq: 0,
+        };
+        let hosted = HostedInit {
+            site_key: Some(&site_key),
+            is_hosted: true,
+            initial: Some(("free", 1_000_000_000)),
+            recovering: false,
+        };
+        let mut saw_markers_at_start = false;
+        let _ = init_with_starter(
+            &paths,
+            config,
+            Some(created.recovery_code),
+            Some(created.root),
+            &hosted,
+            || {
+                saw_markers_at_start = paths.hosted().exists()
+                    && paths.subscription().exists()
+                    && paths.subscribing().exists()
+                    && paths.storage_standing().exists()
+                    && fs::read_to_string(paths.subscription()).ok().as_deref() == Some(site_key.as_str())
+                    && serde_json::from_slice::<Value>(&fs::read(paths.storage_standing()).unwrap_or_default())
+                        .ok()
+                        .is_some_and(|v| v["quota"] == json!(1_000_000_000u64) && v["plan"] == json!("free"));
+                true
+            },
+        )?;
+        assert!(
+            saw_markers_at_start,
+            "hosted, subscription.key, subscribing, and storage.json must exist BEFORE start_unit runs"
+        );
         Ok(())
     }
 }

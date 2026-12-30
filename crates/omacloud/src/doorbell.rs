@@ -144,25 +144,8 @@ impl Doorbell {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 };
-                let key = listener.key();
-                let Some((kind, nonce, id, seq)) = verify(&key, &buf[..n]) else {
-                    continue;
-                };
-                if id == device_id(&key, &listener.me) {
-                    continue;
-                }
-                let fresh = listener.nonces.lock().is_ok_and(|mut w| w.accept(nonce));
-                if !fresh {
-                    continue;
-                }
-                if let Ok(mut h) = listener.heard.lock() {
-                    _ = h.insert(id, Instant::now());
-                }
-                // rung, or a greeting from one with a newer version than
-                // this one has
-                if kind == CHANGED || seq > listener.latest.load(Ordering::SeqCst) {
+                if let Some(seq) = listener.receive(&buf[..n]) {
                     debug!("rung by {from}, which has version {seq}");
-                    listener.rung.store(true, Ordering::SeqCst);
                     wake();
                 }
             }
@@ -186,13 +169,54 @@ impl Shared {
         self.secret.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    /// How many other computers were heard from lately: they hear this one
-    /// ring too.
+    /// Verify and record one incoming packet. Returns `Some(seq)` when the
+    /// daemon should wake immediately (a `CHANGED` ring or a newer version).
+    fn receive(&self, packet: &[u8]) -> Option<u64> {
+        let key = self.key();
+        let (kind, nonce, id, seq) = verify(&key, packet)?;
+        if id == device_id(&key, &self.me) {
+            return None;
+        }
+        let fresh = self.nonces.lock().is_ok_and(|mut w| w.accept(nonce));
+        if !fresh {
+            return None;
+        }
+        if let Ok(mut h) = self.heard.lock() {
+            let now = Instant::now();
+            h.retain(|_, t| now.saturating_duration_since(*t) < HEARD_WITHIN);
+            _ = h.insert(id, now);
+        }
+        if kind == CHANGED || seq > self.latest.load(Ordering::SeqCst) {
+            self.rung.store(true, Ordering::SeqCst);
+            return Some(seq);
+        }
+        None
+    }
+
+    /// How many other active member computers (whose keys are in `active_keys`,
+    /// excluding this computer) were heard from lately: they hear this one ring
+    /// too. Revoked peers still holding an unrotated repo password are excluded.
     #[must_use]
-    pub fn heard(&self) -> usize {
+    pub fn heard<'a>(&self, active_keys: impl IntoIterator<Item = &'a str>) -> usize {
+        let key = self.key();
+        if key.is_empty() {
+            return 0;
+        }
+        let active_ids: HashSet<[u8; 16]> = active_keys
+            .into_iter()
+            .filter(|k| *k != self.me)
+            .map(|k| device_id(&key, k))
+            .collect();
+        if active_ids.is_empty() {
+            return 0;
+        }
         self.heard
             .lock()
-            .map(|h| h.values().filter(|t| t.elapsed() < HEARD_WITHIN).count())
+            .map(|h| {
+                h.iter()
+                    .filter(|(id, t)| active_ids.contains(*id) && t.elapsed() < HEARD_WITHIN)
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -414,5 +438,44 @@ mod tests {
         let mut window = NonceWindow::default();
         assert!(window.accept(nonce));
         assert!(!window.accept(nonce));
+    }
+
+    #[test]
+    fn heard_counts_only_active_members_not_revoked_peers_or_self() {
+        let shared = Shared {
+            socket: UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+            secret: Mutex::new("secret".into()),
+            published: Mutex::new(Vec::new()),
+            tailscale: Mutex::new((None, Vec::new())),
+            rung: AtomicBool::new(false),
+            heard: Mutex::new(HashMap::new()),
+            nonces: Mutex::new(NonceWindow::default()),
+            me: "desktop-key".into(),
+            latest: AtomicU64::new(5),
+            port: 0,
+        };
+
+        // Self packet is ignored.
+        assert_eq!(shared.receive(&make("secret", HELLO, "desktop-key", 5)), None);
+        // Revoked peer holding the unrotated repo password sends a valid greeting.
+        assert_eq!(shared.receive(&make("secret", HELLO, "revoked-key", 5)), None);
+        // Active member list contains only desktop + laptop -> revoked peer must not count!
+        assert_eq!(shared.heard(["desktop-key", "laptop-key"]), 0);
+
+        // Active peer laptop greets -> now counts as 1.
+        assert_eq!(shared.receive(&make("secret", HELLO, "laptop-key", 5)), None);
+        assert_eq!(shared.heard(["desktop-key", "laptop-key"]), 1);
+        assert_eq!(shared.heard(["desktop-key", "laptop-key", "tablet-key"]), 1);
+
+        // Once laptop is revoked from active members, heard() immediately drops to 0.
+        assert_eq!(shared.heard(["desktop-key", "tablet-key"]), 0);
+
+        // Expired entries are not counted.
+        {
+            let mut h = shared.heard.lock().unwrap();
+            let id = device_id("secret", "laptop-key");
+            _ = h.insert(id, Instant::now() - HEARD_WITHIN - Duration::from_secs(1));
+        }
+        assert_eq!(shared.heard(["desktop-key", "laptop-key"]), 0);
     }
 }

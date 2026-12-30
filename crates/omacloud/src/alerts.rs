@@ -11,8 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -57,6 +59,123 @@ fn changed_since(path: &Path) -> Option<Duration> {
     then.elapsed().ok()
 }
 
+struct NotifyTrackerState {
+    closed: bool,
+    /// Unreaped child PIDs of blocking `notify-send --action` processes.
+    pids: BTreeSet<u32>,
+    /// Number of spawned notification threads still holding an unreaped child.
+    active: usize,
+}
+
+struct NotifyTracker {
+    state: Mutex<NotifyTrackerState>,
+    done: Condvar,
+}
+
+impl NotifyTracker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(NotifyTrackerState {
+                closed: false,
+                pids: BTreeSet::new(),
+                active: 0,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    /// Spawn a blocking `notify-send --action` command, read its stdout, and reap
+    /// the child. If [`Alerts::drop`] runs while it waits, the child is signalled
+    /// and reaped so `KillMode=process` never leaves orphaned `notify-send` children.
+    fn run_action(&self, cmd: &mut Command) -> Option<Output> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return None;
+            }
+            let child = cmd.spawn().ok()?;
+            _ = st.pids.insert(child.id());
+            st.active += 1;
+            child
+        };
+        let pid = child.id();
+        let mut stdout = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            _ = out.read_to_end(&mut stdout);
+        }
+        // Remove PID before wait() so Drop can never signal a reaped/reused PID.
+        let closed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            _ = st.pids.remove(&pid);
+            st.closed
+        };
+        let status = child.wait().ok();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active = st.active.saturating_sub(1);
+            if st.closed && st.active == 0 {
+                self.done.notify_all();
+            }
+        }
+        if closed {
+            return None;
+        }
+        Some(Output {
+            status: status?,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        // Signal while holding the lock: every PID in `st.pids` is guaranteed
+        // unreaped until its thread reacquires this lock after read_to_end().
+        for &pid in &st.pids {
+            if let Ok(raw) = i32::try_from(pid) {
+                // SAFETY: `pid` is an unreaped child spawned by this process.
+                unsafe {
+                    _ = libc::kill(raw, libc::SIGTERM);
+                }
+            }
+        }
+        let term_deadline = Instant::now() + Duration::from_millis(500);
+        while st.active > 0 {
+            let Some(rem) = term_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = self.done.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        if st.active > 0 {
+            for &pid in &st.pids {
+                if let Ok(raw) = i32::try_from(pid) {
+                    // SAFETY: `pid` is still unreaped (still in `st.pids`).
+                    unsafe {
+                        _ = libc::kill(raw, libc::SIGKILL);
+                    }
+                }
+            }
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while st.active > 0 {
+                let Some(rem) = kill_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, timeout) = self.done.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub struct Alerts {
     /// The config to open the Omacloud app with, when it isn't the default.
     config: Option<PathBuf>,
@@ -66,6 +185,13 @@ pub struct Alerts {
     clock_wrong: bool,
     storage_full: bool,
     folders_at: Option<Instant>,
+    tracker: Arc<NotifyTracker>,
+}
+
+impl Drop for Alerts {
+    fn drop(&mut self) {
+        self.tracker.shutdown();
+    }
 }
 
 /// The folder all of `files` are in, however deep it's shared.
@@ -123,6 +249,7 @@ impl Alerts {
             clock_wrong: false,
             storage_full: false,
             folders_at: None,
+            tracker: Arc::new(NotifyTracker::new()),
         }
     }
 
@@ -283,9 +410,10 @@ impl Alerts {
         }
         let (name, path) = (name.to_string(), home.join(name));
         let config = self.config.clone();
+        let tracker = self.tracker.clone();
         std::thread::spawn(move || {
             let me = std::env::current_exe().unwrap_or_else(|_| "omacloud".into());
-            handle_offer_folder(Path::new("notify-send"), &me, config.as_deref(), &path, &name);
+            handle_offer_folder_with(&tracker, Path::new("notify-send"), &me, config.as_deref(), &path, &name);
         });
     }
 
@@ -298,20 +426,19 @@ impl Alerts {
         }
         let (summary, body) = arrival_words(arrived);
         let open = folder.join(shared_folder(&arrived.files));
+        let tracker = self.tracker.clone();
         std::thread::spawn(move || {
-            let Ok(out) = Command::new("notify-send")
-                .args([
-                    "--app-name=Omacloud",
-                    "--icon=folder-download",
-                    "--expire-time=8000",
-                    "--action=default=Show",
-                    "--",
-                    &summary,
-                    &body,
-                ])
-                .stderr(Stdio::null())
-                .output()
-            else {
+            let mut send = Command::new("notify-send");
+            send.args([
+                "--app-name=Omacloud",
+                "--icon=folder-download",
+                "--expire-time=8000",
+                "--action=default=Show",
+                "--",
+                &summary,
+                &body,
+            ]);
+            let Some(out) = tracker.run_action(&mut send) else {
                 return;
             };
             if String::from_utf8_lossy(&out.stdout).trim() == "default" {
@@ -345,6 +472,7 @@ impl Alerts {
         let (summary, body) = noisy_words(&shown, noisy.pushes, every);
         let prompt = noisy_prompt(noisy, every);
         let config = self.config.clone();
+        let tracker = self.tracker.clone();
         std::thread::spawn(move || {
             let agent = which_desktop("omarchy-agent");
             let mut send = Command::new("notify-send");
@@ -352,7 +480,8 @@ impl Alerts {
             if agent.is_some() {
                 send.arg("--action=agent=Ask an Agent");
             }
-            let Ok(out) = send.args(["--", &summary, &body]).stderr(Stdio::null()).output() else {
+            send.args(["--", &summary, &body]);
+            let Some(out) = tracker.run_action(&mut send) else {
                 return;
             };
             match String::from_utf8_lossy(&out.stdout).trim() {
@@ -379,20 +508,19 @@ impl Alerts {
         }
         let (summary, body, page) = (summary.to_string(), body.to_string(), page.to_string());
         let config = self.config.clone();
+        let tracker = self.tracker.clone();
         // `--action` waits for the notification to close; don't hold up sync
         std::thread::spawn(move || {
-            let Ok(out) = Command::new("notify-send")
-                .args([
-                    "--app-name=Omacloud",
-                    "--icon=omacloud",
-                    "--action=default=Open",
-                    "--",
-                    &summary,
-                    &body,
-                ])
-                .stderr(Stdio::null())
-                .output()
-            else {
+            let mut send = Command::new("notify-send");
+            send.args([
+                "--app-name=Omacloud",
+                "--icon=omacloud",
+                "--action=default=Open",
+                "--",
+                &summary,
+                &body,
+            ]);
+            let Some(out) = tracker.run_action(&mut send) else {
                 return;
             };
             if String::from_utf8_lossy(&out.stdout).trim() == "default" {
@@ -405,22 +533,32 @@ impl Alerts {
 }
 
 /// Send the new-folder prompt and handle Yes, No, dismiss, or card-body click.
+#[cfg(test)]
 fn handle_offer_folder(notify_send: &Path, me: &Path, config: Option<&Path>, path: &Path, name: &str) {
-    let Ok(out) = Command::new(notify_send)
-        .args([
-            "--app-name=Omacloud",
-            "--icon=omacloud",
-            "--expire-time=30000",
-            "--action=default=Open",
-            "--action=yes=Yes",
-            "--action=no=No",
-            "--",
-            &format!("Sync {name}?"),
-            &format!("~/{name} is new on this computer."),
-        ])
-        .stderr(Stdio::null())
-        .output()
-    else {
+    handle_offer_folder_with(&NotifyTracker::new(), notify_send, me, config, path, name);
+}
+
+fn handle_offer_folder_with(
+    tracker: &NotifyTracker,
+    notify_send: &Path,
+    me: &Path,
+    config: Option<&Path>,
+    path: &Path,
+    name: &str,
+) {
+    let mut send = Command::new(notify_send);
+    send.args([
+        "--app-name=Omacloud",
+        "--icon=omacloud",
+        "--expire-time=30000",
+        "--action=default=Open",
+        "--action=yes=Yes",
+        "--action=no=No",
+        "--",
+        &format!("Sync {name}?"),
+        &format!("~/{name} is new on this computer."),
+    ]);
+    let Some(out) = tracker.run_action(&mut send) else {
         return;
     };
     match String::from_utf8_lossy(&out.stdout).trim() {
@@ -530,18 +668,26 @@ fn is_socket(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
-fn has_live_wayland(current: &BTreeMap<String, String>) -> bool {
-    let Some(wd) = current.get("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) else {
+fn is_live_wayland_socket(wd: &str, runtime_dir: Option<&Path>) -> bool {
+    if wd.is_empty() {
         return false;
-    };
+    }
     let path = if Path::new(wd).is_absolute() {
         PathBuf::from(wd)
-    } else if let Some(dir) = current.get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Path::new(dir).join(wd)
+    } else if let Some(dir) = runtime_dir.filter(|d| !d.as_os_str().is_empty()) {
+        dir.join(wd)
     } else {
         return false;
     };
     is_socket(&path)
+}
+
+fn has_live_wayland(current: &BTreeMap<String, String>) -> bool {
+    let Some(wd) = current.get("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let runtime = current.get("XDG_RUNTIME_DIR").map(Path::new);
+    is_live_wayland_socket(wd, runtime)
 }
 
 fn has_live_display(current: &BTreeMap<String, String>) -> bool {
@@ -627,7 +773,16 @@ fn compute_desktop_env(
 ) -> Vec<(String, OsString)> {
     let mut out = Vec::new();
     let live = has_live_display(current);
-    let (mut has_wayland, mut has_x11) = (false, false);
+    let effective_runtime: Option<PathBuf> = runtime_dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            session
+                .iter()
+                .find(|(k, v)| k == "XDG_RUNTIME_DIR" && !v.is_empty())
+                .map(|(_, v)| PathBuf::from(v))
+        });
+    let mut has_wayland = false;
     for (k, v) in session {
         if k == "PATH" {
             if let Some(merged) = merge_paths(current.get("PATH").map(String::as_str), Some(v.as_str())) {
@@ -638,20 +793,22 @@ fn compute_desktop_env(
         if skip_session_var(k) || live {
             continue;
         }
-        if SESSION_DISPLAY_VARS.contains(&k.as_str()) || !current.contains_key(k) {
-            if k == "WAYLAND_DISPLAY" && !v.is_empty() {
+        if k == "WAYLAND_DISPLAY" {
+            // Only trust systemd's WAYLAND_DISPLAY if its socket is live; a stale
+            // socket falls through to wayland_socket_in discovery below.
+            if is_live_wayland_socket(v, effective_runtime.as_deref()) {
                 has_wayland = true;
+                out.push((k.clone(), v.into()));
             }
-            if k == "DISPLAY" && !v.is_empty() {
-                has_x11 = true;
-            }
+            continue;
+        }
+        if SESSION_DISPLAY_VARS.contains(&k.as_str()) || !current.contains_key(k) {
             out.push((k.clone(), v.into()));
         }
     }
     if !live
         && !has_wayland
-        && !has_x11
-        && let Some(sock) = runtime_dir.and_then(wayland_socket_in)
+        && let Some(sock) = effective_runtime.as_deref().and_then(wayland_socket_in)
     {
         out.push(("WAYLAND_DISPLAY".to_string(), sock.into()));
     }
@@ -661,14 +818,19 @@ fn compute_desktop_env(
 /// Apply live graphical session env to a desktop command launched from the
 /// daemon (which may have started on `default.target` before Wayland).
 fn apply_desktop_env(cmd: &mut Command) {
-    cmd.env_remove("MALLOC_ARENA_MAX");
     let current: BTreeMap<String, String> = std::env::vars().collect();
-    if has_live_display(&current) {
-        return;
-    }
-    let session = systemd_user_env();
+    apply_desktop_env_with(cmd, &current, &systemd_user_env());
+}
+
+fn apply_desktop_env_with(cmd: &mut Command, current: &BTreeMap<String, String>, session: &[(String, String)]) {
+    cmd.env_remove("MALLOC_ARENA_MAX");
     let runtime = current.get("XDG_RUNTIME_DIR").map(PathBuf::from);
-    for (k, v) in compute_desktop_env(&current, &session, runtime.as_deref()) {
+    let updates = compute_desktop_env(current, session, runtime.as_deref());
+    let has_new_wayland = updates.iter().any(|(k, _)| k == "WAYLAND_DISPLAY");
+    if !has_live_display(current) && !has_new_wayland && current.contains_key("WAYLAND_DISPLAY") {
+        cmd.env_remove("WAYLAND_DISPLAY");
+    }
+    for (k, v) in updates {
         cmd.env(k, v);
     }
 }
@@ -1106,6 +1268,106 @@ mod tests {
         // 4. Non-systemd fallback discovers wayland-* socket in XDG_RUNTIME_DIR, ignoring .lock
         let updates: BTreeMap<String, OsString> = compute_desktop_env(&bare, &[], Some(&dir)).into_iter().collect();
         assert_eq!(updates.get("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+
+        // 5. Dead WAYLAND_DISPLAY in systemd env (even alongside DISPLAY=:0) is rejected and falls back to live socket
+        let dead_systemd = vec![
+            ("WAYLAND_DISPLAY".into(), "wayland-dead".into()),
+            ("DISPLAY".into(), ":0".into()),
+        ];
+        let updates: BTreeMap<String, OsString> = compute_desktop_env(&bare, &dead_systemd, Some(&dir))
+            .into_iter()
+            .collect();
+        assert_eq!(updates.get("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+        assert_eq!(updates.get("DISPLAY").unwrap(), ":0");
+
+        // 6. apply_desktop_env_with merges PATH even when the current session has a live display,
+        // without overwriting display variables.
+        let mut cmd = Command::new("/bin/sh");
+        apply_desktop_env_with(&mut cmd, &live, &host);
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("PATH").and_then(|v| v.as_deref()),
+            Some("/usr/local/bin:/usr/bin:/usr/share/omarchy/bin")
+        );
+        assert!(!envs.contains_key("WAYLAND_DISPLAY"));
+        assert!(!envs.contains_key("DISPLAY"));
+        assert_eq!(envs.get("MALLOC_ARENA_MAX"), Some(&None));
+
+        // 7. Stale WAYLAND_DISPLAY with no live Wayland socket falls back cleanly to X11 DISPLAY.
+        let empty_rt = scratch_dir("no-wayland");
+        let mut stale_x11 = BTreeMap::new();
+        stale_x11.insert("WAYLAND_DISPLAY".into(), "wayland-dead".into());
+        stale_x11.insert("XDG_RUNTIME_DIR".into(), empty_rt.display().to_string());
+        let mut x11_cmd = Command::new("/bin/sh");
+        apply_desktop_env_with(&mut x11_cmd, &stale_x11, &dead_systemd);
+        let x11_envs: BTreeMap<String, Option<String>> = x11_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(x11_envs.get("WAYLAND_DISPLAY"), Some(&None));
+        assert_eq!(x11_envs.get("DISPLAY").and_then(|v| v.as_deref()), Some(":0"));
+        let _ = fs::remove_dir_all(&empty_rt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_alerts_reaps_waiting_notify_send_children() {
+        let dir = scratch_dir("reap");
+        let fake_notify = dir.join("fake-notify-sleep");
+        let ready = dir.join("ready");
+        write_script(
+            &fake_notify,
+            &format!("#!/bin/sh\nprintf '%s' \"$$\" > {}\nexec sleep 60\n", ready.display()),
+        );
+
+        let alerts = Alerts::new(None);
+        let tracker = alerts.tracker.clone();
+        let notify_path = fake_notify.clone();
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new(&notify_path);
+            tracker.run_action(&mut cmd)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&ready)
+                && let Ok(p) = text.trim().parse::<i32>()
+            {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "fake notify-send never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Child is alive and waiting before Alerts is dropped.
+        // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+        let started_drop = Instant::now();
+        drop(alerts);
+        let res = handle.join().unwrap();
+        assert!(res.is_none(), "interrupted notify-send must not run click action");
+        assert!(
+            started_drop.elapsed() < Duration::from_secs(2),
+            "Alerts::drop took too long to reap child"
+        );
+        // Process must be gone (killed and reaped, not orphaned or zombie).
+        // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
 
         let _ = fs::remove_dir_all(&dir);
     }

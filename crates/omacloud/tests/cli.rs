@@ -2032,3 +2032,293 @@ fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["data"]["kept"], "local");
 }
+
+#[test]
+fn status_reports_real_peer_counts_for_synced_folders() {
+    let h = Home::new();
+    let rec = h.create();
+    // Ensure both a and b have Pictures as well as Documents.
+    std::fs::create_dir_all(h.path("A/Pictures")).unwrap();
+    std::fs::create_dir_all(h.path("B/Pictures")).unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+
+    let _fp_b = join_b(&h, &rec);
+    // b skips Pictures while keeping Documents synced.
+    assert_eq!(code(&h.run("b", &["choose", "Pictures", "off"])), 0);
+    assert_eq!(code(&h.run("b", &["sync"])), 0);
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+
+    let st = json(&h.run("a", &["status"]));
+    let synced = st["data"]["folders"]["synced"].as_array().unwrap();
+    let peers_of = |name: &str| {
+        synced
+            .iter()
+            .find(|f| f["name"] == name)
+            .and_then(|f| f["peers"].as_u64())
+    };
+    assert_eq!(peers_of("Documents"), Some(1), "status folders: {synced:?}");
+    assert_eq!(peers_of("Pictures"), Some(0), "status folders: {synced:?}");
+}
+
+#[test]
+fn interactive_restore_machine_installs_packages_after_confirmation() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let h = Home::new();
+    let (repo, coord) = (h.path("repo"), h.path("coord"));
+    let fake_bin = h.path("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let sudo_log = h.path("sudo.log");
+
+    let write_exe = |name: &str, body: &str| {
+        let p = fake_bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Device a's fake pacman reports `ripgrep` installed; device b's reports none installed.
+    write_exe(
+        "pacman",
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"-Qqen\" ]; then\n\
+           if [ \"$FAKE_PACMAN_EMPTY\" = \"1\" ]; then exit 0; fi\n\
+           printf 'ripgrep\\n'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"-Qqem\" ] || [ \"$1\" = \"-Qq\" ]; then\n\
+           if [ \"$FAKE_PACMAN_EMPTY\" = \"1\" ]; then exit 0; fi\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+    );
+    write_exe(
+        "sudo",
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n", sudo_log.display()),
+    );
+    write_exe("systemctl", "#!/bin/sh\nexit 0\n");
+    write_exe("nmcli", "#!/bin/sh\nexit 0\n");
+
+    let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    // Device a creates account with settings enabled and records its package list.
+    let mut init_a = h.cmd("a", &["init", "--folders", "Documents", "--device", "a"]);
+    _ = init_a
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--coordinator")
+        .arg(&coord)
+        .env("PATH", &path_env)
+        .env("OMACLOUD_NO_NOTIFY", "1");
+    let (out_a, c_a) = on_tty(init_a);
+    assert_eq!(c_a, 0, "{out_a}");
+    let recovery = out_a
+        .lines()
+        .find_map(|l| l.strip_prefix("recovery code: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    let sync_a = h
+        .cmd("a", &["sync"])
+        .env("PATH", &path_env)
+        .env("OMACLOUD_NO_NOTIFY", "1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&sync_a), 0, "{}", stderr(&sync_a));
+
+    // Device b joins with recovery code and runs interactive `restore-machine --from a` (no --yes).
+    let join_b = h
+        .cmd(
+            "b",
+            &["init", "--no-settings", "--folders", "Documents", "--device", "b"],
+        )
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--coordinator")
+        .arg(&coord)
+        .env("OMACLOUD_RECOVERY_CODE", &recovery)
+        .env("PATH", &path_env)
+        .env("OMACLOUD_NO_NOTIFY", "1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&join_b), 0, "{}", stderr(&join_b));
+
+    let (mut master, slave) = pty();
+    let mut cmd = h.cmd("b", &["restore-machine", "--from", "a"]);
+    cmd.env("PATH", &path_env)
+        .env("FAKE_PACMAN_EMPTY", "1")
+        .env("OMACLOUD_NO_NOTIFY", "1")
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    // Answer the interactive [y/N] confirmation prompt.
+    master.write_all(b"y\n").unwrap();
+    master.flush().unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = master.read(&mut buf) {
+        out.extend_from_slice(&buf[..n]);
+    }
+    let status = child.wait().unwrap();
+    let text = String::from_utf8_lossy(&out).replace('\r', "");
+    assert_eq!(status.code(), Some(0), "{text}");
+    assert!(
+        sudo_log.is_file(),
+        "interactive restore-machine must invoke sudo pacman after [y/N] confirmation; output:\n{text}"
+    );
+    let logged = std::fs::read_to_string(&sudo_log).unwrap();
+    assert!(
+        logged.contains("pacman -S --needed") && logged.contains("ripgrep"),
+        "expected pacman install of ripgrep, got: {logged}"
+    );
+}
+
+#[test]
+fn mcp_revoke_rejects_empty_missing_and_ambiguous_ids() {
+    let h = Home::new();
+    _ = h.create();
+    assert_eq!(code(&h.run("a", &["mcp", "init", "--pair-only"])), 0);
+
+    // Seed three tokens into mcp/state.json (two sharing prefix `aa`).
+    let mcp_dir = h.path("a.d/mcp");
+    let state_json = serde_json::json!({
+        "clients": [],
+        "codes": [],
+        "pair_codes": [],
+        "tokens": [
+            {
+                "id": "aa110000",
+                "client_id": "personal",
+                "client_name": "One",
+                "access_hash": "h1",
+                "access_expires_at": 4_000_000_000u64,
+                "refresh_expires_at": 4_000_000_000u64,
+                "created_at": 1_700_000_000u64,
+                "last_used_at": 1_700_000_000u64,
+                "read_only": false
+            },
+            {
+                "id": "aa220000",
+                "client_id": "personal",
+                "client_name": "Two",
+                "access_hash": "h2",
+                "access_expires_at": 4_000_000_000u64,
+                "refresh_expires_at": 4_000_000_000u64,
+                "created_at": 1_700_000_000u64,
+                "last_used_at": 1_700_000_000u64,
+                "read_only": false
+            },
+            {
+                "id": "bb330000",
+                "client_id": "personal",
+                "client_name": "Three",
+                "access_hash": "h3",
+                "access_expires_at": 4_000_000_000u64,
+                "refresh_expires_at": 4_000_000_000u64,
+                "created_at": 1_700_000_000u64,
+                "last_used_at": 1_700_000_000u64,
+                "read_only": false
+            }
+        ]
+    });
+    std::fs::write(mcp_dir.join("state.json"), state_json.to_string()).unwrap();
+
+    // Empty / whitespace id fails with `usage` and revokes nothing.
+    _ = machine_error(&h.run("a", &["mcp", "revoke", ""]), "usage", "usage");
+    _ = machine_error(&h.run("a", &["mcp", "revoke", "   "]), "usage", "usage");
+    // Ambiguous prefix fails with `ambiguous` (`usage`) and revokes nothing.
+    _ = machine_error(&h.run("a", &["mcp", "revoke", "aa"]), "ambiguous", "usage");
+    // Missing id fails with `not_found`.
+    _ = machine_error(&h.run("a", &["mcp", "revoke", "ffff"]), "not_found", "not_found");
+    assert_eq!(
+        json(&h.run("a", &["mcp", "status"]))["data"]["clients"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Unique prefix revokes exactly one token.
+    let ok = json(&h.run("a", &["mcp", "revoke", "aa11"]));
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["data"]["revoked"], 1);
+    assert_eq!(
+        json(&h.run("a", &["mcp", "status"]))["data"]["clients"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn subscription_plan_propagates_status_errors_and_checks_yearly_interval() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let h = Home::new();
+    _ = h.create();
+
+    let spawn_mock = |status_line: &'static str, body: &'static str, requests: usize| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), handle)
+    };
+
+    // 1. Server 500 on GET /api/subscription must fail instead of falling back to a new checkout URL.
+    let (site_err, t_err) = spawn_mock("500 Internal Server Error", r#"{"error":{"message":"site down"}}"#, 1);
+    let fail_out = h
+        .cmd("a", &["subscription", "plan", "100gb"])
+        .env("OMACLOUD_SITE", &site_err)
+        .output()
+        .unwrap();
+    t_err.join().unwrap();
+    _ = machine_error(&fail_out, "unavailable", "unavailable");
+
+    // 2. Active 100gb yearly subscription + `--yearly` reports already-on-plan without confirmation.
+    let (site_yr, t_yr) = spawn_mock(
+        "200 OK",
+        r#"{"active":true,"status":"active","plan":"100gb","interval":"year","storage":100000000000}"#,
+        1,
+    );
+    let yr_out = h
+        .cmd("a", &["subscription", "plan", "100gb", "--yearly"])
+        .env("OMACLOUD_SITE", &site_yr)
+        .output()
+        .unwrap();
+    t_yr.join().unwrap();
+    assert_eq!(code(&yr_out), 0, "{}", stderr(&yr_out));
+    let yr_json = json(&yr_out);
+    assert_eq!(yr_json["data"]["changed"], false, "{yr_json}");
+    assert_eq!(yr_json["data"]["plan"], "100gb", "{yr_json}");
+    assert_eq!(yr_json["data"]["interval"], "year", "{yr_json}");
+
+    // 3. Active 100gb monthly subscription + `--yearly` is NOT already-on-plan (requires confirmation).
+    let (site_mo, t_mo) = spawn_mock(
+        "200 OK",
+        r#"{"active":true,"status":"active","plan":"100gb","interval":"month","storage":100000000000}"#,
+        1,
+    );
+    let mo_out = h
+        .cmd("a", &["subscription", "plan", "100gb", "--yearly"])
+        .env("OMACLOUD_SITE", &site_mo)
+        .output()
+        .unwrap();
+    t_mo.join().unwrap();
+    _ = machine_error(&mo_out, "confirmation_required", "usage");
+}

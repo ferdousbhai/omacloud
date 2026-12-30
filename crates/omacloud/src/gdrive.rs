@@ -199,10 +199,14 @@ fn revoke_url(token_url: Option<&str>) -> String {
 
 fn revoke_url_with(token_url: Option<&str>, override_base: Option<&str>) -> String {
     if let Some(url) = token_url
-        && (url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost"))
-        && let Some(prefix) = url.strip_suffix("/token")
+        && let Ok(parsed) = Url::parse(url)
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && let Some(path_prefix) = parsed.path().strip_suffix("/token")
     {
-        return format!("{prefix}/revoke");
+        return format!("http://{}{path_prefix}/revoke", parsed.host_header());
     }
     if let Some(base) = override_base {
         return format!("{}/revoke", base.trim_end_matches('/'));
@@ -249,6 +253,30 @@ mod tests {
             revoke_url_with(None, Some("http://127.0.0.1:8888/oauth")),
             "http://127.0.0.1:8888/oauth/revoke"
         );
+        assert_eq!(
+            revoke_url_with(Some("http://localhost:8080/token"), None),
+            "http://localhost:8080/revoke"
+        );
+        assert_eq!(
+            revoke_url_with(Some("http://localhost/token"), None),
+            "http://localhost/revoke"
+        );
+        // Host-prefix spoofing, userinfo tricks, non-http schemes, and query tricks must not bypass host validation
+        for bad in [
+            "http://localhost.example.com/token",
+            "http://127.0.0.1.evil.example/token",
+            "http://localhost@evil.example/token",
+            "https://localhost/token",
+            "https://127.0.0.1:9999/token",
+            "http://127.0.0.1:9999/other?x=/token",
+            "http://127.0.0.1:9999/token#frag",
+        ] {
+            assert_eq!(
+                revoke_url_with(Some(bad), None),
+                DEFAULT_REVOKE_URL,
+                "must reject spoofed or non-loopback token_url {bad}"
+            );
+        }
     }
 
     #[test]

@@ -169,8 +169,10 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         }
     };
     let all_heard = |engine: &Engine, bell: Option<&doorbell::Doorbell>| {
-        let others = engine.state().devices.members().valid.len().saturating_sub(1);
-        bell.is_some_and(|b| others > 0 && b.heard() >= others)
+        let members = engine.state().devices.members();
+        let me = engine.device_key();
+        let others = members.valid.keys().filter(|k| k.as_str() != me).count();
+        bell.is_some_and(|b| others > 0 && b.heard(members.valid.keys().map(String::as_str)) >= others)
     };
     // waking from sleep counts as activity: the wall clock jumps, the
     // monotonic one doesn't
@@ -350,9 +352,26 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             // what changed before the watch began went unseen
             engine.request_rescan();
         }
+        // changes noticed while paused stay pending and go out on resume
+        let now_manual = paths.paused().exists();
+        if now_manual != manual_paused {
+            manual_paused = now_manual;
+            info!("{} sync", if manual_paused { "pausing" } else { "resuming" });
+        }
+        let battery_pause = power::should_pause(power::battery(), config.limits.pause_on_battery_below);
+        if battery_pause != paused {
+            paused = battery_pause;
+            info!("{} sync (battery)", if paused { "pausing" } else { "resuming" });
+        }
+        let any_paused = manual_paused || paused;
+        if manual_paused {
+            bar.say(bar::Standing::Paused, "paused");
+        } else if paused {
+            bar.say(bar::Standing::Paused, "paused on battery");
+        }
         // the package list, at start and hourly; and any web link left
         // open past its minutes (the app that showed it was killed)
-        if packages_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+        if packages_due(any_paused, packages_at) {
             if config.repo.supports_web_link()
                 && let Err(e) = Links::beside(&config.repo).and_then(|links| links.clear_older(2 * WEB_LINK_VALID))
             {
@@ -365,24 +384,16 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         // how full storage at Omacloud is: asked hourly, every ten minutes while
         // adding, every five minutes while full, and every fifteen seconds right
         // after `omacloud subscription plan` so a new subscription takes effect right away
-        let expecting_upgrade = expecting_upgrade(paths);
-        let quota_every = if expecting_upgrade {
-            Duration::from_secs(15)
-        } else if over || short {
-            Duration::from_secs(300)
-        } else if adding {
-            Duration::from_secs(600)
+        let expecting_upgrade = !any_paused && expecting_upgrade(paths);
+        let quota_every = quota_interval(expecting_upgrade, over, short, adding);
+        let hosted = paths.hosted().exists();
+        let hosted_plan = if hosted && !any_paused {
+            plan::Plan::read(&paths.subscription())
         } else {
-            Duration::from_secs(3600)
+            None
         };
-        let quota_due = quota_at.is_none_or(|t: Instant| t.elapsed() >= quota_every);
-        if quota_due {
-            quota_at = Some(Instant::now());
-            adding = false;
-        }
-        if quota_due
-            && paths.hosted().exists()
-            && let Some(plan) = plan::Plan::read(&paths.subscription())
+        if let Some(plan) = hosted_plan
+            && take_quota_turn(any_paused, hosted, true, &mut quota_at, &mut adding, quota_every)
         {
             match plan.storage_standing() {
                 Ok(said) => {
@@ -448,23 +459,6 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 }
                 Err(e) => debug!("asking how full the storage is: {e:#}"),
             }
-        }
-        // changes noticed while paused stay pending and go out on resume
-        let now_manual = paths.paused().exists();
-        if now_manual != manual_paused {
-            manual_paused = now_manual;
-            info!("{} sync", if manual_paused { "pausing" } else { "resuming" });
-        }
-        let battery_pause = power::should_pause(power::battery(), config.limits.pause_on_battery_below);
-        if battery_pause != paused {
-            paused = battery_pause;
-            info!("{} sync (battery)", if paused { "pausing" } else { "resuming" });
-        }
-        let any_paused = manual_paused || paused;
-        if manual_paused {
-            bar.say(bar::Standing::Paused, "paused");
-        } else if paused {
-            bar.say(bar::Standing::Paused, "paused on battery");
         }
         // whether every other computer rings this one, once a pass
         let heard = all_heard(&engine, doorbell.as_ref());
@@ -572,10 +566,12 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
                 if moved.pushed > 0 {
                     bell.ring();
                 }
+                let valid = engine.state().devices.members().valid;
                 let published = engine
                     .choices()
-                    .values()
-                    .filter_map(|c| c["doorbell"].as_str()?.parse().ok())
+                    .into_iter()
+                    .filter(|(k, _)| valid.contains_key(k))
+                    .filter_map(|(_, c)| c["doorbell"].as_str()?.parse().ok())
                     .collect();
                 bell.set_published(published);
             }
@@ -916,6 +912,44 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     }
 }
 
+fn packages_due(any_paused: bool, packages_at: Option<Instant>) -> bool {
+    !any_paused && packages_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
+}
+
+fn quota_interval(expecting_upgrade: bool, over: bool, short: bool, adding: bool) -> Duration {
+    if expecting_upgrade {
+        Duration::from_secs(15)
+    } else if over || short {
+        Duration::from_secs(300)
+    } else if adding {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(3600)
+    }
+}
+
+/// Returns `true` and advances `quota_at` / clears `adding` only when unpaused,
+/// hosted storage and its subscription key are present, and the interval has elapsed.
+fn take_quota_turn(
+    any_paused: bool,
+    hosted: bool,
+    has_plan: bool,
+    quota_at: &mut Option<Instant>,
+    adding: &mut bool,
+    quota_every: Duration,
+) -> bool {
+    if any_paused || !hosted || !has_plan {
+        return false;
+    }
+    if quota_at.is_none_or(|t| t.elapsed() >= quota_every) {
+        *quota_at = Some(Instant::now());
+        *adding = false;
+        true
+    } else {
+        false
+    }
+}
+
 /// True for 15 minutes after `omacloud subscription plan` wrote `"upgrading"` for a
 /// hosted account, so the daemon picks up the Stripe checkout right away.
 fn expecting_upgrade(paths: &Paths) -> bool {
@@ -1078,10 +1112,23 @@ impl<W: Watcher> Watches<W> {
         }
     }
 
-    /// Watch each of `wanted` that exists, again where it was made anew.
+    /// Watch each of `wanted` that exists, again where it was made anew, and
+    /// unwatch any directory no longer in `wanted`.
     /// Returns whether a watch began.
     fn follow(&mut self, wanted: &[(PathBuf, RecursiveMode)]) -> bool {
         use std::os::unix::fs::MetadataExt;
+        let wanted_set: std::collections::BTreeSet<&Path> = wanted.iter().map(|(d, _)| d.as_path()).collect();
+        let removed: Vec<PathBuf> = self
+            .dirs
+            .keys()
+            .filter(|dir| !wanted_set.contains(dir.as_path()))
+            .cloned()
+            .collect();
+        for dir in removed {
+            _ = self.watcher.unwatch(&dir);
+            _ = self.dirs.remove(&dir);
+        }
+        self.failing.retain(|dir| wanted_set.contains(dir.as_path()));
         let mut began = false;
         for (dir, mode) in wanted {
             let now = fs::metadata(dir)
@@ -1383,5 +1430,90 @@ mod tests {
         }
         assert!(seen, "no event from the folder made again");
         Ok(())
+    }
+
+    #[test]
+    fn removed_folders_are_unwatched_and_cleared_from_failing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let keep = tmp.path().join("Documents");
+        let drop_dir = tmp.path().join("Pictures");
+        fs::create_dir(&keep)?;
+        fs::create_dir(&drop_dir)?;
+        let (tx, rx) = mpsc::channel();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(e) = res {
+                _ = tx.send(e.paths);
+            }
+        })?;
+        let mut watches = Watches::new(watcher);
+        assert!(watches.follow(&[
+            (keep.clone(), RecursiveMode::Recursive),
+            (drop_dir.clone(), RecursiveMode::Recursive),
+        ]));
+        assert!(watches.dirs.contains_key(&keep));
+        assert!(watches.dirs.contains_key(&drop_dir));
+        let stale_fail = tmp.path().join("NoLongerWanted");
+        _ = watches.failing.insert(stale_fail.clone());
+
+        // Removing drop_dir from wanted unwatches it and drops stale failing entries.
+        assert!(!watches.follow(&[(keep.clone(), RecursiveMode::Recursive)]));
+        assert!(watches.dirs.contains_key(&keep));
+        assert!(!watches.dirs.contains_key(&drop_dir));
+        assert!(!watches.failing.contains(&stale_fail));
+
+        while rx.try_recv().is_ok() {}
+        fs::write(drop_dir.join("ignored.txt"), "quiet")?;
+        fs::write(keep.join("active.txt"), "hi")?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_keep = false;
+        let mut saw_dropped = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(paths) => {
+                    if paths.contains(&drop_dir.join("ignored.txt")) {
+                        saw_dropped = true;
+                    }
+                    if paths.contains(&keep.join("active.txt")) {
+                        saw_keep = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if saw_keep => break,
+                Err(_) => {}
+            }
+        }
+        assert!(saw_keep, "still-watched folder must deliver events");
+        assert!(!saw_dropped, "unwatched folder must not emit events");
+        Ok(())
+    }
+
+    #[test]
+    fn paused_and_non_hosted_loops_do_not_run_or_advance_packages_or_quota() {
+        let mut quota_at = None;
+        let mut adding = true;
+        let hour = Duration::from_secs(3600);
+
+        // MED-16: non-hosted (or missing subscription key) must NOT advance quota_at or clear adding.
+        assert!(!take_quota_turn(false, false, false, &mut quota_at, &mut adding, hour));
+        assert!(quota_at.is_none());
+        assert!(adding);
+        assert!(!take_quota_turn(false, true, false, &mut quota_at, &mut adding, hour));
+        assert!(quota_at.is_none());
+        assert!(adding);
+
+        // LOW-9: paused state blocks both packages/web-links and hosted quota checks without advancing timers.
+        assert!(!packages_due(true, None));
+        assert!(!take_quota_turn(true, true, true, &mut quota_at, &mut adding, hour));
+        assert!(quota_at.is_none());
+        assert!(adding);
+
+        // Once unpaused and hosted markers exist, both run immediately on the first pass.
+        assert!(packages_due(false, None));
+        assert!(take_quota_turn(false, true, true, &mut quota_at, &mut adding, hour));
+        assert!(quota_at.is_some());
+        assert!(!adding);
+        // Immediate re-check waits for the interval.
+        assert!(!take_quota_turn(false, true, true, &mut quota_at, &mut adding, hour));
     }
 }

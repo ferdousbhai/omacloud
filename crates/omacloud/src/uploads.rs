@@ -5,15 +5,57 @@
 
 use std::{
     collections::HashSet,
-    fs,
+    fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use log::{info, warn};
 use omacloud_core::{Engine, Inbox, RepoSpec, inbox};
+
+/// Deterministic safety/policy rejection of a browser inbox action (symlink
+/// traversal/target, outside-root path, recursive rename). Dropped immediately
+/// rather than retried for [`KEEP_BAD`].
+#[derive(Debug)]
+struct RejectError(String);
+
+impl fmt::Display for RejectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RejectError {}
+
+fn reject(msg: impl Into<String>) -> anyhow::Error {
+    RejectError(msg.into()).into()
+}
+
+fn is_rejected(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<RejectError>())
+}
+
+trait InboxQueue {
+    fn waiting(&self) -> Result<Vec<(String, u64)>>;
+    fn read(&self, name: &str) -> Result<Vec<u8>>;
+    fn remove(&self, name: &str) -> Result<()>;
+}
+
+impl InboxQueue for Inbox {
+    fn waiting(&self) -> Result<Vec<(String, u64)>> {
+        Inbox::waiting(self)
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>> {
+        Inbox::read(self, name)
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        Inbox::remove(self, name)
+    }
+}
 
 /// Idle inbox polling starts at 1 minute and backs off exponentially to 15 minutes
 /// (browser uploads also touch coordination's `changed` marker to wake the daemon sooner).
@@ -164,128 +206,190 @@ impl Uploads {
 
     /// Returns `(all_accounted_for, any_browser_action_applied, newly_saved_relative_paths)`.
     fn take_all(&mut self, engine: &mut Engine, root: &Path) -> Result<(bool, bool, Vec<PathBuf>)> {
-        let waiting = self.inbox.waiting()?;
-        if waiting.is_empty() {
-            return Ok((true, false, Vec::new()));
-        }
-        // who is in the account now decides whose word counts
-        _ = engine.refresh_devices()?;
-        engine.refresh_upload_policy()?;
-        let (_, secret, _) = engine.repository()?;
-        let master = serde_json::to_vec(&secret.key)?;
-        let reader = omacloud_web::Reader::with_key(&master)
-            .map_err(anyhow::Error::msg)
-            .context("the repository's key didn't open")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let mut done = true;
-        let mut acted = false;
-        let mut taken = Vec::new();
-        for (name, written) in waiting {
-            if self.skipped.contains(&name) {
-                continue;
+        take_all_from(&self.inbox, &mut self.skipped, engine, root, now)
+    }
+}
+
+enum ItemOutcome {
+    Skipped,
+    Applied { acted: bool, saved_rel: Option<PathBuf> },
+}
+
+fn apply_item(item: inbox::InboxItem, engine: &mut Engine, root: &Path) -> Result<ItemOutcome> {
+    match item {
+        inbox::InboxItem::Upload(upload) => {
+            // a folder or subfolder this computer doesn't sync is another computer's to take
+            if !engine.accepts_upload_path(&upload.path, false) {
+                return Ok(ItemOutcome::Skipped);
             }
-            let opened = self
-                .inbox
-                .read(&name)
-                .and_then(|sealed| reader.unseal(&sealed).map_err(anyhow::Error::msg))
-                .and_then(|plain| inbox::open_item(&plain, written, |device| engine.is_member(device)));
-            let item = match opened {
-                Ok(item) => item,
-                Err(e) => {
-                    warn!("an upload was turned away: {e:#}");
-                    if now.saturating_sub(written) > KEEP_BAD {
-                        self.inbox.remove(&name)?;
-                    } else {
-                        // a key rotation in progress may make this readable on a later look
+            let dest = engine.on_disk(&upload.path);
+            let to = save(root, &dest, &upload)?;
+            info!("took in {} from a browser", to.display());
+            let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
+            Ok(ItemOutcome::Applied {
+                acted: true,
+                saved_rel: Some(rel),
+            })
+        }
+        inbox::InboxItem::Mkdir { path } => {
+            if !engine.accepts_upload_path(&path, true) {
+                return Ok(ItemOutcome::Skipped);
+            }
+            let dest = engine.on_disk(&path);
+            make_dir(root, &dest)?;
+            info!("created folder {} from a browser", dest.display());
+            _ = engine.notice([dest]);
+            Ok(ItemOutcome::Applied {
+                acted: true,
+                saved_rel: None,
+            })
+        }
+        inbox::InboxItem::Delete { path } => {
+            let dest = engine.on_disk(&path);
+            let accepted = match fs::symlink_metadata(&dest) {
+                Ok(meta) => engine.accepts_upload_path(&path, meta.is_dir()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    engine.accepts_upload_path(&path, false) || engine.accepts_upload_path(&path, true)
+                }
+                Err(e) => return Err(e).with_context(|| format!("inspecting {}", dest.display())),
+            };
+            if !accepted {
+                return Ok(ItemOutcome::Skipped);
+            }
+            let mut touched = Vec::new();
+            _ = delete_subtree(root, &path, &dest, engine, &mut touched)?;
+            let acted = !touched.is_empty();
+            if acted {
+                info!("deleted {} from a browser", dest.display());
+                _ = engine.notice(touched);
+            }
+            Ok(ItemOutcome::Applied { acted, saved_rel: None })
+        }
+        inbox::InboxItem::Rename { from, to } => {
+            if from == to || to.starts_with(&from) {
+                return Err(reject(format!(
+                    "ignoring invalid browser rename {} -> {}",
+                    from.display(),
+                    to.display()
+                )));
+            }
+            let src = engine.on_disk(&from);
+            let dst = engine.on_disk(&to);
+            let accepted = match fs::symlink_metadata(&src) {
+                Ok(meta) => {
+                    let is_dir = meta.is_dir();
+                    engine.accepts_upload_path(&from, is_dir) && engine.accepts_upload_path(&to, is_dir)
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    (engine.accepts_upload_path(&from, false) || engine.accepts_upload_path(&from, true))
+                        && (engine.accepts_upload_path(&to, false) || engine.accepts_upload_path(&to, true))
+                }
+                Err(e) => return Err(e).with_context(|| format!("inspecting {}", src.display())),
+            };
+            if !accepted {
+                return Ok(ItemOutcome::Skipped);
+            }
+            let mut touched = Vec::new();
+            let landed = rename_subtree(root, &from, &src, &to, &dst, engine, &mut touched)?;
+            let acted = if let Some(landed) = landed {
+                info!("renamed {} -> {} from a browser", src.display(), landed.display());
+                _ = engine.notice(touched);
+                true
+            } else {
+                false
+            };
+            Ok(ItemOutcome::Applied { acted, saved_rel: None })
+        }
+    }
+}
+
+/// Process every waiting inbox item independently so one failing or rejected
+/// item never wedges subsequent browser uploads or actions.
+fn take_all_from(
+    inbox: &impl InboxQueue,
+    skipped: &mut HashSet<String>,
+    engine: &mut Engine,
+    root: &Path,
+    now: u64,
+) -> Result<(bool, bool, Vec<PathBuf>)> {
+    let waiting = inbox.waiting()?;
+    if waiting.is_empty() {
+        return Ok((true, false, Vec::new()));
+    }
+    // who is in the account now decides whose word counts
+    _ = engine.refresh_devices()?;
+    engine.refresh_upload_policy()?;
+    let (_, secret, _) = engine.repository()?;
+    let master = serde_json::to_vec(&secret.key)?;
+    let reader = omacloud_web::Reader::with_key(&master)
+        .map_err(anyhow::Error::msg)
+        .context("the repository's key didn't open")?;
+    let mut done = true;
+    let mut acted = false;
+    let mut taken = Vec::new();
+    for (name, written) in waiting {
+        if skipped.contains(&name) {
+            continue;
+        }
+        let opened = inbox
+            .read(&name)
+            .and_then(|sealed| reader.unseal(&sealed).map_err(anyhow::Error::msg))
+            .and_then(|plain| inbox::open_item(&plain, written, |device| engine.is_member(device)));
+        let item = match opened {
+            Ok(item) => item,
+            Err(e) => {
+                warn!("an upload was turned away: {e:#}");
+                if now.saturating_sub(written) > KEEP_BAD {
+                    if let Err(rm_err) = inbox.remove(&name) {
+                        warn!("removing expired inbox item {name}: {rm_err:#}");
                         done = false;
                     }
-                    continue;
+                } else {
+                    // a key rotation in progress may make this readable on a later look
+                    done = false;
                 }
-            };
-            match item {
-                inbox::InboxItem::Upload(upload) => {
-                    // a folder or subfolder this computer doesn't sync is another computer's to take
-                    if !engine.accepts_upload_path(&upload.path, false) {
-                        _ = self.skipped.insert(name);
-                        continue;
-                    }
-                    let dest = engine.on_disk(&upload.path);
-                    let to = save(root, &dest, &upload)?;
-                    info!("took in {} from a browser", to.display());
-                    let rel = to.strip_prefix(root).unwrap_or(&upload.path).to_path_buf();
+                continue;
+            }
+        };
+        match apply_item(item, engine, root) {
+            Ok(ItemOutcome::Skipped) => {
+                _ = skipped.insert(name);
+            }
+            Ok(ItemOutcome::Applied {
+                acted: item_acted,
+                saved_rel,
+            }) => {
+                if let Some(rel) = saved_rel {
                     taken.push(rel);
-                    acted = true;
-                    self.inbox.remove(&name)?;
                 }
-                inbox::InboxItem::Mkdir { path } => {
-                    if !engine.accepts_upload_path(&path, true) {
-                        _ = self.skipped.insert(name);
-                        continue;
-                    }
-                    let dest = engine.on_disk(&path);
-                    make_dir(root, &dest)?;
-                    info!("created folder {} from a browser", dest.display());
-                    _ = engine.notice([dest]);
-                    acted = true;
-                    self.inbox.remove(&name)?;
+                acted |= item_acted;
+                if let Err(rm_err) = inbox.remove(&name) {
+                    warn!("removing applied inbox item {name}: {rm_err:#}");
+                    done = false;
                 }
-                inbox::InboxItem::Delete { path } => {
-                    let dest = engine.on_disk(&path);
-                    let accepted = match fs::symlink_metadata(&dest) {
-                        Ok(meta) => engine.accepts_upload_path(&path, meta.is_dir()),
-                        Err(e) if e.kind() == ErrorKind::NotFound => {
-                            engine.accepts_upload_path(&path, false) || engine.accepts_upload_path(&path, true)
-                        }
-                        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dest.display())),
-                    };
-                    if !accepted {
-                        _ = self.skipped.insert(name);
-                        continue;
-                    }
-                    let mut touched = Vec::new();
-                    _ = delete_subtree(root, &path, &dest, engine, &mut touched)?;
-                    if !touched.is_empty() {
-                        info!("deleted {} from a browser", dest.display());
-                        _ = engine.notice(touched);
-                        acted = true;
-                    }
-                    self.inbox.remove(&name)?;
+            }
+            Err(e) if is_rejected(&e) => {
+                warn!("dropping rejected browser action {name}: {e:#}");
+                if let Err(rm_err) = inbox.remove(&name) {
+                    warn!("removing rejected inbox item {name}: {rm_err:#}");
+                    done = false;
                 }
-                inbox::InboxItem::Rename { from, to } => {
-                    if from == to || to.starts_with(&from) {
-                        warn!("ignoring invalid browser rename {} -> {}", from.display(), to.display());
-                        self.inbox.remove(&name)?;
-                        continue;
+            }
+            Err(e) => {
+                warn!("applying browser action {name}: {e:#}");
+                if now.saturating_sub(written) > KEEP_BAD {
+                    if let Err(rm_err) = inbox.remove(&name) {
+                        warn!("removing expired inbox item {name}: {rm_err:#}");
+                        done = false;
                     }
-                    let src = engine.on_disk(&from);
-                    let dst = engine.on_disk(&to);
-                    let accepted = match fs::symlink_metadata(&src) {
-                        Ok(meta) => {
-                            let is_dir = meta.is_dir();
-                            engine.accepts_upload_path(&from, is_dir) && engine.accepts_upload_path(&to, is_dir)
-                        }
-                        Err(e) if e.kind() == ErrorKind::NotFound => {
-                            (engine.accepts_upload_path(&from, false) || engine.accepts_upload_path(&from, true))
-                                && (engine.accepts_upload_path(&to, false) || engine.accepts_upload_path(&to, true))
-                        }
-                        Err(e) => return Err(e).with_context(|| format!("inspecting {}", src.display())),
-                    };
-                    if !accepted {
-                        _ = self.skipped.insert(name);
-                        continue;
-                    }
-                    let mut touched = Vec::new();
-                    if let Some(landed) = rename_subtree(root, &from, &src, &to, &dst, engine, &mut touched)? {
-                        info!("renamed {} -> {} from a browser", src.display(), landed.display());
-                        _ = engine.notice(touched);
-                        acted = true;
-                    }
-                    self.inbox.remove(&name)?;
+                } else {
+                    done = false;
                 }
             }
         }
-        Ok((done, acted, taken))
     }
+    Ok((done, acted, taken))
 }
 
 /// Apply-time policy checked for every file and directory inside a browser
@@ -328,16 +432,23 @@ fn free_name(path: &Path) -> PathBuf {
 
 /// Reject any symlink between `root` and `target` so an upload can't write outside `root`.
 fn reject_symlinks(root: &Path, target: &Path) -> Result<()> {
-    let rel = target
-        .strip_prefix(root)
-        .with_context(|| format!("upload target {} is outside {}", target.display(), root.display()))?;
+    let rel = target.strip_prefix(root).map_err(|_| {
+        reject(format!(
+            "upload target {} is outside {}",
+            target.display(),
+            root.display()
+        ))
+    })?;
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur)
             && meta.file_type().is_symlink()
         {
-            bail!("refusing browser action through symlink {}", cur.display());
+            return Err(reject(format!(
+                "refusing browser action through symlink {}",
+                cur.display()
+            )));
         }
     }
     Ok(())
@@ -350,14 +461,14 @@ fn save(root: &Path, dest: &Path, upload: &inbox::Upload) -> Result<PathBuf> {
     let mut to = dest.to_path_buf();
     if let Ok(meta) = fs::symlink_metadata(&to) {
         if meta.file_type().is_symlink() {
-            bail!("refusing to overwrite symlink {}", to.display());
+            return Err(reject(format!("refusing to overwrite symlink {}", to.display())));
         }
-        if meta.is_dir() {
-            to = free_name(&to);
-        } else if let Ok(there) = fs::read(&to) {
-            if there == upload.content {
-                return Ok(to);
+        if meta.is_file() {
+            match fs::read(&to) {
+                Ok(there) if there == upload.content => return Ok(to),
+                Ok(_) | Err(_) => to = free_name(&to),
             }
+        } else {
             to = free_name(&to);
         }
     }
@@ -407,7 +518,7 @@ fn delete_subtree(
         return Ok(true);
     };
     if meta.file_type().is_symlink() {
-        bail!("refusing to delete symlink {}", dest.display());
+        return Err(reject(format!("refusing to delete symlink {}", dest.display())));
     }
     delete_subtree_entry(rel, dest, &meta, policy, touched)
 }
@@ -487,11 +598,11 @@ fn rename_subtree(
     touched: &mut Vec<PathBuf>,
 ) -> Result<Option<PathBuf>> {
     if from_rel == to_rel || to_rel.starts_with(from_rel) {
-        bail!(
+        return Err(reject(format!(
             "refusing recursive rename {} -> {}",
             from_rel.display(),
             to_rel.display()
-        );
+        )));
     }
     reject_symlinks(root, src)?;
     reject_symlinks(root, dst)?;
@@ -499,7 +610,7 @@ fn rename_subtree(
         return Ok(None);
     };
     if meta.file_type().is_symlink() {
-        bail!("refusing to rename symlink {}", src.display());
+        return Err(reject(format!("refusing to rename symlink {}", src.display())));
     }
     if !policy.accepts(from_rel, meta.is_dir()) || !policy.accepts(to_rel, meta.is_dir()) {
         return Ok(None);
@@ -1080,5 +1191,161 @@ mod tests {
         assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 4), Duration::from_secs(480));
         assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 5), Duration::from_secs(900));
         assert_eq!(idle_backoff(IDLE_MIN, IDLE_MAX, 50), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn save_never_hangs_on_fifo_and_never_overwrites_unreadable_file() {
+        use std::ffi::CString;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("Work");
+        fs::create_dir_all(&work).unwrap();
+
+        // 1. Named pipe (FIFO) at destination: must NOT open/read (which blocks forever) and must pick free_name.
+        let fifo = work.join("pipe.txt");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path with mode 0600
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let upload = inbox::Upload {
+            path: PathBuf::from("Work/pipe.txt"),
+            mtime: None,
+            content: b"from-browser".to_vec(),
+        };
+        let landed = save(dir.path(), &fifo, &upload).unwrap();
+        assert_eq!(landed, work.join("pipe (2).txt"));
+        assert_eq!(fs::read(&landed).unwrap(), b"from-browser");
+        // FIFO itself stays intact.
+        assert!(!fs::symlink_metadata(&fifo).unwrap().is_file());
+
+        // 2. Unreadable 0000 regular file at destination: must pick free_name instead of overwriting it.
+        let secret = work.join("locked.txt");
+        fs::write(&secret, b"keep-me").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let upload2 = inbox::Upload {
+            path: PathBuf::from("Work/locked.txt"),
+            mtime: None,
+            content: b"replacement".to_vec(),
+        };
+        let landed2 = save(dir.path(), &secret, &upload2).unwrap();
+        // Restore permissions before asserting so cleanup and reads work.
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(landed2, work.join("locked (2).txt"));
+        assert_eq!(fs::read(&secret).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&landed2).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn take_all_handles_apply_errors_per_item_without_head_of_line_wedge() {
+        use std::cell::RefCell;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct FakeInbox {
+            items: RefCell<Vec<(String, u64, Vec<u8>)>>,
+        }
+
+        impl InboxQueue for FakeInbox {
+            fn waiting(&self) -> Result<Vec<(String, u64)>> {
+                Ok(self.items.borrow().iter().map(|(n, w, _)| (n.clone(), *w)).collect())
+            }
+            fn read(&self, name: &str) -> Result<Vec<u8>> {
+                self.items
+                    .borrow()
+                    .iter()
+                    .find(|(n, _, _)| n == name)
+                    .map(|(_, _, b)| b.clone())
+                    .ok_or_else(|| anyhow::anyhow!("missing {name}"))
+            }
+            fn remove(&self, name: &str) -> Result<()> {
+                self.items.borrow_mut().retain(|(n, _, _)| n != name);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepoSpec {
+            repository: tmp.path().join("repo").to_string_lossy().into_owned(),
+            options: BTreeMap::new(),
+        };
+        let coord = Arc::new(DirCoordinator::new(tmp.path().join("coord")).unwrap());
+        let key = load_or_create_key(&tmp.path().join("device.key")).unwrap();
+        let created = account::create(coord.as_ref(), &repo, &key, "a").unwrap();
+
+        let folder = tmp.path().join("home");
+        fs::create_dir_all(folder.join("Work/Locked")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("Work/Link")).unwrap();
+
+        let folders = Folders {
+            add: BTreeSet::from(["Work".to_string()]),
+            skip: BTreeSet::new(),
+            exclude: BTreeSet::new(),
+            local_names: BTreeMap::new(),
+            include_held: BTreeSet::new(),
+        };
+        let mut engine = Engine::new(
+            Setup {
+                device: "a".to_string(),
+                folder: folder.clone(),
+                repo,
+                signing: key.clone(),
+                root: created.root,
+                state_path: Some(tmp.path().join("a.state.json")),
+                settings: None,
+                folders: Some(folders),
+                choices: None,
+            },
+            coord,
+        )
+        .unwrap();
+        _ = engine.sync().unwrap();
+
+        let (_, secret, _) = engine.repository().unwrap();
+        let master = serde_json::to_vec(&secret.key).unwrap();
+        let reader = omacloud_web::Reader::with_key(&master).unwrap();
+        let now = 2_000_000_000u64;
+        let (seed, pub_hex) = inbox::session_key();
+        let endorsement = serde_json::to_string(&inbox::Endorsement::new(&key, &pub_hex, now + 86_400)).unwrap();
+        let seal_upload = |path: &str, content: &[u8], n: u8| -> Vec<u8> {
+            omacloud_web::upload::make(&reader, &seed, &endorsement, path, 0, [n; 16], content).unwrap()
+        };
+
+        // Make Work/Locked read-only so uploading into it fails with EACCES (retryable error).
+        fs::set_permissions(folder.join("Work/Locked"), fs::Permissions::from_mode(0o500)).unwrap();
+
+        let queue = FakeInbox {
+            items: RefCell::new(vec![
+                // 1. Deterministic rejection (symlink escape): must be dropped immediately.
+                ("01-symlink".into(), now, seal_upload("Work/Link/escape.txt", b"bad", 1)),
+                // 2. Retryable apply error (read-only dir), recent: kept for retry, must NOT block #3!
+                (
+                    "02-retryable".into(),
+                    now,
+                    seal_upload("Work/Locked/fail.txt", b"wait", 2),
+                ),
+                // 3. Valid upload after both failures: must succeed in the same pass!
+                ("03-good".into(), now, seal_upload("Work/good.txt", b"ok", 3)),
+            ]),
+        };
+        let mut skipped = HashSet::new();
+        let (done, acted, taken) = take_all_from(&queue, &mut skipped, &mut engine, &folder, now).unwrap();
+        assert!(!done, "recent retryable item must keep done=false");
+        assert!(acted);
+        assert_eq!(taken, vec![PathBuf::from("Work/good.txt")]);
+        assert_eq!(fs::read_to_string(folder.join("Work/good.txt")).unwrap(), "ok");
+        assert!(!outside.join("escape.txt").exists());
+        let remaining: Vec<String> = queue.items.borrow().iter().map(|(n, _, _)| n.clone()).collect();
+        assert_eq!(remaining, vec!["02-retryable".to_string()]);
+
+        // Once KEEP_BAD has elapsed, the stuck retryable item expires and is removed cleanly.
+        let (done2, acted2, taken2) =
+            take_all_from(&queue, &mut skipped, &mut engine, &folder, now + KEEP_BAD + 1).unwrap();
+        // Restore permissions before assertions so tempdir cleanup succeeds.
+        fs::set_permissions(folder.join("Work/Locked"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(done2);
+        assert!(!acted2);
+        assert!(taken2.is_empty());
+        assert!(queue.items.borrow().is_empty());
     }
 }
