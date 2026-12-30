@@ -1,7 +1,7 @@
 {
   "name": "Omacloud",
   "short_name": "Omacloud",
-  "description": "End-to-end encrypted files, photos, and settings synced across your Omarchy computers.",
+  "description": "Encrypted iCloud alternative for Omarchy: sync files, dotfiles, settings, and keys.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#050609",

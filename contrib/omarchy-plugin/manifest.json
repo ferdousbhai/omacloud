@@ -5,7 +5,7 @@
   "version": "1.1.0",
   "author": "Ferdous Bhai",
   "license": "MIT",
-  "description": "Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted. The bar shows how sync stands, and a click opens Omacloud, or its install page where it isn't installed.",
+  "description": "Encrypted iCloud alternative for Omarchy: sync files, dotfiles, settings, AI agents, and keys. The bar shows sync status and opens Omacloud, or its install page when not installed.",
   "kinds": ["bar-widget"],
   "entryPoints": {"barWidget": "Widget.qml"},
   "barWidget": {

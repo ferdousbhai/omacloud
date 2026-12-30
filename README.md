@@ -1,6 +1,8 @@
-# Omacloud
+# Omacloud: Encrypted iCloud for Omarchy
 
-Encrypted iCloud Drive and Mac Migration Assistant alternative for Linux and [Omarchy](https://omarchy.org) (x86_64 and aarch64): sync files, dotfiles, settings, browser and Wi-Fi state, packages, and keys across one machine or many. Use [Storage at Omacloud](#storage-at-omacloud) (1 GB free, or paid plans with 24/7 remote MCP access to your files) or sync free forever on your own Google Drive, Dropbox, S3 bucket, or local drive, with a GTK4 desktop app, bar widget, browser reader ([omacloud.computer](https://omacloud.computer/)), CLI, and MCP server.
+**[omacloud.computer](https://omacloud.computer/)** · Encrypted iCloud Drive, Time Machine, and Mac Migration Assistant alternative for [Omarchy](https://omarchy.org) and Arch Linux (`x86_64` and `aarch64`): sync and back up home folders, dotfiles, Omarchy settings, AI agent skills, Chromium bookmarks and extensions, Wi-Fi, package lists, and SSH/GPG keys across one computer or many, with 30-day version history and Recently Deleted. Use [Storage at Omacloud](#storage-at-omacloud) (1 GB free, or paid plans with 24/7 remote MCP access to your files) or sync free forever on your own Google Drive, Dropbox, S3 bucket, or local drive, with a native GTK4 desktop app, bar widget, zero-knowledge browser reader, CLI, and MCP server.
+
+> Looking for native Linux clients for Apple's own iCloud servers (Apple Notes, Photos, Mail, Calendar, Reminders, Find My, and Apple iCloud Drive)? Use [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) ([ferdousbhai.com/icloud](https://ferdousbhai.com/icloud)).
 
 ![Omacloud overview: sync status and home folder switches](docs/overview.png)
 

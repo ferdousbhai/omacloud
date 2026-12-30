@@ -1308,7 +1308,7 @@ footer a:hover{color:var(--ink)}
 </style>
 <header><a href="/"><svg viewBox="0 0 64 44" width="22" height="15" aria-hidden="true"><path d="M50 44H16a14 14 0 0 1-2.6-27.8A19 19 0 0 1 50.6 14 15 15 0 0 1 50 44z"/></svg>omacloud</a>${headerLink ? `<a href="${escapeHtml(headerLink.href)}" style="font-size:.8125rem;color:var(--soft)">${escapeHtml(headerLink.label)}</a>` : ""}</header>
 <main>${body}</main>
-<footer><a href="https://github.com/ferdousbhai/omacloud#readme">Docs</a><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
+<footer><a href="https://github.com/ferdousbhai/omacloud">GitHub</a><a href="https://ferdousbhai.com/blog/omacloud-for-the-agentic-era">How it works</a><a href="https://ferdousbhai.com/icloud">Apple iCloud apps</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></footer>
 <script>${PAGE_SCRIPT}</script>
 </html>`;
 	const formAction = ["'self'", ...extraFormActions].join(" ");

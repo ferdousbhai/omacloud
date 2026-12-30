@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { llms, privacy, subscribed, terms } from "../src/pages.ts";
@@ -10,11 +11,29 @@ test("llms.txt follows llmstxt.org: a title, a summary, and sections of absolute
 	const lines = text.split("\n");
 	assert.equal(lines[0], "# Omacloud");
 	assert.match(text, /^> /m);
+	assert.match(text, /iCloud for Omarchy/);
+	assert.match(text, /Time Machine/);
+	assert.match(text, /icloud-for-omarchy/);
 	assert.match(text, /^## Docs$/m);
 	assert.match(text, /^- \[Privacy\]\(https:\/\/omacloud\.computer\/privacy\): /m);
 	assert.match(text, /omacloud mcp/);
 	for (const [, href] of text.matchAll(/^- \[[^\]]+\]\(([^)]+)\)/gm)) assert.match(href, /^https:\/\//);
 	assert.doesNotMatch(text, /computer\/\/privacy/);
+});
+
+test("homepage HTML carries valid JSON-LD graph linking omacloud.computer to GitHub", () => {
+	const html = readFileSync(new URL("../../web/index.html", import.meta.url).pathname, "utf8");
+	const match = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+	assert.ok(match, "expected JSON-LD block in web/index.html");
+	const parsed = JSON.parse(match[1]) as { "@graph": Array<Record<string, unknown>> };
+	assert.ok(Array.isArray(parsed["@graph"]), "expected @graph array");
+	const app = parsed["@graph"].find((n) => n["@type"] === "SoftwareApplication");
+	assert.ok(app, "expected SoftwareApplication node");
+	assert.ok(Array.isArray(app.sameAs) && app.sameAs.includes("https://github.com/ferdousbhai/omacloud"));
+	assert.ok(Array.isArray(app.alternateName) && app.alternateName.includes("iCloud for Omarchy"));
+	assert.ok(parsed["@graph"].some((n) => n["@type"] === "WebSite"));
+	assert.ok(parsed["@graph"].some((n) => n["@type"] === "VideoObject"));
+	assert.match(html, /<title>Omacloud: iCloud for Omarchy/);
 });
 
 test("public HTML pages emit canonical, Open Graph, and explicit Twitter card metadata", async () => {
