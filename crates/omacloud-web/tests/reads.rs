@@ -80,6 +80,7 @@ fn reads_what_the_engine_wrote() {
     assert_eq!(config["version"], 2);
     // the master key itself opens it too, as the account's secret holds it
     let by_key = Reader::with_key(&serde_json::to_vec(&secret.key).unwrap()).unwrap();
+    assert_eq!(reader.key_fingerprint(), by_key.key_fingerprint());
     assert!(by_key.file(&fs::read(repo.join("config")).unwrap()).is_ok());
     assert!(Reader::with_key(b"{}").is_err());
     for index in stored(&repo, "index") {

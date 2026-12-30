@@ -39,6 +39,7 @@ export function createReader(wasm) {
 	return {
 		open: (password, keyFile) => void call("open", password, keyFile),
 		openKey: (master) => void call("open_key", master),
+		keyFingerprint: () => words.decode(call("key_fingerprint")),
 		file: (stored) => json(call("file", stored)),
 		addIndex: (stored) => Number(words.decode(call("add_index", stored))),
 		locate: (id) => json(call("locate", id)),

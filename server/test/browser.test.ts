@@ -491,6 +491,21 @@ test("createWorkerBridge handles async RPC, transferable buffers, batch blobs, a
 		const realCore = await instantiateReader(readFileSync(realWasmPath));
 		// Invalid recovery code returns a structured error from Rust WASM rather than trapping.
 		assert.throws(() => realCore.recoveryRoot("not-a-valid-code"));
+		// Combined scrypt RAM/work bombs are rejected cleanly without OOM-trapping WASM.
+		const enc = new TextEncoder();
+		assert.throws(() => realCore.open("pw", enc.encode(JSON.stringify({ N: 2097152, r: 8, p: 1, salt: "AAAA", data: "AAAA" }))));
+		assert.throws(() => realCore.open("pw", enc.encode(JSON.stringify({ N: 262144, r: 16, p: 16, salt: "AAAA", data: "AAAA" }))));
+		// openKey + keyFingerprint returns a deterministic 64-hex master key fingerprint.
+		const master = JSON.stringify({
+			encrypt: btoa(String.fromCharCode(...new Uint8Array(32).fill(1))),
+			mac: {
+				k: btoa(String.fromCharCode(...new Uint8Array(16).fill(2))),
+				r: btoa(String.fromCharCode(...new Uint8Array(16).fill(3))),
+			},
+		});
+		realCore.openKey(master);
+		const fp = realCore.keyFingerprint();
+		assert.match(fp, /^[0-9a-f]{64}$/);
 	}
 });
 

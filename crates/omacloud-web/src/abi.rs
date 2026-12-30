@@ -98,6 +98,12 @@ pub unsafe extern "C" fn open_key(master: *const u8, len: usize) -> *mut u8 {
     })())
 }
 
+/// 64-hex SHA-256 fingerprint of the opened repository's master key.
+#[unsafe(no_mangle)]
+pub extern "C" fn key_fingerprint() -> *mut u8 {
+    answer(with(|r| Ok(r.key_fingerprint().into_bytes())))
+}
+
 /// # Safety
 ///
 /// As [`open`].

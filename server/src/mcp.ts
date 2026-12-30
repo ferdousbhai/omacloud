@@ -15,7 +15,6 @@ import {
 	RemoteVault,
 	type VaultCreds,
 	type WasmReader,
-	accountIdentityHash,
 	defaultCreateReader,
 	isPublicHttpsUrl,
 	makeStorage,
@@ -99,6 +98,7 @@ export interface McpPairingRow {
 	folders: string; // JSON array
 	read_only: number;
 	status: "pending" | "ready";
+	public_key: string | null; // ephemeral browser ECDH P-256 public key (base64url raw 65 bytes)
 	wrapped_result: string | null;
 	expires_at: number;
 }
@@ -106,7 +106,7 @@ export interface McpPairingRow {
 export interface McpStore {
 	getClient(clientId: string): Promise<McpClientRow | null>;
 	putClient(row: McpClientRow): Promise<void>;
-	putCode(row: McpCodeRow): Promise<void>;
+	putCode(row: McpCodeRow, now?: number): Promise<void>;
 	takeCode(id: string): Promise<McpCodeRow | null>;
 	putToken(row: McpTokenRow): Promise<void>;
 	getToken(id: string): Promise<McpTokenRow | null>;
@@ -116,9 +116,11 @@ export interface McpStore {
 	revokeAllByAccount(accountHash: string): Promise<number>;
 	putPairing(row: McpPairingRow, now: number): Promise<void>;
 	getPairing(id: string): Promise<McpPairingRow | null>;
+	setPairingPublicKey(id: string, publicKey: string): Promise<boolean>;
 	updatePairingPrefs(id: string, folders: string, readOnly: number): Promise<boolean>;
 	completePairing(id: string, wrappedResult: string): Promise<boolean>;
 	takeReadyPairing(id: string): Promise<McpPairingRow | null>;
+	pruneExpired(now: number): Promise<void>;
 	getPreviewCalls(accountHash: string): Promise<number>;
 	consumePreviewCall(accountHash: string, limit: number, now: number): Promise<{ allowed: boolean; used: number }>;
 }
@@ -278,6 +280,7 @@ export function d1McpStore(db: D1Database): McpStore {
 						expires_at INTEGER NOT NULL
 					)`,
 				),
+				db.prepare("CREATE INDEX IF NOT EXISTS mcp_codes_expires ON mcp_codes (expires_at)"),
 				db.prepare(
 					`CREATE TABLE IF NOT EXISTS mcp_tokens (
 						id TEXT PRIMARY KEY,
@@ -311,6 +314,7 @@ export function d1McpStore(db: D1Database): McpStore {
 						folders TEXT NOT NULL,
 						read_only INTEGER NOT NULL,
 						status TEXT NOT NULL,
+						public_key TEXT,
 						wrapped_result TEXT,
 						expires_at INTEGER NOT NULL
 					)`,
@@ -324,6 +328,12 @@ export function d1McpStore(db: D1Database): McpStore {
 					)`,
 				),
 			])
+			.then(() =>
+				db
+					.prepare("ALTER TABLE mcp_pairings ADD COLUMN public_key TEXT")
+					.run()
+					.catch(() => undefined),
+			)
 			.then(() => {
 				INITIALIZED_DBS.add(db);
 			})
@@ -350,29 +360,31 @@ export function d1McpStore(db: D1Database): McpStore {
 				.bind(row.client_id, row.client_name, row.redirect_uris, row.token_endpoint_auth_method, row.client_secret_hash, row.created_at)
 				.run();
 		},
-		async putCode(row) {
+		async putCode(row, now = Math.floor(Date.now() / 1000)) {
 			await init();
-			await db
-				.prepare(
-					`INSERT INTO mcp_codes
-					(id, code_hash, client_id, client_name, redirect_uri, code_challenge, scope, account_hash, server_half, folders, read_only, expires_at)
-					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				)
-				.bind(
-					row.id,
-					row.code_hash,
-					row.client_id,
-					row.client_name,
-					row.redirect_uri,
-					row.code_challenge,
-					row.scope,
-					row.account_hash,
-					row.server_half,
-					row.folders,
-					row.read_only,
-					row.expires_at,
-				)
-				.run();
+			await db.batch([
+				db.prepare("DELETE FROM mcp_codes WHERE expires_at < ?").bind(now),
+				db
+					.prepare(
+						`INSERT INTO mcp_codes
+						(id, code_hash, client_id, client_name, redirect_uri, code_challenge, scope, account_hash, server_half, folders, read_only, expires_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					)
+					.bind(
+						row.id,
+						row.code_hash,
+						row.client_id,
+						row.client_name,
+						row.redirect_uri,
+						row.code_challenge,
+						row.scope,
+						row.account_hash,
+						row.server_half,
+						row.folders,
+						row.read_only,
+						row.expires_at,
+					),
+			]);
 		},
 		async takeCode(id) {
 			await init();
@@ -443,8 +455,8 @@ export function d1McpStore(db: D1Database): McpStore {
 				db
 					.prepare(
 						`INSERT INTO mcp_pairings
-						(id, poll_token_hash, purpose, client_id, client_name, redirect_uri, code_challenge, state, scope, folders, read_only, status, wrapped_result, expires_at)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						(id, poll_token_hash, purpose, client_id, client_name, redirect_uri, code_challenge, state, scope, folders, read_only, status, public_key, wrapped_result, expires_at)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					)
 					.bind(
 						row.id,
@@ -459,6 +471,7 @@ export function d1McpStore(db: D1Database): McpStore {
 						row.folders,
 						row.read_only,
 						row.status,
+						row.public_key,
 						row.wrapped_result,
 						row.expires_at,
 					),
@@ -467,6 +480,14 @@ export function d1McpStore(db: D1Database): McpStore {
 		async getPairing(id) {
 			await init();
 			return (await db.prepare("SELECT * FROM mcp_pairings WHERE id = ?").bind(id).first<McpPairingRow>()) ?? null;
+		},
+		async setPairingPublicKey(id, publicKey) {
+			await init();
+			const res = await db
+				.prepare("UPDATE mcp_pairings SET public_key = ? WHERE id = ? AND status = 'pending' AND public_key IS NULL")
+				.bind(publicKey, id)
+				.run();
+			return (res.meta?.changes ?? 0) > 0;
 		},
 		async updatePairingPrefs(id, folders, readOnly) {
 			await init();
@@ -479,7 +500,7 @@ export function d1McpStore(db: D1Database): McpStore {
 		async completePairing(id, wrappedResult) {
 			await init();
 			const res = await db
-				.prepare("UPDATE mcp_pairings SET status = 'ready', wrapped_result = ? WHERE id = ? AND status = 'pending'")
+				.prepare("UPDATE mcp_pairings SET status = 'ready', wrapped_result = ? WHERE id = ? AND status = 'pending' AND public_key IS NOT NULL")
 				.bind(wrappedResult, id)
 				.run();
 			return (res.meta?.changes ?? 0) > 0;
@@ -492,6 +513,13 @@ export function d1McpStore(db: D1Database): McpStore {
 					.bind(id)
 					.first<McpPairingRow>()) ?? null
 			);
+		},
+		async pruneExpired(now) {
+			await init();
+			await db.batch([
+				db.prepare("DELETE FROM mcp_codes WHERE expires_at < ?").bind(now),
+				db.prepare("DELETE FROM mcp_pairings WHERE expires_at < ?").bind(now),
+			]);
 		},
 		async getPreviewCalls(accountHash) {
 			await init();
@@ -680,58 +708,107 @@ function pairIdOf(normalizedCode: string): Promise<string> {
 	return sha256Hex(`omacloud-pair-id-v1:${normalizedCode}`);
 }
 
-async function derivePairWrapKey(masterSecret: string, normalizedCode: string, id: string): Promise<CryptoKey> {
-	const base = await crypto.subtle.importKey("raw", textEncoder.encode(masterSecret), "HKDF", false, ["deriveKey"]);
-	return crypto.subtle.deriveKey(
-		{
-			name: "HKDF",
-			hash: "SHA-256",
-			salt: textEncoder.encode(`omacloud-pair-salt-v1:${normalizedCode}`),
-			info: textEncoder.encode(`omacloud-pair-wrap-v1:${id}`),
-		},
-		base,
-		{ name: "AES-GCM", length: 256 },
-		false,
-		["encrypt", "decrypt"],
-	);
+async function importPairPublicKey(publicKeyB64: string): Promise<{ key: CryptoKey; raw: Uint8Array } | null> {
+	if (!/^[A-Za-z0-9_-]{86,90}$/.test(publicKeyB64)) return null;
+	let raw: Uint8Array;
+	try {
+		raw = fromBase64Url(publicKeyB64);
+	} catch {
+		return null;
+	}
+	// Uncompressed P-256 point: 0x04 || X(32) || Y(32) = 65 bytes.
+	if (raw.byteLength !== 65 || raw[0] !== 0x04) return null;
+	try {
+		const key = await crypto.subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+		return { key, raw };
+	} catch {
+		return null;
+	}
 }
 
-async function wrapPairResult(
-	masterSecret: string,
-	normalizedCode: string,
+// Ephemeral ECDH P-256 + HKDF-SHA256 + AES-256-GCM encryption to the browser's
+// in-RAM public key. Even a compromise of both D1 and MCP_TOKEN_KEY cannot
+// decrypt `wrapped_result` without the browser tab's non-extractable private key.
+async function encryptPairResult(
+	browserPublicKeyB64: string,
 	id: string,
 	data: Record<string, string>,
 ): Promise<string> {
-	const key = await derivePairWrapKey(masterSecret, normalizedCode, id);
+	const peer = await importPairPublicKey(browserPublicKeyB64);
+	if (!peer) throw new Error("Pairing public key is invalid.");
+	const ephem = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+	const ephemPub = new Uint8Array((await crypto.subtle.exportKey("raw", ephem.publicKey)) as ArrayBuffer);
+	const shared = new Uint8Array(
+		await crypto.subtle.deriveBits({ name: "ECDH", public: peer.key } as unknown as SubtleCryptoDeriveKeyAlgorithm, ephem.privateKey, 256),
+	);
+	const salt = new Uint8Array(ephemPub.byteLength + peer.raw.byteLength);
+	salt.set(ephemPub, 0);
+	salt.set(peer.raw, ephemPub.byteLength);
+	const hkdfKey = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+	const aesKey = await crypto.subtle.deriveKey(
+		{
+			name: "HKDF",
+			hash: "SHA-256",
+			salt,
+			info: textEncoder.encode(`omacloud-pair-ecdh-v1:${id}`),
+		},
+		hkdfKey,
+		{ name: "AES-GCM", length: 256 },
+		false,
+		["encrypt"],
+	);
 	const iv = new Uint8Array(12);
 	crypto.getRandomValues(iv);
 	const ct = new Uint8Array(
 		await crypto.subtle.encrypt(
 			{ name: "AES-GCM", iv, additionalData: textEncoder.encode(`pair:${id}`) },
-			key,
+			aesKey,
 			textEncoder.encode(JSON.stringify(data)),
 		),
 	);
-	const combined = new Uint8Array(iv.length + ct.length);
-	combined.set(iv, 0);
-	combined.set(ct, iv.length);
-	return toBase64Url(combined);
+	return `v1.${toBase64Url(ephemPub)}.${toBase64Url(iv)}.${toBase64Url(ct)}`;
 }
 
-async function unwrapPairResult(
-	masterSecret: string,
-	normalizedCode: string,
-	id: string,
-	wrapped: string,
+export async function decryptPairResult(
+	privateKey: CryptoKey,
+	browserPubRaw: Uint8Array,
+	pairCode: string,
+	encrypted: string,
 ): Promise<Record<string, string> | null> {
+	const norm = normalizePairCode(pairCode);
+	if (!norm) return null;
+	const parts = encrypted.split(".");
+	if (parts.length !== 4 || parts[0] !== "v1") return null;
 	try {
-		const key = await derivePairWrapKey(masterSecret, normalizedCode, id);
-		const combined = fromBase64Url(wrapped);
-		if (combined.length < 28) return null;
+		const id = await pairIdOf(norm);
+		const ephemPub = fromBase64Url(parts[1]);
+		const iv = fromBase64Url(parts[2]);
+		const ct = fromBase64Url(parts[3]);
+		if (ephemPub.byteLength !== 65 || ephemPub[0] !== 0x04 || iv.byteLength !== 12 || ct.byteLength < 16) return null;
+		const ephemKey = await crypto.subtle.importKey("raw", ephemPub, { name: "ECDH", namedCurve: "P-256" }, false, []);
+		const shared = new Uint8Array(
+			await crypto.subtle.deriveBits({ name: "ECDH", public: ephemKey } as unknown as SubtleCryptoDeriveKeyAlgorithm, privateKey, 256),
+		);
+		const salt = new Uint8Array(ephemPub.byteLength + browserPubRaw.byteLength);
+		salt.set(ephemPub, 0);
+		salt.set(browserPubRaw, ephemPub.byteLength);
+		const hkdfKey = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+		const aesKey = await crypto.subtle.deriveKey(
+			{
+				name: "HKDF",
+				hash: "SHA-256",
+				salt,
+				info: textEncoder.encode(`omacloud-pair-ecdh-v1:${id}`),
+			},
+			hkdfKey,
+			{ name: "AES-GCM", length: 256 },
+			false,
+			["decrypt"],
+		);
 		const plain = await crypto.subtle.decrypt(
-			{ name: "AES-GCM", iv: combined.subarray(0, 12), additionalData: textEncoder.encode(`pair:${id}`) },
-			key,
-			combined.subarray(12),
+			{ name: "AES-GCM", iv, additionalData: textEncoder.encode(`pair:${id}`) },
+			aesKey,
+			ct,
 		);
 		const parsed = JSON.parse(textDecoder.decode(plain)) as Record<string, string>;
 		return parsed && typeof parsed === "object" ? parsed : null;
@@ -947,16 +1024,46 @@ var timer=document.getElementById("pair-timer");
 var reloadBtn=document.getElementById("pair-reload");
 var done=false;
 var inflight=false;
+var keyReady=false;
+var keyPair=null;
+var pubRaw=null;
+var pubB64="";
+var pairId="";
+var enc=new TextEncoder();
+var dec=new TextDecoder();
+function b64u(bytes){
+var s="";
+for(var i=0;i<bytes.length;i++)s+=String.fromCharCode(bytes[i]);
+return btoa(s).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");
+}
+function fromB64u(str){
+var bin=atob(str.replace(/-/g,"+").replace(/_/g,"/"));
+var out=new Uint8Array(bin.length);
+for(var i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);
+return out;
+}
+function hex(buf){
+var b=new Uint8Array(buf),s="";
+for(var i=0;i<b.length;i++)s+=b[i].toString(16).padStart(2,"0");
+return s;
+}
 function fmt(s){var m=Math.floor(s/60);var r=s%60;return m+":"+(r<10?"0":"")+r;}
-function expire(){
+function fail(msg){
 if(done)return;
 done=true;
 clearInterval(tickId);
 clearInterval(pollId);
 if(dot)dot.className="dot expired";
-if(statusText)statusText.textContent="Code expired.";
+if(statusText)statusText.textContent=msg;
 if(timer)timer.textContent="0:00";
 if(reloadBtn)reloadBtn.hidden=false;
+}
+function expire(){fail("Code expired.");}
+var subtle=window.crypto&&window.crypto.subtle;
+if(!subtle){
+if(dot)dot.className="dot expired";
+if(statusText)statusText.textContent="Use the paste option below in this browser.";
+return;
 }
 var tickId=setInterval(function(){
 if(done)return;
@@ -964,31 +1071,91 @@ left=Math.max(0,left-1);
 if(timer)timer.textContent=fmt(left);
 if(left<=0)expire();
 },1000);
+var norm=code.toUpperCase().replace(/[\\s-]+/g,"");
+var setupPromise=Promise.all([
+subtle.generateKey({name:"ECDH",namedCurve:"P-256"},false,["deriveBits"]),
+subtle.digest("SHA-256",enc.encode("omacloud-pair-id-v1:"+norm))
+]).then(function(res){
+keyPair=res[0];
+pairId=hex(res[1]);
+return subtle.exportKey("raw",keyPair.publicKey);
+}).then(function(raw){
+pubRaw=new Uint8Array(raw);
+pubB64=b64u(pubRaw);
+return registerKey();
+}).catch(function(){
+fail("Could not prepare pairing key.");
+});
+function registerKey(){
+if(done||keyReady||!pubB64)return Promise.resolve();
+return fetch("/oauth/pair/key",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:code,poll_token:poll,public_key:pubB64})})
+.then(function(r){
+if(r.ok)return r.json().then(function(d){
+if(d&&d.status==="expired"){expire();return;}
+if(d&&d.ok)keyReady=true;
+});
+if(r.status===403||r.status===409)fail("Pairing session invalid. Get a new code.");
+})
+.catch(function(){});
+}
+function openPayload(blob){
+var parts=String(blob||"").split(".");
+if(parts.length!==4||parts[0]!=="v1")return Promise.reject(new Error("bad format"));
+var ephemPub=fromB64u(parts[1]);
+var iv=fromB64u(parts[2]);
+var ct=fromB64u(parts[3]);
+return subtle.importKey("raw",ephemPub,{name:"ECDH",namedCurve:"P-256"},false,[])
+.then(function(ek){return subtle.deriveBits({name:"ECDH",public:ek},keyPair.privateKey,256);})
+.then(function(shared){return subtle.importKey("raw",shared,"HKDF",false,["deriveKey"]);})
+.then(function(hk){
+var salt=new Uint8Array(ephemPub.length+pubRaw.length);
+salt.set(ephemPub,0);
+salt.set(pubRaw,ephemPub.length);
+return subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:salt,info:enc.encode("omacloud-pair-ecdh-v1:"+pairId)},hk,{name:"AES-GCM",length:256},false,["decrypt"]);
+})
+.then(function(ak){return subtle.decrypt({name:"AES-GCM",iv:iv,additionalData:enc.encode("pair:"+pairId)},ak,ct);})
+.then(function(pt){return JSON.parse(dec.decode(pt));});
+}
 function check(){
 if(done||inflight)return;
+if(!keyReady){
+inflight=true;
+setupPromise.then(function(){return keyReady?null:registerKey();}).finally(function(){inflight=false;});
+return;
+}
 inflight=true;
 fetch("/oauth/pair/status",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code:code,poll_token:poll})})
 .then(function(r){return r.ok?r.json():null;})
 .then(function(d){
-inflight=false;
-if(!d||done)return;
+if(!d||done){inflight=false;return;}
 if(typeof d.expires_in==="number"){left=Math.max(0,d.expires_in);if(timer)timer.textContent=fmt(left);}
-if(d.status==="expired"){expire();return;}
+if(d.status==="expired"){inflight=false;expire();return;}
 if(d.status==="ready"){
+if(!d.encrypted){inflight=false;expire();return;}
+return openPayload(d.encrypted).then(function(plain){
+inflight=false;
+if(done)return;
 done=true;
 clearInterval(tickId);
 clearInterval(pollId);
 if(dot)dot.className="dot ok";
-if(d.redirect){
+if(plain&&plain.redirect){
 if(statusText)statusText.textContent="Approved. Returning to "+client+"…";
-window.location.replace(d.redirect);
-}else if(d.session){
+window.location.replace(plain.redirect);
+}else if(plain&&plain.session){
 if(statusText)statusText.textContent="Approved. Loading connected apps…";
 var inp=document.getElementById("manage-session-input");
 var form=document.getElementById("manage-session-form");
-if(inp&&form){inp.value=d.session;form.submit();}
+if(inp&&form){inp.value=plain.session;form.submit();}
+}else{
+fail("Could not open approval. Get a new code.");
 }
+}).catch(function(){
+inflight=false;
+fail("Could not decrypt approval. Get a new code.");
+});
 }
+inflight=false;
 })
 .catch(function(){inflight=false;});
 }
@@ -1504,6 +1671,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				folders: JSON.stringify(spec.folders ?? []),
 				read_only: spec.readOnly ? 1 : 0,
 				status: "pending",
+				public_key: null,
 				wrapped_result: null,
 				expires_at: ts + PAIR_TTL,
 			},
@@ -1520,11 +1688,12 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		state: string;
 		scope: string;
 		creds: VaultCreds;
+		accountHash: string;
 		folders: string[];
 		readOnly: boolean;
 		subscriberId?: string;
 	}) => {
-		const accountHash = await accountIdentityHash(spec.creds);
+		const ts = now();
 		const codeId = randomHex(12);
 		const serverHalf = randomHex(32);
 		const payload: SealedVaultPayload = {
@@ -1532,29 +1701,71 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 			creds: spec.creds,
 			folders: spec.folders,
 			readOnly: spec.readOnly,
-			accountHash,
+			accountHash: spec.accountHash,
 			...(spec.subscriberId ? { subscriberId: spec.subscriberId } : {}),
 		};
 		const code = await sealTokenPayload("omc_cd", codeId, serverHalf, deps.tokenKey, payload);
-		await deps.store.putCode({
-			id: codeId,
-			code_hash: await sha256Hex(code),
-			client_id: spec.clientId,
-			client_name: spec.clientName,
-			redirect_uri: spec.redirectUri,
-			code_challenge: spec.codeChallenge,
-			scope: spec.scope,
-			account_hash: accountHash,
-			server_half: serverHalf,
-			folders: JSON.stringify(spec.folders),
-			read_only: spec.readOnly ? 1 : 0,
-			expires_at: now() + AUTH_CODE_TTL,
-		});
+		await deps.store.putCode(
+			{
+				id: codeId,
+				code_hash: await sha256Hex(code),
+				client_id: spec.clientId,
+				client_name: spec.clientName,
+				redirect_uri: spec.redirectUri,
+				code_challenge: spec.codeChallenge,
+				scope: spec.scope,
+				account_hash: spec.accountHash,
+				server_half: serverHalf,
+				folders: JSON.stringify(spec.folders),
+				read_only: spec.readOnly ? 1 : 0,
+				expires_at: ts + AUTH_CODE_TTL,
+			},
+			ts,
+		);
 		const dest = new URL(spec.redirectUri);
 		dest.searchParams.set("code", code);
 		if (spec.state) dest.searchParams.set("state", spec.state);
-		return dest.href;
+		return { redirect: dest.href, codeId };
 	};
+
+	// Browser registers its ephemeral ECDH P-256 public key for a pending pairing code.
+	// The private key remains strictly in browser RAM so D1 never holds decryptable credentials.
+	if (path === "/oauth/pair/key" && req.method === "POST") {
+		const raw = await req.text();
+		if (raw.length > 4096) return oauthError("invalid_request", "Body too large");
+		let body: Record<string, unknown>;
+		try {
+			body = JSON.parse(raw) as Record<string, unknown>;
+		} catch {
+			return oauthError("invalid_request", "Invalid JSON");
+		}
+		const norm = normalizePairCode(typeof body.code === "string" ? body.code : "");
+		const pollToken = typeof body.poll_token === "string" ? body.poll_token : "";
+		const publicKey = typeof body.public_key === "string" ? body.public_key.trim() : "";
+		if (!norm || !pollToken || !publicKey) return oauthError("invalid_request", "Missing code, poll_token, or public_key");
+		if (!(await importPairPublicKey(publicKey))) {
+			return oauthError("invalid_request", "Invalid pairing public_key");
+		}
+		const id = await pairIdOf(norm);
+		const row = await deps.store.getPairing(id);
+		const ts = now();
+		if (!row || row.expires_at < ts || row.status !== "pending") {
+			return jsonResponse({ ok: false, status: "expired" });
+		}
+		if (!ctEq(await sha256Hex(pollToken), row.poll_token_hash)) {
+			return oauthError("access_denied", "Invalid poll_token", 403);
+		}
+		if (row.public_key) {
+			if (ctEq(row.public_key, publicKey)) return jsonResponse({ ok: true });
+			return oauthError("conflict", "Pairing key already registered.", 409);
+		}
+		if (!(await deps.store.setPairingPublicKey(id, publicKey))) {
+			const latest = await deps.store.getPairing(id);
+			if (latest?.public_key && ctEq(latest.public_key, publicKey)) return jsonResponse({ ok: true });
+			return oauthError("conflict", "Pairing key already registered.", 409);
+		}
+		return jsonResponse({ ok: true });
+	}
 
 	// Browser updates optional folder / read-only limits for a pending pairing code.
 	if (path === "/oauth/pair/prefs" && req.method === "POST") {
@@ -1610,9 +1821,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		}
 		const taken = await deps.store.takeReadyPairing(id);
 		if (!taken?.wrapped_result) return jsonResponse({ status: "expired" });
-		const unwrapped = await unwrapPairResult(deps.tokenKey, norm, id, taken.wrapped_result);
-		if (!unwrapped) return jsonResponse({ status: "expired" });
-		return jsonResponse({ status: "ready", ...unwrapped });
+		return jsonResponse({ status: "ready", encrypted: taken.wrapped_result });
 	}
 
 	// CLI (`omacloud mcp approve <CODE>`) or Omacloud desktop app approves a pending browser pairing.
@@ -1638,6 +1847,9 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 		const ts = now();
 		if (!row || row.expires_at < ts || row.status !== "pending") {
 			return oauthError("code_expired", "That code has expired or was already used. Refresh the browser page for a new one.", 404);
+		}
+		if (!row.public_key) {
+			return oauthError("pairing_not_ready", "Finish loading the browser page and try again.", 409);
 		}
 		try {
 			const creds = await resolveUserCredential(credInput, {
@@ -1670,19 +1882,17 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				allowLoopback: deps.allowLoopback,
 			});
 			const vault = new RemoteVault({ creds, storage, allowedFolders: folders, readOnly, createReader });
-			await vault.latest();
+			const [, accountHash] = await Promise.all([vault.latest(), vault.accountHash()]);
 
 			if (row.purpose === "manage") {
-				const accountHash = await accountIdentityHash(creds);
 				const session = await signManageSession(deps.tokenKey, accountHash, ts + MANAGE_SESSION_TTL);
-				const wrapped = await wrapPairResult(deps.tokenKey, norm, id, { session });
+				const wrapped = await encryptPairResult(row.public_key, id, { session });
 				if (!(await deps.store.completePairing(id, wrapped))) {
 					return oauthError("code_used", "That code was already used.", 409);
 				}
 				return jsonResponse({ ok: true, purpose: "manage", client_name: "Manage AI apps" });
 			}
 
-			const accountHash = await accountIdentityHash(creds);
 			const access = await checkHostedMcpAccess(deps, {
 				creds,
 				accountHash,
@@ -1700,7 +1910,7 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				);
 			}
 
-			const redirect = await issueAuthCode({
+			const { redirect, codeId } = await issueAuthCode({
 				clientId: row.client_id,
 				clientName: row.client_name,
 				redirectUri: row.redirect_uri,
@@ -1708,12 +1918,14 @@ export async function handleMcp(deps: McpDeps, req: Request): Promise<Response |
 				state: row.state,
 				scope: row.scope,
 				creds,
+				accountHash,
 				folders,
 				readOnly,
 				subscriberId: access.subscriberId,
 			});
-			const wrapped = await wrapPairResult(deps.tokenKey, norm, id, { redirect });
+			const wrapped = await encryptPairResult(row.public_key, id, { redirect });
 			if (!(await deps.store.completePairing(id, wrapped))) {
+				await deps.store.takeCode(codeId).catch(() => undefined);
 				return oauthError("code_used", "That code was already used.", 409);
 			}
 			let redirectHost = "";
@@ -1859,15 +2071,14 @@ ${pairBox}
 				allowLoopback: deps.allowLoopback,
 			});
 			const vault = new RemoteVault({ creds, storage, allowedFolders: folders, readOnly, createReader });
-			await vault.latest();
+			const [, accountHash] = await Promise.all([vault.latest(), vault.accountHash()]);
 
-			const accountHash = await accountIdentityHash(creds);
 			const access = await checkHostedMcpAccess(deps, { creds, accountHash });
 			if (!access.allowed) {
 				return renderForm(access.reason ?? MCP_PLAN_REQUIRED, foldersRaw, readOnly, true, access.subscribeUrl);
 			}
 
-			const redirect = await issueAuthCode({
+			const { redirect } = await issueAuthCode({
 				clientId: client.clientId,
 				clientName: client.clientName,
 				redirectUri,
@@ -1875,6 +2086,7 @@ ${pairBox}
 				state,
 				scope,
 				creds,
+				accountHash,
 				folders,
 				readOnly,
 				subscriberId: access.subscriberId,
@@ -2003,8 +2215,10 @@ ${pairBox}
 				return oauthError("subscription_required", refreshAccess.reason ?? MCP_PLAN_REQUIRED, 403);
 			}
 
-			// Rotate token ID and server_half, revoking the old row immediately.
-			await deps.store.revokeToken(row.id);
+			// Rotate token ID and server_half, revoking the old row atomically via CAS.
+			if (!(await deps.store.revokeToken(row.id))) {
+				return oauthError("invalid_grant", "Refresh token expired or revoked");
+			}
 			const nextId = randomHex(12);
 			const nextHalf = randomHex(32);
 			const accessToken = await sealTokenPayload("omc_at", nextId, nextHalf, deps.tokenKey, unsealed.payload);
@@ -2162,7 +2376,14 @@ ${pairBox}
 				fetcher: deps.fetcher,
 				allowLoopback: deps.allowLoopback,
 			});
-			const accountHash = await accountIdentityHash(creds);
+			// Verify the credential actually unlocks the repository before exposing tokens or minting a manage CSRF token.
+			const storage = makeStorage(creds, {
+				googleClientId: deps.googleClientId,
+				googleClientSecret: deps.googleClientSecret,
+				allowLoopback: deps.allowLoopback,
+			});
+			const vault = new RemoteVault({ creds, storage, allowedFolders: [], readOnly: true, createReader });
+			const [, accountHash] = await Promise.all([vault.latest(), vault.accountHash()]);
 			const rows = await deps.store.listTokensByAccount(accountHash);
 			const nextCsrf = await signCsrf(deps.tokenKey, `manage:${accountHash}`, ts + CSRF_TTL);
 			return await renderManageList(rows, accountHash, nextCsrf, "");

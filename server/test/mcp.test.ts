@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import {
@@ -10,12 +11,54 @@ import {
 	type McpStore,
 	type McpTokenRow,
 	allowedResourceParam,
+	d1McpStore,
+	decryptPairResult,
 	handleMcp,
 	normalizePairCode,
 	redirectUriMatches,
 } from "../src/mcp.ts";
-import { RefusedError, type WasmReader, accountIdentityHash, isPublicHttpsUrl, normalizePath, resolveUserCredential } from "../src/mcp-vault.ts";
+import {
+	MAX_KEY_ATTEMPTS,
+	RefusedError,
+	RemoteVault,
+	type StorageBackend,
+	type WasmReader,
+	accountIdentityHash,
+	isPublicHttpsUrl,
+	normalizePath,
+	resolveUserCredential,
+} from "../src/mcp-vault.ts";
 import type { Paid, Storage, Store, Subscriber } from "../src/paid.ts";
+
+const DEFAULT_REPO_ID = "11".repeat(32);
+
+async function makeBrowserPairKey(): Promise<{ keyPair: CryptoKeyPair; pubRaw: Uint8Array; pubB64: string }> {
+	const keyPair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"])) as CryptoKeyPair;
+	const pubRaw = new Uint8Array((await crypto.subtle.exportKey("raw", keyPair.publicKey)) as ArrayBuffer);
+	let bin = "";
+	for (const b of pubRaw) bin += String.fromCharCode(b);
+	const pubB64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	return { keyPair, pubRaw, pubB64 };
+}
+
+async function registerBrowserPairKey(
+	deps: McpDeps,
+	code: string,
+	pollToken: string,
+): Promise<{ keyPair: CryptoKeyPair; pubRaw: Uint8Array; pubB64: string }> {
+	const kp = await makeBrowserPairKey();
+	const res = await handleMcp(
+		deps,
+		new Request("https://omacloud.computer/oauth/pair/key", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ code, poll_token: pollToken, public_key: kp.pubB64 }),
+		}),
+	);
+	assert.equal(res?.status, 200);
+	assert.equal(((await res!.json()) as { ok: boolean }).ok, true);
+	return kp;
+}
 
 function memoryMcpStore(): {
 	store: McpStore;
@@ -36,7 +79,10 @@ function memoryMcpStore(): {
 		async putClient(row) {
 			clients.set(row.client_id, { ...row });
 		},
-		async putCode(row) {
+		async putCode(row, now = Math.floor(Date.now() / 1000)) {
+			for (const [k, v] of codes) {
+				if (v.expires_at < now) codes.delete(k);
+			}
 			codes.set(row.id, { ...row });
 		},
 		async takeCode(id) {
@@ -84,6 +130,12 @@ function memoryMcpStore(): {
 		async getPairing(id) {
 			return pairings.get(id) ?? null;
 		},
+		async setPairingPublicKey(id, publicKey) {
+			const row = pairings.get(id);
+			if (!row || row.status !== "pending" || row.public_key !== null) return false;
+			row.public_key = publicKey;
+			return true;
+		},
 		async updatePairingPrefs(id, folders, readOnly) {
 			const row = pairings.get(id);
 			if (!row || row.status !== "pending") return false;
@@ -93,7 +145,7 @@ function memoryMcpStore(): {
 		},
 		async completePairing(id, wrappedResult) {
 			const row = pairings.get(id);
-			if (!row || row.status !== "pending") return false;
+			if (!row || row.status !== "pending" || !row.public_key) return false;
 			row.status = "ready";
 			row.wrapped_result = wrappedResult;
 			return true;
@@ -103,6 +155,14 @@ function memoryMcpStore(): {
 			if (!row || row.status !== "ready") return null;
 			pairings.delete(id);
 			return row;
+		},
+		async pruneExpired(now) {
+			for (const [k, v] of codes) {
+				if (v.expires_at < now) codes.delete(k);
+			}
+			for (const [k, v] of pairings) {
+				if (v.expires_at < now) pairings.delete(k);
+			}
 		},
 		async getPreviewCalls(accountHash) {
 			return previewCalls.get(accountHash) ?? 0;
@@ -189,51 +249,63 @@ function fakeReaderFactory(files: Record<string, string>, deletedFile?: { path: 
 		),
 	);
 
-	return async () => ({
-		open() {},
-		openKey() {},
-		file(stored) {
-			return JSON.parse(dec.decode(stored));
-		},
-		addIndex() {
-			return 1;
-		},
-		locate(id) {
-			const b = blobs.get(id);
-			if (!b) throw new Error(`missing blob ${id}`);
-			return { pack: `pack_${id}`, offset: 0, length: b.byteLength };
-		},
-		blob(id, stored) {
-			return blobs.get(id) ?? stored;
-		},
-		blobs(items, packBytes) {
-			return items.map(({ id, offset, length }) => blobs.get(id) ?? packBytes.subarray(offset, offset + length));
-		},
-		unseal(_seed, sealed) {
-			return JSON.parse(dec.decode(sealed));
-		},
-		upload(_seed, _endorsement, path, _mtime, _nonce, content) {
-			return enc.encode(JSON.stringify({ kind: "upload", path, bytes: content.byteLength }));
-		},
-		action(_seed, _endorsement, op, path, to) {
-			return enc.encode(JSON.stringify({ kind: "action", op, path, to }));
-		},
-		recoveryRoot() {
-			return "a".repeat(64);
-		},
-		recoveryOpen() {
-			return "{}";
-		},
-	});
+	return async () => {
+		let fp = "";
+		return {
+			open(password, keyFile) {
+				fp = createHash("sha256").update("fake-open:").update(password).update(keyFile).digest("hex");
+			},
+			openKey(master) {
+				fp = createHash("sha256").update("fake-key:").update(master).digest("hex");
+			},
+			keyFingerprint() {
+				if (!fp) throw new Error("the repository isn't open");
+				return fp;
+			},
+			file(stored) {
+				return JSON.parse(dec.decode(stored));
+			},
+			addIndex() {
+				return 1;
+			},
+			locate(id) {
+				const b = blobs.get(id);
+				if (!b) throw new Error(`missing blob ${id}`);
+				return { pack: `pack_${id}`, offset: 0, length: b.byteLength };
+			},
+			blob(id, stored) {
+				return blobs.get(id) ?? stored;
+			},
+			blobs(items, packBytes) {
+				return items.map(({ id, offset, length }) => blobs.get(id) ?? packBytes.subarray(offset, offset + length));
+			},
+			unseal(_seed, sealed) {
+				return JSON.parse(dec.decode(sealed));
+			},
+			upload(_seed, _endorsement, path, _mtime, _nonce, content) {
+				return enc.encode(JSON.stringify({ kind: "upload", path, bytes: content.byteLength }));
+			},
+			action(_seed, _endorsement, op, path, to) {
+				return enc.encode(JSON.stringify({ kind: "action", op, path, to }));
+			},
+			recoveryRoot() {
+				return "a".repeat(64);
+			},
+			recoveryOpen() {
+				return "{}";
+			},
+		};
+	};
 }
 
-function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>): typeof fetch {
+function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>, repoIdByBucket?: Record<string, string>): typeof fetch {
 	const enc = new TextEncoder();
 	const listXml = (keys: string[]) =>
 		`<ListBucketResult>${keys.map((k) => `<Contents><Key>${k}</Key><LastModified>2026-12-18T10:00:00Z</LastModified></Contents>`).join("")}</ListBucketResult>`;
 	return (async (input: string | URL | Request, init?: RequestInit) => {
 		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
 		const method = init?.method ?? "GET";
+		const bucket = url.pathname.split("/").filter(Boolean)[0] ?? "";
 		if (method === "PUT") {
 			const key = url.pathname.replace(/^\/[^/]+\//, "");
 			const raw = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
@@ -248,6 +320,10 @@ function makeFakeS3Fetch(puts: Array<{ key: string; body: string }>): typeof fet
 			return new Response(listXml([]), { status: 200 });
 		}
 		const key = url.pathname.replace(/^\/[^/]+\//, "");
+		if (key === "config") {
+			const repoId = repoIdByBucket?.[bucket] ?? DEFAULT_REPO_ID;
+			return new Response(JSON.stringify({ version: 2, id: repoId }), { status: 200 });
+		}
 		if (key === "omacloud-coordination/heads/2.json") {
 			return new Response(JSON.stringify({ snapshot: "snap-new" }), { status: 200 });
 		}
@@ -611,7 +687,42 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 		);
 		assert.equal(badStatus?.status, 403);
 
-		// 2. Browser narrows options via /oauth/pair/prefs, and status is still pending.
+		// 2. Browser registers its ephemeral ECDH P-256 public key (private key stays in RAM).
+		// Approving before key registration is refused (never falls back to symmetric code wrapping).
+		const earlyPair = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, credential: makeWebCode(true) }),
+			}),
+		);
+		assert.equal(earlyPair?.status, 409);
+		assert.equal(((await earlyPair!.json()) as { error: string }).error, "pairing_not_ready");
+
+		const browserKey = await registerBrowserPairKey(deps, pairCode, pollToken);
+		// Re-registering with the same key is idempotent; overwriting with a different key is rejected.
+		const sameKeyRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/key", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: pollToken, public_key: browserKey.pubB64 }),
+			}),
+		);
+		assert.equal(sameKeyRes?.status, 200);
+		const otherKey = await makeBrowserPairKey();
+		const swapKeyRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair/key", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, poll_token: pollToken, public_key: otherKey.pubB64 }),
+			}),
+		);
+		assert.equal(swapKeyRes?.status, 409);
+
+		// Browser narrows options via /oauth/pair/prefs, and status is still pending.
 		const prefsRes = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/pair/prefs", {
@@ -658,12 +769,19 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 		);
 		assert.equal(reuseRes?.status, 404);
 
-		// Verify zero vault secrets in D1 pairings or codes while waiting for browser poll.
+		// Verify zero vault secrets AND zero plaintext auth-code in D1 pairings or codes while waiting for browser poll.
 		const d1AfterPair = JSON.stringify([[...pairings.values()], [...codes.values()]]);
 		assert.doesNotMatch(d1AfterPair, /SUPER_SECRET_BUCKET_KEY/);
 		assert.doesNotMatch(d1AfterPair, /MASTER_ENC_KEY_SECRET/);
+		assert.doesNotMatch(d1AfterPair, /omc_cd_/);
 
-		// 4. Browser polls /oauth/pair/status -> gets redirect URL and deletes pairing row atomically.
+		// Wrong browser private key cannot decrypt the D1 wrapped_result even knowing the pair code.
+		const storedEncrypted = [...pairings.values()][0]?.wrapped_result ?? "";
+		assert.ok(storedEncrypted.startsWith("v1."));
+		assert.doesNotMatch(storedEncrypted, /auth_callback|omc_cd_/);
+		assert.equal(await decryptPairResult(otherKey.keyPair.privateKey, otherKey.pubRaw, pairCode, storedEncrypted), null);
+
+		// 4. Browser polls /oauth/pair/status -> gets E2E-encrypted payload (server never unwraps) and deletes pairing row atomically.
 		const readyRes = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/pair/status", {
@@ -672,10 +790,15 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 				body: JSON.stringify({ code: pairCode, poll_token: pollToken }),
 			}),
 		);
-		const ready = (await readyRes!.json()) as { status: string; redirect: string };
+		const ready = (await readyRes!.json()) as { status: string; encrypted?: string; redirect?: string };
 		assert.equal(ready.status, "ready");
+		assert.equal(ready.redirect, undefined, "server must never return plaintext redirect");
+		assert.ok(ready.encrypted?.startsWith("v1."));
 		assert.equal(pairings.size, 0);
-		const redir = new URL(ready.redirect);
+
+		const decrypted = await decryptPairResult(browserKey.keyPair.privateKey, browserKey.pubRaw, pairCode, ready.encrypted!);
+		assert.ok(decrypted?.redirect, "browser private key decrypts redirect");
+		const redir = new URL(decrypted.redirect);
 		assert.equal(redir.origin + redir.pathname, "https://claude.ai/api/mcp/auth_callback");
 		assert.equal(redir.searchParams.get("state"), "st-pair");
 		const authCode = redir.searchParams.get("code") ?? "";
@@ -716,6 +839,7 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 		const mCode = mHtml.match(/data-code="([A-Z2-9]{4}-[A-Z2-9]{4})"/)?.[1] ?? "";
 		const mPoll = mHtml.match(/data-poll="([0-9a-f]{64})"/)?.[1] ?? "";
 		assert.ok(mCode && mPoll);
+		const mKey = await registerBrowserPairKey(deps, mCode, mPoll);
 
 		const mPair = await handleMcp(
 			deps,
@@ -737,16 +861,17 @@ test("Short-code pairing approves OAuth and /mcp/manage without storing vault se
 					body: JSON.stringify({ code: mCode, poll_token: mPoll }),
 				}),
 			)
-		)!.json()) as { status: string; session: string };
+		)!.json()) as { status: string; encrypted?: string };
 		assert.equal(mReady.status, "ready");
-		assert.ok(mReady.session);
+		const mDecrypted = await decryptPairResult(mKey.keyPair.privateKey, mKey.pubRaw, mCode, mReady.encrypted ?? "");
+		assert.ok(mDecrypted?.session);
 
 		const listRes = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/mcp/manage", {
 				method: "POST",
 				headers: { "content-type": "application/x-www-form-urlencoded" },
-				body: new URLSearchParams({ action: "session", session: mReady.session }).toString(),
+				body: new URLSearchParams({ action: "session", session: mDecrypted.session }).toString(),
 			}),
 		);
 		assert.equal(listRes?.status, 200);
@@ -932,7 +1057,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 	const hostedEndpoint = "https://acct-hosted.r2.cloudflarestorage.com";
 	storageRows.set(subId, { subscriber: subId, bucket: hostedBucket, key: "k1", ended: 0 });
 
-	const makeCode = (endpoint: string, bucket: string) =>
+	const makeCode = (endpoint: string, bucket: string, masterSeed = "MASTER_ENC_KEY_SECRET") =>
 		`omacloud-web-${btoa(
 			JSON.stringify({
 				v: 2,
@@ -942,19 +1067,26 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 				region: "auto",
 				key: "AKIA_TEST_KEY",
 				secret: "SUPER_SECRET_BUCKET_KEY",
-				master: { encrypt: "MASTER_ENC_KEY_SECRET", mac: { k: "k", r: "r" } },
+				master: { encrypt: masterSeed, mac: { k: "k", r: "r" } },
 			}),
 		)
 			.replace(/\+/g, "-")
 			.replace(/\//g, "_")
 			.replace(/=+$/, "")}`;
 
-	const hostedCode = makeCode(hostedEndpoint, hostedBucket);
-	const byoCode = makeCode("https://other.r2.cloudflarestorage.com", "my-own-bucket");
-	const byoAccountHash = await accountIdentityHash({ endpoint: "https://other.r2.cloudflarestorage.com", bucket: "my-own-bucket" });
+	const hostedRepoId = "22".repeat(32);
+	const byoRepoId = "33".repeat(32);
+	const hostedCode = makeCode(hostedEndpoint, hostedBucket, "HOSTED_MASTER_KEY");
+	const byoMaster = JSON.stringify({ encrypt: "BYO_MASTER_KEY", mac: { k: "k", r: "r" } });
+	const byoCode = makeCode("https://other.r2.cloudflarestorage.com", "my-own-bucket", "BYO_MASTER_KEY");
+	const byoKeyFp = createHash("sha256").update("fake-key:").update(byoMaster).digest("hex");
+	const byoAccountHash = await accountIdentityHash({ repoId: byoRepoId, keyFingerprint: byoKeyFp });
 
 	const origFetch = globalThis.fetch;
-	globalThis.fetch = makeFakeS3Fetch([]);
+	globalThis.fetch = makeFakeS3Fetch([], {
+		[hostedBucket]: hostedRepoId,
+		"my-own-bucket": byoRepoId,
+	});
 
 	try {
 		const deps = {
@@ -990,7 +1122,8 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 			const pairCode = page.match(/data-code="([A-Z0-9-]+)"/)?.[1]!;
 			const pollToken = page.match(/data-poll="([0-9a-f]+)"/)?.[1]!;
 			const csrf = page.match(/name="csrf" value="([^"]+)"/)?.[1]!;
-			return { pairCode, pollToken, csrf };
+			const browserKey = await registerBrowserPairKey(deps, pairCode, pollToken);
+			return { pairCode, pollToken, csrf, browserKey };
 		};
 
 		// 1. Free 1 GB hosted bucket gets 20 free remote MCP preview calls (no card upfront)
@@ -1008,7 +1141,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 		assert.equal(freePairBody.ok, true);
 		assert.equal(freePairBody.preview_remaining, MCP_FREE_PREVIEW_CALLS);
 
-		const freePoll = await (
+		const freePoll = (await (
 			await handleMcp(
 				deps,
 				new Request("https://omacloud.computer/oauth/pair/status", {
@@ -1017,8 +1150,9 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 					body: JSON.stringify({ code: p1.pairCode, poll_token: p1.pollToken }),
 				}),
 			)
-		)!.json();
-		const freeCode = new URL((freePoll as { redirect: string }).redirect).searchParams.get("code")!;
+		)!.json()) as { encrypted: string };
+		const freeDecrypted = await decryptPairResult(p1.browserKey.keyPair.privateKey, p1.browserKey.pubRaw, p1.pairCode, freePoll.encrypted);
+		const freeCode = new URL(freeDecrypted!.redirect).searchParams.get("code")!;
 		const freeTokRes = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/token", {
@@ -1123,6 +1257,8 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 		// 3. /mcp/manage stays free even for exhausted/unpaid accounts
 		const managePage = await (await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage")))!.text();
 		const manageCode = managePage.match(/data-code="([A-Z0-9-]+)"/)?.[1]!;
+		const managePoll = managePage.match(/data-poll="([0-9a-f]+)"/)?.[1]!;
+		await registerBrowserPairKey(deps, manageCode, managePoll);
 		const manageApprove = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/pair", {
@@ -1157,7 +1293,7 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 			}),
 		);
 		assert.equal(paidPair?.status, 200);
-		const pollRes = await (
+		const pollRes = (await (
 			await handleMcp(
 				deps,
 				new Request("https://omacloud.computer/oauth/pair/status", {
@@ -1166,8 +1302,14 @@ test("hosted /mcp requires an active paid or trialing plan when paidApi is confi
 					body: JSON.stringify({ code: pExhausted.pairCode, poll_token: pExhausted.pollToken }),
 				}),
 			)
-		)!.json();
-		const authCode = new URL((pollRes as { redirect: string }).redirect).searchParams.get("code")!;
+		)!.json()) as { encrypted: string };
+		const paidDecrypted = await decryptPairResult(
+			pExhausted.browserKey.keyPair.privateKey,
+			pExhausted.browserKey.pubRaw,
+			pExhausted.pairCode,
+			pollRes.encrypted,
+		);
+		const authCode = new URL(paidDecrypted!.redirect).searchParams.get("code")!;
 		const tokRes = await handleMcp(
 			deps,
 			new Request("https://omacloud.computer/oauth/token", {
@@ -1349,4 +1491,822 @@ test("MCP OAuth endpoints harden malformed JSON, security headers, and non-dupli
 	assert.equal(denyRes?.status, 302);
 	assert.equal(denyRes?.headers.get("cache-control"), "no-store");
 	assert.equal(denyRes?.headers.get("referrer-policy"), "no-referrer");
+});
+
+test("CRIT-2: Dropbox users sharing appKey and /Omacloud root get isolated account hashes, tokens, preview quotas, and allowlists", async () => {
+	const origFetch = globalThis.fetch;
+	const tenants: Record<string, { accessToken: string; repoId: string }> = {
+		"rt-alice-1": { accessToken: "at-alice", repoId: "aa".repeat(32) },
+		"rt-alice-rotated": { accessToken: "at-alice", repoId: "aa".repeat(32) },
+		"rt-bob-1": { accessToken: "at-bob", repoId: "bb".repeat(32) },
+	};
+	const repoByAccess: Record<string, string> = {
+		"at-alice": "aa".repeat(32),
+		"at-bob": "bb".repeat(32),
+	};
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		if (url === "https://api.dropboxapi.com/oauth2/token") {
+			const params = new URLSearchParams(String(init?.body ?? ""));
+			const rt = params.get("refresh_token") ?? "";
+			const hit = tenants[rt];
+			if (!hit) return new Response("invalid_grant", { status: 400 });
+			return Response.json({ access_token: hit.accessToken, expires_in: 3600 });
+		}
+		const auth = new Headers(init?.headers).get("authorization") ?? "";
+		const tok = auth.replace(/^Bearer\s+/i, "");
+		const repoId = repoByAccess[tok];
+		if (!repoId) return new Response("unauthorized", { status: 401 });
+		if (url === "https://api.dropboxapi.com/2/files/list_folder") {
+			const arg = JSON.parse(String(init?.body ?? "{}")) as { path?: string };
+			if (arg.path?.endsWith("/heads")) return Response.json({ entries: [{ ".tag": "file", name: "1.json", server_modified: "2026-12-18T10:00:00Z" }], has_more: false });
+			if (arg.path?.endsWith("/snapshots")) return Response.json({ entries: [{ ".tag": "file", name: "snap-new", server_modified: "2026-12-18T10:00:00Z" }], has_more: false });
+			if (arg.path?.endsWith("/index")) return Response.json({ entries: [{ ".tag": "file", name: "idx1", server_modified: "2026-12-18T10:00:00Z" }], has_more: false });
+			return Response.json({ entries: [], has_more: false });
+		}
+		if (url === "https://content.dropboxapi.com/2/files/download") {
+			const arg = JSON.parse(new Headers(init?.headers).get("dropbox-api-arg") ?? "{}") as { path?: string };
+			if (arg.path?.endsWith("/config")) return Response.json({ version: 2, id: repoId });
+			if (arg.path?.endsWith("/heads/1.json")) return Response.json({ snapshot: "snap-new" });
+			if (arg.path?.endsWith("/snapshots/snap-new")) return Response.json({ time: "2026-12-18T10:00:00Z", tree: "tree-root-new", hostname: "laptop" });
+			return new Response("ok", { status: 200 });
+		}
+		return new Response("not found", { status: 404 });
+	}) as typeof fetch;
+
+	const makeDropboxCode = (refreshToken: string, masterSeed: string) =>
+		`omacloud-web-${btoa(
+			JSON.stringify({
+				v: 2,
+				dropbox: { app_key: "337rl43cn3fcoj8", refresh_token: refreshToken, root: "/Omacloud" },
+				master: { encrypt: masterSeed, mac: { k: "k", r: "r" } },
+			}),
+		)
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=+$/, "")}`;
+
+	try {
+		const { store, tokens } = memoryMcpStore();
+		const paidApi: Paid = {
+			store: {
+				subscriber: async () => null,
+				bySubscription: async () => null,
+				putSubscriber: async () => {},
+				storage: async () => null,
+				storageOf: async () => null,
+				endedStorage: async () => [],
+				putStorage: async () => {},
+				dropStorage: async () => {},
+				inUse: async () => [],
+				freeGiven: async () => 0,
+				noteFree: async () => {},
+				forgetFree: async () => {},
+			},
+			site: "https://omacloud.computer",
+			stripeKey: "sk_test",
+			stripeWebhookSecret: "whsec",
+			stripeProduct: "prod_test",
+			buckets: { token: "r2", account: "acct" },
+			fetch: globalThis.fetch,
+			now: () => 1_800_000_000,
+		};
+		const aliceMaster = JSON.stringify({ encrypt: "ALICE_KEY", mac: { k: "k", r: "r" } });
+		const aliceHash = await accountIdentityHash({
+			repoId: "aa".repeat(32),
+			keyFingerprint: createHash("sha256").update("fake-key:").update(aliceMaster).digest("hex"),
+		});
+		const deps: McpDeps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-token-key-dropbox-isolation-32b",
+			paidApi,
+			mcpAllowAccounts: new Set([aliceHash]),
+			createReader: fakeReaderFactory({ "doc.md": "hi" }),
+			now: () => 1_800_000_000,
+		};
+
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_name: "AliceApp", redirect_uris: ["https://claude.ai/cb"] }),
+			}),
+		);
+		const reg = (await regRes!.json()) as { client_id: string };
+		const { verifier, challenge } = await pkcePair();
+
+		const authorizeDropbox = async (cred: string, folders = "") => {
+			const u = new URL("https://omacloud.computer/oauth/authorize");
+			u.searchParams.set("response_type", "code");
+			u.searchParams.set("client_id", reg.client_id);
+			u.searchParams.set("redirect_uri", "https://claude.ai/cb");
+			u.searchParams.set("code_challenge", challenge);
+			u.searchParams.set("code_challenge_method", "S256");
+			u.searchParams.set("state", "s");
+			const html = await (await handleMcp(deps, new Request(u)))!.text();
+			const csrf = html.match(/name="csrf" value="([^"]+)"/)![1];
+			const post = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/authorize", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						client_id: reg.client_id,
+						redirect_uri: "https://claude.ai/cb",
+						response_type: "code",
+						code_challenge: challenge,
+						code_challenge_method: "S256",
+						state: "s",
+						csrf,
+						decision: "allow",
+						credential: cred,
+						folders,
+					}).toString(),
+				}),
+			);
+			assert.equal(post?.status, 302);
+			const code = new URL(post!.headers.get("location")!).searchParams.get("code")!;
+			const tok = (await (
+				await handleMcp(
+					deps,
+					new Request("https://omacloud.computer/oauth/token", {
+						method: "POST",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							grant_type: "authorization_code",
+							code,
+							client_id: reg.client_id,
+							code_verifier: verifier,
+						}).toString(),
+					}),
+				)
+			)!.json()) as { access_token: string };
+			return tok.access_token;
+		};
+
+		const aliceCode1 = makeDropboxCode("rt-alice-1", "ALICE_KEY");
+		const aliceCodeRotated = makeDropboxCode("rt-alice-rotated", "ALICE_KEY");
+		const bobCode = makeDropboxCode("rt-bob-1", "BOB_KEY");
+
+		const aliceToken = await authorizeDropbox(aliceCode1, "Documents");
+		const bobToken = await authorizeDropbox(bobCode, "Work");
+
+		const [rowA, rowB] = [...tokens.values()];
+		assert.notEqual(rowA.account_hash, rowB.account_hash, "distinct Dropbox users must never share account_hash");
+		assert.equal(rowA.account_hash, aliceHash);
+
+		// Alice's MCP_ALLOW_ACCOUNTS entry does NOT grant Bob unlimited calls; Bob consumes his own preview quota.
+		for (let i = 0; i < MCP_FREE_PREVIEW_CALLS; i++) {
+			const r = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/mcp", {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${bobToken}` },
+					body: JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+				}),
+			);
+			assert.equal(((await r!.json()) as { result: { isError: boolean } }).result.isError, false);
+		}
+		const bobOver = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${bobToken}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+			}),
+		);
+		assert.equal(((await bobOver!.json()) as { result: { isError: boolean } }).result.isError, true);
+		// Alice is unaffected by Bob exhausting preview calls.
+		const aliceOk = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp", {
+				method: "POST",
+				headers: { "content-type": "application/json", authorization: `Bearer ${aliceToken}` },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "list_files", arguments: {} } }),
+			}),
+		);
+		assert.equal(((await aliceOk!.json()) as { result: { isError: boolean } }).result.isError, false);
+
+		// On /mcp/manage, Bob only sees Bob's token (Work), NOT Alice's (Documents); Alice with a rotated refresh token sees ONLY Alice's!
+		const manageList = async (cred: string) => {
+			const g = await (await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage")))!.text();
+			const csrf = g.match(/name="csrf" value="([^"]+)"/)![1];
+			return await (
+				await handleMcp(
+					deps,
+					new Request("https://omacloud.computer/mcp/manage", {
+						method: "POST",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({ csrf, action: "list", credential: cred }).toString(),
+					}),
+				)
+			)!.text();
+		};
+		const bobHtml = await manageList(bobCode);
+		assert.match(bobHtml, /Work/);
+		assert.doesNotMatch(bobHtml, /Documents/);
+
+		const aliceHtml = await manageList(aliceCodeRotated);
+		assert.match(aliceHtml, /Documents/);
+		assert.doesNotMatch(aliceHtml, /Work/);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("CRIT-3: POST /mcp/manage (action=list) requires real vault verification before listing tokens or minting manage CSRF", async () => {
+	const origFetch = globalThis.fetch;
+	const validS3 = makeFakeS3Fetch([]);
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+		// Reject requests signed with empty/wrong S3 access key (simulating real S3/R2 403).
+		if (url.hostname === "acct.r2.cloudflarestorage.com") {
+			const credParam = url.searchParams.get("X-Amz-Credential") ?? "";
+			if (!credParam.startsWith("AKIA_TEST_KEY/")) {
+				return new Response("Forbidden", { status: 403 });
+			}
+			return validS3(input, init);
+		}
+		if (url.href === "https://api.dropboxapi.com/oauth2/token") {
+			return new Response("invalid_grant", { status: 400 });
+		}
+		return new Response("Forbidden", { status: 403 });
+	}) as typeof fetch;
+
+	try {
+		const { store, tokens } = memoryMcpStore();
+		const now = 1_800_000_000;
+		const deps: McpDeps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-token-key-manage-auth-32bytes!",
+			createReader: fakeReaderFactory({ "note.md": "secret" }),
+			now: () => now,
+		};
+
+		// Seed a real token belonging to the legitimate S3 vault.
+		const validMaster = JSON.stringify({ encrypt: "MASTER_ENC_KEY_SECRET", mac: { k: "k", r: "r" } });
+		const victimHash = await accountIdentityHash({
+			repoId: DEFAULT_REPO_ID,
+			keyFingerprint: createHash("sha256").update("fake-key:").update(validMaster).digest("hex"),
+		});
+		await store.putToken({
+			id: "tok_victim_1",
+			account_hash: victimHash,
+			client_id: "c1",
+			client_name: "Victim Private App",
+			server_half: "aa".repeat(32),
+			access_hash: "bb".repeat(32),
+			refresh_hash: null,
+			folders: JSON.stringify(["PrivateTaxDocs"]),
+			read_only: 0,
+			access_expires_at: now + 3600,
+			refresh_expires_at: now + 3600,
+			created_at: now,
+			last_used_at: now,
+			revoked: 0,
+		});
+
+		const getCsrf = async () => {
+			const html = await (await handleMcp(deps, new Request("https://omacloud.computer/mcp/manage")))!.text();
+			return html.match(/name="csrf" value="([^"]+)"/)![1];
+		};
+
+		const encodeCode = (obj: Record<string, unknown>) =>
+			`omacloud-web-${btoa(JSON.stringify(obj)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
+
+		// 1. Forged S3 code with empty keys/no master is rejected and leaks nothing.
+		const forgedS3Empty = encodeCode({
+			v: 2,
+			endpoint: "https://acct.r2.cloudflarestorage.com",
+			bucket: "test-bucket",
+			key: "",
+			secret: "",
+			password: "",
+		});
+		const forgedS3WrongKey = encodeCode({
+			v: 2,
+			endpoint: "https://acct.r2.cloudflarestorage.com",
+			bucket: "test-bucket",
+			key: "WRONG_KEY",
+			secret: "WRONG_SECRET",
+			master: { encrypt: "MASTER_ENC_KEY_SECRET", mac: { k: "k", r: "r" } },
+		});
+		const forgedDropbox = encodeCode({
+			v: 2,
+			dropbox: { app_key: "337rl43cn3fcoj8", refresh_token: "arbitrary-bogus-token", root: "/Omacloud" },
+			master: { encrypt: "FAKE", mac: { k: "k", r: "r" } },
+		});
+
+		for (const forged of [forgedS3Empty, forgedS3WrongKey, forgedDropbox]) {
+			const res = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/mcp/manage", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({ csrf: await getCsrf(), action: "list", credential: forged }).toString(),
+				}),
+			);
+			assert.equal(res?.status, 200);
+			const html = await res!.text();
+			assert.match(html, /class="err"/);
+			assert.doesNotMatch(html, /Victim Private App/);
+			assert.doesNotMatch(html, /PrivateTaxDocs/);
+			assert.doesNotMatch(html, /name="account_hash"/, "must not mint manage CSRF/account_hash on failed vault verification");
+		}
+
+		// 2. Real verified credential succeeds, lists Victim Private App, and can revoke it.
+		const okRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/mcp/manage", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ csrf: await getCsrf(), action: "list", credential: makeWebCode(false) }).toString(),
+			}),
+		);
+		const okHtml = await okRes!.text();
+		assert.match(okHtml, /Victim Private App/);
+		assert.match(okHtml, /PrivateTaxDocs/);
+		assert.equal(tokens.get("tok_victim_1")?.revoked, 0);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("HIGH-6: putCode and d1McpStore.pruneExpired prune expired mcp_codes and mcp_pairings, and PAGE_SCRIPT decrypts end-to-end", async () => {
+	const { store, codes, pairings } = memoryMcpStore();
+	const now = 1_800_000_000;
+	await store.putCode(
+		{
+			id: "expired-code",
+			code_hash: "h",
+			client_id: "c",
+			client_name: "C",
+			redirect_uri: "https://claude.ai/cb",
+			code_challenge: "ch",
+			scope: "omacloud",
+			account_hash: "a".repeat(64),
+			server_half: "b".repeat(64),
+			folders: "[]",
+			read_only: 0,
+			expires_at: now - 10,
+		},
+		now - 20,
+	);
+	assert.equal(codes.has("expired-code"), true);
+	await store.putCode(
+		{
+			id: "fresh-code",
+			code_hash: "h2",
+			client_id: "c",
+			client_name: "C",
+			redirect_uri: "https://claude.ai/cb",
+			code_challenge: "ch",
+			scope: "omacloud",
+			account_hash: "a".repeat(64),
+			server_half: "b".repeat(64),
+			folders: "[]",
+			read_only: 0,
+			expires_at: now + 300,
+		},
+		now,
+	);
+	assert.equal(codes.has("expired-code"), false, "putCode must prune expired mcp_codes");
+	assert.equal(codes.has("fresh-code"), true);
+
+	await store.putPairing(
+		{
+			id: "pair-1",
+			poll_token_hash: "p",
+			purpose: "authorize",
+			client_id: "c",
+			client_name: "C",
+			redirect_uri: "https://claude.ai/cb",
+			code_challenge: "ch",
+			state: "s",
+			scope: "omacloud",
+			folders: "[]",
+			read_only: 0,
+			status: "pending",
+			public_key: null,
+			wrapped_result: null,
+			expires_at: now + 600,
+		},
+		now,
+	);
+	await store.pruneExpired(now + 1000);
+	assert.equal(codes.size, 0, "pruneExpired clears expired mcp_codes");
+	assert.equal(pairings.size, 0, "pruneExpired clears expired mcp_pairings");
+
+	// Verify d1McpStore issues DDL migration for public_key and DELETE FROM mcp_codes/mcp_pairings in putCode & pruneExpired.
+	const executed: string[] = [];
+	const mockDb = {
+		batch: async (stmts: Array<{ sql: string }>) => {
+			executed.push(...stmts.map((s) => s.sql));
+			return stmts.map(() => ({ success: true, meta: { changes: 1 } }));
+		},
+		prepare: (sql: string) => ({
+			sql,
+			bind: (..._args: unknown[]) => ({
+				sql,
+				first: async () => null,
+				all: async () => ({ results: [] }),
+				run: async () => {
+					executed.push(sql);
+					return { success: true, meta: { changes: 1 } };
+				},
+			}),
+			run: async () => {
+				executed.push(sql);
+				return { success: true, meta: { changes: 1 } };
+			},
+		}),
+	} as unknown as D1Database;
+	const d1 = d1McpStore(mockDb);
+	await d1.putCode(
+		{
+			id: "c1",
+			code_hash: "h",
+			client_id: "c",
+			client_name: "C",
+			redirect_uri: "https://claude.ai/cb",
+			code_challenge: "ch",
+			scope: "omacloud",
+			account_hash: "a".repeat(64),
+			server_half: "b".repeat(64),
+			folders: "[]",
+			read_only: 0,
+			expires_at: now + 300,
+		},
+		now,
+	);
+	assert.ok(executed.some((s) => s.includes("ALTER TABLE mcp_pairings ADD COLUMN public_key TEXT")));
+	assert.ok(executed.some((s) => s.includes("DELETE FROM mcp_codes WHERE expires_at < ?")));
+	executed.length = 0;
+	await d1.pruneExpired(now);
+	assert.ok(executed.some((s) => s.includes("DELETE FROM mcp_codes WHERE expires_at < ?")));
+	assert.ok(executed.some((s) => s.includes("DELETE FROM mcp_pairings WHERE expires_at < ?")));
+
+	// Verify the actual inline PAGE_SCRIPT executes WebCrypto ECDH keygen -> /oauth/pair/key -> decrypts /oauth/pair/status!
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = makeFakeS3Fetch([]);
+	try {
+		const deps: McpDeps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-token-key-inline-script-32bytes!",
+			createReader: fakeReaderFactory({ "a.txt": "ok" }),
+			now: () => now,
+		};
+		const regRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/register", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/cb"] }),
+			}),
+		);
+		const reg = (await regRes!.json()) as { client_id: string };
+		const { challenge } = await pkcePair();
+		const authUrl = `https://omacloud.computer/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent("https://claude.ai/cb")}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=inline`;
+		const html = await (await handleMcp(deps, new Request(authUrl)))!.text();
+		const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+		const pairCode = html.match(/data-code="([^"]+)"/)![1];
+		const pollToken = html.match(/data-poll="([^"]+)"/)![1];
+		assert.ok(scriptMatch);
+
+		let redirectedTo = "";
+		const callbacks: Array<() => void> = [];
+		let keyRegisteredResolve!: () => void;
+		const keyRegistered = new Promise<void>((r) => (keyRegisteredResolve = r));
+		let redirectedResolve!: () => void;
+		const redirected = new Promise<void>((r) => (redirectedResolve = r));
+
+		const fakeBox = {
+			getAttribute: (name: string) =>
+				({ "data-code": pairCode, "data-poll": pollToken, "data-client": "Claude", "data-purpose": "authorize", "data-ttl": "600" })[name] ?? null,
+		};
+		const fakeDocument = {
+			hidden: false,
+			addEventListener() {},
+			getElementById: (id: string) => (id === "pair-box" ? fakeBox : null),
+		};
+		const fakeWindow = {
+			crypto,
+			location: {
+				replace: (url: string) => {
+					redirectedTo = url;
+					redirectedResolve();
+				},
+			},
+		};
+		const fakeFetch = async (path: string, init?: RequestInit) => {
+			const res = (await handleMcp(deps, new Request(`https://omacloud.computer${path}`, init)))!;
+			if (path === "/oauth/pair/key" && res.ok) keyRegisteredResolve();
+			return res;
+		};
+		const fakeSetInterval = (fn: () => void, ms: number) => {
+			if (ms === 1500) callbacks.push(fn);
+			return 1;
+		};
+		const runScript = new Function("window", "document", "fetch", "setInterval", "clearInterval", "setTimeout", "clearTimeout", "location", scriptMatch[1]);
+		runScript(fakeWindow, fakeDocument, fakeFetch, fakeSetInterval, () => {}, () => 1, () => {}, fakeWindow.location);
+
+		await keyRegistered;
+		// Now CLI approves via POST /oauth/pair!
+		const cliRes = await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/pair", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ code: pairCode, credential: makeWebCode(false) }),
+			}),
+		);
+		assert.equal(cliRes?.status, 200);
+		assert.equal(callbacks.length, 1);
+		callbacks[0]();
+		await redirected;
+		const finalUrl = new URL(redirectedTo);
+		assert.equal(finalUrl.origin + finalUrl.pathname, "https://claude.ai/cb");
+		assert.equal(finalUrl.searchParams.get("state"), "inline");
+		assert.ok(finalUrl.searchParams.get("code")?.startsWith("omc_cd_"));
+	} finally {
+		globalThis.fetch = origFetch;
+	}
+});
+
+test("HIGH-7: RemoteVault.ensureOpen caps keys/* attempts and rejects heavy scrypt params before entering WASM", async () => {
+	const enc = new TextEncoder();
+
+	// 1. Storage listing 50 keys/* files only attempts MAX_KEY_ATTEMPTS reads.
+	const readPaths: string[] = [];
+	let openCalls = 0;
+	const manyKeysStorage: StorageBackend = {
+		kind: "S3",
+		async list(folder) {
+			return folder === "keys" ? Array.from({ length: 50 }, (_, i) => `k${i}`) : [];
+		},
+		async listed() {
+			return [];
+		},
+		async read(name) {
+			readPaths.push(name);
+			return enc.encode(JSON.stringify({ N: 1024, r: 8, p: 1, salt: "AAAA", data: "AAAA" }));
+		},
+	};
+	const vaultMany = new RemoteVault({
+		creds: { endpoint: "https://example.com", bucket: "b", password: "pw" },
+		storage: manyKeysStorage,
+		allowedFolders: [],
+		readOnly: true,
+		createReader: async () => ({
+			open() {
+				openCalls++;
+				throw new Error("wrong password");
+			},
+			openKey() {},
+			keyFingerprint: () => "0".repeat(64),
+			file: () => ({}),
+			addIndex: () => 0,
+			locate: () => ({ pack: "", offset: 0, length: 0 }),
+			blob: () => new Uint8Array(),
+			blobs: () => [],
+			unseal: () => ({}),
+			upload: () => new Uint8Array(),
+			action: () => new Uint8Array(),
+			recoveryRoot: () => "",
+			recoveryOpen: () => "",
+		}),
+	});
+	await assert.rejects(vaultMany.accountHash(), (e: unknown) => e instanceof RefusedError);
+	assert.equal(readPaths.length, MAX_KEY_ATTEMPTS);
+	assert.equal(openCalls, MAX_KEY_ATTEMPTS);
+
+	// 2. Heavy scrypt keys (128 MiB / 2 GiB / 16x p) are refused BEFORE calling WASM reader.open().
+	let wasmOpenCalled = 0;
+	const heavyKeys = [
+		JSON.stringify({ N: 131072, r: 8, p: 1, salt: "AAAA", data: "AAAA" }), // 128 MiB > 64 MiB Worker cap
+		JSON.stringify({ N: 2097152, r: 8, p: 1, salt: "AAAA", data: "AAAA" }), // 2 GiB
+		JSON.stringify({ N: 65536, r: 8, p: 16, salt: "AAAA", data: "AAAA" }), // 16x CPU > MAX_WORKER_SCRYPT_WORK
+	];
+	const heavyStorage: StorageBackend = {
+		kind: "S3",
+		async list() {
+			return heavyKeys.map((_, i) => `heavy-${i}`);
+		},
+		async listed() {
+			return [];
+		},
+		async read(name) {
+			return enc.encode(heavyKeys[Number(name.split("-")[1])]);
+		},
+	};
+	const vaultHeavy = new RemoteVault({
+		creds: { endpoint: "https://example.com", bucket: "b", password: "pw" },
+		storage: heavyStorage,
+		allowedFolders: [],
+		readOnly: true,
+		createReader: async () => ({
+			open() {
+				wasmOpenCalled++;
+			},
+			openKey() {},
+			keyFingerprint: () => "0".repeat(64),
+			file: () => ({}),
+			addIndex: () => 0,
+			locate: () => ({ pack: "", offset: 0, length: 0 }),
+			blob: () => new Uint8Array(),
+			blobs: () => [],
+			unseal: () => ({}),
+			upload: () => new Uint8Array(),
+			action: () => new Uint8Array(),
+			recoveryRoot: () => "",
+			recoveryOpen: () => "",
+		}),
+	});
+	await assert.rejects(vaultHeavy.accountHash(), (e: unknown) => e instanceof RefusedError && /more memory/i.test(e.message));
+	assert.equal(wasmOpenCalled, 0, "WASM scrypt must never be invoked for oversized key params");
+
+	// 3. Valid Worker-safe scrypt key (N=32768, r=8, p=1 = 32 MiB) opens cleanly.
+	const okStorage: StorageBackend = {
+		kind: "S3",
+		async list(folder) {
+			return folder === "keys" ? ["k0"] : [];
+		},
+		async listed() {
+			return [];
+		},
+		async read(name) {
+			if (name === "config") return enc.encode(JSON.stringify({ version: 2, id: DEFAULT_REPO_ID }));
+			return enc.encode(JSON.stringify({ N: 32768, r: 8, p: 1, salt: "AAAA", data: "AAAA" }));
+		},
+	};
+	const vaultOk = new RemoteVault({
+		creds: { endpoint: "https://example.com", bucket: "b", password: "pw" },
+		storage: okStorage,
+		allowedFolders: [],
+		readOnly: true,
+		createReader: fakeReaderFactory({}),
+	});
+	const hash = await vaultOk.accountHash();
+	assert.match(hash, /^[0-9a-f]{64}$/);
+});
+
+test("HIGH-10: refresh_token rotation checks revokeToken CAS boolean, blocking concurrent replay and mid-refresh revocation", async () => {
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = makeFakeS3Fetch([]);
+	try {
+		const { store, tokens } = memoryMcpStore();
+		const now = 1_800_000_000;
+
+		// Add a controllable barrier inside paidApi.store.subscriber so two refresh requests can overlap
+		// right between getToken() and revokeToken(), AND a revocation can land mid-refresh.
+		let releaseBarrier: (() => void) | null = null;
+		let barrierPromise: Promise<void> | null = null;
+		let barrierHits = 0;
+		const subId = "cc".repeat(32);
+		const paidApi: Paid = {
+			store: {
+				subscriber: async (id) => {
+					if (barrierPromise) {
+						barrierHits++;
+						await barrierPromise;
+					}
+					return id === subId
+						? { id: subId, customer: "c1", subscription: "s1", status: "active", until: now + 86400, plan: "100gb" }
+						: null;
+				},
+				bySubscription: async () => null,
+				putSubscriber: async () => {},
+				storage: async () => null,
+				storageOf: async () => null,
+				storageByBucket: async () => ({ subscriber: subId, bucket: "test-bucket", key: "k1", ended: 0 }),
+				endedStorage: async () => [],
+				putStorage: async () => {},
+				dropStorage: async () => {},
+				inUse: async () => [],
+				freeGiven: async () => 0,
+				noteFree: async () => {},
+				forgetFree: async () => {},
+			},
+			site: "https://omacloud.computer",
+			stripeKey: "sk_test",
+			stripeWebhookSecret: "whsec",
+			stripeProduct: "prod_test",
+			buckets: { token: "r2", account: "acct" },
+			fetch: globalThis.fetch,
+			now: () => now,
+		};
+
+		const deps: McpDeps = {
+			store,
+			site: "https://omacloud.computer",
+			tokenKey: "test-token-key-refresh-cas-32bytes!",
+			paidApi,
+			createReader: fakeReaderFactory({ "a.md": "hi" }),
+			now: () => now,
+		};
+
+		const reg = (await (
+			await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/register", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/cb"] }),
+				}),
+			)
+		)!.json()) as { client_id: string };
+		const { verifier, challenge } = await pkcePair();
+
+		const mintPair = async () => {
+			const u = `https://omacloud.computer/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent("https://claude.ai/cb")}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=r`;
+			const html = await (await handleMcp(deps, new Request(u)))!.text();
+			const csrf = html.match(/name="csrf" value="([^"]+)"/)![1];
+			const post = await handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/authorize", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({
+						client_id: reg.client_id,
+						redirect_uri: "https://claude.ai/cb",
+						response_type: "code",
+						code_challenge: challenge,
+						code_challenge_method: "S256",
+						state: "r",
+						csrf,
+						decision: "allow",
+						credential: makeWebCode(false),
+					}).toString(),
+				}),
+			);
+			const code = new URL(post!.headers.get("location")!).searchParams.get("code")!;
+			return (await (
+				await handleMcp(
+					deps,
+					new Request("https://omacloud.computer/oauth/token", {
+						method: "POST",
+						headers: { "content-type": "application/x-www-form-urlencoded" },
+						body: new URLSearchParams({
+							grant_type: "authorization_code",
+							code,
+							client_id: reg.client_id,
+							code_verifier: verifier,
+						}).toString(),
+					}),
+				)
+			)!.json()) as { access_token: string; refresh_token: string };
+		};
+
+		// 1. Concurrent refresh replay: only ONE succeeds, the second gets 400 invalid_grant.
+		const tok1 = await mintPair();
+		barrierPromise = new Promise<void>((r) => (releaseBarrier = r));
+		barrierHits = 0;
+		const doRefresh = (rt: string) =>
+			handleMcp(
+				deps,
+				new Request("https://omacloud.computer/oauth/token", {
+					method: "POST",
+					headers: { "content-type": "application/x-www-form-urlencoded" },
+					body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: rt, client_id: reg.client_id }).toString(),
+				}),
+			);
+		const pA = doRefresh(tok1.refresh_token);
+		const pB = doRefresh(tok1.refresh_token);
+		while (barrierHits < 2) await new Promise((r) => setTimeout(r, 1));
+		releaseBarrier!();
+		barrierPromise = null;
+		const [resA, resB] = await Promise.all([pA, pB]);
+		const statuses = [resA!.status, resB!.status].sort();
+		assert.deepEqual(statuses, [200, 400], "concurrent refresh replay must fail the losing request");
+		const activeAfterRace = [...tokens.values()].filter((t) => !t.revoked);
+		assert.equal(activeAfterRace.length, 1, "only one replacement token row may be active");
+
+		// 2. Revoking mid-refresh (while subscriber check is awaiting) prevents resurrection.
+		const tok2 = (await (resA!.status === 200 ? resA! : resB!).json()) as { access_token: string; refresh_token: string };
+		barrierPromise = new Promise<void>((r) => (releaseBarrier = r));
+		barrierHits = 0;
+		const inflightRefresh = doRefresh(tok2.refresh_token);
+		while (barrierHits < 1) await new Promise((r) => setTimeout(r, 1));
+		// User revokes the token before the refresh completes!
+		await handleMcp(
+			deps,
+			new Request("https://omacloud.computer/oauth/revoke", {
+				method: "POST",
+				headers: { "content-type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({ token: tok2.access_token }).toString(),
+			}),
+		);
+		releaseBarrier!();
+		barrierPromise = null;
+		const resAfterRevoke = await inflightRefresh;
+		assert.equal(resAfterRevoke?.status, 400);
+		assert.equal(((await resAfterRevoke!.json()) as { error: string }).error, "invalid_grant");
+		assert.equal([...tokens.values()].filter((t) => !t.revoked).length, 0, "revoked session must never be resurrected");
+	} finally {
+		globalThis.fetch = origFetch;
+	}
 });

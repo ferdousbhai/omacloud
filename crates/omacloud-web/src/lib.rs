@@ -95,13 +95,35 @@ fn base64(s: &str) -> Result<Vec<u8>> {
         .map_err(|_| "a key file field isn't base64".to_string())
 }
 
-fn unzstd(data: &[u8], capacity_hint: usize) -> Result<Vec<u8>> {
-    // Cap pre-allocation so a tampered index header can't OOM the browser/WASM heap.
-    let mut out = Vec::with_capacity(capacity_hint.min(1 << 20));
-    ruzstd::decoding::StreamingDecoder::new(data)
-        .map_err(|e| format!("not zstd: {e}"))?
+/// Combined scrypt ROMix RAM ceiling (`128 * N * r`). Covers `rustic_core`'s
+/// `Params::RECOMMENDED` (`N = 2^17, r = 8, p = 1` = 128 MiB) and standard
+/// restic repositories while rejecting multi-hundred-MiB / GiB OOM payloads.
+const MAX_SCRYPT_BYTES: u64 = 128 * 1024 * 1024;
+/// Upper bound on the scrypt PBKDF2 work buffer (`128 * r * p`).
+const MAX_SCRYPT_PBKDF_BYTES: u64 = 1024 * 1024;
+/// Combined scrypt work ceiling (`N * r * p`) to bound CPU amplification via `p`.
+const MAX_SCRYPT_WORK: u64 = 1 << 21;
+/// Upper bound on zstd back-reference window allocation (covers zstd levels 1..20).
+const MAX_ZSTD_WINDOW: u64 = 16 * 1024 * 1024;
+/// Upper bound on a decompressed config, snapshot, or index file (`Reader::file`).
+const MAX_FILE_DECOMPRESSED: usize = 64 * 1024 * 1024;
+/// Upper bound on a decompressed data or tree blob (`Reader::blob`).
+const MAX_BLOB_DECOMPRESSED: usize = 32 * 1024 * 1024;
+
+fn unzstd(data: &[u8], capacity_hint: usize, max_bytes: usize) -> Result<Vec<u8>> {
+    // Cap pre-allocation, zstd window size, and total output so a tiny
+    // compressed payload cannot OOM the browser or Worker WASM heap.
+    let mut out = Vec::with_capacity(capacity_hint.min(max_bytes).min(1 << 20));
+    let decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(data, MAX_ZSTD_WINDOW)
+        .map_err(|e| format!("not zstd: {e}"))?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    decoder
+        .take(limit)
         .read_to_end(&mut out)
         .map_err(|e| format!("not zstd: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!("decompressed data exceeds {max_bytes}-byte limit"));
+    }
     Ok(out)
 }
 
@@ -150,6 +172,7 @@ struct Entry {
 /// are in.
 pub struct Reader {
     key: Key,
+    fingerprint: Id,
     packs: Vec<String>,
     pack_ids: HashMap<String, u32>,
     blobs: HashMap<Id, Entry>,
@@ -164,11 +187,38 @@ impl Reader {
     /// If the key file is damaged or the password doesn't open it.
     pub fn open(password: &str, key_file: &[u8]) -> Result<Self> {
         let file: KeyFile = serde_json::from_slice(key_file).map_err(|e| format!("not a key file: {e}"))?;
-        let log_n = file.n.checked_ilog2().filter(|l| 1 << l == file.n);
+        let log_n = (file.n >= 2)
+            .then(|| file.n.ilog2())
+            .filter(|&l| 1u32.checked_shl(l) == Some(file.n));
         let params = log_n
             .and_then(|l| u8::try_from(l).ok())
-            // cap scrypt work parameters so a malicious key file cannot OOM/DoS the browser or Worker
-            .filter(|&l| l <= 22 && file.r >= 1 && file.r <= 64 && file.p >= 1 && file.p <= 16)
+            // Bound combined scrypt RAM (128 * N * r), PBKDF2 buffer (128 * r * p),
+            // and CPU work (N * r * p) so an untrusted key file cannot OOM/DoS the
+            // browser or Worker isolate.
+            .filter(|&l| {
+                if file.r == 0 || file.p == 0 {
+                    return false;
+                }
+                let Some(n) = 1u64.checked_shl(u32::from(l)) else {
+                    return false;
+                };
+                let Some(nr) = n.checked_mul(u64::from(file.r)) else {
+                    return false;
+                };
+                let Some(ram) = nr.checked_mul(128) else {
+                    return false;
+                };
+                let Some(work) = nr.checked_mul(u64::from(file.p)) else {
+                    return false;
+                };
+                let Some(pbkdf) = u64::from(file.r)
+                    .checked_mul(u64::from(file.p))
+                    .and_then(|rp| rp.checked_mul(128))
+                else {
+                    return false;
+                };
+                ram <= MAX_SCRYPT_BYTES && pbkdf <= MAX_SCRYPT_PBKDF_BYTES && work <= MAX_SCRYPT_WORK
+            })
             .and_then(|l| scrypt::Params::new(l, file.r, file.p).ok())
             .ok_or("the key file's settings are damaged")?;
         let mut user = [0; 64];
@@ -202,12 +252,25 @@ impl Reader {
             }
             key[at..at + len].copy_from_slice(&part);
         }
+        let mut hasher = Sha256::new();
+        hasher.update(b"omacloud-key-fingerprint-v1:");
+        hasher.update(key);
+        let fingerprint: Id = hasher.finalize().into();
         Ok(Self {
             key: Key::new(&key),
+            fingerprint,
             packs: Vec::new(),
             pack_ids: HashMap::new(),
             blobs: HashMap::new(),
         })
+    }
+
+    /// Domain-separated SHA-256 fingerprint (64 hex chars) of the opened
+    /// repository's 64-byte master key. Identical whether opened with a
+    /// password or master key JSON.
+    #[must_use]
+    pub fn key_fingerprint(&self) -> String {
+        hex::encode(self.fingerprint)
     }
 
     /// Encrypt with the repository's key, as its own files are: for what a
@@ -239,7 +302,7 @@ impl Reader {
         let plain = self.key.decrypt(stored)?;
         match plain.first() {
             Some(b'{' | b'[') => Ok(plain),
-            Some(2) => unzstd(&plain[1..], plain.len().saturating_mul(2)),
+            Some(2) => unzstd(&plain[1..], plain.len().saturating_mul(2), MAX_FILE_DECOMPRESSED),
             _ => Err("an unknown file format".into()),
         }
     }
@@ -306,7 +369,14 @@ impl Reader {
         let at = self.blobs.get(&want).ok_or("not in the index")?;
         let mut plain = self.key.decrypt(stored)?;
         if let Some(uncompressed) = at.uncompressed_length {
-            plain = unzstd(&plain, uncompressed as usize)?;
+            let expected = usize::try_from(uncompressed).map_err(|_| "blob exceeds size limit".to_string())?;
+            if expected > MAX_BLOB_DECOMPRESSED {
+                return Err(format!("blob exceeds {MAX_BLOB_DECOMPRESSED}-byte limit"));
+            }
+            plain = unzstd(&plain, expected, expected)?;
+            if plain.len() != expected {
+                return Err("decompressed blob length mismatch".into());
+            }
         }
         if Sha256::digest(&plain).as_slice() != want {
             return Err("the blob isn't what its id says".into());
@@ -319,11 +389,196 @@ impl Reader {
 mod tests {
     use super::*;
 
+    fn test_reader() -> Reader {
+        let master = serde_json::json!({
+            "encrypt": STANDARD.encode([1u8; 32]),
+            "mac": {
+                "k": STANDARD.encode([2u8; 16]),
+                "r": STANDARD.encode([3u8; 16]),
+            }
+        });
+        Reader::with_key(&serde_json::to_vec(&master).unwrap()).unwrap()
+    }
+
+    /// Build a minimal valid zstd frame consisting solely of RLE blocks of `byte`,
+    /// expanding to `total_len` bytes from a handful of compressed bytes.
+    fn rle_zstd_frame(byte: u8, total_len: usize, window_descriptor: u8) -> Vec<u8> {
+        let mut out = vec![
+            0x28,
+            0xB5,
+            0x2F,
+            0xFD, // Zstd magic
+            0x00, // Frame_Header_Descriptor: single_segment=0, no checksum, no dict
+            window_descriptor,
+        ];
+        let mut remaining = total_len;
+        let max_block = 128 * 1024;
+        while remaining > 0 {
+            let chunk = remaining.min(max_block);
+            remaining -= chunk;
+            let last = u32::from(remaining == 0);
+            // Block_Header: Last_Block (1 bit) | Block_Type=1 (RLE, 2 bits) | Block_Size (21 bits)
+            let hdr = last | (1 << 1) | ((chunk as u32) << 3);
+            out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+            out.push(byte);
+        }
+        out
+    }
+
     #[test]
     fn open_rejects_excessive_scrypt_parameters() {
-        let bad = br#"{"N":16777216,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#;
-        assert!(Reader::open("pw", bad).is_err());
+        // Excessively large N alone (2^24)
+        let bad_n = br#"{"N":16777216,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", bad_n).is_err());
+        // Excessively large r alone
         let bad_r = br#"{"N":32768,"r":1000,"p":1,"salt":"AAAA","data":"AAAA"}"#;
         assert!(Reader::open("pw", bad_r).is_err());
+        // Combined RAM bombs that previously bypassed independent N<=2^22, r<=64, p<=16 caps:
+        // N=2^21, r=8 -> 2 GiB
+        let ram_2gib = br#"{"N":2097152,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", ram_2gib).is_err());
+        // N=2^18, r=8 -> 256 MiB (> 128 MiB cap)
+        let ram_256mib = br#"{"N":262144,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", ram_256mib).is_err());
+        // N=2^18, r=16, p=16 -> 512 MiB + 16x CPU
+        let ram_cpu = br#"{"N":262144,"r":16,"p":16,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", ram_cpu).is_err());
+        // N=2^17, r=8, p=16 -> 128 MiB RAM but 16x CPU (> MAX_SCRYPT_WORK)
+        let cpu_bomb = br#"{"N":131072,"r":8,"p":16,"salt":"AAAA","data":"AAAA"}"#;
+        assert!(Reader::open("pw", cpu_bomb).is_err());
+        // N=1 or non-power-of-2 or r=0 or p=0
+        for bad in [
+            br#"{"N":1,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#.as_slice(),
+            br#"{"N":30000,"r":8,"p":1,"salt":"AAAA","data":"AAAA"}"#,
+            br#"{"N":1024,"r":0,"p":1,"salt":"AAAA","data":"AAAA"}"#,
+            br#"{"N":1024,"r":8,"p":0,"salt":"AAAA","data":"AAAA"}"#,
+        ] {
+            assert!(Reader::open("pw", bad).is_err());
+        }
+    }
+
+    #[test]
+    fn unzstd_bounds_output_and_window_size() {
+        // window_descriptor = 7 << 3 => 2^(10+7) = 128 KiB window (fits max 128 KiB blocks).
+        const WIN_128K: u8 = 7 << 3;
+        // Normal frame within limit succeeds.
+        let small = rle_zstd_frame(b'a', 1024, WIN_128K);
+        assert_eq!(unzstd(&small, 1024, 1024).unwrap().len(), 1024);
+
+        // One byte over max_bytes is rejected immediately.
+        let over_one = rle_zstd_frame(b'a', 1025, WIN_128K);
+        let err = unzstd(&over_one, 1024, 1024).unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+
+        // Tiny zstd bomb (few KiB -> > 64 MiB) rejected by Reader::file.
+        let reader = test_reader();
+        let bomb = rle_zstd_frame(b' ', MAX_FILE_DECOMPRESSED + 4096, WIN_128K);
+        assert!(bomb.len() < 4096, "bomb should be tiny on wire: {}", bomb.len());
+        let mut tagged = Vec::with_capacity(1 + bomb.len());
+        tagged.push(2);
+        tagged.extend_from_slice(&bomb);
+        let sealed = reader.seal([4; 16], &tagged).unwrap();
+        let err = reader.file(&sealed).unwrap_err();
+        assert!(err.contains("exceeds"), "expected size cap error, got: {err}");
+
+        // Malicious frame header requesting a 128 MiB window (exponent=17 -> 2^(10+17) = 128 MiB)
+        // is rejected before decoding.
+        let huge_window = rle_zstd_frame(b'a', 16, 17 << 3);
+        assert!(unzstd(&huge_window, 16, 1024).is_err());
+    }
+
+    #[test]
+    fn blob_enforces_uncompressed_length_and_cap() {
+        const WIN_128K: u8 = 7 << 3;
+        let mut reader = test_reader();
+        let payload = vec![b'x'; 2048];
+        let blob_id = hex::encode(Sha256::digest(&payload));
+
+        // 1. Index declaring uncompressed_length > MAX_BLOB_DECOMPRESSED is rejected before unzstd.
+        let huge_idx = serde_json::json!({
+            "packs": [{
+                "id": "p1",
+                "blobs": [{
+                    "id": blob_id,
+                    "offset": 0,
+                    "length": 100,
+                    "uncompressed_length": (MAX_BLOB_DECOMPRESSED as u32) + 1
+                }]
+            }]
+        });
+        let sealed_idx = reader.seal([5; 16], &serde_json::to_vec(&huge_idx).unwrap()).unwrap();
+        reader.add_index(&sealed_idx).unwrap();
+        let compressed = rle_zstd_frame(b'x', 2048, WIN_128K);
+        let sealed_blob = reader.seal([6; 16], &compressed).unwrap();
+        let err = reader.blob(&blob_id, &sealed_blob).unwrap_err();
+        assert!(err.contains("exceeds"), "expected cap error, got: {err}");
+
+        // 2. Zstd payload expanding larger than declared uncompressed_length is rejected.
+        let small_idx = serde_json::json!({
+            "packs": [{
+                "id": "p1",
+                "blobs": [{
+                    "id": blob_id,
+                    "offset": 0,
+                    "length": 100,
+                    "uncompressed_length": 512
+                }]
+            }]
+        });
+        let sealed_idx2 = reader.seal([7; 16], &serde_json::to_vec(&small_idx).unwrap()).unwrap();
+        reader.add_index(&sealed_idx2).unwrap();
+        let err2 = reader.blob(&blob_id, &sealed_blob).unwrap_err();
+        assert!(err2.contains("exceeds"), "expected exceeded error, got: {err2}");
+
+        // 3. Zstd payload expanding smaller than declared uncompressed_length is rejected.
+        let big_idx = serde_json::json!({
+            "packs": [{
+                "id": "p1",
+                "blobs": [{
+                    "id": blob_id,
+                    "offset": 0,
+                    "length": 100,
+                    "uncompressed_length": 4096
+                }]
+            }]
+        });
+        let sealed_idx3 = reader.seal([8; 16], &serde_json::to_vec(&big_idx).unwrap()).unwrap();
+        reader.add_index(&sealed_idx3).unwrap();
+        let err3 = reader.blob(&blob_id, &sealed_blob).unwrap_err();
+        assert!(err3.contains("mismatch"), "expected length mismatch error, got: {err3}");
+
+        // 4. Exact uncompressed_length matches and succeeds.
+        let ok_idx = serde_json::json!({
+            "packs": [{
+                "id": "p1",
+                "blobs": [{
+                    "id": blob_id,
+                    "offset": 0,
+                    "length": 100,
+                    "uncompressed_length": 2048
+                }]
+            }]
+        });
+        let sealed_idx4 = reader.seal([9; 16], &serde_json::to_vec(&ok_idx).unwrap()).unwrap();
+        reader.add_index(&sealed_idx4).unwrap();
+        assert_eq!(reader.blob(&blob_id, &sealed_blob).unwrap(), payload);
+    }
+
+    #[test]
+    fn key_fingerprint_is_deterministic_and_distinct() {
+        let a = test_reader();
+        let b = test_reader();
+        assert_eq!(a.key_fingerprint().len(), 64);
+        assert_eq!(a.key_fingerprint(), b.key_fingerprint());
+
+        let other = serde_json::json!({
+            "encrypt": STANDARD.encode([9u8; 32]),
+            "mac": {
+                "k": STANDARD.encode([2u8; 16]),
+                "r": STANDARD.encode([3u8; 16]),
+            }
+        });
+        let c = Reader::with_key(&serde_json::to_vec(&other).unwrap()).unwrap();
+        assert_ne!(a.key_fingerprint(), c.key_fingerprint());
     }
 }

@@ -23,6 +23,7 @@ import { WASM_MODULE } from "./wasm.ts";
 export interface WasmReader {
 	open(password: string, keyFile: Uint8Array): void;
 	openKey(master: string): void;
+	keyFingerprint(): string;
 	file(stored: Uint8Array): unknown;
 	addIndex(stored: Uint8Array): number;
 	locate(id: string): { pack: string; offset: number; length: number };
@@ -74,8 +75,55 @@ const textDecoder = new TextDecoder();
 
 export const MAX_READ_BYTES = 512 * 1024;
 export const MAX_WRITE_BYTES = 10 * 1024 * 1024;
+export const MAX_KEY_ATTEMPTS = 8;
+// Worker isolate headroom is 128 MiB total; cap password scrypt to 64 MiB and
+// bounded cumulative work so an untrusted keys/* file cannot OOM the Worker.
+export const MAX_WORKER_SCRYPT_BYTES = 64 * 1024 * 1024;
+const MAX_WORKER_SCRYPT_PBKDF_BYTES = 1024 * 1024;
+export const MAX_WORKER_SCRYPT_WORK = 1 << 20;
+export const MAX_WORKER_SCRYPT_TOTAL_WORK = 1 << 21;
 const SEARCH_BUDGET_MS = 10_000;
 const SEARCH_MAX_FILE_BYTES = 256 * 1024;
+
+function checkWorkerScryptParams(rawKey: Uint8Array): { ok: true; work: number } | { ok: false; heavy: boolean } {
+	let parsed: { N?: unknown; r?: unknown; p?: unknown };
+	try {
+		parsed = JSON.parse(textDecoder.decode(rawKey)) as { N?: unknown; r?: unknown; p?: unknown };
+	} catch {
+		return { ok: false, heavy: false };
+	}
+	const n = parsed?.N;
+	const r = parsed?.r;
+	const p = parsed?.p;
+	if (
+		typeof n !== "number" ||
+		typeof r !== "number" ||
+		typeof p !== "number" ||
+		!Number.isSafeInteger(n) ||
+		!Number.isSafeInteger(r) ||
+		!Number.isSafeInteger(p) ||
+		n < 2 ||
+		r < 1 ||
+		p < 1
+	) {
+		return { ok: false, heavy: false };
+	}
+	if (n > 0x4000_0000 || (n & (n - 1)) !== 0) return { ok: false, heavy: false };
+	const ram = 128 * n * r;
+	const pbkdf = 128 * r * p;
+	const work = n * r * p;
+	if (
+		!Number.isSafeInteger(ram) ||
+		!Number.isSafeInteger(pbkdf) ||
+		!Number.isSafeInteger(work) ||
+		ram > MAX_WORKER_SCRYPT_BYTES ||
+		pbkdf > MAX_WORKER_SCRYPT_PBKDF_BYTES ||
+		work > MAX_WORKER_SCRYPT_WORK
+	) {
+		return { ok: false, heavy: true };
+	}
+	return { ok: true, work };
+}
 
 export interface SerializedUpload {
 	inbox: string;
@@ -206,13 +254,13 @@ function serializeAccount(parsed: ParsedAccount): VaultCreds {
 	};
 }
 
-export async function accountIdentityHash(creds: VaultCreds): Promise<string> {
-	const id = creds.dropbox
-		? `dropbox:${creds.dropbox.appKey}:${creds.dropbox.root}`
-		: creds.gdrive
-			? `gdrive:${creds.gdrive.clientId}:${creds.gdrive.root}:${creds.gdrive.refreshToken.slice(0, 16)}`
-			: `s3:${creds.endpoint ?? ""}:${creds.bucket ?? ""}`;
-	const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(`omacloud-mcp-account-v1:${id}`));
+export async function accountIdentityHash(identity: { repoId: string; keyFingerprint: string }): Promise<string> {
+	const repoId = identity.repoId.trim().toLowerCase();
+	const keyFingerprint = identity.keyFingerprint.trim().toLowerCase();
+	if (!/^[0-9a-f]{64}$/.test(repoId) || !/^[0-9a-f]{64}$/.test(keyFingerprint)) {
+		throw new RefusedError("Repository identity is incomplete or malformed.");
+	}
+	const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(`omacloud-mcp-account-v2:${repoId}:${keyFingerprint}`));
 	return toHex(new Uint8Array(digest));
 }
 
@@ -360,6 +408,9 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 }
 
 function validateRemoteCreds(creds: VaultCreds, allowLoopback = false): VaultCreds {
+	if (!creds.master && !creds.password) {
+		throw new RefusedError("Credentials contain neither repository key nor password.");
+	}
 	if (creds.dropbox) return creds;
 	if (creds.gdrive) {
 		if (creds.gdrive.apiUrl && !isPublicHttpsUrl(creds.gdrive.apiUrl, allowLoopback)) {
@@ -457,6 +508,7 @@ export class RemoteVault {
 	private reader: WasmReader | null = null;
 	private opened: Promise<void> | null = null;
 	private indexesLoaded: Promise<void> | null = null;
+	private cachedAccountHash: string | null = null;
 	private readonly snapCache = new Map<string, Snapshot>();
 	private readonly treeCache = new Map<string, TreeNode[]>();
 	private allSnaps: Snapshot[] | null = null;
@@ -498,16 +550,36 @@ export class RemoteVault {
 				if (this.creds.master) {
 					reader.openKey(this.creds.master);
 				} else if (this.creds.password) {
-					const keys = await this.storage.list("keys");
+					const keys = (await this.storage.list("keys")).slice(0, MAX_KEY_ATTEMPTS);
 					let ok = false;
+					let sawHeavyKey = false;
+					let totalWork = 0;
 					for (const name of keys) {
 						try {
-							reader.open(this.creds.password, await this.storage.read(`keys/${name}`, undefined, undefined, { maxBytes: MAX_KEY_BYTES }));
+							const rawKey = await this.storage.read(`keys/${name}`, undefined, undefined, { maxBytes: MAX_KEY_BYTES });
+							const checked = checkWorkerScryptParams(rawKey);
+							if (!checked.ok) {
+								if (checked.heavy) sawHeavyKey = true;
+								continue;
+							}
+							if (totalWork + checked.work > MAX_WORKER_SCRYPT_TOTAL_WORK) {
+								sawHeavyKey = true;
+								break;
+							}
+							totalWork += checked.work;
+							reader.open(this.creds.password, rawKey);
 							ok = true;
 							break;
 						} catch {}
 					}
-					if (!ok) throw new RefusedError("Repository password could not unlock storage.");
+					if (!ok) {
+						if (sawHeavyKey) {
+							throw new RefusedError(
+								"Repository key requires more memory than hosted MCP allows for password sign-in. Use `omacloud mcp approve`, `omacloud web code`, or `omacloud web link` instead.",
+							);
+						}
+						throw new RefusedError("Repository password could not unlock storage.");
+					}
 				} else {
 					throw new RefusedError("Credentials contain neither repository key nor password.");
 				}
@@ -516,6 +588,26 @@ export class RemoteVault {
 		}
 		await this.opened;
 		return this.reader!;
+	}
+
+	/**
+	 * Cryptographically verified, per-vault account identity hash derived from
+	 * the decrypted restic `config` 64-hex repository ID and the opened master
+	 * key fingerprint. Unique per tenant across Dropbox, Google Drive, and S3/R2,
+	 * deterministic across sessions and credential rotations.
+	 */
+	async accountHash(): Promise<string> {
+		if (this.cachedAccountHash) return this.cachedAccountHash;
+		const reader = await this.ensureOpen();
+		const stored = await this.storage.read("config", undefined, undefined, { maxBytes: MAX_KEY_BYTES });
+		const cfg = reader.file(stored) as { id?: unknown };
+		const repoId = typeof cfg?.id === "string" ? cfg.id.trim().toLowerCase() : "";
+		if (!/^[0-9a-f]{64}$/.test(repoId)) {
+			throw new RefusedError("Repository config is missing a valid repository id.");
+		}
+		const hash = await accountIdentityHash({ repoId, keyFingerprint: reader.keyFingerprint() });
+		this.cachedAccountHash = hash;
+		return hash;
 	}
 
 	private async ensureIndexes(): Promise<void> {

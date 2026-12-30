@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { test } from "node:test";
 
-import { type Paid, type Storage, type Store, type Subscriber, d1Store, daily, network, paid } from "../src/paid.ts";
+import { type Paid, ROTATION_COOLDOWN, type Storage, type Store, type Subscriber, d1Store, daily, network, paid } from "../src/paid.ts";
 
 // What the site does for accounts (src/paid.ts), with a map for the database and stand-ins for Stripe and Cloudflare's R2.
 
@@ -12,9 +12,10 @@ const key = "a".repeat(64);
 const id = (await sha(key)).toString("hex");
 
 // `given`: the free buckets each network was given, as the store keeps them
-function memory(given: { address: string; at: number }[] = []): Store {
+function memory(given: { address: string; at: number; token?: string }[] = []): Store {
 	const subscribers = new Map<string, Subscriber>();
 	const storage = new Map<string, Storage>();
+	let nextFreeId = 1;
 	return {
 		inUse: async () =>
 			[...storage.values()]
@@ -23,6 +24,19 @@ function memory(given: { address: string; at: number }[] = []): Store {
 		freeGiven: async (address, since) => given.filter((g) => g.address === address && g.at > since).length,
 		freeGivenTotal: async (since) => given.filter((g) => g.at > since).length,
 		noteFree: async (address, at) => void given.push({ address, at }),
+		reserveFree: async (address, at, since, netLimit, globalLimit) => {
+			const netCount = given.filter((g) => g.address === address && g.at > since).length;
+			if (netCount >= netLimit) return { ok: false, reason: "too_many" };
+			const totalCount = given.filter((g) => g.at > since).length;
+			if (totalCount >= globalLimit) return { ok: false, reason: "free_paused" };
+			const token = String(nextFreeId++);
+			given.push({ address, at, token });
+			return { ok: true, token };
+		},
+		releaseFree: async (token) => {
+			const idx = given.findIndex((g) => g.token === token);
+			if (idx >= 0) given.splice(idx, 1);
+		},
 		forgetFree: async (before) => {
 			given.splice(0, given.length, ...given.filter((g) => g.at > before));
 		},
@@ -31,6 +45,19 @@ function memory(given: { address: string; at: number }[] = []): Store {
 		storageByBucket: async (b) => [...storage.values()].find((s) => s.bucket === b) ?? null,
 		endedStorage: async () => [...storage.values()].filter((s) => s.ended > 0),
 		putStorage: async (s) => void storage.set(s.subscriber, s),
+		createStorage: async (s) => {
+			if (storage.has(s.subscriber)) return false;
+			storage.set(s.subscriber, s);
+			return true;
+		},
+		rotateStorage: async (subscriber, expected, next) => {
+			const cur = storage.get(subscriber);
+			if (!cur || cur.key !== expected.key || cur.ended !== expected.ended || (cur.overdrawn ?? 0) !== expected.overdrawn) {
+				return false;
+			}
+			storage.set(subscriber, next);
+			return true;
+		},
 		dropStorage: async (i) => {
 			if (storage.get(i)?.ended) storage.delete(i);
 		},
@@ -205,7 +232,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	await fromStripe(bare, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
 	assert.equal((await call(bare, "/api/storage", { method: "POST", key })).status, 404);
 
-	const { p, asked, emptied, storedBytes } = tier();
+	const { p, asked, emptied, storedBytes, clock } = tier();
 	p.buckets = { token: "r2", account: "acct" };
 	assert.equal((await call(p, `/subscribe/${id}?plan=2tb`)).status, 404);
 	assert.equal((await call(p, `/subscribe/${id}?plan=100gb&interval=week`)).status, 404);
@@ -257,7 +284,7 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
 	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
 	// the key's id is kept, to take it back by; its secret isn't
-	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0, record: null });
+	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0, record: null, rotated_at: clock.now });
 
 	// the computer leaves this account's key here sealed, under the account in the bucket: what the recovery code gets back in with
 	const account = "c".repeat(64);
@@ -301,8 +328,10 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal((await call(p, "/api/plan", { method: "POST", key: "b".repeat(64), body: JSON.stringify({ plan: "100gb" }) })).status, 402);
 
 	// asked again (set up anew from the recovery code): a new key. The one before still works, for the computers that hold it; the one before that goes
+	clock.now += ROTATION_COOLDOWN;
 	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-2");
 	assert.ok(!asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
+	clock.now += ROTATION_COOLDOWN;
 	assert.equal((await said(await call(p, "/api/storage", { method: "POST", key }))).access_key_id, "key-3");
 	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
 	assert.deepEqual(await said(await call(p, `/api/recovery/${account}`)), { sealed: "c2VhbGVkLWtleQ" });
@@ -368,8 +397,18 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)")));
 	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS storage") && q.includes("overdrawn INTEGER NOT NULL DEFAULT 0")));
 	assert.ok(altered.includes("ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0"));
+	assert.ok(altered.includes("ALTER TABLE storage ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0"));
 	assert.equal(await d1Store(db).freeGiven("hash", 0), 0);
 	assert.ok(queries.some((q) => q.includes("FROM free_given")));
+	// Verify atomic reservation + CAS SQL statements
+	await d1Store(db).reserveFree!("hash", 100, 10, 3, 50);
+	assert.ok(queries.some((q) => q.includes("INSERT INTO free_given") && q.includes("RETURNING rowid")));
+	await d1Store(db).releaseFree!("42");
+	assert.ok(queries.some((q) => q.includes("DELETE FROM free_given WHERE rowid = ?")));
+	await d1Store(db).createStorage!({ subscriber: "s", bucket: "b", key: "k1", ended: 0 });
+	assert.ok(queries.some((q) => q.includes("INSERT OR IGNORE INTO storage")));
+	await d1Store(db).rotateStorage!("s", { key: "k1", ended: 0, overdrawn: 0 }, { subscriber: "s", bucket: "b", key: "k2", previous: "k1", ended: 0, rotated_at: 100 });
+	assert.ok(queries.some((q) => q.includes("UPDATE storage SET key = ?") && q.includes("WHERE subscriber = ? AND key = ? AND ended = ? AND overdrawn = ?")));
 });
 
 test("stale webhook for an old subscription does not cancel a newer active subscription", async () => {
@@ -454,6 +493,7 @@ test("a network gets 3 new free accounts a day, and the site keeps only a keyed 
 	assert.match(refused.message, /try again tomorrow/);
 	assert.match(refused.message, /omacloud subscription plan 100gb/);
 	// an account that has storage already asks again (set up anew from the recovery code) uncounted
+	clock.now += ROTATION_COOLDOWN;
 	assert.equal((await ask(p, keyOf(1))).status, 200);
 	// another network is another count; an IPv6 network is its /64
 	assert.equal((await ask(p, keyOf(5), "198.51.100.1")).status, 200);
@@ -525,7 +565,9 @@ test("the daily check takes back the keys of storage well over its plan's quota,
 	const [greedy, near, payer, abusivePayer] = [keyOf(1), keyOf(2), keyOf(3), keyOf(4)];
 	const [greedyId, nearId, payerId, abusivePayerId] = await Promise.all([greedy, near, payer, abusivePayer].map(idOf));
 	await ask(p, greedy);
+	clock.now += ROTATION_COOLDOWN;
 	await ask(p, greedy);
+	const greedyRotatedAt = clock.now;
 	await ask(p, near);
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: payerId, customer: "cus_3", subscription: "sub_3", metadata: { plan: "100gb" } });
 	await ask(p, payer);
@@ -541,7 +583,7 @@ test("the daily check takes back the keys of storage well over its plan's quota,
 	const since = asked.slice(before);
 	for (const k of ["key-1", "key-2", "key-5"]) assert.ok(since.some((a) => a.url.endsWith(`/tokens/${k}`) && a.method === "DELETE"), k);
 	assert.equal(since.filter((a) => a.url.includes("/tokens/") && a.method === "DELETE").length, 3);
-	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now, record: null });
+	assert.deepEqual(await p.store.storage(greedyId), { subscriber: greedyId, bucket: bucketOf(greedyId), key: "key-2", previous: null, ended: 0, account: null, sealed: null, overdrawn: clock.now, record: null, rotated_at: greedyRotatedAt });
 	assert.equal((await p.store.storage(nearId))?.overdrawn, 0);
 	assert.equal((await p.store.storage(payerId))?.overdrawn, 0);
 	assert.equal((await p.store.storage(abusivePayerId))?.overdrawn, clock.now);
@@ -574,7 +616,7 @@ test("the daily check takes back the keys of storage well over its plan's quota,
 });
 
 test("the key a computer left is kept for the key in use alone, and handed to the account's computers", async () => {
-	const { p, held } = freeTier();
+	const { p, held, clock } = freeTier();
 	const leave = (access_key_id: unknown, record: unknown, k = key) => call(p, "/api/storage/key", { method: "PUT", key: k, body: JSON.stringify({ access_key_id, record }) });
 	const left = async () => (await said(await ask(p, key, undefined, "GET"))).record;
 	// nothing to leave it for before there's storage
@@ -587,6 +629,7 @@ test("the key a computer left is kept for the key in use alone, and handed to th
 	assert.equal((await leave("key-1", "sealed one")).status, 200);
 	assert.equal(await left(), "sealed one");
 	// a new key clears it, and the one before is no longer the key in use
+	clock.now += ROTATION_COOLDOWN;
 	await ask(p, key);
 	assert.equal(await left(), null);
 	assert.equal((await leave("key-1", "sealed one")).status, 409);
@@ -605,10 +648,11 @@ test("the key a computer left is kept for the key in use alone, and handed to th
 });
 
 test("a paid plan that ends holding 1 GB or less becomes free storage, which no sweep deletes", async () => {
-	const { p, asked, emptied, held } = freeTier();
+	const { p, asked, emptied, held, clock } = freeTier();
 	const bucket = `omacloud-${id.slice(0, 32)}`;
 	await fromStripe(p, "checkout.session.completed", { client_reference_id: id, customer: "cus_1", subscription: "sub_1", metadata: { plan: "100gb" } });
 	await ask(p, key);
+	clock.now += ROTATION_COOLDOWN;
 	await ask(p, key);
 	held.set(bucket, 0.9e9);
 	const before = asked.length;
@@ -626,6 +670,7 @@ test("a paid plan that ends holding 1 GB or less becomes free storage, which no 
 	assert.ok(!asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}`) && a.method === "DELETE"));
 	assert.equal((await p.store.storage(id))?.bucket, bucket);
 	// and it's asked again as free storage, with no count against the network
+	clock.now += ROTATION_COOLDOWN;
 	assert.equal((await said(await ask(p, key))).plan, "free");
 });
 
@@ -657,6 +702,7 @@ test("GET /api/storage skips GraphQL with ?usage=0, caches analytics for 5 minut
 	p.buckets = { token: "r2", account: "acct-cache-test" };
 	const bucket = `omacloud-${id.slice(0, 32)}`;
 	await ask(p, key);
+	clock.now += ROTATION_COOLDOWN;
 	await ask(p, key);
 	const permCalls = asked.filter((a) => a.url.includes("/tokens/permission_groups"));
 	assert.equal(permCalls.length, 1, "READ_WRITE permission group ID should be cached per account");
@@ -752,4 +798,114 @@ test("first subscription gets a 14-day free trial; returning canceled accounts b
 	const againBody = asked.at(-1)!.body as URLSearchParams;
 	assert.equal(againBody.get("subscription_data[trial_period_days]"), null);
 	assert.equal(againBody.get("payment_method_collection"), "if_required");
+});
+
+test("HIGH-9: concurrent POST /api/storage enforces free daily caps atomically and releases slots on failure", async () => {
+	const { p, given, clock } = freeTier();
+	const origFetch = p.fetch;
+	let failNextMakeBucket = false;
+	p.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		if (url.endsWith("/r2/buckets") && init?.method === "POST") {
+			await new Promise((r) => setTimeout(r, 10));
+			if (failNextMakeBucket) {
+				failNextMakeBucket = false;
+				return Response.json({ success: false, errors: [{ message: "cf down" }] }, { status: 500 });
+			}
+		}
+		return origFetch(input, init);
+	}) as typeof fetch;
+
+	// 1. Failure during Cloudflare API releases the reserved free_given slot immediately.
+	failNextMakeBucket = true;
+	await assert.rejects(ask(p, keyOf(1), "198.51.100.10"), /cf down/);
+	assert.equal(given.length, 0, "failed provisioning must release reserved free_given slot");
+
+	// 2. Burst of 6 concurrent requests from the same IP allows at most 3 (no TOCTOU bypass).
+	const burst = await Promise.all([1, 2, 3, 4, 5, 6].map((n) => ask(p, keyOf(n), "198.51.100.10")));
+	const ok = burst.filter((r) => r.status === 200);
+	const limited = burst.filter((r) => r.status === 429);
+	assert.equal(ok.length, 3);
+	assert.equal(limited.length, 3);
+	assert.equal(given.length, 3);
+	for (const r of limited) assert.equal((await said(r)).error.code, "too_many");
+
+	// 3. Burst across distinct IPs near global 50/day cap cannot exceed 50.
+	for (let i = 0; i < 45; i++) given.push({ address: `other-${i}`, at: clock.now - 10 });
+	assert.equal(given.length, 48);
+	const globalBurst = await Promise.all([10, 11, 12, 13, 14].map((n) => ask(p, keyOf(n), `203.0.113.${n}`)));
+	assert.equal(globalBurst.filter((r) => r.status === 200).length, 2);
+	const globalLimited = globalBurst.filter((r) => r.status === 429);
+	assert.equal(globalLimited.length, 3);
+	for (const r of globalLimited) assert.equal((await said(r)).error.code, "free_paused");
+	assert.equal(given.length, 50);
+});
+
+test("HIGH-9: concurrent POST /api/storage setup & rotation use CAS, drop losing R2 tokens immediately, and enforce cooldown", async () => {
+	const { p, asked, given, clock } = freeTier();
+	const origFetch = p.fetch;
+
+	// Hold makeKey until both concurrent requests have minted a token to maximize race overlap.
+	let releaseKeys: (() => void) | null = null;
+	let holdKeys: Promise<void> | null = null;
+	let makeKeyHits = 0;
+	p.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		const res = await origFetch(input, init);
+		if (holdKeys && url.endsWith("/tokens") && init?.method === "POST") {
+			makeKeyHits++;
+			await holdKeys;
+		}
+		return res;
+	}) as typeof fetch;
+
+	// 1. Concurrent initial setup on the same brand-new account: one wins (200), loser drops its token (409) & releases free slot.
+	holdKeys = new Promise<void>((r) => (releaseKeys = r));
+	makeKeyHits = 0;
+	const initA = ask(p, keyOf(50), "198.51.100.50");
+	const initB = ask(p, keyOf(50), "198.51.100.50");
+	while (makeKeyHits < 2) await new Promise((r) => setTimeout(r, 1));
+	releaseKeys!();
+	holdKeys = null;
+	const [rInitA, rInitB] = await Promise.all([initA, initB]);
+	assert.deepEqual([rInitA.status, rInitB.status].sort(), [200, 409]);
+	assert.equal(given.length, 1, "losing initial setup must release its reserved free_given slot");
+	const winnerInitKey = (await said(rInitA.status === 200 ? rInitA : rInitB)).access_key_id as string;
+	const loserInitKey = winnerInitKey === "key-1" ? "key-2" : "key-1";
+	assert.ok(asked.some((a) => a.url.endsWith(`/tokens/${loserInitKey}`) && a.method === "DELETE"), "losing initial R2 token must be revoked immediately");
+
+	// 2. Immediate rotation within ROTATION_COOLDOWN is refused with 429 too_soon without calling Cloudflare.
+	const beforeCooldown = asked.length;
+	const tooSoon = await ask(p, keyOf(50), "198.51.100.50");
+	assert.equal(tooSoon.status, 429);
+	assert.equal((await said(tooSoon)).error.code, "too_soon");
+	assert.equal(asked.slice(beforeCooldown).filter((a) => a.url.endsWith("/tokens")).length, 0);
+
+	// 3. Past cooldown, two concurrent rotations race: one wins (200), loser gets 409 and immediately drops its newly minted R2 token.
+	clock.now += ROTATION_COOLDOWN;
+	const beforeRotate = asked.length;
+	holdKeys = new Promise<void>((r) => (releaseKeys = r));
+	makeKeyHits = 0;
+	const rotA = ask(p, keyOf(50), "198.51.100.50");
+	const rotB = ask(p, keyOf(50), "198.51.100.50");
+	while (makeKeyHits < 2) await new Promise((r) => setTimeout(r, 1));
+	releaseKeys!();
+	holdKeys = null;
+	const [rRotA, rRotB] = await Promise.all([rotA, rotB]);
+	assert.deepEqual([rRotA.status, rRotB.status].sort(), [200, 409]);
+	const winnerRotKey = (await said(rRotA.status === 200 ? rRotA : rRotB)).access_key_id as string;
+	const loserRotKey = winnerRotKey === "key-3" ? "key-4" : "key-3";
+	assert.ok(
+		asked.slice(beforeRotate).some((a) => a.url.endsWith(`/tokens/${loserRotKey}`) && a.method === "DELETE"),
+		"losing rotation R2 token must be revoked immediately",
+	);
+	assert.equal((await p.store.storage(await idOf(keyOf(50))))?.key, winnerRotKey);
+
+	// 4. daily() invokes pruneMcp hook when configured.
+	let prunedAt = 0;
+	p.pruneMcp = async (ts) => {
+		prunedAt = ts;
+	};
+	await daily(p, () => {});
+	assert.equal(prunedAt, clock.now);
 });

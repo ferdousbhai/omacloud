@@ -45,6 +45,8 @@ export interface Storage {
 	// the account's computers so only they open it: what a computer whose
 	// key was taken back gets the newest with. A new key clears it.
 	record?: string | null;
+	// Unix timestamp when `key` was last issued/rotated, for rotation cooldown.
+	rotated_at?: number;
 }
 // Storage in use, with the standing of the subscriber it's for, if any.
 export type InUse = Storage & { status: string | null; plan: string | null };
@@ -59,6 +61,14 @@ export interface Store {
 	storageByBucket?(bucket: string): Promise<Storage | null>;
 	endedStorage(): Promise<Storage[]>;
 	putStorage(s: Storage): Promise<void>;
+	/** Atomically insert initial storage only if no row exists for this subscriber yet. */
+	createStorage?(s: Storage): Promise<boolean>;
+	/** Conditional CAS rotation: update storage only if `key`, `ended`, and `overdrawn` still match. */
+	rotateStorage?(
+		subscriber: string,
+		expected: { key: string; ended: number; overdrawn: number },
+		next: Storage,
+	): Promise<boolean>;
 	/** Forget a subscriber's storage, if it ended: never storage in use. */
 	dropStorage(id: string): Promise<void>;
 	/** Storage that hasn't ended and still has its keys. */
@@ -68,6 +78,16 @@ export interface Store {
 	/** How many free buckets were given across all networks since `since` (global R2 cap safeguard). */
 	freeGivenTotal?(since: number): Promise<number>;
 	noteFree(address: string, at: number): Promise<void>;
+	/** Atomically reserve a free-bucket slot under both per-network and global daily caps. */
+	reserveFree?(
+		address: string,
+		at: number,
+		since: number,
+		netLimit: number,
+		globalLimit: number,
+	): Promise<{ ok: true; token: string } | { ok: false; reason: "too_many" | "free_paused" }>;
+	/** Release a previously reserved free-bucket slot when provisioning fails or loses a race. */
+	releaseFree?(token: string): Promise<void>;
 	/** Forget the free buckets given before `before`. */
 	forgetFree(before: number): Promise<void>;
 }
@@ -95,6 +115,8 @@ export interface Paid {
 	usageCache?: Map<string, UsageEntry>;
 	// Background task hook (Worker `ctx.waitUntil`) for non-blocking webhook cleanup.
 	waitUntil?: (promise: Promise<unknown>) => void;
+	// Optional hook invoked by `daily()` to prune expired MCP auth codes and pairings.
+	pruneMcp?: (now: number) => Promise<void>;
 }
 
 // What's sold: storage + hosted 24/7 remote MCP (AI access to your files), billed monthly or yearly
@@ -122,6 +144,8 @@ const MAX_REQUESTS: Record<string, number> = {
 	"500gb": 5_000_000,
 };
 const DAY = 24 * 3600;
+// Minimum interval between active R2 key rotations on the same account.
+export const ROTATION_COOLDOWN = 60;
 // Short TTL for advisory GET /api/storage R2 GraphQL analytics (which already lag minutes).
 const USAGE_TTL = 300;
 const USAGE_CACHE_MAX = 1000;
@@ -251,6 +275,7 @@ async function sweep(p: Paid): Promise<void> {
 // a day, and the emptied buckets of ended subscriptions are deleted.
 export async function daily(p: Paid, say: (line: string) => void = console.log): Promise<void> {
 	await p.store.forgetFree(p.now() - DAY);
+	await p.pruneMcp?.(p.now());
 	if (!p.buckets) return;
 	const buckets = p.buckets;
 	const activeBuckets = await p.store.inUse();
@@ -477,8 +502,9 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			if (plan === "free" && kept?.ended) {
 				return refuse(409, "being_deleted", "the storage of the subscription that ended is still being deleted: try again tomorrow");
 			}
+			const now = p.now();
 			if (kept?.overdrawn) {
-				const held = await usage(p.buckets, p.fetch, kept.bucket, p.now());
+				const held = await usage(p.buckets, p.fetch, kept.bucket, now);
 				if (wellOver(held.bytes, quota)) {
 					const most = plan === "free" ? `the free ${gb(quota)}: ${UPGRADE}` : `the plan's ${gb(quota)}`;
 					return refuse(402, "over_quota", `the storage holds ${gb(held.bytes)}, more than ${most}`);
@@ -486,44 +512,97 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 				if (tooManyRequests(held.requests, plan)) {
 					return refuse(429, "too_many_requests", `this storage made ${held.requests} requests in 30 days, over its plan's limit`);
 				}
+			} else if (kept && !kept.ended && kept.rotated_at && now >= kept.rotated_at && now - kept.rotated_at < ROTATION_COOLDOWN) {
+				return refuse(429, "too_soon", "a storage key was just issued: wait a minute before rotating again");
 			}
-			// a network's new free storage is counted, under its keyed hash, alongside a global daily circuit breaker
+			// Atomically reserve a free-bucket slot in D1 before calling Cloudflare APIs
+			// so concurrent requests cannot race past per-network or global daily limits.
 			const address = plan === "free" && !kept ? await hmac(p.addressKey as string, network(req.headers.get("cf-connecting-ip") ?? "")) : null;
+			let reservedFreeToken: string | null = null;
 			if (address) {
-				const since = p.now() - DAY;
-				const [netCount, totalCount] = await Promise.all([
-					p.store.freeGiven(address, since),
-					p.store.freeGivenTotal ? p.store.freeGivenTotal(since) : Promise.resolve(0),
-				]);
-				if (netCount >= FREE_A_DAY) {
-					return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
-				}
-				if (totalCount >= FREE_GLOBAL_A_DAY) {
-					return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
+				const since = now - DAY;
+				if (p.store.reserveFree) {
+					const slot = await p.store.reserveFree(address, now, since, FREE_A_DAY, FREE_GLOBAL_A_DAY);
+					if (!slot.ok) {
+						if (slot.reason === "too_many") {
+							return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
+						}
+						return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
+					}
+					reservedFreeToken = slot.token;
+				} else {
+					const [netCount, totalCount] = await Promise.all([
+						p.store.freeGiven(address, since),
+						p.store.freeGivenTotal ? p.store.freeGivenTotal(since) : Promise.resolve(0),
+					]);
+					if (netCount >= FREE_A_DAY) {
+						return refuse(429, "too_many", `this network has set up ${FREE_A_DAY} free accounts today: try again tomorrow, or ${UPGRADE}`);
+					}
+					if (totalCount >= FREE_GLOBAL_A_DAY) {
+						return refuse(429, "free_paused", `free storage sign-ups hit today's limit: try again tomorrow, or ${UPGRADE}`);
+					}
 				}
 			}
+			const releaseSlot = async () => {
+				if (reservedFreeToken && p.store.releaseFree) {
+					const tok = reservedFreeToken;
+					reservedFreeToken = null;
+					await p.store.releaseFree(tok).catch(() => undefined);
+				}
+			};
 			const bucket = kept?.bucket ?? `omacloud-${id.slice(0, 32)}`;
-			await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
-			const key = await makeKey(p.buckets, p.fetch, bucket);
-			const live = kept && !kept.ended ? kept : null;
-			// keys the daily check took back are gone already
-			const keyed = live && !live.overdrawn ? live : null;
-			await p.store.putStorage({
-				subscriber: id,
-				bucket,
-				key: key.id,
-				previous: keyed?.key ?? null,
-				ended: 0,
-				account: live?.account ?? null,
-				sealed: live?.sealed ?? null,
-				overdrawn: 0,
-				record: null,
-			});
-			if (address) await p.store.noteFree(address, p.now());
-			// the key before the last goes; the last still works (one that
-			// ended had its keys taken back then)
-			if (keyed?.previous) await dropKey(p.buckets, p.fetch, keyed.previous);
-			return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, plan, quota });
+			let mintedKeyId: string | null = null;
+			try {
+				await makeBucket(p.buckets, p.fetch, bucket, new URL(p.site).origin);
+				const key = await makeKey(p.buckets, p.fetch, bucket);
+				mintedKeyId = key.id;
+				const live = kept && !kept.ended ? kept : null;
+				// keys the daily check took back are gone already
+				const keyed = live && !live.overdrawn ? live : null;
+				const next: Storage = {
+					subscriber: id,
+					bucket,
+					key: key.id,
+					previous: keyed?.key ?? null,
+					ended: 0,
+					account: live?.account ?? null,
+					sealed: live?.sealed ?? null,
+					overdrawn: 0,
+					record: null,
+					rotated_at: now,
+				};
+				let committed: boolean;
+				if (kept && p.store.rotateStorage) {
+					committed = await p.store.rotateStorage(
+						id,
+						{ key: kept.key, ended: kept.ended, overdrawn: kept.overdrawn ?? 0 },
+						next,
+					);
+				} else if (!kept && p.store.createStorage) {
+					committed = await p.store.createStorage(next);
+				} else {
+					await p.store.putStorage(next);
+					committed = true;
+				}
+				if (!committed) {
+					// Lost a concurrent setup/rotation race: revoke the newly minted token immediately.
+					await Promise.all([dropKey(p.buckets, p.fetch, key.id).catch(() => undefined), releaseSlot()]);
+					mintedKeyId = null;
+					return refuse(409, "conflict", "storage key was updated concurrently: try again");
+				}
+				mintedKeyId = null;
+				if (address && !p.store.reserveFree) await p.store.noteFree(address, now);
+				// the key before the last goes; the last still works (one that
+				// ended had its keys taken back then)
+				if (keyed?.previous) await dropKey(p.buckets, p.fetch, keyed.previous);
+				return json({ bucket, endpoint: endpoint(p.buckets), region: "auto", access_key_id: key.id, secret_access_key: key.secret, plan, quota });
+			} catch (err) {
+				if (mintedKeyId) {
+					await dropKey(p.buckets, p.fetch, mintedKeyId).catch(() => undefined);
+				}
+				await releaseSlot();
+				throw err;
+			}
 		}
 	}
 	// the key a computer was just given, sealed by it for the account's
@@ -567,7 +646,7 @@ export function d1Store(db: D1Database): Store {
 				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
 				db.prepare(
-					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0, record TEXT)",
+					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0, record TEXT, rotated_at INTEGER NOT NULL DEFAULT 0)",
 				),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
 				db.prepare("CREATE INDEX IF NOT EXISTS storage_bucket ON storage (bucket)"),
@@ -583,6 +662,7 @@ export function d1Store(db: D1Database): Store {
 						"ALTER TABLE subscribers ADD COLUMN plan TEXT",
 						"ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0",
 						"ALTER TABLE storage ADD COLUMN record TEXT",
+						"ALTER TABLE storage ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0",
 					].map((sql) =>
 						db
 							.prepare(sql)
@@ -602,7 +682,12 @@ export function d1Store(db: D1Database): Store {
 	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());
 	const all = async <T>(sql: string, ...args: unknown[]) => (await made(), (await db.prepare(sql).bind(...args).all<T>()).results);
 	const run = async (sql: string, ...args: unknown[]) => void (await made(), await db.prepare(sql).bind(...args).run());
-	const STORAGE = "subscriber, bucket, key, previous, ended, account, sealed, overdrawn, record";
+	const runChanges = async (sql: string, ...args: unknown[]) => {
+		await made();
+		const res = await db.prepare(sql).bind(...args).run();
+		return res.meta?.changes ?? 0;
+	};
+	const STORAGE = "subscriber, bucket, key, previous, ended, account, sealed, overdrawn, record, rotated_at";
 	return {
 		subscriber: (id) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE id = ?", id),
 		bySubscription: (s) => one<Subscriber>("SELECT id, customer, subscription, status, until, plan FROM subscribers WHERE subscription = ?", s),
@@ -613,7 +698,7 @@ export function d1Store(db: D1Database): Store {
 		storageByBucket: (bucket) => one<Storage>(`SELECT ${STORAGE} FROM storage WHERE bucket = ?`, bucket),
 		putStorage: (s) =>
 			run(
-				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				s.subscriber,
 				s.bucket,
 				s.key,
@@ -623,7 +708,38 @@ export function d1Store(db: D1Database): Store {
 				s.sealed ?? null,
 				s.overdrawn ?? 0,
 				s.record ?? null,
+				s.rotated_at ?? 0,
 			),
+		createStorage: async (s) =>
+			(await runChanges(
+				`INSERT OR IGNORE INTO storage (${STORAGE}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				s.subscriber,
+				s.bucket,
+				s.key,
+				s.previous ?? null,
+				s.ended,
+				s.account ?? null,
+				s.sealed ?? null,
+				s.overdrawn ?? 0,
+				s.record ?? null,
+				s.rotated_at ?? 0,
+			)) > 0,
+		rotateStorage: async (subscriber, expected, next) =>
+			(await runChanges(
+				"UPDATE storage SET key = ?, previous = ?, ended = ?, account = ?, sealed = ?, overdrawn = ?, record = ?, rotated_at = ? WHERE subscriber = ? AND key = ? AND ended = ? AND overdrawn = ?",
+				next.key,
+				next.previous ?? null,
+				next.ended,
+				next.account ?? null,
+				next.sealed ?? null,
+				next.overdrawn ?? 0,
+				next.record ?? null,
+				next.rotated_at ?? 0,
+				subscriber,
+				expected.key,
+				expected.ended,
+				expected.overdrawn,
+			)) > 0,
 		dropStorage: (id) => run("DELETE FROM storage WHERE subscriber = ? AND ended > 0", id),
 		inUse: () =>
 			all<InUse>(
@@ -632,6 +748,26 @@ export function d1Store(db: D1Database): Store {
 		freeGiven: async (address, since) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE address = ? AND at > ?", address, since))?.n ?? 0,
 		freeGivenTotal: async (since) => (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE at > ?", since))?.n ?? 0,
 		noteFree: (address, at) => run("INSERT INTO free_given (address, at) VALUES (?, ?)", address, at),
+		reserveFree: async (address, at, since, netLimit, globalLimit) => {
+			const inserted = await one<{ id: number }>(
+				`INSERT INTO free_given (address, at)
+				SELECT ?, ?
+				WHERE (SELECT COUNT(*) FROM free_given WHERE address = ? AND at > ?) < ?
+				  AND (SELECT COUNT(*) FROM free_given WHERE at > ?) < ?
+				RETURNING rowid AS id`,
+				address,
+				at,
+				address,
+				since,
+				netLimit,
+				since,
+				globalLimit,
+			);
+			if (inserted) return { ok: true, token: String(inserted.id) };
+			const netCount = (await one<{ n: number }>("SELECT COUNT(*) AS n FROM free_given WHERE address = ? AND at > ?", address, since))?.n ?? 0;
+			return { ok: false, reason: netCount >= netLimit ? "too_many" : "free_paused" };
+		},
+		releaseFree: (token) => run("DELETE FROM free_given WHERE rowid = ?", Number(token)),
 		forgetFree: (before) => run("DELETE FROM free_given WHERE at <= ?", before),
 	};
 }

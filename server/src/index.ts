@@ -327,9 +327,15 @@ export default {
 		}
 		return new Response("Not found\n", { status: 404, headers: { "x-content-type-options": "nosniff" } });
 	},
-	// the daily check of free storage (cloudflare.config.ts says when)
+	// the daily check of free storage (cloudflare.config.ts says when) and expired MCP rows
 	async scheduled(_controller, env): Promise<void> {
+		const now = Math.floor(Date.now() / 1000);
+		const pruneMcp = env.DB && env.MCP_TOKEN_KEY ? (ts: number) => d1McpStore(env.DB).pruneExpired(ts) : undefined;
 		const tier = accounts(env);
-		if (tier) await daily(tier);
+		if (tier) {
+			await daily(pruneMcp ? { ...tier, pruneMcp } : tier);
+		} else if (pruneMcp) {
+			await pruneMcp(now);
+		}
 	},
 } satisfies ExportedHandler<Env>;

@@ -254,20 +254,34 @@ test("the daily check of free storage runs once a day, on the site's database", 
 	const schedules = (config as unknown as { worker: { triggers: { schedule: string }[] } }).worker.triggers.map((t) => t.schedule);
 	assert.equal(schedules.length, 1);
 	assert.match(schedules[0], /^\d+ \d+ \* \* \*$/);
-	// it forgets the free accounts each network set up more than a day ago
+	// it forgets the free accounts each network set up more than a day ago, and prunes expired MCP rows
 	const ran: string[] = [];
 	const db = {
-		batch: async () => [],
+		batch: async (stmts: Array<{ sql?: string }>) => {
+			for (const s of stmts) if (s?.sql) ran.push(s.sql);
+			return [];
+		},
 		prepare: (sql: string) => ({
+			sql,
 			run: async () => ({}),
 			bind: () => ({
+				sql,
 				run: async () => void ran.push(sql),
 				all: async () => ({ results: [] }),
 				first: async () => null,
 			}),
 		}),
 	};
-	const site = { ...env, DB: db, STRIPE_SECRET_KEY: "sk", STRIPE_WEBHOOK_SECRET: "whsec", STRIPE_PRODUCT: "prod" } as unknown as Env;
+	const site = { ...env, DB: db, STRIPE_SECRET_KEY: "sk", STRIPE_WEBHOOK_SECRET: "whsec", STRIPE_PRODUCT: "prod", MCP_TOKEN_KEY: "k".repeat(32) } as unknown as Env;
 	await worker.scheduled({} as never, site);
 	assert.ok(ran.some((q) => q.startsWith("DELETE FROM free_given")), ran.join("\n"));
+	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_codes")), ran.join("\n"));
+	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_pairings")), ran.join("\n"));
+
+	// Self-hosted MCP without Stripe still prunes expired MCP codes and pairings in scheduled()
+	ran.length = 0;
+	const mcpOnly = { ...env, DB: db, MCP_TOKEN_KEY: "k".repeat(32) } as unknown as Env;
+	await worker.scheduled({} as never, mcpOnly);
+	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_codes")), ran.join("\n"));
+	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_pairings")), ran.join("\n"));
 });
