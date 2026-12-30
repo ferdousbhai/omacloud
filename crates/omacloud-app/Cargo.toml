@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-omui = { git = "https://github.com/ferdousbhai/omui", rev = "cb2ee3edab959e51fff0de90a6cb2ad0e46a012e" }
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "75c341681266df13ba35486f88aeed7ba1e88788" }
 serde_json.workspace = true
 libc.workspace = true
 qrcode.workspace = true
