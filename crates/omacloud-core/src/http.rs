@@ -963,6 +963,7 @@ pub struct StreamingResponse {
     reusable: bool,
     pool: Arc<Pool>,
     key: PoolKey,
+    peer_addr: Option<SocketAddr>,
     deadline: Instant,
 }
 
@@ -975,6 +976,12 @@ impl StreamingResponse {
     #[must_use]
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// Remote socket address that served this response, when available.
+    #[must_use]
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer_addr
     }
 
     fn return_to_pool(&mut self) {
@@ -1139,6 +1146,7 @@ pub struct HttpClient {
     connect_timeout: Duration,
     default_timeout: Duration,
     user_agent: String,
+    follow_redirects: bool,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -1146,6 +1154,7 @@ impl std::fmt::Debug for HttpClient {
         f.debug_struct("HttpClient")
             .field("connect_timeout", &self.connect_timeout)
             .field("default_timeout", &self.default_timeout)
+            .field("follow_redirects", &self.follow_redirects)
             .finish_non_exhaustive()
     }
 }
@@ -1163,11 +1172,19 @@ impl HttpClient {
             connect_timeout,
             default_timeout,
             user_agent: DEFAULT_USER_AGENT.to_string(),
+            follow_redirects: true,
         }
     }
 
+    /// Return a client that returns HTTP 3xx responses directly without following redirects.
+    #[must_use]
+    pub fn without_redirects(mut self) -> Self {
+        self.follow_redirects = false;
+        self
+    }
+
     /// Send an HTTP request and return a streaming response (headers parsed, body unread).
-    /// Follows up to 5 HTTP 3xx redirects.
+    /// Follows up to 5 HTTP 3xx redirects unless disabled via [`Self::without_redirects`].
     ///
     /// # Errors
     ///
@@ -1186,8 +1203,9 @@ impl HttpClient {
         let mut cur_url = url.to_string();
         let mut cur_body = body;
         let mut strip_auth = false;
+        let max_redirects = if self.follow_redirects { MAX_REDIRECTS } else { 0 };
 
-        for redirect in 0..=MAX_REDIRECTS {
+        for redirect in 0..=max_redirects {
             let parsed = Url::parse(&cur_url).map_err(HttpError::InvalidUrl)?;
             if !matches!(parsed.scheme(), "http" | "https") {
                 return Err(HttpError::InvalidUrl("URL must start with https:// or http://".into()));
@@ -1204,7 +1222,7 @@ impl HttpClient {
             let resp = self.send_once(&cur_method, &parsed, &filtered, cur_body, deadline)?;
             let status = resp.status;
             let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-            if !is_redirect || redirect == MAX_REDIRECTS {
+            if !is_redirect || redirect == max_redirects {
                 return Ok(resp);
             }
             let Some(location) = resp.header("location").map(str::to_string) else {
@@ -1346,6 +1364,7 @@ impl HttpClient {
                 Err(err) => return Err(classify_io_err(err)),
             };
 
+            let peer_addr = reader.get_ref().socket().peer_addr().ok();
             let framing = determine_framing(method, status, &resp_headers).map_err(HttpError::Io)?;
             let peer_closes = connection_has(&resp_headers, "close");
             let reusable = !peer_closes && !matches!(framing, Framing::UntilClose);
@@ -1366,6 +1385,7 @@ impl HttpClient {
                 reusable,
                 pool: Arc::clone(&self.pool),
                 key,
+                peer_addr,
                 deadline,
             });
         }
@@ -1492,6 +1512,48 @@ mod tests {
         assert_eq!(r1.body, b"ping");
         assert_eq!(r2.body, b"pong");
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn without_redirects_returns_3xx_without_contacting_target() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = HttpClient::new(Duration::from_secs(5)).without_redirects();
+        let resp = client
+            .send_stream("GET", &format!("http://{redirect_addr}/meta"), &[], None, None)
+            .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.peer_addr(), Some(redirect_addr));
+        assert_eq!(
+            resp.header("location"),
+            Some(format!("http://{target_addr}/secret").as_str())
+        );
+        assert!(
+            matches!(target_listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "redirect target must never be contacted when redirects are disabled"
+        );
         handle.join().unwrap();
     }
 }

@@ -1461,6 +1461,39 @@ fn mcp_secret_commands_require_terminal_and_pair_only_init_works_piped() {
     let _ = machine_error(&h.run("a", &["mcp", "revoke"]), "usage", "usage");
     let rev = json(&h.run("a", &["mcp", "revoke", "--all"]));
     assert_eq!(rev["data"]["revoked"], 0, "{rev}");
+
+    // Cross-process flock on `mcp/state.lock` (mode 0600) serializes CLI mutations.
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let lock_path = h.path("a.d/mcp/state.lock");
+        assert_eq!(
+            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let mut child = h
+            .cmd("a", &["mcp", "revoke", "--all"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "CLI `mcp revoke` must wait while another process holds mcp/state.lock"
+        );
+        drop(lock_file);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
 }
 
 #[test]

@@ -7,14 +7,14 @@
 //! `cloudflared tunnel`). Keys never leave this machine.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, TcpListener, TcpStream},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,7 +23,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64_STD};
 use log::{info, warn};
-use omacloud_core::{head::write_private, ignore::TEMP_PREFIX};
+use omacloud_core::{head::write_private, ignore::TEMP_PREFIX, sync::HELD_MARKER};
 use rand::{Rng as _, RngExt as _, rand_core::UnwrapErr, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,8 +35,19 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:7432";
 const MCP_SCOPE: &str = "omacloud";
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OAUTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS_COUNT: usize = 128;
+const MAX_HEADERS_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 512 * 1024;
 const MAX_WRITE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_DCR_CLIENTS: usize = 100;
+const MAX_DCR_PER_WINDOW: usize = 20;
+const DCR_WINDOW: Duration = Duration::from_secs(60);
+const MAX_CSRF_TOKENS: usize = 256;
+const MAX_CIMD_CACHE: usize = 128;
+const CIMD_CACHE_TTL: Duration = Duration::from_secs(600);
+const BUSY_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const ACCESS_TOKEN_TTL: u64 = 7 * 86_400;
 const REFRESH_TOKEN_TTL: u64 = 90 * 86_400;
 const AUTH_CODE_TTL: u64 = 300;
@@ -89,6 +100,8 @@ pub struct AuthCode {
     pub scope: String,
     pub read_only: bool,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -105,6 +118,8 @@ pub struct TokenRecord {
     pub last_used_at: u64,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -134,6 +149,14 @@ impl McpPaths {
     pub fn state_file(&self) -> PathBuf {
         self.dir.join("state.json")
     }
+
+    pub fn state_lock_file(&self) -> PathBuf {
+        self.dir.join("state.lock")
+    }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn unix_now() -> u64 {
@@ -209,8 +232,50 @@ pub fn load_config(paths: &McpPaths) -> Result<Option<McpConfig>> {
     Ok(Some(cfg))
 }
 
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+struct StateLock {
+    _file: fs::File,
+}
+
+/// Acquire an exclusive advisory lock (`mcp/state.lock`, mode `0600`) serializing
+/// `state.json` read-modify-write cycles across threads and processes.
+fn lock_state_file(paths: &McpPaths) -> Result<StateLock> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    create_private_dir(&paths.dir)?;
+    let lock_path = paths.state_lock_file();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    loop {
+        // SAFETY: `file` owns a valid open file descriptor for the lifetime of `StateLock`.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(StateLock { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err).with_context(|| format!("locking {}", lock_path.display()));
+        }
+    }
+}
+
 fn save_config(paths: &McpPaths, cfg: &McpConfig) -> Result<()> {
-    fs::create_dir_all(&paths.dir)?;
+    create_private_dir(&paths.dir)?;
     let bytes = serde_json::to_vec_pretty(cfg)?;
     write_private(&paths.config_file(), &bytes)
 }
@@ -226,7 +291,7 @@ pub fn load_state(paths: &McpPaths) -> Result<McpState> {
 }
 
 fn save_state(paths: &McpPaths, state: &McpState) -> Result<()> {
-    fs::create_dir_all(&paths.dir)?;
+    create_private_dir(&paths.dir)?;
     let bytes = serde_json::to_vec_pretty(state)?;
     write_private(&paths.state_file(), &bytes)
 }
@@ -279,6 +344,7 @@ pub fn create_pair_code(paths: &McpPaths) -> Result<(String, u64)> {
     let code = generate_human_code(2);
     let now = unix_now();
     let expires = now + PAIR_CODE_TTL;
+    let _lock = lock_state_file(paths)?;
     let mut state = load_state(paths)?;
     state.pair_codes.retain(|p| p.expires_at > now);
     state.pair_codes.push(PairCode {
@@ -308,7 +374,9 @@ pub fn mint_static_token(paths: &McpPaths, name: &str, read_only: bool) -> Resul
         created_at: now,
         last_used_at: now,
         read_only: read_only || cfg.read_only,
+        client_secret_hash: None,
     };
+    let _lock = lock_state_file(paths)?;
     let mut state = load_state(paths)?;
     state.tokens.push(record.clone());
     save_state(paths, &state)?;
@@ -317,6 +385,7 @@ pub fn mint_static_token(paths: &McpPaths, name: &str, read_only: bool) -> Resul
 
 /// Revoke one token by ID prefix or all tokens. Returns number revoked.
 pub fn revoke_tokens(paths: &McpPaths, id: Option<&str>, all: bool) -> Result<usize> {
+    let _lock = lock_state_file(paths)?;
     let mut state = load_state(paths)?;
     let before = state.tokens.len();
     if all {
@@ -461,40 +530,89 @@ fn shell_escape(s: &str) -> String {
     }
 }
 
-/// Cached view of the synced folder roots and excluded subfolders.
+/// Cached view of the synced folder roots, excluded subfolders, and opted-in held folders.
 #[derive(Clone, Debug)]
 struct Sandbox {
     synced: BTreeMap<String, PathBuf>,
     excluded: Vec<PathBuf>,
+    include_held: HashSet<PathBuf>,
     loaded_at: Instant,
+}
+
+impl Sandbox {
+    fn is_protected_name(name: &str) -> bool {
+        name.is_empty() || name.starts_with('.') || name.ends_with(".nosync")
+    }
+
+    fn is_held_dir(&self, rel: &Path, disk: &Path) -> bool {
+        !self.include_held.contains(rel) && fs::symlink_metadata(disk.join(HELD_MARKER)).is_ok()
+    }
+
+    fn accepts_path(&self, rel: &Path, disk: &Path, is_dir: bool) -> bool {
+        let mut has_component = false;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    has_component = true;
+                    if Self::is_protected_name(&seg.to_string_lossy()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if !has_component || self.excluded.iter().any(|ex| rel.starts_with(ex)) {
+            return false;
+        }
+        if is_dir && self.is_held_dir(rel, disk) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedCimd {
+    client: OAuthClient,
+    fetched_at: Instant,
 }
 
 struct ServerState {
     paths: McpPaths,
     config: McpConfig,
-    /// Pending CSRF tokens for `/oauth/authorize` form submissions (token -> expires_at).
-    csrf: Mutex<HashMap<String, u64>>,
+    /// Pending CSRF tokens for `/oauth/authorize` form submissions `(token, expires_at)`.
+    csrf: Mutex<VecDeque<(String, u64)>>,
     /// Sliding-window failed auth timestamps for brute-force protection.
     auth_failures: Mutex<VecDeque<Instant>>,
-    /// Serializes reads/writes to `state.json`.
+    /// Sliding-window timestamps for `/oauth/register` rate limiting.
+    dcr_requests: Mutex<VecDeque<Instant>>,
+    /// Bounded in-memory cache of fetched HTTPS CIMD client documents (never persisted to `state.json`).
+    cimd_cache: Mutex<HashMap<String, CachedCimd>>,
+    /// In-process serialization paired with `mcp/state.lock` (`flock`) for `state.json`.
     store_lock: Mutex<()>,
     /// Cached synced-folder roots from `omacloud status --json`.
     sandbox: Mutex<Option<Sandbox>>,
     /// Optional override for tests (skips calling `omacloud` subprocess).
-    test_sandbox: Option<(BTreeMap<String, PathBuf>, Vec<PathBuf>)>,
+    test_sandbox: Option<Sandbox>,
 }
 
 impl ServerState {
-    fn resolve_sandbox(&self) -> Result<(BTreeMap<String, PathBuf>, Vec<PathBuf>)> {
+    fn lock_state(&self) -> Result<(MutexGuard<'_, ()>, StateLock)> {
+        let mem = lock_unpoisoned(&self.store_lock);
+        let file = lock_state_file(&self.paths)?;
+        Ok((mem, file))
+    }
+
+    fn resolve_sandbox(&self) -> Result<Sandbox> {
         if let Some(fixed) = &self.test_sandbox {
             return Ok(fixed.clone());
         }
         {
-            let guard = self.sandbox.lock().unwrap();
+            let guard = lock_unpoisoned(&self.sandbox);
             if let Some(sb) = guard.as_ref()
                 && sb.loaded_at.elapsed() < Duration::from_secs(10)
             {
-                return Ok((sb.synced.clone(), sb.excluded.clone()));
+                return Ok(sb.clone());
             }
         }
         let data = self.run_self_json(&["status"])?;
@@ -512,21 +630,28 @@ impl ServerState {
             .flatten()
             .filter_map(|v| v.as_str().map(PathBuf::from))
             .collect();
+        let mut include_held = HashSet::new();
         if let Some(held) = data["folders"]["held"].as_array() {
             for h in held {
-                if h["syncing"].as_bool() == Some(false)
-                    && let Some(name) = h["name"].as_str()
-                {
-                    excluded.push(PathBuf::from(name));
+                if let Some(name) = h["name"].as_str() {
+                    match h["syncing"].as_bool() {
+                        Some(false) => excluded.push(PathBuf::from(name)),
+                        Some(true) => {
+                            _ = include_held.insert(PathBuf::from(name));
+                        }
+                        None => {}
+                    }
                 }
             }
         }
-        *self.sandbox.lock().unwrap() = Some(Sandbox {
-            synced: synced.clone(),
-            excluded: excluded.clone(),
+        let sb = Sandbox {
+            synced,
+            excluded,
+            include_held,
             loaded_at: Instant::now(),
-        });
-        Ok((synced, excluded))
+        };
+        *lock_unpoisoned(&self.sandbox) = Some(sb.clone());
+        Ok(sb)
     }
 
     fn run_self_json(&self, args: &[&str]) -> Result<Value> {
@@ -552,8 +677,8 @@ impl ServerState {
     }
 
     /// Resolve a user-supplied relative path (e.g. `Documents/notes.md`) inside the synced sandbox.
-    /// Rejects `..`, absolute paths, hidden segments (`.ssh`, `.omacloud`, `.git`), excluded subfolders,
-    /// and any symlink along the path.
+    /// Rejects `..`, absolute paths, hidden segments (`.ssh`, `.omacloud`, `.git`), `*.nosync` names,
+    /// excluded subfolders, `.nosync`-held directories, and any symlink along the path.
     fn resolve_path(&self, raw: &str, require_inside_folder: bool) -> Result<(String, PathBuf, PathBuf)> {
         let trimmed = raw.trim().trim_start_matches("~/").trim_matches('/');
         ensure!(!trimmed.is_empty(), "path is required");
@@ -564,8 +689,8 @@ impl ServerState {
                 Component::Normal(seg) => {
                     let s = seg.to_string_lossy();
                     ensure!(
-                        !s.is_empty() && !s.starts_with('.'),
-                        "hidden or invalid path component: {s}"
+                        !Sandbox::is_protected_name(&s),
+                        "hidden or local-only path component: {s}"
                     );
                     parts.push(s.into_owned());
                 }
@@ -578,27 +703,37 @@ impl ServerState {
                 "cannot modify a top-level synced folder root; specify a path inside a folder"
             );
         }
-        let (synced, excluded) = self.resolve_sandbox()?;
+        let sb = self.resolve_sandbox()?;
         let root_name = &parts[0];
-        let root_disk = synced
+        let root_disk = sb
+            .synced
             .get(root_name)
             .ok_or_else(|| anyhow!("folder `{root_name}` is not synced on this computer"))?
             .clone();
         let clean_rel = PathBuf::from(parts.join("/"));
-        for ex in &excluded {
+        for ex in &sb.excluded {
             ensure!(
                 !clean_rel.starts_with(ex),
                 "path `{}` is in an excluded subfolder",
                 clean_rel.display()
             );
         }
+        let mut cur_rel = PathBuf::from(root_name);
         let mut cur = root_disk.clone();
+        ensure!(
+            !sb.is_held_dir(&cur_rel, &cur),
+            "folder `{root_name}` is held out by `.nosync`"
+        );
         for seg in &parts[1..] {
+            cur_rel.push(seg);
             cur.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&cur)
-                && meta.file_type().is_symlink()
-            {
-                bail!("refusing to follow symlink `{}`", clean_rel.display());
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    bail!("refusing to follow symlink `{}`", clean_rel.display());
+                }
+                if meta.is_dir() && sb.is_held_dir(&cur_rel, &cur) {
+                    bail!("path `{}` is inside a `.nosync`-held folder", clean_rel.display());
+                }
             }
         }
         Ok((clean_rel.display().to_string(), root_disk, cur))
@@ -608,7 +743,7 @@ impl ServerState {
         // Rate-limit failed auth attempts: max 5 failures per 60 seconds.
         let now_inst = Instant::now();
         {
-            let mut fails = self.auth_failures.lock().unwrap();
+            let mut fails = lock_unpoisoned(&self.auth_failures);
             while fails
                 .front()
                 .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(60))
@@ -626,7 +761,7 @@ impl ServerState {
             }
         }
         // Also check single-use 10-minute pairing codes (`omacloud mcp pair`).
-        let _lock = self.store_lock.lock().unwrap();
+        let _lock = self.lock_state()?;
         let mut state = load_state(&self.paths)?;
         let now = unix_now();
         state.pair_codes.retain(|p| p.expires_at > now);
@@ -636,24 +771,45 @@ impl ServerState {
             save_state(&self.paths, &state)?;
             return Ok(true);
         }
-        self.auth_failures.lock().unwrap().push_back(now_inst);
+        lock_unpoisoned(&self.auth_failures).push_back(now_inst);
         Ok(false)
+    }
+
+    fn check_dcr_rate_limit(&self) -> bool {
+        let now = Instant::now();
+        let mut reqs = lock_unpoisoned(&self.dcr_requests);
+        while reqs.front().is_some_and(|t| now.duration_since(*t) > DCR_WINDOW) {
+            _ = reqs.pop_front();
+        }
+        if reqs.len() >= MAX_DCR_PER_WINDOW {
+            return false;
+        }
+        reqs.push_back(now);
+        true
     }
 
     fn issue_csrf(&self) -> String {
         let token = loopback::random_url_safe(24);
         let now = unix_now();
-        let mut map = self.csrf.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
-        _ = map.insert(token.clone(), now + CSRF_TTL);
+        let mut queue = lock_unpoisoned(&self.csrf);
+        queue.retain(|(_, exp)| *exp > now);
+        while queue.len() >= MAX_CSRF_TOKENS {
+            _ = queue.pop_front();
+        }
+        queue.push_back((token.clone(), now + CSRF_TTL));
         token
     }
 
     fn consume_csrf(&self, token: &str) -> bool {
         let now = unix_now();
-        let mut map = self.csrf.lock().unwrap();
-        map.retain(|_, exp| *exp > now);
-        map.remove(token).is_some_and(|exp| exp > now)
+        let mut queue = lock_unpoisoned(&self.csrf);
+        queue.retain(|(_, exp)| *exp > now);
+        if let Some(pos) = queue.iter().position(|(t, _)| ct_eq(t, token)) {
+            let (_, exp) = queue.remove(pos).unwrap();
+            exp > now
+        } else {
+            false
+        }
     }
 }
 
@@ -686,13 +842,54 @@ pub fn serve(
     let state = Arc::new(ServerState {
         paths,
         config: cfg,
-        csrf: Mutex::new(HashMap::new()),
+        csrf: Mutex::new(VecDeque::new()),
         auth_failures: Mutex::new(VecDeque::new()),
+        dcr_requests: Mutex::new(VecDeque::new()),
+        cimd_cache: Mutex::new(HashMap::new()),
         store_lock: Mutex::new(()),
         sandbox: Mutex::new(None),
         test_sandbox: None,
     });
     run_listener(listener, state)
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl ActiveGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(counter.clone())),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Write a 503 overload response without ever stalling the accept thread.
+fn write_busy(mut stream: TcpStream) {
+    _ = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
+    _ = stream.set_nonblocking(true);
+    let body = b"server busy\n";
+    let resp = format!(
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\nconnection: close\r\n\
+         content-type: text/plain; charset=utf-8\r\nx-content-type-options: nosniff\r\n\r\n",
+        body.len()
+    );
+    let mut buf = Vec::with_capacity(resp.len() + body.len());
+    buf.extend_from_slice(resp.as_bytes());
+    buf.extend_from_slice(body);
+    _ = stream.write_all(&buf);
 }
 
 fn run_listener(listener: TcpListener, state: Arc<ServerState>) -> Result<()> {
@@ -705,18 +902,17 @@ fn run_listener(listener: TcpListener, state: Arc<ServerState>) -> Result<()> {
                 continue;
             }
         };
-        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-            let mut s = stream;
-            write_response(&mut s, &HttpResponse::text(503, "server busy\n"));
+        let Some(guard) = ActiveGuard::try_acquire(&active, MAX_CONCURRENT_CONNS) else {
+            write_busy(stream);
             continue;
-        }
+        };
         let st = state.clone();
-        let act = active.clone();
-        act.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             handle_connection(stream, &st);
-            act.fetch_sub(1, Ordering::Relaxed);
-        });
+        }) {
+            warn!("spawning connection handler failed: {e}");
+        }
     }
     Ok(())
 }
@@ -858,23 +1054,85 @@ fn status_reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
 
-fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line)?;
-    if n == 0 {
-        return Ok(None);
+enum HttpReadError {
+    BadRequest(String),
+    PayloadTooLarge(String),
+    HeaderFieldsTooLarge(String),
+    Io(std::io::Error),
+}
+
+enum LineError {
+    TooLong,
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
+/// Read one `\n`-terminated line up to `max_bytes` without ever buffering more than `max_bytes`.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, LineError> {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(LineError::Io(e)),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf).map(Some).map_err(|_| LineError::InvalidUtf8);
+        }
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len() + take > max_bytes {
+            return Err(LineError::TooLong);
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if done {
+            return String::from_utf8(buf).map(Some).map_err(|_| LineError::InvalidUtf8);
+        }
     }
+}
+
+fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>, HttpReadError> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(HttpReadError::Io)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .map_err(HttpReadError::Io)?;
+    let mut reader = BufReader::new(stream);
+
+    let Some(req_line) = (match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+        Ok(line) => line,
+        Err(LineError::TooLong) => {
+            return Err(HttpReadError::HeaderFieldsTooLarge("request line too large".into()));
+        }
+        Err(LineError::InvalidUtf8) => {
+            return Err(HttpReadError::BadRequest("invalid UTF-8 in request line".into()));
+        }
+        Err(LineError::Io(e)) => return Err(HttpReadError::Io(e)),
+    }) else {
+        return Ok(None);
+    };
+    let mut total_head_bytes = req_line.len();
     let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
-    let method = parts.next().unwrap_or_default().to_uppercase();
-    let target = parts.next().unwrap_or("/");
+    let Some(method_raw) = parts.next() else {
+        return Err(HttpReadError::BadRequest("missing HTTP method".into()));
+    };
+    let Some(target) = parts.next() else {
+        return Err(HttpReadError::BadRequest("missing request target".into()));
+    };
+    let method = method_raw.to_uppercase();
     let (path, raw_query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q),
         None => (target.to_string(), ""),
@@ -882,50 +1140,166 @@ fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
     let query = parse_form(raw_query);
 
     let mut headers = HashMap::new();
-    for _ in 0..128 {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
+    let mut header_count = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut seen_te = false;
+    loop {
+        let remaining_head = MAX_HEADERS_BYTES.saturating_sub(total_head_bytes);
+        if remaining_head == 0 {
+            return Err(HttpReadError::HeaderFieldsTooLarge("headers too large".into()));
         }
+        let line_cap = MAX_LINE_BYTES.min(remaining_head);
+        let line = match read_bounded_line(&mut reader, line_cap) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(LineError::TooLong) => {
+                return Err(HttpReadError::HeaderFieldsTooLarge("headers too large".into()));
+            }
+            Err(LineError::InvalidUtf8) => {
+                return Err(HttpReadError::BadRequest("invalid UTF-8 in headers".into()));
+            }
+            Err(LineError::Io(e)) => return Err(HttpReadError::Io(e)),
+        };
+        total_head_bytes += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            _ = headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        header_count += 1;
+        if header_count > MAX_HEADERS_COUNT {
+            return Err(HttpReadError::HeaderFieldsTooLarge("too many headers".into()));
         }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(HttpReadError::BadRequest("malformed header".into()));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key == "content-length" {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::BadRequest("invalid content-length".into()))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(HttpReadError::BadRequest("conflicting content-length headers".into()));
+            }
+            content_length = Some(parsed);
+        } else if key == "transfer-encoding" {
+            if seen_te {
+                return Err(HttpReadError::BadRequest("duplicate transfer-encoding header".into()));
+            }
+            seen_te = true;
+        }
+        _ = headers.insert(key, val);
     }
 
-    let is_chunked = headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let max_body = if path == "/mcp" {
+        MAX_BODY_BYTES
+    } else {
+        MAX_OAUTH_BODY_BYTES
+    };
+    let te = headers.get("transfer-encoding").map(|v| v.to_ascii_lowercase());
+    let is_chunked = match te.as_deref() {
+        Some(v) if v.contains("chunked") => {
+            if content_length.is_some() {
+                return Err(HttpReadError::BadRequest(
+                    "conflicting transfer-encoding and content-length".into(),
+                ));
+            }
+            true
+        }
+        Some(_) => return Err(HttpReadError::BadRequest("unsupported transfer-encoding".into())),
+        None => false,
+    };
+
     let body = if is_chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line)? == 0 {
-                break;
+            let size_line = match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+                Ok(Some(l)) => l,
+                Ok(None) => return Err(HttpReadError::BadRequest("truncated chunked body".into())),
+                Err(LineError::TooLong) => {
+                    return Err(HttpReadError::BadRequest("chunk size line too large".into()));
+                }
+                Err(LineError::InvalidUtf8) => {
+                    return Err(HttpReadError::BadRequest("invalid chunk size line".into()));
+                }
+                Err(LineError::Io(e)) => return Err(HttpReadError::Io(e)),
+            };
+            let hex_part = size_line
+                .trim_end_matches(['\r', '\n'])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(HttpReadError::BadRequest("invalid chunk size".into()));
             }
-            let hex_part = size_line.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+            let size = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| HttpReadError::BadRequest("invalid chunk size".into()))?;
             if size == 0 {
-                let mut trailing = String::new();
-                _ = reader.read_line(&mut trailing);
+                let mut trailer_bytes = 0usize;
+                let mut trailer_lines = 0usize;
+                loop {
+                    let rem = MAX_HEADERS_BYTES.saturating_sub(trailer_bytes);
+                    if rem == 0 {
+                        return Err(HttpReadError::HeaderFieldsTooLarge("chunk trailers too large".into()));
+                    }
+                    match read_bounded_line(&mut reader, MAX_LINE_BYTES.min(rem)) {
+                        Ok(Some(t)) => {
+                            trailer_bytes += t.len();
+                            if t.trim_end_matches(['\r', '\n']).is_empty() {
+                                break;
+                            }
+                            trailer_lines += 1;
+                            if trailer_lines > MAX_HEADERS_COUNT {
+                                return Err(HttpReadError::HeaderFieldsTooLarge("too many chunk trailers".into()));
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(LineError::TooLong) => {
+                            return Err(HttpReadError::HeaderFieldsTooLarge("chunk trailers too large".into()));
+                        }
+                        Err(LineError::InvalidUtf8) => {
+                            return Err(HttpReadError::BadRequest("invalid chunk trailer".into()));
+                        }
+                        Err(LineError::Io(e)) => return Err(HttpReadError::Io(e)),
+                    }
+                }
                 break;
             }
-            ensure!(out.len().saturating_add(size) <= MAX_BODY_BYTES, "body too large");
-            let mut chunk = vec![0u8; size];
-            reader.read_exact(&mut chunk)?;
-            out.extend_from_slice(&chunk);
+            if out.len().saturating_add(size) > max_body {
+                return Err(HttpReadError::PayloadTooLarge("body too large".into()));
+            }
+            let before = out.len();
+            let got = (&mut reader)
+                .take(size as u64)
+                .read_to_end(&mut out)
+                .map_err(HttpReadError::Io)?;
+            if got != size || out.len() != before + size {
+                return Err(HttpReadError::BadRequest("truncated chunk data".into()));
+            }
             let mut crlf = [0u8; 2];
-            _ = reader.read_exact(&mut crlf);
+            reader
+                .read_exact(&mut crlf)
+                .map_err(|_| HttpReadError::BadRequest("missing chunk terminator".into()))?;
+            if crlf != *b"\r\n" {
+                return Err(HttpReadError::BadRequest("invalid chunk terminator".into()));
+            }
         }
         out
-    } else if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        ensure!(len <= MAX_BODY_BYTES, "body too large");
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+    } else if let Some(len) = content_length {
+        if len > max_body {
+            return Err(HttpReadError::PayloadTooLarge("body too large".into()));
+        }
+        let mut buf = Vec::with_capacity(len.min(64 * 1024));
+        let got = (&mut reader)
+            .take(len as u64)
+            .read_to_end(&mut buf)
+            .map_err(HttpReadError::Io)?;
+        if got != len {
+            return Err(HttpReadError::BadRequest("incomplete request body".into()));
+        }
         buf
     } else {
         Vec::new()
@@ -963,9 +1337,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     let req = match read_http_request(&stream) {
         Ok(Some(req)) => req,
         Ok(None) => return,
-        Err(e) => {
-            let code = if e.to_string().contains("too large") { 413 } else { 400 };
-            write_response(&mut stream, &HttpResponse::text(code, &format!("{e}\n")));
+        Err(HttpReadError::HeaderFieldsTooLarge(msg)) => {
+            write_response(&mut stream, &HttpResponse::text(431, &format!("{msg}\n")));
+            return;
+        }
+        Err(HttpReadError::PayloadTooLarge(msg)) => {
+            write_response(&mut stream, &HttpResponse::text(413, &format!("{msg}\n")));
+            return;
+        }
+        Err(HttpReadError::BadRequest(msg)) => {
+            write_response(&mut stream, &HttpResponse::text(400, &format!("{msg}\n")));
+            return;
+        }
+        Err(HttpReadError::Io(e)) => {
+            write_response(&mut stream, &HttpResponse::text(400, &format!("{e}\n")));
             return;
         }
     };
@@ -1201,7 +1586,24 @@ fn oauth_error(status: u16, err: &str, desc: &str) -> HttpResponse {
     HttpResponse::json(status, &json!({ "error": err, "error_description": desc }))
 }
 
+fn client_has_active_grant(st: &McpState, client_id: &str, now: u64) -> bool {
+    st.codes.iter().any(|c| c.client_id == client_id && c.expires_at > now)
+        || st.tokens.iter().any(|t| {
+            t.client_id == client_id
+                && (t.access_expires_at > now || (t.refresh_hash.is_some() && t.refresh_expires_at > now))
+        })
+}
+
 fn handle_register(req: &HttpRequest, state: &ServerState) -> HttpResponse {
+    if !state.check_dcr_rate_limit() {
+        let mut r = oauth_error(
+            429,
+            "too_many_requests",
+            "Too many client registrations — wait a minute and try again.",
+        );
+        r.header("retry-after", "60");
+        return r;
+    }
     let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
         return oauth_error(400, "invalid_client_metadata", "Expected JSON body.");
     };
@@ -1244,13 +1646,29 @@ fn handle_register(req: &HttpRequest, state: &ServerState) -> HttpResponse {
         created_at: now,
     };
     {
-        let _lock = state.store_lock.lock().unwrap();
+        let _lock = match state.lock_state() {
+            Ok(l) => l,
+            Err(e) => return oauth_error(500, "server_error", &e.to_string()),
+        };
         let mut st = match load_state(&state.paths) {
             Ok(s) => s,
             Err(e) => return oauth_error(500, "server_error", &e.to_string()),
         };
-        if st.clients.len() >= 100 {
-            _ = st.clients.remove(0);
+        st.codes.retain(|c| c.expires_at > now);
+        while st.clients.len() >= MAX_DCR_CLIENTS {
+            // Never evict a client with active authorization codes or tokens.
+            let Some(evict_pos) = st
+                .clients
+                .iter()
+                .position(|c| !client_has_active_grant(&st, &c.client_id, now))
+            else {
+                return oauth_error(
+                    429,
+                    "too_many_requests",
+                    "Client registration limit reached with active sessions.",
+                );
+            };
+            _ = st.clients.remove(evict_pos);
         }
         st.clients.push(rec);
         if let Err(e) = save_state(&state.paths, &st) {
@@ -1273,48 +1691,152 @@ fn handle_register(req: &HttpRequest, state: &ServerState) -> HttpResponse {
     HttpResponse::json(201, &out)
 }
 
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0 // 0.0.0.0/8 unspecified / "this network"
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+        || ip.is_loopback() // 127/8
+        || ip.is_link_local() // 169.254/16
+        || ip.is_broadcast()
+        || ip.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
+        || ip.is_multicast() // 224/4
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4
+        || (a == 198 && matches!(b, 18 | 19)) // 198.18.0.0/15 benchmarking
+        || a >= 240) // 240.0.0.0/4 reserved
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let [s0, s1, ..] = ip.segments();
+    // Only IANA Global Unicast (2000::/3) is globally routable; this excludes
+    // ::, ::1, ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96 (NAT64), 100::/64,
+    // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast).
+    if (s0 & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude non-global sub-allocations inside 2000::/3.
+    !((s0 == 0x2001 && s1 < 0x0200) // 2001::/23 (Teredo, benchmarking, ORCHID)
+        || (s0 == 0x2001 && s1 == 0x0db8) // 2001:db8::/32 documentation
+        || s0 == 0x2002 // 2002::/16 6to4 (can embed private/loopback IPv4)
+        || (s0 == 0x3fff && s1 < 0x1000)) // 3fff::/20 documentation (RFC 9637)
+}
+
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
 fn is_safe_cimd_url(raw: &str) -> bool {
     if !raw.starts_with("https://") || raw.len() > 512 {
+        return false;
+    }
+    let after_scheme = &raw["https://".len()..];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
         return false;
     }
     let Ok(u) = omacloud_core::http::Url::parse(raw) else {
         return false;
     };
-    let Some(host) = u.host_str() else {
+    if u.scheme() != "https" || u.fragment().is_some() || u.path().len() <= 1 {
+        return false;
+    }
+    let Some(connect_host) = u.connect_host() else {
         return false;
     };
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+    let lower = connect_host.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".home.arpa")
+    {
         return false;
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => !v4.is_private() && !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
-            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-        };
+    if let Ok(ip) = connect_host.parse::<IpAddr>() {
+        return is_global_ip(ip);
     }
-    u.path().len() > 1
+    true
+}
+
+fn resolve_cimd_addrs_global(url: &omacloud_core::http::Url) -> bool {
+    let (Some(host), Some(port)) = (url.connect_host(), url.effective_port()) else {
+        return false;
+    };
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_global_ip(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+fn cache_cimd_client(state: &ServerState, rec: OAuthClient) {
+    let now = Instant::now();
+    let mut cache = lock_unpoisoned(&state.cimd_cache);
+    cache.retain(|_, v| now.duration_since(v.fetched_at) < CIMD_CACHE_TTL);
+    if !cache.contains_key(&rec.client_id)
+        && cache.len() >= MAX_CIMD_CACHE
+        && let Some(oldest_key) = cache.iter().min_by_key(|(_, v)| v.fetched_at).map(|(k, _)| k.clone())
+    {
+        _ = cache.remove(&oldest_key);
+    }
+    _ = cache.insert(
+        rec.client_id.clone(),
+        CachedCimd {
+            client: rec,
+            fetched_at: now,
+        },
+    );
 }
 
 /// Resolve an OAuth client from local DCR store or HTTPS Client ID Metadata Document (CIMD).
 fn resolve_oauth_client(state: &ServerState, client_id: &str) -> Result<Option<OAuthClient>> {
     {
-        let _lock = state.store_lock.lock().unwrap();
+        let _lock = state.lock_state()?;
         let st = load_state(&state.paths)?;
         if let Some(c) = st.clients.into_iter().find(|c| c.client_id == client_id) {
             return Ok(Some(c));
         }
     }
+    {
+        let now = Instant::now();
+        let mut cache = lock_unpoisoned(&state.cimd_cache);
+        cache.retain(|_, v| now.duration_since(v.fetched_at) < CIMD_CACHE_TTL);
+        if let Some(cached) = cache.get(client_id) {
+            return Ok(Some(cached.client.clone()));
+        }
+    }
     if !is_safe_cimd_url(client_id) {
         return Ok(None);
     }
-    let client = loopback::http_client(Duration::from_secs(5))?;
+    let Ok(parsed) = omacloud_core::http::Url::parse(client_id) else {
+        return Ok(None);
+    };
+    if !resolve_cimd_addrs_global(&parsed) {
+        return Ok(None);
+    }
+    let client = loopback::http_client(Duration::from_secs(5))?.without_redirects();
     let resp = client.send_stream("GET", client_id, &[], None, None)?;
     if !resp.is_success() {
         return Ok(None);
     }
-    let mut raw = Vec::new();
-    resp.take(64 * 1024).read_to_end(&mut raw)?;
+    if let Some(peer) = resp.peer_addr()
+        && !is_global_ip(peer.ip())
+    {
+        return Ok(None);
+    }
+    let raw = resp.into_bytes(64 * 1024)?;
     let doc: Value = serde_json::from_slice(&raw)?;
     if doc["client_id"].as_str() != Some(client_id) {
         return Ok(None);
@@ -1326,14 +1848,14 @@ fn resolve_oauth_client(state: &ServerState, client_id: &str) -> Result<Option<O
         .filter_map(|v| v.as_str().map(str::to_string))
         .filter(|u| is_allowed_redirect_uri(u))
         .collect();
-    if uris.is_empty() {
+    if uris.is_empty() || uris.len() > 10 {
         return Ok(None);
     }
     let name = doc["client_name"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| infer_client_name(&uris[0]));
     let rec = OAuthClient {
         client_id: client_id.to_string(),
@@ -1343,12 +1865,7 @@ fn resolve_oauth_client(state: &ServerState, client_id: &str) -> Result<Option<O
         client_secret_hash: None,
         created_at: unix_now(),
     };
-    let _lock = state.store_lock.lock().unwrap();
-    let mut st = load_state(&state.paths)?;
-    if !st.clients.iter().any(|c| c.client_id == client_id) {
-        st.clients.push(rec.clone());
-        save_state(&state.paths, &st)?;
-    }
+    cache_cimd_client(state, rec.clone());
     Ok(Some(rec))
 }
 
@@ -1571,7 +2088,10 @@ fn handle_authorize_post(req: &HttpRequest, state: &ServerState, origin: &str) -
     let raw_code = loopback::random_url_safe(32);
     let now = unix_now();
     {
-        let _lock = state.store_lock.lock().unwrap();
+        let _lock = match state.lock_state() {
+            Ok(l) => l,
+            Err(e) => return HttpResponse::text(500, &format!("{e}\n")),
+        };
         let mut st = match load_state(&state.paths) {
             Ok(s) => s,
             Err(e) => return HttpResponse::text(500, &format!("{e}\n")),
@@ -1586,6 +2106,7 @@ fn handle_authorize_post(req: &HttpRequest, state: &ServerState, origin: &str) -
             scope,
             read_only: state.config.read_only,
             expires_at: now + AUTH_CODE_TTL,
+            client_secret_hash: client.client_secret_hash,
         });
         if let Err(e) = save_state(&state.paths, &st) {
             return HttpResponse::text(500, &format!("{e}\n"));
@@ -1603,6 +2124,38 @@ fn parse_basic_auth(req: &HttpRequest) -> Option<(String, String)> {
     let decoded = String::from_utf8(bytes).ok()?;
     let (id, sec) = decoded.split_once(':')?;
     Some((url_decode(id), url_decode(sec)))
+}
+
+/// Authenticate the OAuth client tied to a matched `AuthCode` or `TokenRecord`.
+/// Confidential clients must always present matching `client_id` + `client_secret`;
+/// unknown/evicted non-CIMD clients are rejected so evicted confidential clients
+/// can never fall through without secret verification.
+fn authenticate_matched_client(
+    st: &McpState,
+    record_client_id: &str,
+    record_secret_hash: Option<&str>,
+    req_client_id: &str,
+    req_client_secret: Option<&str>,
+) -> Result<Option<String>, HttpResponse> {
+    let registered = st.clients.iter().find(|c| c.client_id == record_client_id);
+    let expected_hash = record_secret_hash.or_else(|| registered.and_then(|c| c.client_secret_hash.as_deref()));
+    let is_confidential = expected_hash.is_some() || registered.is_some_and(|c| c.token_endpoint_auth_method != "none");
+    if is_confidential {
+        let Some(hash) = expected_hash else {
+            return Err(oauth_error(401, "invalid_client", "Invalid client_secret."));
+        };
+        let Some(provided) = req_client_secret else {
+            return Err(oauth_error(401, "invalid_client", "client_secret is required."));
+        };
+        if req_client_id != record_client_id || !ct_eq(&sha256_hex(provided.as_bytes()), hash) {
+            return Err(oauth_error(401, "invalid_client", "Invalid client_secret."));
+        }
+        return Ok(Some(hash.to_string()));
+    }
+    if registered.is_none() && !is_safe_cimd_url(record_client_id) {
+        return Err(oauth_error(401, "invalid_client", "Unknown or evicted OAuth client."));
+    }
+    Ok(None)
 }
 
 fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpResponse {
@@ -1628,6 +2181,12 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
     }
 
     let basic = parse_basic_auth(req);
+    if let Some((b_id, b_sec)) = &basic
+        && (params.get("client_id").is_some_and(|p| p != b_id)
+            || params.get("client_secret").is_some_and(|p| p != b_sec))
+    {
+        return oauth_error(401, "invalid_client", "Conflicting client credentials.");
+    }
     let client_id = params
         .get("client_id")
         .cloned()
@@ -1641,15 +2200,19 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
     let grant_type = params.get("grant_type").map(String::as_str).unwrap_or("");
     let now = unix_now();
 
-    let _lock = state.store_lock.lock().unwrap();
+    let _lock = match state.lock_state() {
+        Ok(l) => l,
+        Err(e) => return oauth_error(500, "server_error", &e.to_string()),
+    };
     let mut st = match load_state(&state.paths) {
         Ok(s) => s,
         Err(e) => return oauth_error(500, "server_error", &e.to_string()),
     };
     st.codes.retain(|c| c.expires_at > now);
 
-    // Verify client secret if this client registered with one.
-    if let Some(c) = st.clients.iter().find(|c| c.client_id == client_id)
+    // If the caller identified a registered confidential client, validate its secret up front too.
+    if !client_id.is_empty()
+        && let Some(c) = st.clients.iter().find(|c| c.client_id == client_id)
         && let Some(expected_hash) = &c.client_secret_hash
     {
         let provided = client_secret.as_deref().unwrap_or("");
@@ -1667,8 +2230,25 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
             let Some(pos) = st.codes.iter().position(|c| ct_eq(&c.code_hash, &code_hash)) else {
                 return oauth_error(400, "invalid_grant", "Authorization code is invalid or expired.");
             };
+            let matched_client_id = st.codes[pos].client_id.clone();
+            let matched_secret_hash = st.codes[pos].client_secret_hash.clone();
+            if matched_client_id != client_id {
+                _ = st.codes.remove(pos);
+                _ = save_state(&state.paths, &st);
+                return oauth_error(400, "invalid_grant", "client_id or redirect_uri mismatch.");
+            }
+            let secret_hash = match authenticate_matched_client(
+                &st,
+                &matched_client_id,
+                matched_secret_hash.as_deref(),
+                &client_id,
+                client_secret.as_deref(),
+            ) {
+                Ok(h) => h,
+                Err(resp) => return resp,
+            };
             let entry = st.codes.remove(pos);
-            if entry.client_id != client_id || entry.redirect_uri != redirect_uri {
+            if entry.redirect_uri != redirect_uri {
                 _ = save_state(&state.paths, &st);
                 return oauth_error(400, "invalid_grant", "client_id or redirect_uri mismatch.");
             }
@@ -1689,6 +2269,7 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
                 created_at: now,
                 last_used_at: now,
                 read_only: entry.read_only,
+                client_secret_hash: secret_hash,
             });
             if let Err(e) = save_state(&state.paths, &st) {
                 return oauth_error(500, "server_error", &e.to_string());
@@ -1707,13 +2288,26 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
         "refresh_token" => {
             let refresh_in = params.get("refresh_token").map(String::as_str).unwrap_or("");
             let refresh_hash = sha256_hex(refresh_in.as_bytes());
-            let Some(tok) = st.tokens.iter_mut().find(|t| {
+            let Some(pos) = st.tokens.iter().position(|t| {
                 t.refresh_hash.as_deref().is_some_and(|h| ct_eq(h, &refresh_hash))
                     && t.refresh_expires_at > now
                     && (client_id.is_empty() || t.client_id == client_id)
             }) else {
                 return oauth_error(400, "invalid_grant", "Refresh token is invalid or expired.");
             };
+            let matched_client_id = st.tokens[pos].client_id.clone();
+            let matched_secret_hash = st.tokens[pos].client_secret_hash.clone();
+            let secret_hash = match authenticate_matched_client(
+                &st,
+                &matched_client_id,
+                matched_secret_hash.as_deref(),
+                &client_id,
+                client_secret.as_deref(),
+            ) {
+                Ok(h) => h,
+                Err(resp) => return resp,
+            };
+            let tok = &mut st.tokens[pos];
             let new_access = format!("omc_{}", loopback::random_url_safe(32));
             let new_refresh = format!("omr_{}", loopback::random_url_safe(32));
             tok.access_hash = sha256_hex(new_access.as_bytes());
@@ -1721,6 +2315,9 @@ fn handle_token(req: &HttpRequest, state: &ServerState, origin: &str) -> HttpRes
             tok.access_expires_at = now + ACCESS_TOKEN_TTL;
             tok.refresh_expires_at = now + REFRESH_TOKEN_TTL;
             tok.last_used_at = now;
+            if tok.client_secret_hash.is_none() {
+                tok.client_secret_hash = secret_hash;
+            }
             if let Err(e) = save_state(&state.paths, &st) {
                 return oauth_error(500, "server_error", &e.to_string());
             }
@@ -1754,7 +2351,7 @@ fn authenticate_bearer(req: &HttpRequest, state: &ServerState) -> Option<bool> {
     }
     let hash = sha256_hex(bearer.as_bytes());
     let now = unix_now();
-    let _lock = state.store_lock.lock().unwrap();
+    let _lock = state.lock_state().ok()?;
     let mut st = load_state(&state.paths).ok()?;
     let tok = st
         .tokens
@@ -1992,8 +2589,9 @@ fn call_tool(name: &str, args: &Value, state: &ServerState, read_only: bool) -> 
 fn tool_list_files(raw_path: &str, state: &ServerState, read_only: bool) -> Result<String> {
     let trimmed = raw_path.trim().trim_matches('/');
     if trimmed.is_empty() {
-        let (synced, _) = state.resolve_sandbox()?;
-        let items: Vec<Value> = synced
+        let sb = state.resolve_sandbox()?;
+        let items: Vec<Value> = sb
+            .synced
             .keys()
             .map(|name| json!({ "name": name, "type": "dir", "path": name }))
             .collect();
@@ -2013,22 +2611,20 @@ fn tool_list_files(raw_path: &str, state: &ServerState, read_only: bool) -> Resu
     }
     let (clean_rel, _, disk) = state.resolve_path(trimmed, false)?;
     ensure!(disk.is_dir(), "`{clean_rel}` is not a directory");
-    let (_, excluded) = state.resolve_sandbox()?;
+    let sb = state.resolve_sandbox()?;
     let mut items = Vec::new();
     for entry in fs::read_dir(&disk)? {
         let entry = entry?;
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if fname.starts_with('.') {
+        if Sandbox::is_protected_name(&fname) {
             continue;
         }
         let child_rel = PathBuf::from(&clean_rel).join(&fname);
-        if excluded.iter().any(|ex| child_rel.starts_with(ex)) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        let child_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !sb.accepts_path(&child_rel, &child_path, meta.is_dir()) {
             continue;
         }
         let modified = meta
@@ -2096,7 +2692,7 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
     ensure!(!query.is_empty(), "query is required");
     let limit = args["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
     let folder_filter = args["folder"].as_str().map(str::trim).filter(|s| !s.is_empty());
-    let (synced, excluded) = state.resolve_sandbox()?;
+    let sb = state.resolve_sandbox()?;
 
     if args["semantic"].as_bool() == Some(true)
         && let Ok(out) = Command::new("recall")
@@ -2107,7 +2703,8 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
         && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
     {
         // Filter Recall results strictly to paths inside synced, non-excluded folders.
-        let allowed_roots: Vec<(&String, &PathBuf)> = synced
+        let allowed_roots: Vec<(&String, &PathBuf)> = sb
+            .synced
             .iter()
             .filter(|(name, _)| folder_filter.is_none_or(|f| *name == f))
             .collect();
@@ -2121,10 +2718,8 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
                 for (name, root) in &allowed_roots {
                     if let Ok(rest) = p.strip_prefix(root) {
                         let rel = Path::new(name).join(rest);
-                        if !rel
-                            .components()
-                            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-                            && !excluded.iter().any(|ex| rel.starts_with(ex))
+                        if sb.accepts_path(&rel, p, false)
+                            && state.resolve_path(&rel.display().to_string(), true).is_ok()
                         {
                             let mut clone = item.clone();
                             clone["path"] = json!(rel.display().to_string());
@@ -2144,9 +2739,11 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
     let q_lower = query.to_ascii_lowercase();
     let mut matches = Vec::new();
     let mut visited = 0usize;
-    let mut stack: Vec<(PathBuf, PathBuf)> = synced
+    let mut stack: Vec<(PathBuf, PathBuf)> = sb
+        .synced
         .iter()
         .filter(|(name, _)| folder_filter.is_none_or(|f| *name == f))
+        .filter(|(name, root)| !sb.is_held_dir(Path::new(name), root))
         .map(|(name, root)| (PathBuf::from(name), root.clone()))
         .collect();
 
@@ -2163,22 +2760,23 @@ fn tool_search_files(args: &Value, state: &ServerState) -> Result<String> {
                 break;
             }
             let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname.starts_with('.') || matches!(fname.as_str(), "node_modules" | "target" | "__pycache__") {
+            if Sandbox::is_protected_name(&fname) || matches!(fname.as_str(), "node_modules" | "target" | "__pycache__")
+            {
                 continue;
             }
             let child_rel = rel.join(&fname);
-            if excluded.iter().any(|ex| child_rel.starts_with(ex)) {
-                continue;
-            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || !sb.accepts_path(&child_rel, &path, meta.is_dir()) {
                 continue;
             }
             if meta.is_dir() {
                 stack.push((child_rel, path));
+                continue;
+            }
+            if !meta.is_file() {
                 continue;
             }
             let rel_str = child_rel.display().to_string();
@@ -2253,51 +2851,272 @@ fn free_target_name(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+fn reject_symlinks(root: &Path, target: &Path) -> Result<()> {
+    let rel = target
+        .strip_prefix(root)
+        .with_context(|| format!("path {} is outside {}", target.display(), root.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            bail!("refusing to traverse symlink {}", cur.display());
+        }
+    }
+    Ok(())
+}
+
+/// Recursively delete only sandbox-allowed files and directories under `disk`,
+/// preserving excluded subfolders, `.nosync`-held directories, `*.nosync` entries,
+/// hidden files/directories, symlinks, and non-regular files.
+/// Returns `true` when `disk` itself was completely removed.
+fn delete_subtree(root: &Path, rel: &Path, disk: &Path, sb: &Sandbox) -> Result<bool> {
+    reject_symlinks(root, disk)?;
+    let meta = fs::symlink_metadata(disk).with_context(|| format!("`{}` not found", rel.display()))?;
+    ensure!(!meta.file_type().is_symlink(), "refusing to delete symlink");
+    ensure!(
+        sb.accepts_path(rel, disk, meta.is_dir()),
+        "path `{}` is protected by sandbox policy",
+        rel.display()
+    );
+    if meta.is_file() {
+        match fs::remove_file(disk) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e).with_context(|| format!("removing {}", disk.display())),
+        }
+    }
+    ensure!(
+        meta.is_dir(),
+        "refusing to delete non-regular entry `{}`",
+        rel.display()
+    );
+    delete_dir_subtree(rel, disk, sb)
+}
+
+fn delete_dir_subtree(rel: &Path, disk: &Path, sb: &Sandbox) -> Result<bool> {
+    let mut all_removed = true;
+    for entry in fs::read_dir(disk).with_context(|| format!("reading {}", disk.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let child_disk = disk.join(&name);
+        let child_rel = rel.join(&name);
+        let Ok(child_meta) = fs::symlink_metadata(&child_disk) else {
+            continue;
+        };
+        if Sandbox::is_protected_name(&name_str)
+            || child_meta.file_type().is_symlink()
+            || !sb.accepts_path(&child_rel, &child_disk, child_meta.is_dir())
+        {
+            all_removed = false;
+            continue;
+        }
+        if child_meta.is_dir() {
+            if !delete_dir_subtree(&child_rel, &child_disk, sb)? {
+                all_removed = false;
+            }
+        } else if child_meta.is_file() {
+            match fs::remove_file(&child_disk) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {}", child_disk.display())),
+            }
+        } else {
+            all_removed = false;
+        }
+    }
+    if all_removed {
+        match fs::remove_dir(disk) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => all_removed = false,
+            Err(e) => return Err(e).with_context(|| format!("removing {}", disk.display())),
+        }
+    }
+    Ok(all_removed)
+}
+
+fn pick_rename_target(dst: &Path, to_rel: &Path, is_dir: bool, sb: &Sandbox) -> Result<(PathBuf, PathBuf)> {
+    let mut landed = dst.to_path_buf();
+    let mut landed_rel = to_rel.to_path_buf();
+    if fs::symlink_metadata(&landed).is_ok() {
+        landed = free_target_name(&landed);
+        let name = landed.file_name().context("invalid destination path")?;
+        landed_rel = to_rel.with_file_name(name);
+    }
+    ensure!(
+        sb.accepts_path(&landed_rel, &landed, is_dir),
+        "destination `{}` is protected by sandbox policy",
+        landed_rel.display()
+    );
+    Ok((landed, landed_rel))
+}
+
+fn move_approved_file(
+    dest_root: &Path,
+    src: &Path,
+    to_rel: &Path,
+    dst: &Path,
+    sb: &Sandbox,
+) -> Result<(PathBuf, PathBuf)> {
+    let (landed, landed_rel) = pick_rename_target(dst, to_rel, false, sb)?;
+    if let Some(parent) = landed.parent() {
+        reject_symlinks(dest_root, parent)?;
+        fs::create_dir_all(parent)?;
+    }
+    reject_symlinks(dest_root, &landed)?;
+    fs::rename(src, &landed).with_context(|| format!("renaming {} -> {}", src.display(), landed.display()))?;
+    Ok((landed, landed_rel))
+}
+
+/// Recursively move only sandbox-allowed files and directories from `src` to `dst`,
+/// leaving excluded subfolders, `.nosync`-held dirs, `*.nosync` entries, hidden
+/// entries, symlinks, and non-regular files in place so they never escape exclusions.
+fn rename_subtree(
+    src_root: &Path,
+    from_rel: &Path,
+    src: &Path,
+    dest_root: &Path,
+    to_rel: &Path,
+    dst: &Path,
+    sb: &Sandbox,
+) -> Result<(PathBuf, bool)> {
+    ensure!(
+        from_rel != to_rel && !to_rel.starts_with(from_rel),
+        "cannot rename `{}` into itself",
+        from_rel.display()
+    );
+    reject_symlinks(src_root, src)?;
+    reject_symlinks(dest_root, dst)?;
+    let meta = fs::symlink_metadata(src).with_context(|| format!("`{}` not found", from_rel.display()))?;
+    ensure!(!meta.file_type().is_symlink(), "refusing to rename symlink");
+    ensure!(
+        sb.accepts_path(from_rel, src, meta.is_dir()) && sb.accepts_path(to_rel, dst, meta.is_dir()),
+        "rename crosses a protected sandbox path"
+    );
+    if meta.is_file() {
+        let (_, landed_rel) = move_approved_file(dest_root, src, to_rel, dst, sb)?;
+        return Ok((landed_rel, true));
+    }
+    ensure!(
+        meta.is_dir(),
+        "refusing to rename non-regular entry `{}`",
+        from_rel.display()
+    );
+    let (dst_root, to_root_rel) = pick_rename_target(dst, to_rel, true, sb)?;
+    reject_symlinks(dest_root, &dst_root)?;
+    let (moved_any, all_cleared) = rename_dir_entries(dest_root, from_rel, src, &to_root_rel, &dst_root, sb)?;
+    ensure!(
+        moved_any,
+        "nothing movable in `{}` (excluded, held, hidden, or symlinked entries were preserved)",
+        from_rel.display()
+    );
+    Ok((to_root_rel, all_cleared))
+}
+
+fn rename_dir_entries(
+    dest_root: &Path,
+    from_rel: &Path,
+    src: &Path,
+    to_rel: &Path,
+    dst: &Path,
+    sb: &Sandbox,
+) -> Result<(bool, bool)> {
+    let mut moved_any = false;
+    let mut all_cleared = true;
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        let child_from_rel = from_rel.join(&name);
+        let child_to_rel = to_rel.join(&name);
+        let Ok(child_meta) = fs::symlink_metadata(&child_src) else {
+            continue;
+        };
+        if Sandbox::is_protected_name(&name_str)
+            || child_meta.file_type().is_symlink()
+            || !sb.accepts_path(&child_from_rel, &child_src, child_meta.is_dir())
+            || !sb.accepts_path(&child_to_rel, &child_dst, child_meta.is_dir())
+        {
+            all_cleared = false;
+            continue;
+        }
+        if child_meta.is_dir() {
+            let (sub_moved, sub_cleared) =
+                rename_dir_entries(dest_root, &child_from_rel, &child_src, &child_to_rel, &child_dst, sb)?;
+            moved_any |= sub_moved;
+            all_cleared &= sub_cleared;
+        } else if child_meta.is_file() {
+            _ = move_approved_file(dest_root, &child_src, &child_to_rel, &child_dst, sb)?;
+            moved_any = true;
+        } else {
+            all_cleared = false;
+        }
+    }
+    if !moved_any && all_cleared {
+        reject_symlinks(dest_root, dst)?;
+        fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+        reject_symlinks(dest_root, dst)?;
+        moved_any = true;
+    }
+    if moved_any && all_cleared {
+        match fs::remove_dir(src) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => all_cleared = false,
+            Err(e) => return Err(e).with_context(|| format!("removing {}", src.display())),
+        }
+    }
+    Ok((moved_any, all_cleared))
+}
+
 fn tool_manage_path(args: &Value, state: &ServerState) -> Result<String> {
     let op = args["op"].as_str().context("missing op")?;
     let raw = args["path"].as_str().context("missing path")?;
-    let (clean_rel, _, disk) = state.resolve_path(raw, true)?;
+    let (clean_rel, src_root, disk) = state.resolve_path(raw, true)?;
+    let sb = state.resolve_sandbox()?;
     match op {
         "mkdir" => {
+            reject_symlinks(&src_root, &disk)?;
             fs::create_dir_all(&disk)?;
+            reject_symlinks(&src_root, &disk)?;
             Ok(serde_json::to_string_pretty(
                 &json!({ "op": "mkdir", "path": clean_rel }),
             )?)
         }
         "delete" => {
-            let meta = fs::symlink_metadata(&disk).with_context(|| format!("`{clean_rel}` not found"))?;
-            ensure!(!meta.file_type().is_symlink(), "refusing to delete symlink");
-            if meta.is_dir() {
-                fs::remove_dir_all(&disk)?;
-            } else {
-                fs::remove_file(&disk)?;
+            let all_removed = delete_subtree(&src_root, Path::new(&clean_rel), &disk, &sb)?;
+            let mut out = json!({ "op": "delete", "path": clean_rel });
+            if !all_removed {
+                out["partial"] = json!(true);
             }
-            Ok(serde_json::to_string_pretty(
-                &json!({ "op": "delete", "path": clean_rel }),
-            )?)
+            Ok(serde_json::to_string_pretty(&out)?)
         }
         "rename" => {
             let raw_to = args["to"].as_str().context("missing `to` for rename")?;
-            let (clean_to, dest_root, mut dest) = state.resolve_path(raw_to, true)?;
-            ensure!(fs::symlink_metadata(&disk).is_ok(), "`{clean_rel}` not found");
-            let mut reported_to = clean_to;
-            if fs::symlink_metadata(&dest).is_ok() {
-                dest = free_target_name(&dest);
-                if let Ok(rest) = dest.strip_prefix(&dest_root)
-                    && let Some(folder) = reported_to.split('/').next()
-                {
-                    reported_to = Path::new(folder).join(rest).display().to_string();
-                }
-            }
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(&disk, &dest)?;
-            Ok(serde_json::to_string_pretty(&json!({
+            let (clean_to, dest_root, dest) = state.resolve_path(raw_to, true)?;
+            let (landed_rel, all_cleared) = rename_subtree(
+                &src_root,
+                Path::new(&clean_rel),
+                &disk,
+                &dest_root,
+                Path::new(&clean_to),
+                &dest,
+                &sb,
+            )?;
+            let mut out = json!({
                 "op": "rename",
                 "from": clean_rel,
-                "to": reported_to,
-            }))?)
+                "to": landed_rel.display().to_string(),
+            });
+            if !all_cleared {
+                out["partial"] = json!(true);
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
         }
         other => bail!("unsupported op `{other}` (use mkdir, rename, or delete)"),
     }
@@ -2354,11 +3173,18 @@ mod tests {
         let state = Arc::new(ServerState {
             paths,
             config: cfg,
-            csrf: Mutex::new(HashMap::new()),
+            csrf: Mutex::new(VecDeque::new()),
             auth_failures: Mutex::new(VecDeque::new()),
+            dcr_requests: Mutex::new(VecDeque::new()),
+            cimd_cache: Mutex::new(HashMap::new()),
             store_lock: Mutex::new(()),
             sandbox: Mutex::new(None),
-            test_sandbox: Some((synced, vec![PathBuf::from("Documents/Private")])),
+            test_sandbox: Some(Sandbox {
+                synced,
+                excluded: vec![PathBuf::from("Documents/Private")],
+                include_held: HashSet::new(),
+                loaded_at: Instant::now(),
+            }),
         });
         (tmp, docs, state, pass)
     }
@@ -2678,5 +3504,877 @@ mod tests {
             body: Vec::new(),
         };
         assert_eq!(ok_req.public_origin(&cfg), "https://box.tail123.ts.net");
+    }
+
+    fn send_raw_http(state: &Arc<ServerState>, raw: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = state.clone();
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, &srv);
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        _ = client.write_all(raw);
+        _ = client.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        _ = client.read_to_string(&mut resp);
+        handle.join().unwrap();
+        resp
+    }
+
+    fn authorize_and_get_code(
+        state: &ServerState,
+        client_id: &str,
+        redirect_uri: &str,
+        pass: &str,
+        verifier: &str,
+    ) -> String {
+        let ch = loopback::challenge(verifier);
+        let auth_get = dispatch(
+            &req(
+                "GET",
+                &format!(
+                    "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={ch}&code_challenge_method=S256&state=s1",
+                    url_encode(client_id),
+                    url_encode(redirect_uri),
+                ),
+                &[],
+                b"",
+            ),
+            state,
+        );
+        assert_eq!(auth_get.status, 200);
+        let html = String::from_utf8(auth_get.body).unwrap();
+        let csrf = html
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let post_body = format!(
+            "csrf={}&client_id={}&redirect_uri={}&code_challenge={ch}&state=s1&scope=omacloud&decision=allow&passphrase={}",
+            url_encode(&csrf),
+            url_encode(client_id),
+            url_encode(redirect_uri),
+            url_encode(pass),
+        );
+        let auth_post = dispatch(&req("POST", "/oauth/authorize", &[], post_body.as_bytes()), state);
+        assert_eq!(auth_post.status, 302);
+        let loc = auth_post
+            .headers
+            .iter()
+            .find(|(k, _)| k == "location")
+            .unwrap()
+            .1
+            .clone();
+        parse_form(loc.split_once('?').unwrap().1).remove("code").unwrap()
+    }
+
+    #[test]
+    fn manage_files_delete_directory_preserves_excluded_held_hidden_and_symlinks() {
+        let (tmp, docs, state, _) = test_server();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside-secret").unwrap();
+
+        let project = docs.join("Project");
+        fs::create_dir_all(project.join("Sub")).unwrap();
+        fs::create_dir_all(project.join("EmptyAllowed")).unwrap();
+        fs::create_dir_all(project.join("ExcludedSub")).unwrap();
+        fs::create_dir_all(project.join("HeldDir")).unwrap();
+        fs::create_dir_all(project.join("raw.nosync")).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("allowed.txt"), "delete me").unwrap();
+        fs::write(project.join("Sub/nested.txt"), "delete nested").unwrap();
+        fs::write(project.join("ExcludedSub/secret.txt"), "excluded").unwrap();
+        fs::write(project.join("HeldDir/.nosync"), "").unwrap();
+        fs::write(project.join("HeldDir/local.txt"), "held-local").unwrap();
+        fs::write(project.join("raw.nosync/frame.raw"), "raw").unwrap();
+        fs::write(project.join("cache.nosync"), "cache").unwrap();
+        fs::write(project.join(".env"), "API_KEY=1").unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("escape_link")).unwrap();
+
+        // Also test a clean directory with only allowed entries.
+        fs::create_dir_all(docs.join("Clean/Inner")).unwrap();
+        fs::write(docs.join("Clean/Inner/file.txt"), "ok").unwrap();
+
+        let mut synced = BTreeMap::new();
+        _ = synced.insert("Documents".to_string(), docs.clone());
+        let state = ServerState {
+            paths: state.paths.clone(),
+            config: state.config.clone(),
+            csrf: Mutex::new(VecDeque::new()),
+            auth_failures: Mutex::new(VecDeque::new()),
+            dcr_requests: Mutex::new(VecDeque::new()),
+            cimd_cache: Mutex::new(HashMap::new()),
+            store_lock: Mutex::new(()),
+            sandbox: Mutex::new(None),
+            test_sandbox: Some(Sandbox {
+                synced,
+                excluded: vec![
+                    PathBuf::from("Documents/Private"),
+                    PathBuf::from("Documents/Project/ExcludedSub"),
+                ],
+                include_held: HashSet::new(),
+                loaded_at: Instant::now(),
+            }),
+        };
+
+        // Direct access to `.nosync`-held dirs or `*.nosync` entries is refused.
+        assert!(state.resolve_path("Documents/Project/HeldDir", true).is_err());
+        assert!(state.resolve_path("Documents/Project/HeldDir/local.txt", true).is_err());
+        assert!(
+            state
+                .resolve_path("Documents/Project/raw.nosync/frame.raw", true)
+                .is_err()
+        );
+
+        let del_res: Value = serde_json::from_str(
+            &tool_manage_path(&json!({ "op": "delete", "path": "Documents/Project" }), &state).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_res["partial"], true);
+
+        // Allowed entries are removed; every protected entry remains intact.
+        assert!(!project.join("allowed.txt").exists());
+        assert!(!project.join("Sub").exists());
+        assert!(!project.join("EmptyAllowed").exists());
+        assert_eq!(
+            fs::read_to_string(project.join("ExcludedSub/secret.txt")).unwrap(),
+            "excluded"
+        );
+        assert!(project.join("HeldDir/.nosync").is_file());
+        assert_eq!(
+            fs::read_to_string(project.join("HeldDir/local.txt")).unwrap(),
+            "held-local"
+        );
+        assert_eq!(fs::read_to_string(project.join("raw.nosync/frame.raw")).unwrap(), "raw");
+        assert_eq!(fs::read_to_string(project.join("cache.nosync")).unwrap(), "cache");
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), "API_KEY=1");
+        assert_eq!(
+            fs::read_to_string(project.join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/main"
+        );
+        assert!(
+            fs::symlink_metadata(project.join("escape_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "outside-secret");
+
+        // Deleting a directory with only allowed entries removes it completely.
+        let clean_res: Value = serde_json::from_str(
+            &tool_manage_path(&json!({ "op": "delete", "path": "Documents/Clean" }), &state).unwrap(),
+        )
+        .unwrap();
+        assert!(clean_res.get("partial").is_none());
+        assert!(!docs.join("Clean").exists());
+    }
+
+    #[test]
+    fn manage_files_rename_directory_preserves_protected_entries_and_blocks_escape() {
+        let (tmp, docs, state, _) = test_server();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside").unwrap();
+
+        let project = docs.join("Project");
+        fs::create_dir_all(project.join("Sub")).unwrap();
+        fs::create_dir_all(project.join("EmptyAllowed")).unwrap();
+        fs::create_dir_all(project.join("ExcludedSub")).unwrap();
+        fs::create_dir_all(project.join("HeldDir")).unwrap();
+        fs::create_dir_all(project.join("raw.nosync")).unwrap();
+        fs::create_dir_all(project.join("TargetBlocked")).unwrap();
+        fs::write(project.join("allowed.txt"), "move me").unwrap();
+        fs::write(project.join("Sub/nested.txt"), "nested").unwrap();
+        fs::write(project.join("ExcludedSub/secret.txt"), "excluded").unwrap();
+        fs::write(project.join("HeldDir/.nosync"), "").unwrap();
+        fs::write(project.join("HeldDir/local.txt"), "held").unwrap();
+        fs::write(project.join("raw.nosync/frame.raw"), "raw").unwrap();
+        fs::write(project.join("TargetBlocked/x.txt"), "dest-excluded").unwrap();
+        fs::write(project.join(".env"), "SECRET=1").unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("escape_link")).unwrap();
+
+        let mut synced = BTreeMap::new();
+        _ = synced.insert("Documents".to_string(), docs.clone());
+        let state = ServerState {
+            paths: state.paths.clone(),
+            config: state.config.clone(),
+            csrf: Mutex::new(VecDeque::new()),
+            auth_failures: Mutex::new(VecDeque::new()),
+            dcr_requests: Mutex::new(VecDeque::new()),
+            cimd_cache: Mutex::new(HashMap::new()),
+            store_lock: Mutex::new(()),
+            sandbox: Mutex::new(None),
+            test_sandbox: Some(Sandbox {
+                synced,
+                excluded: vec![
+                    PathBuf::from("Documents/Project/ExcludedSub"),
+                    PathBuf::from("Documents/Archive/TargetBlocked"),
+                ],
+                include_held: HashSet::new(),
+                loaded_at: Instant::now(),
+            }),
+        };
+
+        let res: Value = serde_json::from_str(
+            &tool_manage_path(
+                &json!({ "op": "rename", "path": "Documents/Project", "to": "Documents/Archive" }),
+                &state,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["to"], "Documents/Archive");
+        assert_eq!(res["partial"], true);
+
+        // Allowed entries moved to Documents/Archive.
+        assert_eq!(fs::read_to_string(docs.join("Archive/allowed.txt")).unwrap(), "move me");
+        assert_eq!(
+            fs::read_to_string(docs.join("Archive/Sub/nested.txt")).unwrap(),
+            "nested"
+        );
+        assert!(docs.join("Archive/EmptyAllowed").is_dir());
+        assert!(!project.join("allowed.txt").exists());
+        assert!(!project.join("Sub").exists());
+        assert!(!project.join("EmptyAllowed").exists());
+
+        // Excluded, held, *.nosync, hidden, symlink, and destination-excluded entries stayed behind.
+        for absent in [
+            "Archive/ExcludedSub",
+            "Archive/HeldDir",
+            "Archive/raw.nosync",
+            "Archive/TargetBlocked",
+            "Archive/.env",
+            "Archive/escape_link",
+        ] {
+            assert!(
+                fs::symlink_metadata(docs.join(absent)).is_err(),
+                "{absent} must not move"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(project.join("ExcludedSub/secret.txt")).unwrap(),
+            "excluded"
+        );
+        assert_eq!(fs::read_to_string(project.join("HeldDir/local.txt")).unwrap(), "held");
+        assert_eq!(fs::read_to_string(project.join("raw.nosync/frame.raw")).unwrap(), "raw");
+        assert_eq!(
+            fs::read_to_string(project.join("TargetBlocked/x.txt")).unwrap(),
+            "dest-excluded"
+        );
+        assert_eq!(fs::read_to_string(project.join(".env")).unwrap(), "SECRET=1");
+        assert!(
+            fs::symlink_metadata(project.join("escape_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Remove the destination-only blocked subdir so Documents/Project contains ONLY protected entries.
+        fs::remove_dir_all(project.join("TargetBlocked")).unwrap();
+        assert!(
+            tool_manage_path(
+                &json!({ "op": "rename", "path": "Documents/Project", "to": "Documents/Exposed" }),
+                &state,
+            )
+            .is_err()
+        );
+        assert!(!docs.join("Exposed").exists());
+
+        // Self/recursive rename is refused.
+        assert!(
+            tool_manage_path(
+                &json!({ "op": "rename", "path": "Documents/Archive", "to": "Documents/Archive/Nested" }),
+                &state,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn confidential_client_requires_secret_on_refresh_and_code_exchange() {
+        let (_tmp, _docs, state, pass) = test_server();
+        let redirect = "https://client.example/cb";
+        let reg_body = json!({
+            "client_name": "ConfidentialApp",
+            "redirect_uris": [redirect],
+            "token_endpoint_auth_method": "client_secret_post",
+        })
+        .to_string();
+        let reg = dispatch(&req("POST", "/oauth/register", &[], reg_body.as_bytes()), &state);
+        assert_eq!(reg.status, 201);
+        let reg_json: Value = serde_json::from_slice(&reg.body).unwrap();
+        let client_id = reg_json["client_id"].as_str().unwrap().to_string();
+        let client_secret = reg_json["client_secret"].as_str().unwrap().to_string();
+
+        let verifier = "x".repeat(64);
+        let code = authorize_and_get_code(&state, &client_id, redirect, &pass, &verifier);
+
+        // Code exchange without client_secret or with wrong client_secret returns 401.
+        let no_sec = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={verifier}",
+            url_encode(&code),
+            url_encode(redirect),
+            url_encode(&client_id),
+        );
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], no_sec.as_bytes()), &state).status,
+            401
+        );
+        let bad_sec = format!("{no_sec}&client_secret=wrong");
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], bad_sec.as_bytes()), &state).status,
+            401
+        );
+
+        // Valid code exchange with client_secret succeeds.
+        let ok_code = format!("{no_sec}&client_secret={}", url_encode(&client_secret));
+        let tok = dispatch(&req("POST", "/oauth/token", &[], ok_code.as_bytes()), &state);
+        assert_eq!(tok.status, 200);
+        let tok_json: Value = serde_json::from_slice(&tok.body).unwrap();
+        let refresh = tok_json["refresh_token"].as_str().unwrap().to_string();
+
+        // HIGH-12 regression: omitting client_id on refresh_token MUST NOT skip client_secret check.
+        let omit_both = format!("grant_type=refresh_token&refresh_token={}", url_encode(&refresh));
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], omit_both.as_bytes()), &state).status,
+            401
+        );
+        let omit_id = format!("{omit_both}&client_secret={}", url_encode(&client_secret));
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], omit_id.as_bytes()), &state).status,
+            401
+        );
+        let wrong_sec = format!("{omit_both}&client_id={}&client_secret=wrong", url_encode(&client_id));
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], wrong_sec.as_bytes()), &state).status,
+            401
+        );
+
+        // Conflicting Basic auth vs form client_id is rejected.
+        let basic_val = format!("Basic {}", B64_STD.encode(format!("{client_id}:{client_secret}")));
+        let conflict = format!("{omit_both}&client_id=other_client");
+        assert_eq!(
+            dispatch(
+                &req(
+                    "POST",
+                    "/oauth/token",
+                    &[("authorization", &basic_val)],
+                    conflict.as_bytes(),
+                ),
+                &state,
+            )
+            .status,
+            401
+        );
+
+        // Valid refresh via HTTP Basic auth succeeds and rotates refresh token.
+        let refreshed = dispatch(
+            &req(
+                "POST",
+                "/oauth/token",
+                &[("authorization", &basic_val)],
+                omit_both.as_bytes(),
+            ),
+            &state,
+        );
+        assert_eq!(refreshed.status, 200);
+        let refresh2 = serde_json::from_slice::<Value>(&refreshed.body).unwrap()["refresh_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Even if the client record is removed from state.clients AND legacy client_secret_hash is None,
+        // unknown non-CIMD clients must be refused (never fall through unauthenticated).
+        {
+            let _lock = state.lock_state().unwrap();
+            let mut st = load_state(&state.paths).unwrap();
+            st.clients.clear();
+            st.tokens[0].client_secret_hash = None;
+            save_state(&state.paths, &st).unwrap();
+        }
+        let evicted_req = format!("grant_type=refresh_token&refresh_token={}", url_encode(&refresh2));
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], evicted_req.as_bytes()), &state).status,
+            401
+        );
+    }
+
+    #[test]
+    fn dcr_rate_limits_and_never_evicts_clients_with_active_codes_or_tokens() {
+        let (_tmp, _docs, state, _) = test_server();
+        let now = unix_now();
+
+        // Pre-populate MAX_DCR_CLIENTS clients: #0 has an active code, #1 has an active token, #2..#99 inactive.
+        {
+            let _lock = state.lock_state().unwrap();
+            let mut st = load_state(&state.paths).unwrap();
+            for i in 0..MAX_DCR_CLIENTS {
+                st.clients.push(OAuthClient {
+                    client_id: format!("omc_client_{i:03}"),
+                    client_name: format!("App {i}"),
+                    redirect_uris: vec!["https://app.example/cb".into()],
+                    token_endpoint_auth_method: "client_secret_post".into(),
+                    client_secret_hash: Some(sha256_hex(b"sec")),
+                    created_at: now,
+                });
+            }
+            st.codes.push(AuthCode {
+                code_hash: sha256_hex(b"code0"),
+                client_id: "omc_client_000".into(),
+                client_name: "App 0".into(),
+                redirect_uri: "https://app.example/cb".into(),
+                code_challenge: "c".repeat(43),
+                scope: MCP_SCOPE.into(),
+                read_only: false,
+                expires_at: now + 300,
+                client_secret_hash: Some(sha256_hex(b"sec")),
+            });
+            st.tokens.push(TokenRecord {
+                id: "tok1".into(),
+                client_id: "omc_client_001".into(),
+                client_name: "App 1".into(),
+                access_hash: sha256_hex(b"acc1"),
+                refresh_hash: Some(sha256_hex(b"ref1")),
+                access_expires_at: now + 3600,
+                refresh_expires_at: now + 86_400,
+                created_at: now,
+                last_used_at: now,
+                read_only: false,
+                client_secret_hash: Some(sha256_hex(b"sec")),
+            });
+            save_state(&state.paths, &st).unwrap();
+        }
+
+        let reg_body = json!({ "redirect_uris": ["https://new.example/cb"] }).to_string();
+        let reg = dispatch(&req("POST", "/oauth/register", &[], reg_body.as_bytes()), &state);
+        assert_eq!(reg.status, 201);
+        let st = load_state(&state.paths).unwrap();
+        assert_eq!(st.clients.len(), MAX_DCR_CLIENTS);
+        assert!(st.clients.iter().any(|c| c.client_id == "omc_client_000"));
+        assert!(st.clients.iter().any(|c| c.client_id == "omc_client_001"));
+        assert!(
+            !st.clients.iter().any(|c| c.client_id == "omc_client_002"),
+            "oldest inactive client should be evicted instead of active clients"
+        );
+
+        // When every client has an active token, DCR refuses instead of evicting any active client.
+        {
+            let _lock = state.lock_state().unwrap();
+            let mut st = load_state(&state.paths).unwrap();
+            for c in &st.clients {
+                st.tokens.push(TokenRecord {
+                    id: format!("t_{}", c.client_id),
+                    client_id: c.client_id.clone(),
+                    client_name: c.client_name.clone(),
+                    access_hash: sha256_hex(c.client_id.as_bytes()),
+                    refresh_hash: None,
+                    access_expires_at: now + 3600,
+                    refresh_expires_at: now + 3600,
+                    created_at: now,
+                    last_used_at: now,
+                    read_only: false,
+                    client_secret_hash: c.client_secret_hash.clone(),
+                });
+            }
+            save_state(&state.paths, &st).unwrap();
+        }
+        let full = dispatch(&req("POST", "/oauth/register", &[], reg_body.as_bytes()), &state);
+        assert_eq!(full.status, 429);
+        assert_eq!(load_state(&state.paths).unwrap().clients.len(), MAX_DCR_CLIENTS);
+
+        // Rate limit rejects bursts exceeding MAX_DCR_PER_WINDOW within DCR_WINDOW.
+        let (_tmp2, _docs2, fresh, _) = test_server();
+        for _ in 0..MAX_DCR_PER_WINDOW {
+            let r = dispatch(&req("POST", "/oauth/register", &[], reg_body.as_bytes()), &fresh);
+            assert_eq!(r.status, 201);
+        }
+        let limited = dispatch(&req("POST", "/oauth/register", &[], reg_body.as_bytes()), &fresh);
+        assert_eq!(limited.status, 429);
+        assert!(limited.headers.iter().any(|(k, v)| k == "retry-after" && v == "60"));
+    }
+
+    #[test]
+    fn http_reader_enforces_line_header_oauth_body_and_chunk_bounds() {
+        let (_tmp, _docs, state, _) = test_server();
+
+        // 1. Oversized request line (> 8 KiB) -> 431
+        let huge_line = format!(
+            "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "a".repeat(MAX_LINE_BYTES + 16)
+        );
+        assert!(
+            send_raw_http(&state, huge_line.as_bytes()).starts_with("HTTP/1.1 431 "),
+            "oversized request line must return 431"
+        );
+
+        // 2. Oversized single header line (> 8 KiB) -> 431
+        let huge_hdr = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(MAX_LINE_BYTES + 16)
+        );
+        assert!(
+            send_raw_http(&state, huge_hdr.as_bytes()).starts_with("HTTP/1.1 431 "),
+            "oversized header line must return 431"
+        );
+
+        // 3. Total headers > 64 KiB -> 431
+        let mut many_big = String::from("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for i in 0..40 {
+            many_big.push_str(&format!("X-H{i}: {}\r\n", "c".repeat(2048)));
+        }
+        many_big.push_str("\r\n");
+        assert!(
+            send_raw_http(&state, many_big.as_bytes()).starts_with("HTTP/1.1 431 "),
+            "total headers > 64 KiB must return 431"
+        );
+
+        // 4. Too many headers (> 128) -> 431
+        let mut too_many = String::from("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for i in 0..=MAX_HEADERS_COUNT {
+            too_many.push_str(&format!("X-N{i}: 1\r\n"));
+        }
+        too_many.push_str("\r\n");
+        assert!(
+            send_raw_http(&state, too_many.as_bytes()).starts_with("HTTP/1.1 431 "),
+            "more than 128 headers must return 431"
+        );
+
+        // 5. /oauth/* body > 64 KiB (Content-Length) -> 413
+        let big_oauth = format!(
+            "POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_OAUTH_BODY_BYTES + 1
+        );
+        assert!(
+            send_raw_http(&state, big_oauth.as_bytes()).starts_with("HTTP/1.1 413 "),
+            "/oauth/* body > 64 KiB must return 413"
+        );
+
+        // 6. /oauth/* chunked body > 64 KiB -> 413
+        let big_chunk = format!(
+            "POST /oauth/register HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            MAX_OAUTH_BODY_BYTES + 1,
+            "z".repeat(MAX_OAUTH_BODY_BYTES + 1),
+        );
+        assert!(
+            send_raw_http(&state, big_chunk.as_bytes()).starts_with("HTTP/1.1 413 "),
+            "/oauth/* chunked body > 64 KiB must return 413"
+        );
+
+        // 7. Invalid chunk size -> 400
+        let bad_chunk = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n";
+        assert!(
+            send_raw_http(&state, bad_chunk).starts_with("HTTP/1.1 400 "),
+            "invalid chunk size must return 400"
+        );
+
+        // 8. Oversized chunk trailer -> 431
+        let huge_trailer = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: {}\r\n\r\n",
+            "t".repeat(MAX_LINE_BYTES + 16)
+        );
+        assert!(
+            send_raw_http(&state, huge_trailer.as_bytes()).starts_with("HTTP/1.1 431 "),
+            "oversized chunk trailer must return 431"
+        );
+
+        // 9. Conflicting Transfer-Encoding + Content-Length -> 400
+        let conflict =
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n";
+        assert!(
+            send_raw_http(&state, conflict).starts_with("HTTP/1.1 400 "),
+            "conflicting framing headers must return 400"
+        );
+    }
+
+    #[test]
+    fn active_guard_recovers_on_panic_busy_sends_503_and_poisoned_mutex_recovers() {
+        // RAII ActiveGuard enforces limit and decrements even when a handler thread panics.
+        let active = Arc::new(AtomicUsize::new(0));
+        let g1 = ActiveGuard::try_acquire(&active, 1).expect("first slot");
+        assert!(ActiveGuard::try_acquire(&active, 1).is_none());
+        let a2 = active.clone();
+        let panic_res = std::thread::spawn(move || {
+            let _moved = g1;
+            assert_eq!(a2.load(Ordering::Acquire), 1);
+            panic!("simulated handler panic");
+        })
+        .join();
+        assert!(panic_res.is_err());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(ActiveGuard::try_acquire(&active, 1).is_some());
+
+        // write_busy delivers 503 promptly without stalling.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            write_busy(stream);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        srv.join().unwrap();
+        assert!(out.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(out.ends_with("server busy\n"));
+
+        // Poisoned mutexes recover cleanly instead of panicking subsequent requests.
+        let (_tmp, _docs, state, _) = test_server();
+        let s2 = state.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = s2.csrf.lock().unwrap();
+            panic!("poison csrf");
+        })
+        .join();
+        assert!(state.csrf.is_poisoned());
+        let tok = state.issue_csrf();
+        assert!(state.consume_csrf(&tok));
+    }
+
+    #[test]
+    fn state_lock_serializes_concurrent_updates_and_preserves_revocations() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_tmp, _docs, state, _) = test_server();
+        let (_raw_a, rec_a) = mint_static_token(&state.paths, "client-a", false).unwrap();
+        let (raw_b, rec_b) = mint_static_token(&state.paths, "client-b", false).unwrap();
+
+        // Force token B's last_used_at to be stale so authenticate_bearer performs a state write.
+        {
+            let _lock = state.lock_state().unwrap();
+            let mut st = load_state(&state.paths).unwrap();
+            st.tokens.iter_mut().find(|t| t.id == rec_b.id).unwrap().last_used_at = 0;
+            save_state(&state.paths, &st).unwrap();
+        }
+
+        // Verify state.lock has mode 0600.
+        let mode = fs::metadata(state.paths.state_lock_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "state.lock must be mode 0600");
+
+        // Hold an independent flock handle (simulating another process) while CLI revoke, CLI pair,
+        // and server authenticate_bearer all race to update state.json.
+        let paths_t1 = state.paths.clone();
+        let paths_t2 = state.paths.clone();
+        let paths_t3 = state.paths.clone();
+        let state_t4 = state.clone();
+        let id_a = rec_a.id.clone();
+        let auth_hdr = format!("Bearer {raw_b}");
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let t1 = std::thread::spawn(move || {
+            let _lock = lock_state_file(&paths_t1).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            let mut st = load_state(&paths_t1).unwrap();
+            st.pair_codes.push(PairCode {
+                hash: sha256_hex(b"T1CODE"),
+                expires_at: unix_now() + 600,
+            });
+            save_state(&paths_t1, &st).unwrap();
+        });
+        rx.recv().unwrap();
+
+        let t2 = std::thread::spawn(move || revoke_tokens(&paths_t2, Some(&id_a), false).unwrap());
+        let t3 = std::thread::spawn(move || create_pair_code(&paths_t3).unwrap());
+        let t4 = std::thread::spawn(move || {
+            authenticate_bearer(&req("POST", "/mcp", &[("authorization", &auth_hdr)], b"{}"), &state_t4)
+        });
+
+        t1.join().unwrap();
+        assert_eq!(t2.join().unwrap(), 1);
+        let (pair_code, _) = t3.join().unwrap();
+        assert_eq!(t4.join().unwrap(), Some(false));
+
+        let final_st = load_state(&state.paths).unwrap();
+        assert!(
+            !final_st.tokens.iter().any(|t| t.id == rec_a.id),
+            "revoked token must not be resurrected by concurrent last_used_at write"
+        );
+        let tok_b = final_st
+            .tokens
+            .iter()
+            .find(|t| t.id == rec_b.id)
+            .expect("token B must remain");
+        assert!(tok_b.last_used_at > 0, "token B last_used_at must be updated");
+        assert!(
+            final_st.pair_codes.iter().any(|p| p.hash == sha256_hex(b"T1CODE")),
+            "pair code from first locker must survive"
+        );
+        assert!(
+            final_st
+                .pair_codes
+                .iter()
+                .any(|p| p.hash == sha256_hex(normalize_code(&pair_code).as_bytes())),
+            "pair code from CLI helper must survive"
+        );
+    }
+
+    #[test]
+    fn cimd_blocks_non_global_ips_dns_stays_in_memory_and_csrf_is_capped() {
+        // Non-global IPv4 and IPv6 addresses must all be rejected.
+        for bad_ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:8.8.8.8",
+            "64:ff9b::127.0.0.1",
+            "100::1",
+            "fc00::1",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001::1",
+            "2001:db8::1",
+            "2002:7f00:0001::1",
+            "3fff::1",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(!is_global_ip(ip), "{bad_ip} must be rejected as non-global");
+        }
+        for good_ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = good_ip.parse().unwrap();
+            assert!(is_global_ip(ip), "{good_ip} must be accepted as global");
+        }
+
+        // URL validation rejects HTTP, loopback/local/internal hosts, userinfo, fragments, root paths, and non-global IPs.
+        for bad_url in [
+            "http://example.com/meta.json",
+            "https://localhost/meta.json",
+            "https://localhost./meta.json",
+            "https://sub.localhost/meta.json",
+            "https://box.local/meta.json",
+            "https://svc.internal/meta.json",
+            "https://nas.home.arpa/meta.json",
+            "https://user@example.com/meta.json",
+            "https://example.com/",
+            "https://example.com/meta.json#frag",
+            "https://127.0.0.1/meta.json",
+            "https://100.64.0.1/meta.json",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/meta.json",
+            "https://[fc00::1]/meta.json",
+            "https://[fe80::1]/meta.json",
+            "https://[::ffff:127.0.0.1]/meta.json",
+        ] {
+            assert!(!is_safe_cimd_url(bad_url), "{bad_url} must be rejected");
+        }
+        assert!(is_safe_cimd_url("https://claude.ai/oauth/client.json"));
+
+        // DNS check rejects hostnames and alternate IP notations that resolve to loopback.
+        for dns_loopback in [
+            "https://localhost/meta.json",
+            "https://2130706433/meta.json",
+            "https://0177.0.0.1/meta.json",
+        ] {
+            let parsed = omacloud_core::http::Url::parse(dns_loopback).unwrap();
+            assert!(
+                !resolve_cimd_addrs_global(&parsed),
+                "{dns_loopback} must be rejected after DNS resolution"
+            );
+        }
+
+        // In-memory CIMD cache is bounded at MAX_CIMD_CACHE, never writes to state.json,
+        // and still supports the full authorize -> token -> refresh lifecycle.
+        let (_tmp, _docs, state, pass) = test_server();
+        for i in 0..(MAX_CIMD_CACHE + 25) {
+            cache_cimd_client(
+                &state,
+                OAuthClient {
+                    client_id: format!("https://client-{i}.example/meta.json"),
+                    client_name: format!("CIMD {i}"),
+                    redirect_uris: vec!["https://client.example/cb".into()],
+                    token_endpoint_auth_method: "none".into(),
+                    client_secret_hash: None,
+                    created_at: unix_now(),
+                },
+            );
+        }
+        assert_eq!(lock_unpoisoned(&state.cimd_cache).len(), MAX_CIMD_CACHE);
+        assert!(
+            load_state(&state.paths).unwrap().clients.is_empty(),
+            "CIMD clients must never be persisted to state.json"
+        );
+
+        let cimd_id = format!("https://client-{}.example/meta.json", MAX_CIMD_CACHE + 24);
+        let verifier = "c".repeat(64);
+        let code = authorize_and_get_code(&state, &cimd_id, "https://client.example/cb", &pass, &verifier);
+        let tok_body = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={verifier}",
+            url_encode(&code),
+            url_encode("https://client.example/cb"),
+            url_encode(&cimd_id),
+        );
+        let tok = dispatch(&req("POST", "/oauth/token", &[], tok_body.as_bytes()), &state);
+        assert_eq!(tok.status, 200);
+        let refresh = serde_json::from_slice::<Value>(&tok.body).unwrap()["refresh_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Clear in-memory CIMD cache (simulating server restart) and verify refresh still works.
+        lock_unpoisoned(&state.cimd_cache).clear();
+        let ref_body = format!(
+            "grant_type=refresh_token&refresh_token={}&client_id={}",
+            url_encode(&refresh),
+            url_encode(&cimd_id),
+        );
+        assert_eq!(
+            dispatch(&req("POST", "/oauth/token", &[], ref_body.as_bytes()), &state).status,
+            200
+        );
+        assert!(load_state(&state.paths).unwrap().clients.is_empty());
+
+        // CSRF queue is capped at MAX_CSRF_TOKENS with FIFO eviction.
+        let mut issued = Vec::new();
+        for _ in 0..(MAX_CSRF_TOKENS + 32) {
+            issued.push(state.issue_csrf());
+        }
+        assert_eq!(lock_unpoisoned(&state.csrf).len(), MAX_CSRF_TOKENS);
+        assert!(!state.consume_csrf(&issued[0]), "oldest CSRF token must be evicted");
+        assert!(
+            state.consume_csrf(issued.last().unwrap()),
+            "newest CSRF token must remain valid"
+        );
     }
 }
