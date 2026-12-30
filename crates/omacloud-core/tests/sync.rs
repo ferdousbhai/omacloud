@@ -958,9 +958,9 @@ fn a_computer_away_keeps_the_version_it_stands_on() -> Result<()> {
     } else {
         assert_eq!(b.tidy_at_once(Duration::ZERO)?, Some(1));
     }
-    // `v2` and its head both go even while `b` sleeps on head 1: `b`'s own
-    // standing snapshot/head stays and `b` crosses the tidy gap cleanly on wake
-    assert_eq!(seqs(w.coord.as_ref())?, [1, 3]);
+    // `v2`'s snapshot went, while its head (`b.synced + 1`, < 24h old) stays as
+    // a CAS sentinel so an in-flight push from `b` cannot reuse slot 2.
+    assert_eq!(seqs(w.coord.as_ref())?, [1, 2, 3]);
     let mut b = w.engine("b")?;
     b.sync()?;
     assert_eq!(fs::read_to_string(w.dir("b").join(&f))?, "v3\n");
@@ -4396,5 +4396,602 @@ fn stale_unreferenced_orphan_snapshots_are_pruned_while_fresh_ones_stay() -> Res
         remaining.contains(&fresh_id),
         "fresh <24h unreferenced snapshot must stay"
     );
+    Ok(())
+}
+
+/// Regression for CRIT-1 (`heads_let_go` floor): while a peer stands on head 1,
+/// tidy/compact keeps `synced + 1` (head 2) and heads younger than 24h (head 4,
+/// even on repeated compact), while forgetting >24h intermediate heads (head 3)
+/// so dormant peers still don't accumulate unbounded heads and cross gaps on wake.
+#[test]
+fn tidy_keeps_peer_next_slot_and_recent_heads_while_dropping_old_gaps() -> Result<()> {
+    use rustic_core::{Credentials, Repository, RepositoryBackends, RepositoryOptions};
+
+    let w = World::new(&["a", "b"])?;
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    let da = w.dir("a");
+    let f = write(&da, "notes.md", "v1\n");
+    a.sync()?;
+    // `b` syncs head 1, then goes offline.
+    b.sync()?;
+
+    // Backdate snapshots 1, 2, 3 past 24h by rewriting their timestamps in the
+    // repo and pointing heads 2 and 3 at the backdated snapshots; heads 4 and 5
+    // stay recent (<24h).
+    let rec = w.coord.epochs()?.into_iter().next().context("epoch 0")?;
+    let secret: omacloud_core::epoch::EpochSecret =
+        omacloud_core::epoch::open(&w.keys["a"], &rec.keys[&w.public("a")])?;
+    let open_raw = || -> Result<_> {
+        let be = RepositoryBackends::new(
+            omacloud_core::storage::open_backend(&w.repo.repository, &w.repo.options)?,
+            None,
+        );
+        Ok(Repository::new(&RepositoryOptions::default(), &be)?
+            .open(&Credentials::Masterkey(secret.key.clone()))?
+            .to_indexed()?)
+    };
+    let backdate_head = |seq: u64, hours_ago: i64, prev: Option<&Head>| -> Result<Head> {
+        let raw = open_raw()?;
+        let heads = w.coord.since(0)?;
+        let orig = heads.iter().find(|h| h.seq == seq).expect("head").clone();
+        let mut snap = raw.get_snapshots(&[orig.snapshot.as_str()])?.pop().expect("snap");
+        let old_id = snap.id;
+        snap.time = (rustic_core::jiff::Timestamp::now() - rustic_core::jiff::SignedDuration::from_hours(hours_ago))
+            .to_zoned(rustic_core::jiff::tz::TimeZone::UTC);
+        let new_id = raw.save_snapshot(&snap)?;
+        raw.delete_snapshots(&[old_id])?;
+        let new_head = Head::next_in(&w.keys["a"], prev, &new_id.to_hex(), orig.devices, orig.epoch);
+        fs::write(
+            w.tmp.path().join(format!("coord/heads/{seq:020}.json")),
+            serde_json::to_vec(&new_head)?,
+        )?;
+        Ok(new_head)
+    };
+
+    for v in ["v2\n", "v3\n", "v4\n", "v5\n"] {
+        write(&da, "notes.md", v);
+        a.notice([f.clone()]);
+        a.sync()?;
+    }
+    // Re-sign heads 1..=5 with snapshots 1, 2, 3 aged > 24h and 4, 5 fresh.
+    let h1 = backdate_head(1, 96, None)?;
+    let h2 = backdate_head(2, 72, Some(&h1))?;
+    let h3 = backdate_head(3, 48, Some(&h2))?;
+    let heads = w.coord.since(0)?;
+    let h4 = Head::next_in(&w.keys["a"], Some(&h3), &heads[3].snapshot, heads[3].devices, 0);
+    let h5 = Head::next_in(&w.keys["a"], Some(&h4), &heads[4].snapshot, heads[4].devices, 0);
+    fs::write(
+        w.tmp.path().join(format!("coord/heads/{:020}.json", 4)),
+        serde_json::to_vec(&h4)?,
+    )?;
+    fs::write(
+        w.tmp.path().join(format!("coord/heads/{:020}.json", 5)),
+        serde_json::to_vec(&h5)?,
+    )?;
+    // Reload `a` fresh with updated heads (discarding old cached state/history).
+    _ = fs::remove_file(w.tmp.path().join("a.state.json"));
+    _ = fs::remove_file(w.tmp.path().join("a.state.heads.jsonl"));
+    let mut a = w.engine("a")?;
+    a.sync()?;
+    // Keep `b`'s synced pointer at head 1 (standing on h1's snapshot).
+    w.coord.set_synced(&w.public("b"), 1)?;
+
+    // First compact drops snapshots 2, 3, 4; forgets ONLY head 3 (>24h and not
+    // `b.synced + 1`). Head 2 (`b.synced + 1`) and head 4 (<24h) stay!
+    assert_eq!(a.compact(Duration::ZERO)?, 3);
+    assert_eq!(seqs(w.coord.as_ref())?, [1, 2, 4, 5]);
+
+    // Repeating compact immediately must still keep head 4 (recent) and head 2 (`b.synced + 1`).
+    assert_eq!(a.compact(Duration::ZERO)?, 0);
+    assert_eq!(seqs(w.coord.as_ref())?, [1, 2, 4, 5]);
+
+    // `b` wakes up, crosses the deleted head 3 gap cleanly, and lands on v5.
+    _ = fs::remove_file(w.tmp.path().join("b.state.json"));
+    _ = fs::remove_file(w.tmp.path().join("b.state.heads.jsonl"));
+    let mut b = w.engine("b")?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join(&f))?, "v5\n");
+    Ok(())
+}
+
+/// Regression for HIGH-1: live directory deletion (`notice(["dir"])`) expands
+/// into non-excluded children instead of emitting a coarse subtree delete, so
+/// excluded (`Folders.exclude`), ignored (`.omacloudignore`), and `.nosync`-held
+/// cloud descendants survive, replacing a dir containing excluded descendants
+/// with a file does not wipe them, and concurrent edits to one child don't drop
+/// sibling deletions.
+#[test]
+fn live_dir_delete_preserves_excluded_held_ignored_and_sibling_deletes() -> Result<()> {
+    // (a) `Folders.exclude` descendant survives `rm -rf` + `notice` and file-over-dir swap.
+    {
+        let w = World::new(&["a", "b"])?;
+        let (ha, hb) = (w.home("a"), w.home("b"));
+        write(&ha, "Documents/Sub/normal.txt", "normal\n");
+        write(&ha, "Documents/Sub/Private/secret.txt", "top secret\n");
+        let mut a = w.engine_home("a", &["Documents"], &[])?;
+        let mut b = w.engine_home("b", &["Documents"], &[])?;
+        a.sync()?;
+        b.sync()?;
+
+        // `a` excludes `Documents/Sub/Private`, then removes `Documents/Sub` live.
+        a.set_folders(
+            ["Documents".into()].into(),
+            BTreeSet::new(),
+            ["Documents/Sub/Private".into()].into(),
+            BTreeSet::new(),
+        );
+        a.sync()?;
+        fs::remove_dir_all(ha.join("Documents/Sub"))?;
+        a.notice([ha.join("Documents/Sub")]);
+        a.sync()?;
+        b.sync()?;
+        assert!(!hb.join("Documents/Sub/normal.txt").exists());
+        assert_eq!(
+            fs::read_to_string(hb.join("Documents/Sub/Private/secret.txt"))?,
+            "top secret\n"
+        );
+
+        // Replacing `Documents/Sub` with a regular file on `a` must not wipe the
+        // excluded cloud descendant either.
+        fs::write(ha.join("Documents/Sub"), "file over dir\n")?;
+        a.notice([ha.join("Documents/Sub")]);
+        a.sync()?;
+        b.sync()?;
+        assert_eq!(
+            fs::read_to_string(hb.join("Documents/Sub/Private/secret.txt"))?,
+            "top secret\n"
+        );
+    }
+
+    // (b) Machine-local ignore rule descendant survives `rm -rf dir` + `notice(["dir"])`.
+    {
+        let w = World::new(&["a", "b"])?;
+        let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+        let (da, db) = (w.dir("a"), w.dir("b"));
+        write(&da, "dir/gone.txt", "gone\n");
+        write(&da, "dir/nested/keep.log", "keep log\n");
+        a.sync()?;
+        b.sync()?;
+
+        a.set_ignore_rules(vec!["*.log".into()]);
+        fs::remove_dir_all(da.join("dir"))?;
+        a.notice(["dir".into()]);
+        a.sync()?;
+        b.sync()?;
+        assert!(!db.join("dir/gone.txt").exists());
+        assert_eq!(fs::read_to_string(db.join("dir/nested/keep.log"))?, "keep log\n");
+    }
+
+    // (c) `.nosync`-held subfolder survives `rm -rf dir` + `notice(["dir"])`.
+    {
+        let w = World::new(&["a", "b"])?;
+        let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+        let (da, db) = (w.dir("a"), w.dir("b"));
+        write(&da, "dir/gone.txt", "gone\n");
+        write(&da, "dir/held/secret.txt", "held secret\n");
+        a.sync()?;
+        b.sync()?;
+
+        write(&da, "dir/held/.nosync", "");
+        a.sync()?;
+        fs::remove_dir_all(da.join("dir"))?;
+        a.notice(["dir".into()]);
+        a.sync()?;
+        b.sync()?;
+        assert!(!db.join("dir/gone.txt").exists());
+        assert_eq!(fs::read_to_string(db.join("dir/held/secret.txt"))?, "held secret\n");
+    }
+
+    // (d) Concurrent remote edit to `dir/a.txt` while `a` deletes `dir` must
+    // keep `b`'s edit to `dir/a.txt` AND still push `a`'s deletion of `dir/b.txt`.
+    {
+        let w = World::new(&["a", "b"])?;
+        let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+        let (da, db) = (w.dir("a"), w.dir("b"));
+        write(&da, "dir/a.txt", "v1\n");
+        write(&da, "dir/b.txt", "bye\n");
+        a.sync()?;
+        b.sync()?;
+
+        write(&db, "dir/a.txt", "v2 from b\n");
+        b.notice(["dir/a.txt".into()]);
+        b.sync()?;
+
+        fs::remove_dir_all(da.join("dir"))?;
+        a.notice(["dir".into()]);
+        a.sync()?;
+        b.sync()?;
+
+        assert_eq!(fs::read_to_string(da.join("dir/a.txt"))?, "v2 from b\n");
+        assert_eq!(fs::read_to_string(db.join("dir/a.txt"))?, "v2 from b\n");
+        assert!(!da.join("dir/b.txt").exists());
+        assert!(!db.join("dir/b.txt").exists());
+    }
+    Ok(())
+}
+
+/// Regression for HIGH-3: a joining device enforces the signed `EpochRecord.head`
+/// floor in both `sync()` and `pull_settings_first()`, refusing empty heads,
+/// pre-rotation heads, and heads with stale epochs without advancing `known`.
+#[test]
+fn joining_device_refuses_heads_below_signed_epoch_floor() -> Result<()> {
+    struct SpoofedHeads {
+        inner: Arc<DirCoordinator>,
+        heads: Vec<Head>,
+    }
+
+    impl Coordinator for SpoofedHeads {
+        fn head(&self) -> Result<Option<Head>> {
+            Ok(self.heads.last().cloned())
+        }
+        fn since(&self, after: u64) -> Result<Vec<Head>> {
+            Ok(self.heads.iter().filter(|h| h.seq > after).cloned().collect())
+        }
+        fn append(&self, h: &Head) -> Result<bool> {
+            self.inner.append(h)
+        }
+        fn device_head(&self) -> Result<Option<omacloud_core::devices::DeviceEntry>> {
+            self.inner.device_head()
+        }
+        fn devices_since(&self, after: u64) -> Result<Vec<omacloud_core::devices::DeviceEntry>> {
+            self.inner.devices_since(after)
+        }
+        fn append_device(&self, e: &omacloud_core::devices::DeviceEntry) -> Result<bool> {
+            self.inner.append_device(e)
+        }
+        fn anchor(&self) -> Result<Option<omacloud_core::Anchor>> {
+            self.inner.anchor()
+        }
+        fn set_anchor(&self, a: &omacloud_core::Anchor) -> Result<bool> {
+            self.inner.set_anchor(a)
+        }
+        fn epochs(&self) -> Result<Vec<omacloud_core::epoch::EpochRecord>> {
+            self.inner.epochs()
+        }
+        fn append_epoch(&self, r: &omacloud_core::epoch::EpochRecord) -> Result<bool> {
+            self.inner.append_epoch(r)
+        }
+        fn grants(&self, d: &str) -> Result<Vec<omacloud_core::epoch::Grant>> {
+            self.inner.grants(d)
+        }
+        fn put_grant(&self, g: &omacloud_core::epoch::Grant) -> Result<()> {
+            self.inner.put_grant(g)
+        }
+        fn requests(&self) -> Result<Vec<JoinRequest>> {
+            self.inner.requests()
+        }
+        fn request(&self, r: &JoinRequest) -> Result<()> {
+            self.inner.request(r)
+        }
+        fn remove_request(&self, d: &str) -> Result<()> {
+            self.inner.remove_request(d)
+        }
+    }
+
+    let w = World::new(&["a", "b"])?;
+    let mut a = w.engine("a")?;
+    let da = w.dir("a");
+    let f = write(&da, "notes.md", "v1\n");
+    a.sync()?;
+    write(&da, "notes.md", "v2\n");
+    a.notice([f]);
+    a.sync()?;
+    let pre_heads = w.coord.since(0)?;
+    assert_eq!(pre_heads.len(), 2);
+    let rotated = a.rotate()?;
+    assert_eq!(rotated.epoch, 1);
+    let ep1 = w.coord.epoch_head()?.expect("epoch 1");
+    assert_eq!(ep1.head, 3);
+
+    let make_b = |name: &str, heads: Vec<Head>| -> Result<Engine> {
+        let dir = w.tmp.path().join(name);
+        fs::create_dir_all(&dir)?;
+        let coord: Arc<dyn Coordinator> = Arc::new(SpoofedHeads {
+            inner: Arc::clone(&w.coord),
+            heads,
+        });
+        Engine::new(w.setup("b", dir, None), coord)
+    };
+
+    // 1. Coordinator serves `None` (trying to make joining `b` sign a forked genesis).
+    let mut b_empty = make_b("b-empty", vec![])?;
+    assert_eq!(
+        b_empty.sync().unwrap_err().downcast_ref::<HeadError>(),
+        Some(&HeadError::Rollback { known: 3, served: None })
+    );
+    assert_eq!(
+        b_empty.pull_settings_first().unwrap_err().downcast_ref::<HeadError>(),
+        Some(&HeadError::Rollback { known: 3, served: None })
+    );
+    assert_eq!(b_empty.state().heads.known, None);
+
+    // 2. Coordinator serves stale epoch-0 head 2 (below EpochRecord.head == 3).
+    let mut b_stale = make_b("b-stale", pre_heads.clone())?;
+    assert_eq!(
+        b_stale.sync().unwrap_err().downcast_ref::<HeadError>(),
+        Some(&HeadError::Rollback {
+            known: 3,
+            served: Some(2)
+        })
+    );
+    assert_eq!(
+        b_stale.pull_settings_first().unwrap_err().downcast_ref::<HeadError>(),
+        Some(&HeadError::Rollback {
+            known: 3,
+            served: Some(2)
+        })
+    );
+    assert_eq!(b_stale.state().heads.known, None);
+
+    // 3. Coordinator serves a head at seq 3 still claiming epoch 0.
+    let h3_e0 = Head::next_in(&w.keys["a"], Some(&pre_heads[1]), &pre_heads[1].snapshot, 2, 0);
+    let mut b_old_epoch = make_b("b-old-epoch", vec![pre_heads[0].clone(), pre_heads[1].clone(), h3_e0])?;
+    assert_eq!(
+        b_old_epoch.sync().unwrap_err().downcast_ref::<HeadError>(),
+        Some(&HeadError::StaleEpoch { seq: 3 })
+    );
+    assert_eq!(
+        b_old_epoch
+            .pull_settings_first()
+            .unwrap_err()
+            .downcast_ref::<HeadError>(),
+        Some(&HeadError::StaleEpoch { seq: 3 })
+    );
+    assert_eq!(b_old_epoch.state().heads.known, None);
+
+    // Honest coordinator lets `b` sync cleanly on epoch 1.
+    let mut b_ok = w.engine("b")?;
+    b_ok.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join("notes.md"))?, "v2\n");
+    Ok(())
+}
+
+/// Regression for HIGH-4: concurrent conflicts on internal `.omacloud/{packages,
+/// secrets,choices}/*` files (e.g. two hosts sharing hostname `omarchy`) settle
+/// last-writer-wins without crashing with `ENOENT` or leaving conflict copies.
+#[test]
+fn omacloud_internal_files_conflict_resolves_without_enoent_or_conflict_copies() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+
+    let make_named = |key_id: &str, hostname: &str, tag: &str| -> Result<Engine> {
+        let dir = w.tmp.path().join(format!("{tag}-folder"));
+        let home = w.tmp.path().join(format!("{tag}-home"));
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&home)?;
+        let mut setup = w.setup(key_id, dir, Some(w.tmp.path().join(format!("{tag}.state.json"))));
+        setup.device = hostname.to_string();
+        setup.settings = Some(omacloud_core::SettingsSetup {
+            home,
+            manifest: omacloud_core::settings::Manifest::bundled(),
+            backups: w.tmp.path().join(format!("{tag}-backups")),
+            packages: w.tmp.path().join(format!("{tag}-packages")),
+            secrets: w.tmp.path().join(format!("{tag}-secrets")),
+            merged: w.tmp.path().join(format!("{tag}-merged")),
+            groups: Vec::new(),
+            defaults: None,
+        });
+        setup.choices = Some(w.tmp.path().join(format!("{tag}-choices")));
+        Engine::new(setup, w.coord.clone())
+    };
+
+    // Two distinct devices sharing default hostname `omarchy`.
+    let mut h1 = make_named("a", "omarchy", "h1")?;
+    let mut h2 = make_named("b", "omarchy", "h2")?;
+
+    // Case 1: `h1` pushes first with a NEWER mtime (`local_wins == false` on `h2` —
+    // previously crashed `pull` with `ENOENT` on `fs::rename(on_disk, ...)`).
+    h1.update_package_list("[repo]\nfrom-h1\n")?;
+    h1.put_secrets(b"sealed-from-h1")?;
+    h1.sync()?;
+
+    h2.update_package_list("[repo]\nfrom-h2-older\n")?;
+    h2.put_secrets(b"sealed-from-h2-older")?;
+    // Backdate h2's local files so remote (h1) wins.
+    set_mtime(&w.tmp.path().join("h2-packages"), "omarchy.txt", 120);
+    set_mtime(&w.tmp.path().join("h2-secrets"), "omarchy.sealed", 120);
+    let st = h2.sync()?;
+    assert_eq!(st.conflicts, 0);
+    assert_eq!(
+        fs::read_to_string(w.tmp.path().join("h2-packages/omarchy.txt"))?,
+        "[repo]\nfrom-h1\n"
+    );
+    assert_eq!(h2.secrets_of("omarchy")?, b"sealed-from-h1");
+    assert_eq!(h2.secrets_devices(), ["omarchy"]);
+
+    // Case 2: concurrent conflict where `h2` has a NEWER mtime (`local_wins == true` —
+    // previously polluted `packages/` and `secrets/` with `.sync-conflict-*` files).
+    h1.update_package_list("[repo]\nfrom-h1-v2\n")?;
+    h1.put_secrets(b"sealed-from-h1-v2")?;
+    set_mtime(&w.tmp.path().join("h1-packages"), "omarchy.txt", 60);
+    set_mtime(&w.tmp.path().join("h1-secrets"), "omarchy.sealed", 60);
+    h1.sync()?;
+
+    h2.update_package_list("[repo]\nfrom-h2-newer\n")?;
+    h2.put_secrets(b"sealed-from-h2-newer")?;
+    let st = h2.sync()?;
+    assert_eq!(st.conflicts, 0);
+    h1.sync()?;
+    assert_eq!(
+        fs::read_to_string(w.tmp.path().join("h1-packages/omarchy.txt"))?,
+        "[repo]\nfrom-h2-newer\n"
+    );
+    assert_eq!(h1.secrets_of("omarchy")?, b"sealed-from-h2-newer");
+    assert_eq!(h1.secrets_devices(), ["omarchy"]);
+    assert_eq!(h2.secrets_devices(), ["omarchy"]);
+
+    // Case 3: conflict on `.omacloud/choices/<device_key>.json` (e.g. restored state
+    // with `base = None` and older local choices) resolves cleanly without ENOENT.
+    h1.record_choices(&serde_json::json!({ "folders": { "Documents": "sync" } }))?;
+    h1.sync()?;
+    let mut h1_fresh = make_named("a", "omarchy", "h1-fresh")?;
+    h1_fresh.record_choices(&serde_json::json!({ "folders": { "Pictures": "sync" } }))?;
+    set_mtime(
+        &w.tmp.path().join("h1-fresh-choices"),
+        &format!("{}.json", w.public("a")),
+        120,
+    );
+    let st = h1_fresh.sync()?;
+    assert_eq!(st.conflicts, 0);
+    assert_eq!(
+        h1_fresh.choices()[&w.public("a")],
+        serde_json::json!({ "folders": { "Documents": "sync" } })
+    );
+
+    // Zero conflict copies anywhere in packages, secrets, choices, or synced folders.
+    for dir in [
+        "h1-packages",
+        "h2-packages",
+        "h1-secrets",
+        "h2-secrets",
+        "h1-fresh-choices",
+        "h1-folder",
+        "h2-folder",
+    ] {
+        let p = w.tmp.path().join(dir);
+        if p.is_dir() {
+            for e in fs::read_dir(&p)? {
+                let name = e?.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".sync-conflict-"),
+                    "unexpected conflict copy {name} in {dir}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Regression for HIGH-5: an aborted `rotate()` persists `pending_epoch` before
+/// `new_spec.init`, so retries resume into the existing epoch repository (both
+/// when `key` was saved and when interrupted before saving `key`), and an
+/// in-memory engine destroys the unused epoch repository on error.
+#[test]
+fn aborted_rotate_resumes_from_pending_epoch_without_wedging() -> Result<()> {
+    struct FailRotation {
+        inner: Arc<DirCoordinator>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl Coordinator for FailRotation {
+        fn head(&self) -> Result<Option<Head>> {
+            self.inner.head()
+        }
+        fn since(&self, after: u64) -> Result<Vec<Head>> {
+            self.inner.since(after)
+        }
+        fn append(&self, h: &Head) -> Result<bool> {
+            self.inner.append(h)
+        }
+        fn append_rotation(&self, head: &Head, record: &omacloud_core::epoch::EpochRecord) -> Result<bool> {
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("simulated crash before publishing rotation");
+            }
+            self.inner.append_rotation(head, record)
+        }
+        fn device_head(&self) -> Result<Option<omacloud_core::devices::DeviceEntry>> {
+            self.inner.device_head()
+        }
+        fn devices_since(&self, after: u64) -> Result<Vec<omacloud_core::devices::DeviceEntry>> {
+            self.inner.devices_since(after)
+        }
+        fn append_device(&self, e: &omacloud_core::devices::DeviceEntry) -> Result<bool> {
+            self.inner.append_device(e)
+        }
+        fn anchor(&self) -> Result<Option<omacloud_core::Anchor>> {
+            self.inner.anchor()
+        }
+        fn set_anchor(&self, a: &omacloud_core::Anchor) -> Result<bool> {
+            self.inner.set_anchor(a)
+        }
+        fn epochs(&self) -> Result<Vec<omacloud_core::epoch::EpochRecord>> {
+            self.inner.epochs()
+        }
+        fn append_epoch(&self, r: &omacloud_core::epoch::EpochRecord) -> Result<bool> {
+            self.inner.append_epoch(r)
+        }
+        fn grants(&self, d: &str) -> Result<Vec<omacloud_core::epoch::Grant>> {
+            self.inner.grants(d)
+        }
+        fn put_grant(&self, g: &omacloud_core::epoch::Grant) -> Result<()> {
+            self.inner.put_grant(g)
+        }
+        fn requests(&self) -> Result<Vec<JoinRequest>> {
+            self.inner.requests()
+        }
+        fn request(&self, r: &JoinRequest) -> Result<()> {
+            self.inner.request(r)
+        }
+        fn remove_request(&self, d: &str) -> Result<()> {
+            self.inner.remove_request(d)
+        }
+    }
+
+    let w = World::new(&["a", "b"])?;
+    let da = w.dir("a");
+    fs::create_dir_all(&da)?;
+    write(&da, "notes.md", "epoch 0\n");
+
+    let coord = Arc::new(FailRotation {
+        inner: Arc::clone(&w.coord),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let state_path = w.tmp.path().join("a.state.json");
+    let mut a = Engine::new(
+        w.setup("a", da.clone(), Some(state_path.clone())),
+        Arc::clone(&coord) as Arc<dyn Coordinator>,
+    )?;
+    a.sync()?;
+
+    // (a) Abort after `new_spec.init` + `copy_snapshots` populated `repo.e1`.
+    assert!(a.rotate().is_err());
+    assert!(Path::new(&w.repo.for_epoch(1).repository).join("config").is_file());
+    assert!(a.state().pending_epoch.is_some());
+    drop(a);
+
+    // Reload from `state.json` with a healthy coordinator: retries resume into
+    // `repo.e1` cleanly instead of failing in `init`.
+    coord.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut a = Engine::new(
+        w.setup("a", da.clone(), Some(state_path.clone())),
+        Arc::clone(&coord) as Arc<dyn Coordinator>,
+    )?;
+    let r1 = a.rotate()?;
+    assert_eq!(r1.epoch, 1);
+    assert!(a.state().pending_epoch.is_none());
+    let mut b = w.engine("b")?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(w.dir("b").join("notes.md"))?, "epoch 0\n");
+
+    // (b) Simulate crash right after `repo.e2.init(password)` BEFORE `key` was
+    // written to `state.json` (`pending_epoch.key == None`).
+    drop(a);
+    let mut st: omacloud_core::State = serde_json::from_slice(&fs::read(&state_path)?)?;
+    let pw2 = "crash-recovery-password-epoch-2".to_string();
+    _ = w.repo.for_epoch(2).init(&pw2)?;
+    st.pending_epoch = Some(omacloud_core::sync::PendingEpoch {
+        epoch: 2,
+        password: pw2,
+        key: None,
+    });
+    fs::write(&state_path, serde_json::to_vec_pretty(&st)?)?;
+    let mut a = w.engine("a")?;
+    let r2 = a.rotate()?;
+    assert_eq!(r2.epoch, 2);
+    assert!(a.state().pending_epoch.is_none());
+
+    // (c) In-memory engine (`state_path: None`) destroys unused `repo.e3` on
+    // failure before `append_rotation`, so a fresh engine can rotate to epoch 3.
+    coord.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut a_mem = Engine::new(
+        w.setup("a", da.clone(), None),
+        Arc::clone(&coord) as Arc<dyn Coordinator>,
+    )?;
+    assert!(a_mem.rotate().is_err());
+    assert!(!Path::new(&w.repo.for_epoch(3).repository).exists());
+    drop(a_mem);
+
+    coord.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut a_mem2 = Engine::new(w.setup("a", da, None), Arc::clone(&coord) as Arc<dyn Coordinator>)?;
+    assert_eq!(a_mem2.rotate()?.epoch, 3);
     Ok(())
 }

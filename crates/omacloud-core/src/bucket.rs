@@ -362,6 +362,10 @@ pub struct BucketCoordinator {
     heads_tail: Mutex<Option<(u64, BTreeSet<u64>)>>,
     /// The heads the last full listing found.
     heads_listed: Mutex<Option<BTreeSet<u64>>>,
+    /// `(changed_marker, head_seq)` from the last verified tail check or own
+    /// head append. While `changed` still matches, warm lookups can skip
+    /// `ListObjectsV2` and probe forward cheaply.
+    head_marker: Mutex<Option<(String, u64)>>,
     /// The change marker as last written here, until asked for.
     touched: Mutex<Option<String>>,
 }
@@ -381,6 +385,7 @@ impl BucketCoordinator {
             fresh: Mutex::new(HashSet::new()),
             heads_tail: Mutex::new(None),
             heads_listed: Mutex::new(None),
+            head_marker: Mutex::new(None),
             touched: Mutex::new(None),
         })
     }
@@ -432,7 +437,7 @@ impl BucketCoordinator {
             .write_new(key, serde_json::to_vec(value)?)
             .with_context(|| format!("writing {key}"))?;
         if written {
-            self.touch();
+            _ = self.touch(None);
         }
         Ok(written)
     }
@@ -449,29 +454,55 @@ impl BucketCoordinator {
 
     fn put<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         self.put_quietly(key, value)?;
-        self.touch();
+        _ = self.touch(None);
         Ok(())
     }
 
-    /// Something was written: rewrite `changed` so idle devices look. When
-    /// the latest head seq is known, carry `h=<seq>` as an untrusted lookup
-    /// hint so active peers avoid Class A `ListObjectsV2` calls on steady-state
-    /// syncs while still discovering tips past tidy gaps.
-    fn touch(&self) {
-        let head = self.last.lock().unwrap().get(HEADS).copied().filter(|&s| s > 0);
-        let mark = match head {
+    /// Something was written: rewrite `changed` so idle devices look. Only
+    /// head appends carry `h=<seq>` so non-head writes (`append_device`,
+    /// `put_grant`, etc.) never clobber `changed` with a stale cached head.
+    fn touch(&self, head: Option<u64>) -> Option<String> {
+        let mark = match head.filter(|&s| s > 0) {
             Some(seq) => format!("{} h={seq}", hex::encode(rand::random::<[u8; 16]>())).into_bytes(),
             None => nonce(),
         };
         match self.store.write(CHANGED, mark.clone()) {
-            Ok(()) => *self.touched.lock().unwrap() = String::from_utf8(mark).ok(),
-            Err(e) => log::warn!("marking a change: {e}"),
+            Ok(()) => {
+                let s = String::from_utf8(mark).ok();
+                *self.touched.lock().unwrap() = s.clone();
+                s
+            }
+            Err(e) => {
+                log::warn!("marking a change: {e}");
+                None
+            }
         }
     }
 
-    fn head_hint_from_changed(&self) -> Option<u64> {
-        let marker = self.marker().ok().flatten()?;
-        parse_head_hint(&marker)
+    fn bump_last(&self, kind: &'static str, seq: u64) {
+        let mut guard = self.last.lock().unwrap();
+        let entry = guard.entry(kind).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+
+    fn invalidate_head_caches(&self) {
+        *self.heads_tail.lock().unwrap() = None;
+        *self.heads_listed.lock().unwrap() = None;
+        *self.head_marker.lock().unwrap() = None;
+    }
+
+    fn record_head_marker(&self, marker: Option<&str>, seq: u64) {
+        if let Some(m) = marker.filter(|m| !m.is_empty()) {
+            *self.head_marker.lock().unwrap() = Some((m.to_string(), seq));
+        }
+    }
+
+    /// Highest existing head seq strictly greater than `seq`, if any.
+    fn highest_head_after(&self, seq: u64) -> Result<Option<u64>> {
+        let seqs = self.listing_after(HEADS, Some(seq))?;
+        Ok(seqs.last().copied().filter(|&last| last > seq))
     }
 
     /// Walk forward from `start` via cheap Class B `HEAD` probes while
@@ -530,37 +561,63 @@ impl BucketCoordinator {
     /// contiguous (tidying can delete thinned heads above a sleeping device's
     /// last seen seq).
     ///
-    /// On warm syncs (`known = Some(s)`), checks the `h=<seq>` hint carried in
-    /// `changed` first so steady-state syncs use cheap Class B `GET`/`HEAD`
-    /// instead of Class A `ListObjectsV2` (12.5x cheaper on R2), falling back
-    /// to S3 `start_after` (or Dropbox `list`) if `changed` lacks a valid hint.
-    /// On cold start (`known = None`), runs a single `start_after` tail list
-    /// from `changed`/`synced/` so stray entries far ahead are still caught.
+    /// On warm syncs (`known = Some(s)`), skips `ListObjectsV2` only when
+    /// `changed` still equals the marker from our last verified tail check
+    /// (zero Class A calls in steady state). Whenever `changed` moved (even if
+    /// `h=<hint> <= s` or after `probe_forward` stops on a hint), verifies the
+    /// tail via `listing_after` so a stale hint never hides heads past a tidy gap.
     fn last_head_seq(&self, known: Option<u64>) -> Result<u64> {
+        // Read `changed` BEFORE listing/probing so caching `(marker, seq)` is
+        // linearizable: any write landing during verification moves `changed`
+        // and forces a fresh tail check next time.
+        let marker = self.marker().ok().flatten();
+        let hint = marker.as_deref().and_then(parse_head_hint);
+
         if let Some(s) = known {
-            if let Some(hint) = self.head_hint_from_changed() {
-                if hint <= s {
-                    return self.probe_forward(HEADS, s);
-                }
-                match self.store.stat(&Self::key(HEADS, hint)) {
-                    Ok(_) => return self.probe_forward(HEADS, hint),
-                    Err(e) if e.kind == StorageErrorKind::NotFound => {}
-                    Err(e) => return Err(e).context("checking changed head hint"),
-                }
+            let marker_unchanged = marker.as_deref().is_some_and(|m| {
+                !m.is_empty()
+                    && self
+                        .head_marker
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|(cm, cs)| cm == m && *cs == s)
+            });
+            if marker_unchanged {
+                return self.probe_forward(HEADS, s);
             }
+
             if self.supports_start_after() {
+                if let Some(hint) = hint.filter(|&h| h > s.saturating_add(1)) {
+                    match self.store.stat(&Self::key(HEADS, hint)) {
+                        Ok(_) => {
+                            let probed = self.probe_forward(HEADS, hint)?;
+                            let tail = self.listing_after(HEADS, Some(probed))?;
+                            let last = tail.last().copied().filter(|&l| l > probed).unwrap_or(probed);
+                            if !tail.is_empty() {
+                                *self.heads_tail.lock().unwrap() = Some((probed, tail));
+                            }
+                            self.record_head_marker(marker.as_deref(), last);
+                            return Ok(last);
+                        }
+                        Err(e) if e.kind == StorageErrorKind::NotFound => {}
+                        Err(e) => return Err(e).context("checking changed head hint"),
+                    }
+                }
                 let tail = self.listing_after(HEADS, Some(s))?;
-                let last = tail.last().copied().unwrap_or(s);
+                let last = tail.last().copied().filter(|&l| l > s).unwrap_or(s);
                 *self.heads_tail.lock().unwrap() = Some((s, tail));
+                self.record_head_marker(marker.as_deref(), last);
                 return Ok(last);
             }
             let seqs = self.listing(HEADS)?;
             let last = seqs.last().copied().unwrap_or(0);
             *self.heads_listed.lock().unwrap() = Some(seqs);
+            self.record_head_marker(marker.as_deref(), last);
             return Ok(last);
         }
         if self.supports_start_after() {
-            let hint = self.head_hint_from_changed().or_else(|| {
+            let hint = hint.or_else(|| {
                 self.synced()
                     .ok()
                     .and_then(|m| m.values().copied().max())
@@ -568,12 +625,16 @@ impl BucketCoordinator {
             });
             if let Some(hint) = hint {
                 let tail = self.listing_after(HEADS, Some(hint))?;
-                if let Some(&last) = tail.last() {
+                if let Some(&last) = tail.last().filter(|&&l| l > hint) {
                     *self.heads_tail.lock().unwrap() = Some((hint, tail));
+                    self.record_head_marker(marker.as_deref(), last);
                     return Ok(last);
                 }
                 match self.store.stat(&Self::key(HEADS, hint)) {
-                    Ok(_) => return Ok(hint),
+                    Ok(_) => {
+                        self.record_head_marker(marker.as_deref(), hint);
+                        return Ok(hint);
+                    }
                     Err(e) if e.kind == StorageErrorKind::NotFound => {}
                     Err(e) => return Err(e).context("checking synced head"),
                 }
@@ -582,6 +643,7 @@ impl BucketCoordinator {
         let seqs = self.listing(HEADS)?;
         let last = seqs.last().copied().unwrap_or(0);
         *self.heads_listed.lock().unwrap() = Some(seqs);
+        self.record_head_marker(marker.as_deref(), last);
         Ok(last)
     }
 
@@ -711,7 +773,7 @@ impl BucketCoordinator {
 
     fn append_seq<T: Serialize>(&self, kind: &'static str, seq: u64, value: &T) -> Result<bool> {
         // the next after the last seen needs no look: a create-only write
-        // refuses a position that's taken
+        // refuses a position that's taken (non-HEADS logs never delete entries)
         let known = self.last.lock().unwrap().get(kind).copied();
         if known.and_then(|k| k.checked_add(1)) != Some(seq) && self.last_seq(kind)?.checked_add(1) != Some(seq) {
             return Ok(false);
@@ -721,20 +783,57 @@ impl BucketCoordinator {
             .write_new(&key, serde_json::to_vec(value)?)
             .with_context(|| format!("writing {key}"))?;
         if ok {
-            {
-                let mut guard = self.last.lock().unwrap();
-                let entry = guard.entry(kind).or_insert(0);
-                if seq > *entry {
-                    *entry = seq;
-                }
-            }
-            if kind == HEADS {
-                *self.heads_tail.lock().unwrap() = None;
-                *self.heads_listed.lock().unwrap() = None;
-            }
-            self.touch();
+            self.bump_last(kind, seq);
+            _ = self.touch(None);
         }
         Ok(ok)
+    }
+
+    fn append_head(&self, head: &Head) -> Result<bool> {
+        let seq = head.seq;
+        let known = self.last.lock().unwrap().get(HEADS).copied();
+        if known.and_then(|k| k.checked_add(1)) != Some(seq) && self.last_seq(HEADS)?.checked_add(1) != Some(seq) {
+            return Ok(false);
+        }
+        // Heads can be deleted by `forget_heads`: refuse before writing if any
+        // higher head already exists so we never land in a compacted slot.
+        if let Some(higher) = self.highest_head_after(seq)? {
+            self.bump_last(HEADS, higher);
+            self.invalidate_head_caches();
+            return Ok(false);
+        }
+        let key = Self::key(HEADS, seq);
+        let ok = self
+            .write_new(&key, serde_json::to_vec(head)?)
+            .with_context(|| format!("writing {key}"))?;
+        if !ok {
+            return Ok(false);
+        }
+        // Re-check after `write_new` in case another peer pushed past `seq` and
+        // compacted `seq` while our write was in flight.
+        if let Some(higher) = self.highest_head_after(seq)? {
+            let linked = seq
+                .checked_add(1)
+                .map(|next_seq| self.get::<Head>(&Self::key(HEADS, next_seq)))
+                .transpose()?
+                .flatten()
+                .is_some_and(|next| next.prev == head.hash());
+            self.bump_last(HEADS, higher);
+            self.invalidate_head_caches();
+            if linked {
+                return Ok(true);
+            }
+            if let Err(e) = self.store.delete(&key) {
+                log::warn!("removing raced head {seq}: {e}");
+            }
+            return Ok(false);
+        }
+        self.bump_last(HEADS, seq);
+        self.invalidate_head_caches();
+        if let Some(mark) = self.touch(Some(seq)) {
+            *self.head_marker.lock().unwrap() = Some((mark, seq));
+        }
+        Ok(true)
     }
 }
 
@@ -809,11 +908,10 @@ impl Coordinator for BucketCoordinator {
         self.heads_after(after)
     }
     fn append(&self, head: &Head) -> Result<bool> {
-        self.append_seq(HEADS, head.seq, head)
+        self.append_head(head)
     }
     fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
-        *self.heads_tail.lock().unwrap() = None;
-        *self.heads_listed.lock().unwrap() = None;
+        self.invalidate_head_caches();
         in_parallel(seqs, |&seq| {
             self.store
                 .delete(&Self::key(HEADS, seq))
@@ -863,10 +961,17 @@ impl Coordinator for BucketCoordinator {
         self.put(&format!("requests/{}.json", req.device), req)
     }
     fn latest_key_record(&self) -> Result<Option<crate::bucket_key::KeyRecord>> {
-        self.latest("keys")
+        match self.last_seq("keys")? {
+            0 => Ok(None),
+            seq => self.key_record(seq),
+        }
     }
     fn key_record(&self, seq: u64) -> Result<Option<crate::bucket_key::KeyRecord>> {
-        self.get(&Self::key("keys", seq))
+        let rec: Option<crate::bucket_key::KeyRecord> = self.get(&Self::key("keys", seq))?;
+        if let Some(r) = rec.as_ref().filter(|r| r.seq != seq) {
+            bail!("keys {seq} holds key record {}", r.seq);
+        }
+        Ok(rec)
     }
     fn append_key_record(&self, record: &crate::bucket_key::KeyRecord) -> Result<bool> {
         self.append_seq("keys", record.seq, record)
@@ -881,7 +986,7 @@ impl Coordinator for BucketCoordinator {
         self.store
             .delete(&format!("requests/{device}.json"))
             .context("removing a join request")?;
-        self.touch();
+        _ = self.touch(None);
         Ok(())
     }
     fn set_synced(&self, device: &str, seq: u64) -> Result<()> {

@@ -351,7 +351,23 @@ impl Coordinator for DirCoordinator {
         self.after("heads", after)
     }
     fn append(&self, head: &Head) -> Result<bool> {
-        self.append_seq("heads", head.seq, head)
+        if !self.append_seq("heads", head.seq, head)? {
+            return Ok(false);
+        }
+        // Guard against a race where another peer pushed past head.seq and
+        // compacted head.seq between our seqs() check and create().
+        if self.seqs("heads")?.last().is_some_and(|&last| last > head.seq) {
+            let linked = head
+                .seq
+                .checked_add(1)
+                .and_then(|next_seq| Self::read::<Head>(&self.path("heads", next_seq)).ok())
+                .is_some_and(|next| next.prev == head.hash());
+            if !linked {
+                _ = fs::remove_file(self.path("heads", head.seq));
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     fn forget_heads(&self, seqs: &[u64]) -> Result<()> {
         for &seq in seqs {
@@ -481,8 +497,45 @@ impl HeadTracker {
     ///
     /// As [`Self::advance`].
     pub fn catch_up(&mut self, coord: &dyn Coordinator, devices: &DeviceChain) -> Result<Vec<Head>> {
+        self.catch_up_at(coord, devices, None)
+    }
+
+    /// Like [`Self::catch_up`], enforcing the signed epoch floor `(epoch, head)`
+    /// whenever `min_head > 0`: the coordinator must serve a head with
+    /// `seq >= min_head` and `epoch >= min_epoch`, or an error is returned
+    /// without advancing `self.known`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advance`].
+    pub fn catch_up_at(
+        &mut self,
+        coord: &dyn Coordinator,
+        devices: &DeviceChain,
+        floor: Option<(u64, u64)>,
+    ) -> Result<Vec<Head>> {
+        let check_floor = |head: Option<&Head>| -> Result<()> {
+            let Some((min_epoch, min_head)) = floor.filter(|&(_, h)| h > 0) else {
+                return Ok(());
+            };
+            match head {
+                None => Err(HeadError::Rollback {
+                    known: min_head,
+                    served: None,
+                }
+                .into()),
+                Some(h) if h.seq < min_head => Err(HeadError::Rollback {
+                    known: min_head,
+                    served: Some(h.seq),
+                }
+                .into()),
+                Some(h) if h.epoch < min_epoch => Err(HeadError::StaleEpoch { seq: h.seq }.into()),
+                Some(_) => Ok(()),
+            }
+        };
         let known_seq = self.known.as_ref().map_or(0, |k| k.seq);
         let served = coord.head()?;
+        check_floor(served.as_ref())?;
         match (&self.known, &served) {
             (Some(k), None) => {
                 return Err(HeadError::Rollback {
@@ -523,6 +576,7 @@ impl HeadTracker {
             }
             .into());
         }
+        check_floor(last)?;
         // When a current member signed the tip, allow gaps left by tidying
         // while still verifying every contiguous hash link, signature, and
         // monotonic device/epoch progression (docs/design.md, Coordination).
@@ -1105,5 +1159,57 @@ mod tests {
             check_chain(Some(&heads[3]), &broken_start, &devices, true),
             Err(HeadError::Broken { seq: 5, after: 4 })
         );
+    }
+
+    #[test]
+    fn catch_up_at_enforces_epoch_head_floor_without_mutating_known() {
+        let (a, b) = (key(), key());
+        let devices = chain(&a, &b);
+        let h1 = Head::next_in(&a, None, "s1", 2, 0);
+        let h2 = Head::next_in(&a, Some(&h1), "s2", 2, 0);
+        let h3_e0 = Head::next_in(&a, Some(&h2), "s3-old", 2, 0);
+        let h3_e1 = Head::next_in(&a, Some(&h2), "s3-new", 2, 1);
+        let evil = Evil::default();
+
+        // Empty history violates epoch 1 floor at head 3.
+        let mut t = HeadTracker::default();
+        assert_eq!(
+            t.catch_up_at(&evil, &devices, Some((1, 3)))
+                .unwrap_err()
+                .downcast::<HeadError>()
+                .unwrap(),
+            HeadError::Rollback { known: 3, served: None }
+        );
+        assert_eq!(t.known, None);
+
+        // Stale epoch-0 head below floor seq 3 is refused as Rollback.
+        *evil.0.lock().unwrap() = vec![h1.clone(), h2.clone()];
+        assert_eq!(
+            t.catch_up_at(&evil, &devices, Some((1, 3)))
+                .unwrap_err()
+                .downcast::<HeadError>()
+                .unwrap(),
+            HeadError::Rollback {
+                known: 3,
+                served: Some(2)
+            }
+        );
+        assert_eq!(t.known, None);
+
+        // Head at seq 3 still claiming epoch 0 is refused as StaleEpoch.
+        *evil.0.lock().unwrap() = vec![h1.clone(), h2.clone(), h3_e0];
+        assert_eq!(
+            t.catch_up_at(&evil, &devices, Some((1, 3)))
+                .unwrap_err()
+                .downcast::<HeadError>()
+                .unwrap(),
+            HeadError::StaleEpoch { seq: 3 }
+        );
+        assert_eq!(t.known, None);
+
+        // Head at seq 3 in epoch 1 satisfies the floor and advances known.
+        *evil.0.lock().unwrap() = vec![h1, h2, h3_e1.clone()];
+        assert!(t.catch_up_at(&evil, &devices, Some((1, 3))).unwrap().is_empty());
+        assert_eq!(t.known, Some(h3_e1));
     }
 }

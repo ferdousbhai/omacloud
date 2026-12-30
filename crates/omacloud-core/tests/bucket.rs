@@ -720,3 +720,143 @@ fn fresh_head_lookup_starts_after_synced_and_falls_back_if_stale() -> Result<()>
     assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(5));
     Ok(())
 }
+
+/// Regression for CRIT-1: `BucketCoordinator` refuses writing into a compacted
+/// head slot when higher heads exist, does not let non-head writes clobber
+/// `changed` with stale `h=` hints, and verifies the tail whenever `changed`
+/// moved (even if `hint <= known` or `probe_forward` hits a tidy gap).
+#[test]
+fn bucket_cas_survives_compacted_slots_and_stale_changed_hints() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let t = tmp.path();
+    let repo = repo_in(t);
+    let s3 = FakeS3::start()?;
+    let (ka, kb, kc) = (key(), key(), key());
+
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let mut b = engine(s3.coordinator()?, &created.root, "b", &kb, &repo, &t.join("B"))?;
+
+    let push = |e: &mut Engine, dir: &str, name: &str, body: &str| -> Result<()> {
+        fs::write(t.join(format!("{dir}/{name}")), body)?;
+        e.notice([name.into()]);
+        e.sync().map(drop)
+    };
+    push(&mut a, "A", "f.txt", "1\n")?;
+    push(&mut a, "A", "f.txt", "2\n")?;
+    b.sync()?;
+
+    // Warm coordinators standing at head 2 before Peer B pushes ahead and compacts gaps.
+    let warm_push = s3.coordinator()?;
+    let h2 = warm_push.head()?.expect("head 2");
+    assert_eq!(h2.seq, 2);
+    let warm_stale_le = s3.coordinator()?;
+    assert_eq!(warm_stale_le.head()?.map(|h| h.seq), Some(2));
+    let warm_stale_gt = s3.coordinator()?;
+    assert_eq!(warm_stale_gt.head()?.map(|h| h.seq), Some(2));
+
+    // Peer B pushes heads 3, 4, 5, 6 and compacts intermediate heads 3 and 5.
+    for n in 3..=6 {
+        push(&mut b, "B", "f.txt", &format!("{n}\n"))?;
+    }
+    s3.coordinator()?.forget_heads(&[3, 5])?;
+    assert!(s3.get_raw("heads/00000000000000000003.json").is_none());
+    assert!(s3.get_raw("heads/00000000000000000005.json").is_none());
+
+    // (a) In-flight peer at head 2 trying to append forked head 3 into the
+    // deleted slot must be refused without writing heads/3 or overwriting changed.
+    let changed_before = s3.get_raw("changed");
+    let forked_h3 = Head::next_in(&ka, Some(&h2), &h2.snapshot, h2.devices, 0);
+    assert!(!warm_push.append(&forked_h3)?);
+    assert!(s3.get_raw("heads/00000000000000000003.json").is_none());
+    assert_eq!(s3.get_raw("changed"), changed_before);
+
+    // (b1) Non-head writes (join request + removal) from a stale coordinator
+    // must not stamp a stale `h=2` hint into `changed`.
+    account::request(warm_stale_le.as_ref(), &kc, "c")?;
+    let marker = String::from_utf8(s3.get_raw("changed").expect("changed"))?;
+    assert!(!marker.contains("h="), "non-head write stamped head hint: {marker}");
+    warm_stale_le.remove_request(&public_hex(&kc))?;
+    let marker = String::from_utf8(s3.get_raw("changed").expect("changed"))?;
+    assert!(!marker.contains("h="), "remove_request stamped head hint: {marker}");
+
+    // (b2) Even if an older client overwrites `changed` with a stale `h=2 <= s`
+    // hint across the deleted head 3 gap, `warm_stale_le` must list the tail and
+    // find head 6 (not stop at 2).
+    s3.put_raw("changed", b"0123456789abcdef0123456789abcdef h=2".to_vec());
+    assert_eq!(warm_stale_le.head()?.map(|h| h.seq), Some(6));
+
+    // (b3) Even if `changed` carries `h=4 > s` pointing to an existing head right
+    // before deleted head 5, `warm_stale_gt` must verify tail after `probe_forward`
+    // stops and find head 6 (not stop at 4).
+    s3.put_raw("changed", b"fedcba9876543210fedcba9876543210 h=4".to_vec());
+    assert_eq!(warm_stale_gt.head()?.map(|h| h.seq), Some(6));
+
+    // Peer A catches up and pushes head 7 cleanly with no HeadError::Broken.
+    push(&mut a, "A", "f.txt", "7\n")?;
+    b.sync()?;
+    assert_eq!(fs::read_to_string(t.join("B/f.txt"))?, "7\n");
+    assert_eq!(s3.coordinator()?.head()?.map(|h| h.seq), Some(7));
+    Ok(())
+}
+
+/// Regression for HIGH-2: a revoked device cannot forge a `KeyRecord` accepted
+/// by `open_bucket_key` or `key_change_since` (even before a new head pushes or
+/// when `heads.known == None`), and mismatched `keys/{seq}` record numbers are
+/// rejected by `BucketCoordinator` and `key_change_since`.
+#[test]
+fn revoked_device_cannot_hijack_bucket_key_or_spoof_key_seq() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let t = tmp.path();
+    let repo = repo_in(t);
+    let s3 = FakeS3::start()?;
+    let (ka, kb) = (key(), key());
+
+    let created = account::create(s3.coordinator()?.as_ref(), &repo, &ka, "a")?;
+    account::join_with_recovery(s3.coordinator()?.as_ref(), &created.recovery_code, &kb, "b")?;
+    let mut a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A"))?;
+    let mut b = engine(s3.coordinator()?, &created.root, "b", &kb, &repo, &t.join("B"))?;
+    fs::write(t.join("A/hello.txt"), "hi\n")?;
+    a.sync()?;
+    b.sync()?;
+
+    // Snapshot the pre-revocation chain (devices = 2) and revoke b WITHOUT
+    // pushing a new head (so `a`'s known head still has `devices == 2`).
+    let before = b.refresh_devices()?.clone();
+    let hijacked = Credentials::S3 {
+        access_key_id: "evil-id".into(),
+        secret_access_key: "evil-secret".into(),
+    };
+    let sealed_by_b = b.seal_bucket_key(&hijacked)?;
+    a.revoke(&public_hex(&kb))?;
+
+    // (a) `open_bucket_key` refuses a record signed by now-revoked `b`.
+    assert!(a.open_bucket_key(&sealed_by_b).is_err());
+
+    // (b) Revoked `b` appends KeyRecord seq 1 naming `devices = 2` (equal to
+    // `a`'s known head's `devices`). Neither `a` nor a fresh engine with
+    // `heads.known == None` may switch credentials on it.
+    let rogue1 = omacloud_core::bucket_key::KeyRecord::new(&kb, 1, &before, &hijacked)?;
+    assert!(s3.coordinator()?.append_key_record(&rogue1)?);
+    assert!(a.key_change_since(0).is_err());
+    let mut fresh_a = engine(s3.coordinator()?, &created.root, "a", &ka, &repo, &t.join("A2"))?;
+    assert!(fresh_a.key_change_since(0).is_err());
+
+    // (c) Once active member `a` publishes seq 2, walking past historical seq 1
+    // succeeds and switches to `a`'s legitimate credentials.
+    let legit = Credentials::S3 {
+        access_key_id: "legit-id".into(),
+        secret_access_key: "legit-secret".into(),
+    };
+    assert_eq!(a.change_bucket_key(&legit)?, 2);
+    assert_eq!(fresh_a.key_change_since(0)?, KeyChange::Switch(2, legit));
+
+    // (d) Placing a copy of seq 1 at keys/3 is refused by BucketCoordinator.
+    let rec1 = s3.get_raw("keys/00000000000000000001.json").expect("keys/1");
+    s3.put_raw("keys/00000000000000000003.json", rec1);
+    let coord = s3.coordinator()?;
+    assert!(coord.key_record(3).is_err());
+    assert!(coord.latest_key_record().is_err());
+    Ok(())
+}

@@ -236,6 +236,13 @@ impl EpochChain {
         self.records.last().map(|r| r.epoch)
     }
 
+    /// The `(epoch, head)` floor enforced by the latest rotation, if any
+    /// rotation has started (`head > 0`).
+    #[must_use]
+    pub fn head_floor(&self) -> Option<(u64, u64)> {
+        self.records.last().filter(|r| r.head > 0).map(|r| (r.epoch, r.head))
+    }
+
     /// Verify `rec` as the next record and append it.
     ///
     /// # Errors
@@ -245,6 +252,10 @@ impl EpochChain {
         let expected = self.current().map_or(0, |e| e + 1);
         let prev = self.records.last().map(EpochRecord::hash).unwrap_or_default();
         if rec.epoch != expected || rec.prev != prev {
+            return Err(EpochError::Broken { epoch: rec.epoch });
+        }
+        // Every rotation starts at a strictly later head than the epoch before it.
+        if self.records.last().is_some_and(|p| rec.head <= p.head) {
             return Err(EpochError::Broken { epoch: rec.epoch });
         }
         if !verify_sig(&rec.signer, &rec.sig, &rec.signed_bytes()) {
@@ -465,6 +476,19 @@ mod tests {
         chain.advance(&coord, &devices)?;
         assert_eq!(chain.current(), Some(1));
         assert_eq!(chain.records.len(), 2);
+        assert_eq!(chain.head_floor(), Some((1, 2)));
+
+        // Non-increasing or zero head on a later epoch record is refused.
+        let bad_zero = EpochRecord::next(&a, Some(&r1), 0, &devices, &s("two"), BTreeMap::new())?;
+        assert_eq!(
+            chain.clone().push(bad_zero, &devices),
+            Err(EpochError::Broken { epoch: 2 })
+        );
+        let bad_same = EpochRecord::next(&a, Some(&r1), 2, &devices, &s("two"), BTreeMap::new())?;
+        assert_eq!(
+            chain.clone().push(bad_same, &devices),
+            Err(EpochError::Broken { epoch: 2 })
+        );
         Ok(())
     }
 }

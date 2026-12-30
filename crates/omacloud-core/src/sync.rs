@@ -144,6 +144,10 @@ const TIDIER_OVERDUE: Duration = Duration::from_secs(72 * 3600);
 /// this are dropped on tidy/compact; younger ones stay in case a push is in flight.
 const ORPHAN_SNAPSHOT_GRACE: Duration = Duration::from_secs(24 * 3600);
 
+/// Heads younger than this are not deleted while any valid member still stands
+/// below them, matching `ORPHAN_SNAPSHOT_GRACE` and `keep_pack`.
+const HEAD_FORGET_GRACE: Duration = Duration::from_secs(24 * 3600);
+
 /// Orphaned heads (snapshot already gone, safe to drop) threshold at which
 /// any member cleans them from coordination even when it isn't the elected tidier.
 const OVERDUE_ORPHAN_HEADS: usize = 500;
@@ -290,6 +294,17 @@ pub struct Base {
     pub tree: String,
 }
 
+/// An epoch repository initialized (or about to be initialized) by an
+/// in-progress [`Engine::rotate`], persisted so retries resume into the same
+/// repository instead of wedging future rotations.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PendingEpoch {
+    pub epoch: u64,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<rustic_core::repofile::MasterKey>,
+}
+
 /// What a device persists between runs.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct State {
@@ -355,6 +370,15 @@ pub struct State {
     /// kept until `append_epoch` completes so a partial failure never loses the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rotation: Option<EpochRecord>,
+    /// An epoch repository initialized by an in-progress `rotate()` before its
+    /// head and `EpochRecord` landed, so retries resume instead of wedging `init`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_epoch: Option<PendingEpoch>,
+    /// Timestamps (Unix seconds) of recent (<24h) heads whose snapshots were
+    /// dropped early by `compact`, so repeated `compact` calls still observe
+    /// [`HEAD_FORGET_GRACE`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept_head_times: BTreeMap<u64, i64>,
 }
 
 /// What a bucket key change means for this device.
@@ -932,7 +956,7 @@ impl Engine {
     /// If it doesn't verify against the members this computer knows, or
     /// wasn't sealed to it.
     pub fn open_bucket_key(&self, record: &crate::bucket_key::KeyRecord) -> Result<crate::bucket_key::Credentials> {
-        record.verify(&self.state.devices)?;
+        record.verify_current(&self.state.devices)?;
         record.open(&self.signing)
     }
 
@@ -958,6 +982,11 @@ impl Engine {
                     .key_record(seq)?
                     .ok_or_else(|| anyhow!("bucket key record {seq} is missing"))?
             };
+            anyhow::ensure!(
+                rec.seq == seq,
+                "bucket key record {} is stored at position {seq}",
+                rec.seq
+            );
             rec.verify(&self.state.devices)?;
             anyhow::ensure!(
                 rec.devices >= prev_devices,
@@ -985,6 +1014,8 @@ impl Engine {
         if !record.keys.contains_key(&me) && !then.valid.contains_key(&me) && !then.revoked.contains_key(&me) {
             return Ok(KeyChange::CaughtUp(record.seq));
         }
+        // Never switch credentials on a record signed by an already-revoked device.
+        record.verify_current(&self.state.devices)?;
         Ok(KeyChange::Switch(record.seq, record.open(&self.signing)?))
     }
 
@@ -1902,10 +1933,21 @@ impl Engine {
     fn ensure_key(&mut self) -> Result<()> {
         self.state.epochs.advance(self.coord.as_ref(), &self.state.devices)?;
         let latest = self.state.epochs.current();
+        let cleared_pending = self
+            .state
+            .pending_epoch
+            .as_ref()
+            .is_some_and(|p| latest.is_some_and(|e| e >= p.epoch));
+        if cleared_pending {
+            self.state.pending_epoch = None;
+        }
         if latest.is_some()
             && let Some((epoch, _)) = &self.state.secret
             && Some(*epoch) == latest
         {
+            if cleared_pending {
+                self.save_state()?;
+            }
             return Ok(());
         }
         let (epoch, secret) = self
@@ -2004,73 +2046,163 @@ impl Engine {
         self.alone(Self::rotate_alone)
     }
 
+    /// Open or initialize `new_spec` for `epoch`, resuming any previously
+    /// persisted `pending_epoch` so an interrupted `rotate()` never wedges
+    /// future rotations.
+    fn prepare_rotation_repo(&mut self, new_spec: &RepoSpec, epoch: u64) -> Result<EpochSecret> {
+        if self.state.pending_epoch.as_ref().is_some_and(|p| p.epoch != epoch) {
+            self.state.pending_epoch = None;
+            self.save_state()?;
+        }
+        if let Some(pending) = self.state.pending_epoch.clone() {
+            let existing = match pending.key {
+                Some(key) if new_spec.open_ids(&key).is_ok() => {
+                    return Ok(EpochSecret {
+                        password: pending.password,
+                        key,
+                    });
+                }
+                None => open_epoch_with_password(new_spec, &pending.password).ok(),
+                Some(_) => None,
+            };
+            let key = match existing {
+                Some(key) => key,
+                None => new_spec
+                    .init(&pending.password)
+                    .context("creating the next epoch's repository")?,
+            };
+            self.state.pending_epoch = Some(PendingEpoch {
+                epoch,
+                password: pending.password.clone(),
+                key: Some(key.clone()),
+            });
+            self.save_state()?;
+            return Ok(EpochSecret {
+                password: pending.password,
+                key,
+            });
+        }
+        let password = random_secret();
+        self.state.pending_epoch = Some(PendingEpoch {
+            epoch,
+            password: password.clone(),
+            key: None,
+        });
+        self.save_state()?;
+        let key = new_spec
+            .init(&password)
+            .context("creating the next epoch's repository")?;
+        self.state.pending_epoch = Some(PendingEpoch {
+            epoch,
+            password: password.clone(),
+            key: Some(key.clone()),
+        });
+        self.save_state()?;
+        Ok(EpochSecret { password, key })
+    }
+
     fn rotate_alone(&mut self) -> Result<Rotated> {
         self.sync()?; // up to date, a member, holding the current key
         let (old_epoch, old_secret) = self.secret()?;
         let epoch = old_epoch + 1;
-        let base = &self.repo;
+        let base = self.repo.clone();
         let old_spec = base.for_epoch(old_epoch);
-        let password = random_secret();
         let new_spec = base.for_epoch(epoch);
-        let secret = EpochSecret {
-            key: new_spec
-                .init(&password)
-                .context("creating the next epoch's repository")?,
-            password,
-        };
+        let secret = self.prepare_rotation_repo(&new_spec, epoch)?;
 
         // copy, then claim the next head; if another device pushed in the
         // meantime, copy what it added and try again
         let mut map = BTreeMap::new();
-        let mut landed = None;
-        for _ in 0..MAX_ROUNDS {
-            self.state.devices.advance(self.coord.as_ref())?;
-            let head = self
-                .advance_heads()?
-                .context("nothing synced yet: there is nothing to rotate")?;
-            anyhow::ensure!(
-                head.epoch == old_epoch,
-                "another device rotated the key at the same time"
-            );
-            let src = old_spec.open(&old_secret.key)?;
-            // the versions still kept; older ones went with tidying
-            let kept: BTreeSet<String> = src.get_all_snapshots()?.iter().map(|s| snapshot_hex(&s.id)).collect();
-            let ids: Vec<String> = self
-                .verified_history()?
-                .iter()
-                .filter_map(|h| self.state.epochs.map(&h.snapshot, h.epoch, old_epoch))
-                .filter(|id| !map.contains_key(id) && kept.contains(id))
-                .collect();
-            map.extend(copy_snapshots(&src, &new_spec, &secret.key, &ids)?);
-            let current = self
-                .state
-                .epochs
-                .map(&head.snapshot, head.epoch, old_epoch)
-                .and_then(|id| map.get(&id).cloned())
-                .context("latest snapshot missing from the copy")?;
-            let next = Head::next_in(&self.signing, Some(&head), &current, self.state.devices.len(), epoch);
-            let record = EpochRecord::next(
-                &self.signing,
-                self.state.epochs.records.last(),
-                next.seq,
-                &self.state.devices,
-                &secret,
-                map.clone(),
-            )?;
-            // Persist the pending epoch record before writing the head so an interruption
-            // between `append(head)` and `append_epoch(record)` can recover on retry.
-            self.state.pending_rotation = Some(record.clone());
-            self.save_state()?;
-            if self.coord.append_rotation(&next, &record)? {
-                self.accept_own_head(&next)?;
+        let attempt = (|| -> Result<(u64, u64, EpochRecord)> {
+            for _ in 0..MAX_ROUNDS {
+                self.state.devices.advance(self.coord.as_ref())?;
+                let head = self
+                    .advance_heads()?
+                    .context("nothing synced yet: there is nothing to rotate")?;
+                anyhow::ensure!(
+                    head.epoch == old_epoch,
+                    "another device rotated the key at the same time"
+                );
+                let src = old_spec.open(&old_secret.key)?;
+                // the versions still kept; older ones went with tidying
+                let kept: BTreeSet<String> = src.get_all_snapshots()?.iter().map(|s| snapshot_hex(&s.id)).collect();
+                let ids: Vec<String> = self
+                    .verified_history()?
+                    .iter()
+                    .filter_map(|h| self.state.epochs.map(&h.snapshot, h.epoch, old_epoch))
+                    .filter(|id| !map.contains_key(id) && kept.contains(id))
+                    .collect();
+                map.extend(copy_snapshots(&src, &new_spec, &secret.key, &ids)?);
+                let current = self
+                    .state
+                    .epochs
+                    .map(&head.snapshot, head.epoch, old_epoch)
+                    .and_then(|id| map.get(&id).cloned())
+                    .context("latest snapshot missing from the copy")?;
+                let next = Head::next_in(&self.signing, Some(&head), &current, self.state.devices.len(), epoch);
+                let record = EpochRecord::next(
+                    &self.signing,
+                    self.state.epochs.records.last(),
+                    next.seq,
+                    &self.state.devices,
+                    &secret,
+                    map.clone(),
+                )?;
+                // Persist the pending epoch record before writing the head so an interruption
+                // between `append(head)` and `append_epoch(record)` can recover on retry.
+                self.state.pending_rotation = Some(record.clone());
+                self.save_state()?;
+                if self.coord.append_rotation(&next, &record)? {
+                    self.accept_own_head(&next)?;
+                    self.state.pending_rotation = None;
+                    self.state.pending_epoch = None;
+                    return Ok((head.seq, next.seq, record));
+                }
                 self.state.pending_rotation = None;
-                landed = Some((head.seq, next.seq, record));
-                break;
+                self.save_state()?;
             }
-            self.state.pending_rotation = None;
-        }
-        let (prev_seq, next_seq, record) =
-            landed.context("other computers kept pushing during key rotation; try again")?;
+            bail!("other computers kept pushing during key rotation; try again")
+        })();
+        let (prev_seq, next_seq, record) = match attempt {
+            Ok(landed) => landed,
+            Err(e) => {
+                let head_res = self.coord.head();
+                let epoch_res = self.coord.epoch_head();
+                let published = head_res
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|h| h.epoch >= epoch)
+                    || epoch_res
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|r| r.epoch >= epoch);
+                let confirmed_unpublished = head_res
+                    .as_ref()
+                    .is_ok_and(|h| h.as_ref().is_none_or(|h| h.epoch < epoch))
+                    && epoch_res
+                        .as_ref()
+                        .is_ok_and(|r| r.as_ref().is_none_or(|r| r.epoch < epoch));
+                if published {
+                    // `epoch` already landed on the coordinator: drop `pending_epoch`
+                    // without touching the live repository.
+                    self.state.pending_epoch = None;
+                    _ = self.save_state();
+                } else if confirmed_unpublished {
+                    self.state.pending_rotation = None;
+                    if self.state_path.is_none() {
+                        // Without persistent state a future retry can't resume, and we
+                        // confirmed `epoch` was not published, so remove the unused repo.
+                        _ = new_spec.destroy();
+                        self.state.pending_epoch = None;
+                    } else {
+                        _ = self.save_state();
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         self.state.epochs.push(record, &self.state.devices)?;
         if let Some(base) = self.state.base.as_mut()
@@ -3329,7 +3461,11 @@ impl Engine {
     /// fetched with the history.
     fn advance_heads(&mut self) -> Result<Option<Head>> {
         let before = self.state.heads.known.clone();
-        let fetched = self.state.heads.catch_up(self.coord.as_ref(), &self.state.devices)?;
+        let floor = self.state.epochs.head_floor();
+        let fetched = self
+            .state
+            .heads
+            .catch_up_at(self.coord.as_ref(), &self.state.devices, floor)?;
         self.keep_history(before.as_ref(), &fetched);
         Ok(self.state.heads.known.clone())
     }
@@ -3685,7 +3821,7 @@ impl Engine {
             // lets them go too, and clears a large orphan backlog left behind
             // by an older tidier before `forget_heads`
             let kept = snaps.iter().map(|s| snapshot_hex(&s.id)).collect();
-            let gone = self.heads_let_go(&self.history, &synced, &kept);
+            let gone = self.heads_let_go(&self.history, &synced, &kept, &snap_times, now);
             if gone.len() >= OVERDUE_ORPHAN_HEADS {
                 self.forget_heads_chunked(&gone);
             } else {
@@ -3714,7 +3850,30 @@ impl Engine {
             .filter(|s| !gone.contains(&s.id))
             .map(|s| snapshot_hex(&s.id))
             .collect();
-        let forgotten = self.heads_let_go(&self.history, &synced, &kept);
+        // Remember timestamps of recent (<24h) heads whose snapshots are being
+        // deleted early (e.g. `compact(Duration::ZERO)`) so repeat compacts
+        // still honor HEAD_FORGET_GRACE.
+        let grace_cutoff_sec = jiff::SignedDuration::try_from(HEAD_FORGET_GRACE)
+            .map(|d| (now - d).as_second())
+            .unwrap_or_else(|_| now.as_second());
+        let before_times = self.state.kept_head_times.clone();
+        self.state.kept_head_times.retain(|_, &mut ts| ts >= grace_cutoff_sec);
+        for h in &self.history {
+            if let Some(id) = self.snapshot_now(h)
+                && !kept.contains(&id)
+                && let Some(&t) = snap_times.get(&id)
+                && t.as_second() >= grace_cutoff_sec
+            {
+                _ = self.state.kept_head_times.insert(h.seq, t.as_second());
+            }
+        }
+        let forgotten = self.heads_let_go(&self.history, &synced, &kept, &snap_times, now);
+        for &seq in &forgotten {
+            _ = self.state.kept_head_times.remove(&seq);
+        }
+        if self.state.kept_head_times != before_times {
+            self.save_state()?;
+        }
         if !forgotten.is_empty() {
             self.forget_heads_chunked(&forgotten);
         }
@@ -3744,34 +3903,75 @@ impl Engine {
     /// before), or that nothing vouches for ([`Self::vouched_for`]).
     ///
     /// When the latest head is signed by a current member, waking devices can
-    /// cross tidy gaps (docs/design.md, Coordination), so any forgotten head
-    /// strictly below `latest` can go instead of accumulating behind dormant
-    /// devices. When the latest head was signed by a since-removed device,
-    /// keep everything at or above `min(synced)` until a current member pushes
-    /// next so active devices still verify a contiguous chain.
-    fn heads_let_go(&self, history: &[Head], synced: &BTreeMap<String, u64>, kept: &BTreeSet<String>) -> Vec<u64> {
+    /// cross tidy gaps (docs/design.md, Coordination), so heads below
+    /// `min(synced)` can go immediately and older ones above it go once past
+    /// [`HEAD_FORGET_GRACE`] — while always keeping every valid member's
+    /// `synced + 1` slot so an in-flight push cannot reuse a deleted head slot.
+    /// When a removed device signed the tip, keep everything at or above
+    /// `min(synced)` until a current member pushes next.
+    fn heads_let_go(
+        &self,
+        history: &[Head],
+        synced: &BTreeMap<String, u64>,
+        kept: &BTreeSet<String>,
+        snap_times: &BTreeMap<String, Timestamp>,
+        now: Timestamp,
+    ) -> Vec<u64> {
         let Some(tip) = history.last() else {
             return Vec::new();
         };
         let latest = tip.seq;
+        let members = self.state.devices.members().valid;
+        let min_synced = members
+            .keys()
+            .map(|d| synced.get(d).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0)
+            .min(latest);
         let tip_is_member = self.state.devices.is_valid_at(&tip.device, self.state.devices.len());
-        let floor = if tip_is_member {
-            latest
-        } else {
-            self.state
-                .devices
-                .members()
-                .valid
+        let floor = if tip_is_member { latest } else { min_synced };
+        let protected_next: BTreeSet<u64> = if tip_is_member {
+            members
                 .keys()
-                .map(|d| synced.get(d).copied().unwrap_or(0))
-                .min()
-                .unwrap_or(0)
-                .min(latest)
+                .map(|d| synced.get(d).copied().unwrap_or(0).saturating_add(1))
+                .collect()
+        } else {
+            BTreeSet::new()
         };
+        let grace_cutoff = jiff::SignedDuration::try_from(HEAD_FORGET_GRACE)
+            .map(|d| now - d)
+            .unwrap_or(now);
+        // Any head at or after the earliest <24h snapshot (ignoring wildly
+        // future-skewed clocks) is also <24h old, even if an earlier compact
+        // already deleted its snapshot from `snap_times`.
+        let max_clock = now + jiff::SignedDuration::from_mins(5);
+        let head_time = |h: &Head| -> Option<Timestamp> {
+            self.snapshot_now(h)
+                .and_then(|id| snap_times.get(&id).copied())
+                .or_else(|| {
+                    self.state
+                        .kept_head_times
+                        .get(&h.seq)
+                        .and_then(|&sec| Timestamp::from_second(sec).ok())
+                })
+        };
+        let recent_floor = history
+            .iter()
+            .find(|h| head_time(h).is_some_and(|t| t >= grace_cutoff && t <= max_clock))
+            .map_or(latest, |h| h.seq);
         let vouched: BTreeSet<u64> = self.vouched_for(history).iter().map(|h| h.seq).collect();
         history
             .iter()
             .filter(|h| h.seq < floor)
+            .filter(|h| {
+                if h.seq < min_synced {
+                    return true;
+                }
+                if protected_next.contains(&h.seq) || h.seq >= recent_floor {
+                    return false;
+                }
+                !head_time(h).is_some_and(|t| t >= grace_cutoff)
+            })
             .filter(|h| !vouched.contains(&h.seq) || self.snapshot_now(h).is_none_or(|id| !kept.contains(&id)))
             .map(|h| h.seq)
             .collect()
@@ -4314,6 +4514,19 @@ impl Engine {
         }
     }
 
+    fn has_excluded_descendant(&self, prefix: &Path, node: &CachedNode) -> bool {
+        let Some(children) = node.children() else {
+            return false;
+        };
+        for (name, child) in children {
+            let child_path = prefix.join(name);
+            if self.excluded(&child_path, child.is_dir()) || self.has_excluded_descendant(&child_path, child) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// What changed here since `base`, computed purely against `BaseTreeCache`
     /// without opening `repo`. Racy or rejoining files whose size and mtime
     /// matched `base` are returned in `unsure` for lazy content-blob verification.
@@ -4343,10 +4556,38 @@ impl Engine {
                 Err(e) => return Err(e).with_context(|| format!("stat {}", full.display())),
             };
             let Some(meta) = meta else {
-                let Some(is_dir) = cache.lookup(&path).map(CachedNode::is_dir) else {
+                let Some(base_node) = cache.lookup(&path) else {
                     continue;
                 };
-                if self.excluded(&path, is_dir) || self.is_folder_root(&path) {
+                if base_node.is_dir() {
+                    let settings_dir = is_internal_dir(&path);
+                    if !settings_dir && self.excluded(&path, true) {
+                        continue;
+                    }
+                    if let Some(children) = base_node.children()
+                        && !children.is_empty()
+                    {
+                        // Expand into non-excluded children so a directory delete
+                        // never wipes excluded/held/ignored cloud descendants and
+                        // concurrent remote edits to one child don't drop sibling deletes.
+                        if !self.is_folder_root(&path)
+                            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            queue.push(parent.to_path_buf());
+                        }
+                        for (name, child) in children {
+                            let child_path = path.join(name);
+                            let child_settings_dir = child.is_dir() && is_internal_dir(&child_path);
+                            if child_settings_dir || !self.excluded(&child_path, child.is_dir()) {
+                                queue.push(child_path);
+                            }
+                        }
+                        continue;
+                    }
+                    if settings_dir || self.is_folder_root(&path) {
+                        continue;
+                    }
+                } else if self.excluded(&path, false) || self.is_folder_root(&path) {
                     continue;
                 }
                 // the folder it was in may now be empty, and stays
@@ -4399,6 +4640,16 @@ impl Engine {
             }
             let name = path.file_name().ok_or_else(|| anyhow!("bad path"))?;
             let mtime = Timestamp::try_from(meta.modified()?)?;
+            if cache
+                .lookup(&path)
+                .is_some_and(|b| b.is_dir() && self.has_excluded_descendant(&path, b))
+            {
+                warn!(
+                    "{} has excluded cloud descendants; not replacing directory with a non-directory",
+                    path.display()
+                );
+                continue;
+            }
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&full)?;
                 let same = cache
@@ -4642,6 +4893,18 @@ impl Engine {
                     if same.contains(&path) {
                         _ = local.remove(&path);
                         self.adopt_metadata(&path, &r)?;
+                        continue;
+                    }
+                    if path.starts_with(".omacloud") {
+                        // Internal `.omacloud/{packages,secrets,choices}` files live in data
+                        // dirs, never as conflict copies in the synced folder: last-writer-wins.
+                        let local_wins = (l.meta.mtime, &self.device) > (r.meta.mtime, &snap.hostname);
+                        if local_wins {
+                            _ = self.state.racy.insert(path.clone());
+                        } else {
+                            _ = local.remove(&path);
+                            writes.push((path, r));
+                        }
                         continue;
                     }
                     stats.conflicts += 1;
@@ -5058,7 +5321,7 @@ impl Engine {
             _ = self.pending.insert(path.to_path_buf());
             return Ok(());
         }
-        if path.starts_with(MERGED) {
+        if path.starts_with(".omacloud") && !is_setting(path) {
             match fs::remove_file(&dest) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
                 _ => return Ok(()),
@@ -5116,7 +5379,7 @@ impl Engine {
     fn prepare_write(&mut self, path: &Path, node: &Node, created_dirs: &mut HashSet<PathBuf>) -> Result<()> {
         let dest = self.local(path).ok_or_else(|| anyhow!("settings sync is off"))?;
         let parent = dest.parent().ok_or_else(|| anyhow!("bad path"))?;
-        if is_setting(path) || path.starts_with(MERGED) {
+        if path.starts_with(".omacloud") {
             self.back_up(path)?;
             if !created_dirs.contains(parent) {
                 fs::create_dir_all(parent)?;
@@ -5516,6 +5779,21 @@ impl Engine {
             _ => Ok(()),
         }
     }
+}
+
+/// Open an already-initialized epoch repository with its password to recover
+/// the master key after an interruption during `rotate()`.
+fn open_epoch_with_password(spec: &RepoSpec, password: &str) -> Result<rustic_core::repofile::MasterKey> {
+    let mut options = spec.options.clone();
+    _ = options.remove("bandwidth");
+    if !spec.is_remote() {
+        _ = options.remove("connections");
+    }
+    let backend = crate::storage::open_backend(&spec.repository, &options)?;
+    let be = rustic_core::RepositoryBackends::new(backend, None);
+    let repo = rustic_core::Repository::new(&rustic_core::RepositoryOptions::default(), &be)?
+        .open(&rustic_core::Credentials::password(password))?;
+    Ok(repo.key())
 }
 
 /// Whether what's at `full`, `local` as found there, is `remote`.
@@ -6360,6 +6638,13 @@ fn files_under(repo: &Repo, tree: Option<TreeId>, dir: &Path) -> Result<BTreeSet
         _ = walk_tree_nodes(&read, sub, Path::new(""), &|_: &Path, _| false, &mut files)?;
     }
     Ok(files)
+}
+
+/// Whether a directory path is part of `.omacloud`'s internal settings/state tree.
+fn is_internal_dir(path: &Path) -> bool {
+    [SETTINGS, PACKAGES, SECRETS, MERGED, MACHINES, CHOICES]
+        .iter()
+        .any(|p| Path::new(p).starts_with(path) || path.starts_with(p))
 }
 
 /// A setting written into home (shared, or this computer's own), as

@@ -107,6 +107,22 @@ impl KeyRecord {
         Ok(())
     }
 
+    /// Check the record against the device chain and require its signer to
+    /// still be a valid member now, refusing records from revoked devices.
+    ///
+    /// # Errors
+    ///
+    /// If the signature doesn't check out or the signer was removed.
+    pub fn verify_current(&self, chain: &DeviceChain) -> Result<()> {
+        self.verify(chain)?;
+        ensure!(
+            chain.is_valid_at(&self.signer, chain.len()),
+            "bucket key record {} was signed by a device that has since been removed",
+            self.seq
+        );
+        Ok(())
+    }
+
     /// The key, opened with `key` (a member's device key or the root).
     ///
     /// # Errors
@@ -119,5 +135,51 @@ impl KeyRecord {
             .get(&public_hex(key))
             .context("the new bucket key wasn't sealed to this computer: it was removed before the change")?;
         open(key, sealed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::{Action, DeviceEntry, genesis};
+
+    fn key() -> SigningKey {
+        SigningKey::generate(&mut rand::rng())
+    }
+
+    #[test]
+    fn verify_current_rejects_revoked_signer_while_verify_accepts_history() -> Result<()> {
+        let (root, a, b) = (key(), key(), key());
+        let mut chain = DeviceChain::new(&public_hex(&root));
+        chain.push(genesis(&root, &a, "a")).unwrap();
+        chain
+            .push(DeviceEntry::next(
+                &a,
+                chain.last(),
+                Action::Add {
+                    device: public_hex(&b),
+                    name: "b".into(),
+                },
+            ))
+            .unwrap();
+        let creds = Credentials::S3 {
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+        };
+        let rec = KeyRecord::new(&b, 1, &chain, &creds)?;
+        rec.verify_current(&chain)?;
+
+        // After b is revoked, historical verify() still succeeds for chain
+        // walking, while verify_current() refuses switching to b's record.
+        chain
+            .push(DeviceEntry::next(
+                &a,
+                chain.last(),
+                Action::Revoke { device: public_hex(&b) },
+            ))
+            .unwrap();
+        rec.verify(&chain)?;
+        assert!(rec.verify_current(&chain).is_err());
+        Ok(())
     }
 }
