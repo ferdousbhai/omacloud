@@ -85,7 +85,7 @@ diff -r --no-dereference "$A" "$B"
 [ ! -e "$A/big.bin" ]
 # the code that opens the files in a browser names this bucket and its key,
 # and carries the repository's key in place of its password
-code=$(oc_tty a web-code | grep '^omacloud-web-')
+code=$(oc_tty a web code | grep '^omacloud-web-')
 python3 - "${code#omacloud-web-}" "$S3_BUCKET" "$S3_KEY" <<'PY'
 import base64, json, sys
 code, bucket, key = sys.argv[1:]
@@ -95,14 +95,14 @@ assert "password" not in said, said.keys()
 PY
 # a web link: the web code waits in the bucket, sealed, at an address that
 # needs no key, until the link is closed
-link=$(oc_tty a web-link --keep | grep -o '#link=.*')
+link=$(oc_tty a web link --keep | grep -o '#link=.*')
 waits=$(python3 -c 'import base64, sys; a = sys.argv[1].split(".")[1]; print(base64.urlsafe_b64decode(a + "=" * (-len(a) % 4)).decode())' "$link")
 curl -fsS -o "$work/sealed" "$waits"
 [ -s "$work/sealed" ]
 if grep -q "$S3_SECRET" "$work/sealed"; then
   echo "the bucket's secret left unsealed"; exit 1
 fi
-oc a web-link --close >/dev/null
+oc a web link --close >/dev/null
 # (Fetched in a function, with no output named on curl's own line: the plugin marketplace's scan of this
 # repository takes a download saved anywhere, /dev/null too, for one that a later command runs.)
 answers() { curl -fsS "$1"; }

@@ -154,7 +154,7 @@ const standing = (s: { status: string | null; plan?: string | null } | null) =>
 const wellOver = (bytes: number, quota: number) => bytes > quota * 3;
 const tooManyRequests = (requests: number, plan: string) => requests > (MAX_REQUESTS[plan] ?? MAX_REQUESTS.free);
 const gb = (bytes: number) => `${Number((bytes / 1e9).toFixed(1))} GB`;
-const UPGRADE = "`omacloud subscribe --plan 100gb` starts a 14-day free trial (100 GB + hosted remote MCP for $3.99/mo)";
+const UPGRADE = "`omacloud subscription plan 100gb` starts a 14-day free trial (100 GB + hosted remote MCP for $3.99/mo)";
 // said where the paying is done: what ends with the subscription
 const WITH_STORAGE_TRIAL =
 	"14 days free, then renews until you cancel. Includes encrypted storage and 24/7 hosted remote MCP for AI access to your files. If the subscription ends while storage holds more than the free 1 GB, it is deleted: before you end it, `omacloud export --to` copies everything to storage of your own.";
@@ -412,7 +412,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 			p.store.storage(id),
 			req.json().catch(() => ({})) as Promise<Record<string, unknown>>,
 		]);
-		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscribe`");
+		if (!active(subscriber)) return refuse(402, "not_subscribed", "there's no subscription to change: `omacloud subscription plan 100gb`");
 		const plan = sold(asked.plan) ? asked.plan : null;
 		const wantedInterval = asked.interval === undefined ? undefined : billingInterval(asked.interval);
 		if (!plan || wantedInterval === null || !p.buckets) return refuse(404, "no_plan", "there's no such plan");
@@ -458,7 +458,7 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	if (path === "/api/storage" && p.buckets) {
 		const [subscriber, kept] = await Promise.all([p.store.subscriber(id), p.store.storage(id)]);
 		const { plan, quota } = standing(subscriber);
-		if (plan === "free" && !p.addressKey) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscribe`");
+		if (plan === "free" && !p.addressKey) return refuse(402, "no_storage", "this needs a plan with storage: `omacloud subscription plan 100gb`");
 		if (req.method === "GET") {
 			// how full it is, for the computers to stop at the plan's size
 			// (they are trusted to: the key itself has no limit, but the

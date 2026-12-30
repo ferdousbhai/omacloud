@@ -228,8 +228,8 @@ export interface ResolveDeps {
 /**
  * Resolve any user-pasted Omacloud credential:
  * - 28-character recovery code (hosted Storage at Omacloud R2)
- * - Web link (`https://omacloud.computer/#link=...` from `omacloud web-link` / Open on a Phone)
- * - Web / MCP code (`omacloud-web-...` from `omacloud web-code` or `omacloud mcp code`)
+ * - Web link (`https://omacloud.computer/#link=...` from `omacloud web link` / Open on a Phone)
+ * - Web / MCP code (`omacloud-web-...` from `omacloud web code` or `omacloud mcp code`)
  * - Restic export snippet (`omacloud export`)
  */
 export async function resolveUserCredential(rawInput: string, deps: ResolveDeps): Promise<VaultCreds> {
@@ -249,7 +249,7 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 		const res = await fetcher(linkInfo.address, { cache: "no-store" });
 		if (res.status === 404 || res.status === 403) {
 			await cancelBody(res);
-			throw new RefusedError("That web link has expired or been closed. Make a fresh one with `omacloud web-link`.");
+			throw new RefusedError("That web link has expired or been closed. Make a fresh one with `omacloud web link`.");
 		}
 		if (!res.ok) {
 			await cancelBody(res);
@@ -273,14 +273,14 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 	const rec = recoveryCode(raw);
 	if (rec) {
 		if (!deps.paidApi) {
-			throw new RefusedError("Recovery code sign-in requires Storage at Omacloud. For own storage, paste `omacloud web-code` or `omacloud mcp code`.");
+			throw new RefusedError("Recovery code sign-in requires Storage at Omacloud. For own storage, paste `omacloud web code` or `omacloud mcp code`.");
 		}
 		const reader = await deps.createReader();
 		const rootHex = reader.recoveryRoot(rec);
 		const recRes = await paid(deps.paidApi, new Request(`${deps.paidApi.site}/api/recovery/${rootHex}`));
 		if (!recRes || recRes.status === 404) {
 			throw new RefusedError(
-				"No Storage at Omacloud account matches that recovery code. For Google Drive, Dropbox, or your own S3, use `omacloud web-code` or `omacloud mcp code`.",
+				"No Storage at Omacloud account matches that recovery code. For Google Drive, Dropbox, or your own S3, use `omacloud web code` or `omacloud mcp code`.",
 			);
 		}
 		if (!recRes.ok) throw new RefusedError(`Could not look up recovery record (${recRes.status}).`);
@@ -354,7 +354,7 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 	// 3. `omacloud-web-...` code or `omacloud export` restic snippet
 	const parsed = pasted(raw);
 	if (!parsed) {
-		throw new RefusedError("Paste a 28-character recovery code, `omacloud web-link`, `omacloud web-code`, or `omacloud mcp code`.");
+		throw new RefusedError("Paste a 28-character recovery code, `omacloud web link`, `omacloud web code`, or `omacloud mcp code`.");
 	}
 	return validateRemoteCreds(serializeAccount(parsed), deps.allowLoopback);
 }
@@ -484,9 +484,9 @@ export class RemoteVault {
 	writeStatus(nowSec = Math.floor(Date.now() / 1000)): string {
 		if (this.readOnly) return "read-only";
 		if (!this.storage.put) return `read-only (${this.storage.kind} has no remote inbox)`;
-		if (!this.creds.upload) return "read-only (connect with `omacloud mcp code` or `omacloud web-link` to enable remote writes)";
+		if (!this.creds.upload) return "read-only (connect with `omacloud mcp code` or `omacloud web link` to enable remote writes)";
 		if (this.creds.upload.until !== undefined && nowSec > this.creds.upload.until) {
-			return "write endorsement expired (reconnect with a fresh `omacloud mcp code` or `omacloud web-link`)";
+			return "write endorsement expired (reconnect with a fresh `omacloud mcp code` or `omacloud web link`)";
 		}
 		return "read-write (queued in encrypted storage inbox; synced when a computer wakes)";
 	}

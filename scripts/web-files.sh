@@ -65,7 +65,7 @@ export OMACLOUD_SECRET_ACCESS_KEY=secret-one
 at_home on_tty "$OMACLOUD" --config "$work/a.toml" init --no-settings --folders Notes,Photos,Work --provider s3 \
   --endpoint "$endpoint" --region us-east-1 --bucket files --access-key-id key-one --device a >/dev/null
 at_home "$OMACLOUD" --config "$work/a.toml" --styled sync >/dev/null 2>&1
-printed=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" web-code | grep '^omacloud-web-')
+printed=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" web code | grep '^omacloud-web-')
 exported=$(at_home on_tty "$OMACLOUD" --config "$work/a.toml" export | grep -v '^#')
 
 # the same files in Google Drive, set up with a token allowed already
@@ -86,7 +86,7 @@ in_drive() { HOME=$work/D XDG_CONFIG_HOME=$work/D/.config XDG_DATA_HOME=$work/D/
 in_drive on_tty "$OMACLOUD" --config "$work/d.toml" init --no-settings --folders Notes,Photos,Work --provider gdrive \
   --device d >/dev/null
 in_drive "$OMACLOUD" --config "$work/d.toml" --styled sync >/dev/null 2>&1
-drive_code=$(in_drive on_tty "$OMACLOUD" --config "$work/d.toml" web-code | grep '^omacloud-web-')
+drive_code=$(in_drive on_tty "$OMACLOUD" --config "$work/d.toml" web code | grep '^omacloud-web-')
 
 # a computer of the account, running: what the page uploads, it takes in
 # A daemon pauses on a low, discharging battery; the test must not depend on the laptop's.
@@ -99,7 +99,7 @@ pids+=($!)
 (cd "$work/site" && python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1) &
 pids+=($!)
 cat <<END
-Open http://127.0.0.1:$port and paste this, what \`omacloud web-code\` prints:
+Open http://127.0.0.1:$port and paste this, what \`omacloud web code\` prints:
 
 $printed
 
@@ -107,16 +107,16 @@ Or this, what \`omacloud export\` prints, which opens with the password:
 
 $exported
 
-The same files in Google Drive open, to read, with what \`omacloud web-code\` prints there:
+The same files in Google Drive open, to read, with what \`omacloud web code\` prints there:
 
 $drive_code
 
-Or follow a web link, what \`omacloud web-link\` shows (good for five minutes):
+Or follow a web link, what \`omacloud web link\` shows (good for five minutes):
 
 END
 # the link's command waits for Enter, so it keeps a terminal of its own going
 OMACLOUD_WEB_URL=http://127.0.0.1:$port/ at_home env SHELL=/bin/bash script -qefc \
-  "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" web-link)" /dev/null < <(sleep 290) | stdbuf -oL tr -d '\r' | grep --line-buffered '#link=' &
+  "$(printf '%q ' "$OMACLOUD" --config "$work/a.toml" web link)" /dev/null < <(sleep 290) | stdbuf -oL tr -d '\r' | grep --line-buffered '#link=' &
 pids+=($!)
 echo
 echo "(a throwaway account; Ctrl-C ends it)"

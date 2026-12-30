@@ -2469,7 +2469,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         let resume = button(&tr("Resume"), Some("suggested-action"));
         let ui2 = ui.clone();
         resume.connect_clicked(move |_| {
-            ui2.act(&["omacloud", "resume"], &tr("Resumed"));
+            ui2.act(&["omacloud", "sync", "resume"], &tr("Resumed"));
         });
         status.add_suffix(&resume);
     } else if daemon && !removed && !waiting_approval {
@@ -2483,7 +2483,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         pause.update_property(&[gtk::accessible::Property::Label(&tip)]);
         let ui2 = ui.clone();
         pause.connect_clicked(move |_| {
-            ui2.act(&["omacloud", "pause"], &tr("Paused"));
+            ui2.act(&["omacloud", "sync", "pause"], &tr("Paused"));
         });
         status.add_suffix(&pause);
     }
@@ -2648,7 +2648,7 @@ fn overview(ui: &Rc<Ui>, s: &Value, again: bool) -> gtk::ScrolledWindow {
         let inc = button(&tr("Include"), Some("flat"));
         let (ui2, sub2) = (ui.clone(), sub.clone());
         inc.connect_clicked(move |_| {
-            ui2.act(&["omacloud", "folders", "include", "--", &sub2], &tr("Included"));
+            ui2.act(&["omacloud", "choose", "--", &sub2, "sync"], &tr("Included"));
         });
         rw.add_suffix(&inc);
         excl_row.add_row(&rw.widget);
@@ -2903,7 +2903,7 @@ fn upgrade(ui: &Rc<Ui>) {
             return;
         }
         let ui = ui2.clone();
-        let mut args = vec!["omacloud", "subscribe", "--plan", plan];
+        let mut args = vec!["omacloud", "subscription", "plan", plan];
         if yearly_sw.is_active() {
             args.push("--yearly");
         }
@@ -2949,7 +2949,7 @@ fn upgrade_to_500gb(ui: &Rc<Ui>) {
         if id != "upgrade" {
             return;
         }
-        let mut args = vec!["omacloud", "subscribe", "--plan", "500gb"];
+        let mut args = vec!["omacloud", "subscription", "plan", "500gb"];
         if yearly_sw.is_active() {
             args.push("--yearly");
         }
@@ -3457,7 +3457,7 @@ fn show_web_link(ui: &Rc<Ui>) {
     }
     let ui2 = ui.clone();
     // it opens the account's files: printed only to a terminal
-    tty_then(&["omacloud", "web-link", "--keep"], Vec::new(), move |r| {
+    tty_then(&["omacloud", "web", "link", "--keep"], Vec::new(), move |r| {
         ui2.busy.web_link.set(false);
         let link = match r {
             Err(e) => return ui2.toast(&e.shown()),
@@ -3470,7 +3470,7 @@ fn show_web_link(ui: &Rc<Ui>) {
         };
         if !ui2.is_open() {
             if !link.is_empty() {
-                cli_then(&["omacloud", "web-link", "--close"], Vec::new(), |_| {});
+                cli_then(&["omacloud", "web", "link", "--close"], Vec::new(), |_| {});
             }
             return;
         }
@@ -3577,7 +3577,7 @@ fn show_web_link(ui: &Rc<Ui>) {
                 ui3.toast(&tr("Link copied: it works for five minutes"));
             } else {
                 // Done, or the dialog put away: the link closes with it, as it said
-                cli_then(&["omacloud", "web-link", "--close"], Vec::new(), |_| {});
+                cli_then(&["omacloud", "web", "link", "--close"], Vec::new(), |_| {});
             }
         });
         dialog.present(&ui2.window);
@@ -3670,8 +3670,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
             }
             let name = name2.clone();
             if want {
-                let verb = if state == "skipped" { "unskip" } else { "add" };
-                ui2.act(&["omacloud", "folders", verb, "--", &name], &tr("Syncing"));
+                ui2.act(&["omacloud", "choose", "--", &name, "sync"], &tr("Syncing"));
             } else {
                 let ui3 = ui2.clone();
                 let (sw_weak, resetting3) = (sw.downgrade(), resetting2.clone());
@@ -3692,10 +3691,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                 dialog.set_close_response("cancel");
                 dialog.connect_response(move |_, id| {
                     if id == "skip" {
-                        ui3.act(
-                            &["omacloud", "folders", "skip", "--", &name],
-                            &tr("Stopped syncing here"),
-                        );
+                        ui3.act(&["omacloud", "choose", "--", &name, "off"], &tr("Stopped syncing here"));
                     } else if id == "remove" {
                         if let Some(sw) = sw_weak.upgrade() {
                             resetting3.set(true);
@@ -3753,7 +3749,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
             let (name, path, ui2) = (text(&f["name"]), text(&f["path"]), ui.clone());
             let name2 = name.clone();
             let r = switch_row(&name, false, move |_| {
-                ui2.act(&["omacloud", "folders", "add", "--", &name2], &tr("Syncing"));
+                ui2.act(&["omacloud", "choose", "--", &name2, "sync"], &tr("Syncing"));
             });
             subtitle_with_size(ui, &r, &path, again);
             x.add_row(&r.widget);
@@ -3813,9 +3809,9 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
     let settings_on = s["settings"]["on"].as_bool().unwrap_or(false);
     let ui2 = ui.clone();
     let settings = switch_row(&tr("Omarchy settings"), settings_on, move |want| {
-        let verb = if want { "on" } else { "off" };
+        let choice = if want { "sync" } else { "off" };
         ui2.act(
-            &["omacloud", "settings", verb],
+            &["omacloud", "choose", "settings", choice],
             &if want {
                 tr("Omarchy settings sync")
             } else {
@@ -4190,9 +4186,9 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     let ui2 = ui.clone();
     let sw = switch_row(&tr("Sync settings on this device"), on, move |want| {
         if want {
-            ui2.act(&["omacloud", "settings", "on"], &tr("Settings sync is on"));
+            ui2.act(&["omacloud", "choose", "settings", "sync"], &tr("Settings sync is on"));
         } else {
-            ui2.act(&["omacloud", "settings", "off"], &tr("Settings sync is off"));
+            ui2.act(&["omacloud", "choose", "settings", "off"], &tr("Settings sync is off"));
         }
     });
     g.add(&sw.widget);
@@ -4697,7 +4693,7 @@ fn leave_dialog(ui: &Rc<Ui>, data: &Value) {
                     let (ui3, dialog3) = (ui2.clone(), dialog2.clone());
                     let path = format!("{}/{top}", std::env::var("HOME").unwrap_or_default());
                     cli_then(
-                        &["omacloud", "folders", "add", "--", &path],
+                        &["omacloud", "choose", "--", &path, "sync"],
                         Vec::new(),
                         move |r| match r {
                             Ok(_) => {
@@ -4819,13 +4815,13 @@ fn show_diff_dialog(ui: &Rc<Ui>, rel: &str, diff: &str) {
     dialog.present(&ui.window);
 }
 
-/// Show a persistent read-only browser code (`omacloud web-code`, used on Google Drive).
+/// Show a persistent read-only browser code (`omacloud web code`, used on Google Drive).
 fn show_web_code(ui: &Rc<Ui>) {
     if ui.busy.web_link.replace(true) {
         return;
     }
     let ui2 = ui.clone();
-    tty_then(&["omacloud", "web-code"], Vec::new(), move |r| {
+    tty_then(&["omacloud", "web", "code"], Vec::new(), move |r| {
         ui2.busy.web_link.set(false);
         if !ui2.is_open() {
             return;
@@ -5129,7 +5125,7 @@ fn show_exclude_subfolder(ui: &Rc<Ui>) {
         if sub.is_empty() {
             return;
         }
-        ui2.act(&["omacloud", "folders", "exclude", "--", &sub], &tr("Excluded"));
+        ui2.act(&["omacloud", "choose", "--", &sub, "off"], &tr("Excluded"));
     });
     dialog.present(&ui.window);
 }

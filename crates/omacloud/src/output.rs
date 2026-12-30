@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn clap_messages_flatten_to_one_line() {
         let rendered = "error: the following required arguments were not provided:\n  <NAME>\n\n\
-                        Usage: omacloud folders add <NAME>\n\nFor more information, try '--help'.\n";
+                        Usage: omacloud folders remove <NAME>\n\nFor more information, try '--help'.\n";
         assert_eq!(
             flatten_clap_message(rendered),
             "the following required arguments were not provided: <NAME>"

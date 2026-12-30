@@ -90,7 +90,7 @@ until_ok "a delete travels" test ! -e "$A/Pictures/cat"
 
 # a folder skipped: the files stay, and neither side's changes cross
 n=$(choice_reloads)
-oc a folders skip Documents >/dev/null
+oc a choose Documents off >/dev/null
 until_ok "a noticed skipping Documents" choice_reloads_gt "$n"
 pulls_before=$(count_in 'pull head ' "$work/a.log")
 pulled_more() { [ "$(count_in 'pull head ' "$work/a.log")" -gt "$pulls_before" ]; }
@@ -105,21 +105,21 @@ echo "skipping holds: ok"
 
 # and taken back: both computers end with both files
 n=$(choice_reloads)
-oc a folders unskip Documents >/dev/null
+oc a choose Documents sync >/dev/null
 until_ok "a noticed unskipping Documents" choice_reloads_gt "$n"
 until_ok "a folder back takes in others' files" has "$A/Documents/from-b" "b's"
 until_ok "a folder back sends its own" has "$B/Documents/while-off" "a alone"
 
 # a subfolder left out
 n=$(choice_reloads)
-oc a folders exclude Documents/Notes >/dev/null
+oc a choose Documents/Notes off >/dev/null
 until_ok "a noticed excluding Documents/Notes" choice_reloads_gt "$n"
 echo private >"$A/Documents/Notes/private"
 echo more >"$A/Documents/more"
 until_ok "the rest of the folder keeps syncing" has "$B/Documents/more" more
 [ ! -e "$B/Documents/Notes/private" ] || { echo "$B/Documents/Notes/private should have stayed out"; exit 1; }
 echo "a subfolder left out stays out: ok"
-oc a folders include Documents/Notes >/dev/null
+oc a choose Documents/Notes sync >/dev/null
 until_ok "a subfolder taken back syncs" has "$B/Documents/Notes/private" private
 
 # removed from the cloud: both keep their files, and stop syncing it
@@ -138,7 +138,7 @@ echo "pictures still" >"$A/Pictures/still"
 until_ok "other folders go on" has "$B/Pictures/still" "pictures still"
 
 # and brought back from either
-oc a folders add Documents >/dev/null
+oc a choose Documents sync >/dev/null
 until_ok "a removed folder comes back" has "$A/Documents/only-b" "only b"
 
 json a folders list | python3 -c '

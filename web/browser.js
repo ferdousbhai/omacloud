@@ -365,7 +365,7 @@ export async function openRecoveryCode(code) {
 	if (recRes.status === 404) {
 		await cancelBody(recRes);
 		throw new Error(
-			"No Storage at Omacloud account matches that recovery code. For Google Drive, Dropbox, or your own S3, use Open on a Phone or omacloud web-code.",
+			"No Storage at Omacloud account matches that recovery code. For Google Drive, Dropbox, or your own S3, use Open on a Phone or omacloud web code.",
 		);
 	}
 	if (!recRes.ok) {
@@ -1432,7 +1432,7 @@ async function act(work) {
 
 export async function follow({ seed, address }) {
 	const status = (words) => ($("signin-status").textContent = words);
-	const again = "Make a new link on your computer. Use Open on a Phone in Omacloud, or run omacloud web-link.";
+	const again = "Make a new link on your computer. Use Open on a Phone in Omacloud, or run omacloud web link.";
 	status("Opening your link…");
 	let response;
 	try {

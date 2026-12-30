@@ -86,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/storage":
             if (log / "taken").exists():
                 if not paid:
-                    return self.answer(402, {"error": {"code": "over_quota", "message": "the storage holds 3.5 GB, more than the free 1 GB: `omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month"}})
+                    return self.answer(402, {"error": {"code": "over_quota", "message": "the storage holds 3.5 GB, more than the free 1 GB: `omacloud subscription plan 100gb` gets 100 GB for $3.99 a month"}})
                 (log / "taken").unlink()
             if (log / "next-key").exists():
                 (log / "next-key").replace(current)
@@ -95,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
             asked = log / "keys-asked"
             new = not asked.exists() or given[1] not in asked.read_text().split()
             if not paid and new and (log / "too-many").exists():
-                return self.answer(429, {"error": {"code": "too_many", "message": "this network has set up 3 free accounts today: try again tomorrow, or `omacloud subscribe --plan 100gb` gets 100 GB for $3.99 a month"}})
+                return self.answer(429, {"error": {"code": "too_many", "message": "this network has set up 3 free accounts today: try again tomorrow, or `omacloud subscription plan 100gb` gets 100 GB for $3.99 a month"}})
             with asked.open("a") as f:
                 f.write(given[1] + "\n")
             return self.answer(200, {

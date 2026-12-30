@@ -8,7 +8,7 @@ Uses your Google Drive / Google One storage: `omacloud init --provider gdrive` (
 
 - **Coordination:** Drive allows duplicate filenames and lacks path-based `If-None-Match`, so Omacloud coordinates using pre-generated Drive file IDs (`files.generateIds`, enforcing uniqueness via 409 Conflict).
 - **Lost computer:** `omacloud devices revoke <fingerprint> --lost` rotates encryption and revokes Omacloud's Google OAuth grant immediately, cutting off the lost device at once. Because Google revokes all tokens under the grant, run `omacloud bucket set-key --here-only` on remaining devices to re-authorize. No object lock; Google Drive Trash is the only delete fallback.
-- **Browser & export:** `omacloud.computer` opens Google Drive via `omacloud web-code` (read-only; no web links and no browser uploads). Leave via `omacloud export --to <folder>`, `omacloud export` (rclone: `rclone:gdrive:Omacloud`), or downloading `Omacloud` from drive.google.com directly for plain `restic`.
+- **Browser & export:** `omacloud.computer` opens Google Drive via `omacloud web code` (read-only; no web links and no browser uploads). Leave via `omacloud export --to <folder>`, `omacloud export` (rclone: `rclone:gdrive:Omacloud`), or downloading `Omacloud` from drive.google.com directly for plain `restic`.
 - **Own Google Cloud OAuth client:** Google requires a client secret for Desktop OAuth even with PKCE. Omacloud's built-in client routes token exchange/refresh through `omacloud.computer/google/token` (stateless pass-through; stores/logs nothing, holds no encryption key) to keep secrets out of public source and preserve reproducible builds. To bypass `omacloud.computer` entirely, create a Desktop OAuth 2.0 client in your own Google Cloud project with the Drive API enabled, set `OMACLOUD_GDRIVE_CLIENT_ID` and `OMACLOUD_GDRIVE_CLIENT_SECRET`, and run `omacloud init --provider gdrive`. Keep the same client ID for recovery: `drive.file` access is bound to the creating client.
 
 ## Dropbox
@@ -17,7 +17,7 @@ Uses your Google Drive / Google One storage: `omacloud init --provider gdrive` (
 
 - **Rate limits & desktop app:** Dropbox throttles writes (300 small files took ~20s up, ~30s down), so initial uploads are slower than S3. Exclude `Apps/Omacloud` in the official Dropbox desktop client so it does not mirror encrypted packs locally.
 - **Lost computer:** `omacloud devices revoke <fingerprint> --lost` rotates encryption and prompts re-auth; the old token auto-revokes once all peers switch. No object lock (Dropbox deleted-files recovery only).
-- **Browser & export:** works in `omacloud.computer` (both `web-link` with uploads and `web-code`) with no extra setup. Leave via `omacloud export [--to <folder>]` (rclone).
+- **Browser & export:** works in `omacloud.computer` (both `web link` with uploads and `web code`) with no extra setup. Leave via `omacloud export [--to <folder>]` (rclone).
 
 ## S3 buckets
 

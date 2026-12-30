@@ -147,9 +147,9 @@ BarWidget {
     if (root.state_ === "stopped") {
       Quickshell.execDetached(["systemctl", "--user", "start", "omacloud"])
     } else if (root.isManualPaused) {
-      Quickshell.execDetached(["omacloud", "resume"])
+      Quickshell.execDetached(["omacloud", "sync", "resume"])
     } else {
-      Quickshell.execDetached(["omacloud", "pause"])
+      Quickshell.execDetached(["omacloud", "sync", "pause"])
     }
   }
 

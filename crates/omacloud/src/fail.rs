@@ -92,7 +92,7 @@ pub fn settings_off(what: &str) -> CliError {
         "settings_off",
         format!("{what} travel with settings sync, which is off here"),
     )
-    .hint("Try: omacloud settings on")
+    .hint("Try: omacloud choose settings sync")
 }
 
 /// A command that prints a secret, asked to print it anywhere but a

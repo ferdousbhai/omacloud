@@ -379,17 +379,17 @@ fn usage_errors_follow_the_contract() {
     let h = Home::new();
     let e = machine_error(&h.run("a", &["no-such-command"]), "usage", "usage");
     assert_eq!(e["hint"], "Try: omacloud --help");
-    let e_add = machine_error(&h.run("a", &["folders", "add", "--json"]), "usage", "usage");
+    let e_rm = machine_error(&h.run("a", &["folders", "remove", "--json"]), "usage", "usage");
     assert!(
-        e_add["hint"].as_str().unwrap().contains("omacloud folders add"),
-        "{e_add}"
+        e_rm["hint"].as_str().unwrap().contains("omacloud folders remove"),
+        "{e_rm}"
     );
     let e_rest = machine_error(&h.run("a", &["restore", "x", "--at", "many"]), "usage", "usage");
     assert!(
         e_rest["hint"].as_str().unwrap().contains("omacloud restore --help"),
         "{e_rest}"
     );
-    // a folder of home is a name directly in it, as `folders add` takes
+    // a folder of home is a name directly in it, as `choose` takes
     let (repo, coord) = (h.path("repo"), h.path("coord"));
     let mut bad = h.cmd("a", &["init", "--folders", "Documents,.ssh"]);
     _ = bad.arg("--repo").arg(&repo).arg("--coordinator").arg(&coord);
@@ -429,7 +429,12 @@ fn commands_that_print_a_secret_refuse_anywhere_but_a_terminal() {
     assert_eq!(home, ["Documents"], "made in home by a refused init");
 
     let recovery = h.create_fresh();
-    for args in [&["export"][..], &["web-code"], &["web-link"], &["web-link", "--keep"]] {
+    for args in [
+        &["export"][..],
+        &["web", "code"],
+        &["web", "link"],
+        &["web", "link", "--keep"],
+    ] {
         let out = h
             .cmd("a", args)
             .env("OMACLOUD_RECOVERY_CODE", &recovery)
@@ -887,7 +892,8 @@ fn versions_find_a_folder_another_computer_added() {
     };
     assert_eq!(more(&list), ["Notes"], "{list}");
     let notes = format!("{}/", h.path("A/Notes").display());
-    let list = json(&h.run("a", &["folders", "add", &notes]));
+    json(&h.run("a", &["choose", &notes, "sync"]));
+    let list = json(&h.run("a", &["folders", "list"]));
     assert!(more(&list).is_empty(), "{list}");
     assert!(
         list["data"]["synced"]
@@ -919,20 +925,20 @@ fn versions_find_a_folder_another_computer_added() {
         .expect("Pictures skipped");
     assert_eq!(pictures["path"], h.path("B/Bilder").to_string_lossy().as_ref());
     // added by its name here, it's the account's Pictures
-    let ids = stdout(&h.run("b", &["folders", "add", "Bilder", "--ids-only"]));
+    json(&h.run("b", &["choose", "Bilder", "sync"]));
+    let ids = stdout(&h.run("b", &["folders", "list", "--ids-only"]));
     assert!(ids.lines().any(|l| l == "Pictures"), "{ids}");
     assert!(!ids.lines().any(|l| l == "Bilder"), "{ids}");
 
     // a subfolder, by the account's name for its folder, with sizes to choose by
-    let list = json(&h.run("b", &["folders", "exclude", "Bilder/trip"]));
+    std::fs::create_dir_all(h.path("B/Bilder/trip")).unwrap();
+    json(&h.run("b", &["choose", "Bilder/trip", "off"]));
+    let list = json(&h.run("b", &["folders", "list"]));
     assert_eq!(list["data"]["excluded"][0]["path"], "Pictures/trip", "{list}");
-    machine_error(&h.run("b", &["folders", "exclude", "Pictures"]), "usage", "usage");
-    machine_error(
-        &h.run("b", &["folders", "exclude", "Pictures/../secret"]),
-        "usage",
-        "usage",
-    );
-    let list = json(&h.run("b", &["folders", "include", "Pictures/trip"]));
+    // taken back even where it isn't on disk to look at
+    std::fs::remove_dir(h.path("B/Bilder/trip")).unwrap();
+    json(&h.run("b", &["choose", "Pictures/trip", "sync"]));
+    let list = json(&h.run("b", &["folders", "list"]));
     assert_eq!(list["data"]["excluded"], serde_json::json!([]), "{list}");
     let list = json(&h.run("b", &["folders", "list"]));
     assert!(list["data"]["synced"][0]["size"].is_u64(), "{list}");
@@ -962,10 +968,11 @@ fn versions_find_a_folder_another_computer_added() {
     assert!(cat.exists() && h.path("B/Bilder/cat.txt").exists());
 
     // groups of settings
-    let s = json(&h.run("b", &["settings", "skip", "agents"]));
+    json(&h.run("b", &["choose", "agents", "off"]));
+    let s = json(&h.run("b", &["settings", "status"]));
     assert_eq!(s["data"]["skipped"], serde_json::json!(["agents"]), "{s}");
-    machine_error(&h.run("b", &["settings", "skip", "nonsense"]), "usage", "usage");
-    let s = json(&h.run("b", &["settings", "unskip", "agents"]));
+    json(&h.run("b", &["choose", "agents", "sync"]));
+    let s = json(&h.run("b", &["settings", "status"]));
     assert_eq!(s["data"]["skipped"], serde_json::json!([]), "{s}");
 
     // choosing, one thing at a time
@@ -1599,6 +1606,35 @@ fn self_healing_usage_hints_and_ansi_free_non_tty_errors() {
         (&["devices", "remove", "abcd"][..], "Try: omacloud devices revoke"),
         (&["folders", "ls"][..], "Try: omacloud folders list"),
         (&["settings", "list"][..], "Try: omacloud settings status"),
+        (&["pause"][..], "Try: omacloud sync pause"),
+        (&["resume"][..], "Try: omacloud sync resume"),
+        (&["web-link"][..], "Try: omacloud web link"),
+        (&["web-code"][..], "Try: omacloud web code"),
+        (&["subscribe"][..], "Try: omacloud subscription plan 100gb"),
+        (&["settings", "on"][..], "Try: omacloud choose settings sync"),
+        (&["settings", "off"][..], "Try: omacloud choose settings off"),
+        (&["settings", "skip", "shell"][..], "Try: omacloud choose <group> off"),
+        (
+            &["settings", "unskip", "shell"][..],
+            "Try: omacloud choose <group> sync",
+        ),
+        (&["folders", "add", "Music"][..], "Try: omacloud choose <folder> sync"),
+        (
+            &["folders", "skip", "Documents"][..],
+            "Try: omacloud choose <folder> off",
+        ),
+        (
+            &["folders", "unskip", "Documents"][..],
+            "Try: omacloud choose <folder> sync",
+        ),
+        (
+            &["folders", "exclude", "Documents/Notes"][..],
+            "Try: omacloud choose <folder> off",
+        ),
+        (
+            &["folders", "include", "Documents/Notes"][..],
+            "Try: omacloud choose <folder> sync",
+        ),
         (&["statu"][..], "Try: omacloud status"),
         (&["deleted", "--day", "5"][..], "Try: omacloud deleted --days"),
         (&["open", "nowhere"][..], "Try: omacloud open --help"),
@@ -1839,7 +1875,7 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
     assert_eq!(json(&h2.run("a", &["devices", "list", "--limit", "1", "--count"])), 2);
 
     // Explicit empty state for `secrets list` (when settings enabled) and `folders list` (0 synced folders).
-    assert_eq!(code(&h.run("a", &["settings", "on"])), 0);
+    assert_eq!(code(&h.run("a", &["choose", "settings", "sync"])), 0);
     let sec_empty_styled = h.run("a", &["secrets", "list", "--styled"]);
     assert_eq!(code(&sec_empty_styled), 0, "{}", stderr(&sec_empty_styled));
     assert!(

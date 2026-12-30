@@ -76,7 +76,7 @@ function handleCode(text) {
 	const found = pasted(text);
 	const form = $("connect");
 	if (!found) {
-		status(text ? "Paste a web code from omacloud web-code, or your 28-character recovery code." : "");
+		status(text ? "Paste a web code from omacloud web code, or your 28-character recovery code." : "");
 		return;
 	}
 	fill(form, found);

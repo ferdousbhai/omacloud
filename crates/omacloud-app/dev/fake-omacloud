@@ -123,20 +123,8 @@ def change(a, call):
     """What a call the app made changes in the account `a`."""
     folders, settings = a['folders'], a['settings']
     match call:
-        case ['folders', 'skip' | 'unskip' | 'add' as verb, name]:
-            # `add` takes a path as well
-            name = name.rsplit('/', 1)[-1]
-            for kind in ('synced', 'skipped', 'others', 'more'):
-                folders[kind] = [f for f in folders[kind] if f['name'] != name]
-            folders['skipped' if verb == 'skip' else 'synced'].append(folder(name))
-            synced_names = {f['name'] for f in folders['synced']}
-            for h in folders.get('held', []):
-                if '/' in h['name']:
-                    h['parent_synced'] = h['name'].split('/', 1)[0] in synced_names
-                    if not h['parent_synced']:
-                        h['syncing'] = False
-        case ['settings', 'on' | 'off' as word]:
-            settings['on'] = word == 'on'
+        case ['choose', 'settings', word]:
+            settings['on'] = word == 'sync'
         case ['settings', 'resolve', *rest]:
             path = rest[-1] if rest[:1] == ['--keep'] else (rest[0] if rest else '')
             settings['held'] = [held for held in settings['held'] if not path.endswith(held)]
@@ -149,23 +137,33 @@ def change(a, call):
             a['devices'] = [d for d in a['devices'] if d['fingerprint'] != print_]
             a['removed'] += [{'name': d['name'], 'fingerprint': print_} for d in gone]
         case ['choose', name, word]:
+            if word == 'off':
+                a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
             held = next((h for h in folders.get('held', []) if h['name'] == name), None)
             if held is not None:
                 held['syncing'] = word == 'sync'
-            if word == 'off':
-                a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
-            if any(g['group'] == name for g in settings.get('groups', [])) or name in settings.get('skipped', []):
+            elif any(g['group'] == name for g in settings.get('groups', [])) or name in settings.get('skipped', []):
                 skipped = settings.setdefault('skipped', [])
                 if word == 'off' and name not in skipped:
                     skipped.append(name)
                 elif word == 'sync':
                     settings['skipped'] = [g for g in skipped if g != name]
-        case ['folders', 'exclude', sub]:
-            exc = folders.setdefault('excluded', [])
-            if sub not in exc:
-                exc.append(sub)
-        case ['folders', 'include', sub]:
-            folders['excluded'] = [x for x in folders.get('excluded', []) if x != sub]
+            elif '/' in name and not name.startswith('/'):
+                # a subfolder: left out here, or taken back
+                exc = [x for x in folders.get('excluded', []) if x != name]
+                folders['excluded'] = exc + ([name] if word == 'off' else [])
+            else:
+                # a folder of home, by its name or its path
+                name = name.rstrip('/').rsplit('/', 1)[-1]
+                for kind in ('synced', 'skipped', 'others', 'more'):
+                    folders[kind] = [f for f in folders[kind] if f['name'] != name]
+                folders['skipped' if word == 'off' else 'synced'].append(folder(name))
+                synced_names = {f['name'] for f in folders['synced']}
+                for h in folders.get('held', []):
+                    if '/' in h['name']:
+                        h['parent_synced'] = h['name'].split('/', 1)[0] in synced_names
+                        if not h['parent_synced']:
+                            h['syncing'] = False
         case ['folders', 'remove', name, *_]:
             for kind in ('synced', 'skipped', 'others', 'more'):
                 folders[kind] = [f for f in folders[kind] if f['name'] != name]
@@ -200,13 +198,13 @@ def change(a, call):
             a['secrets'].insert(0, ME)
         case ['sync']:
             a['synced_at'] = int(time.time())
-        case ['pause']:
+        case ['sync', 'pause']:
             a['paused'] = True
             a['daemon_says'] = {'state': 'paused', 'text': 'paused', 'at': int(time.time())}
-        case ['resume']:
+        case ['sync', 'resume']:
             a['paused'] = False
             a.pop('daemon_says', None)
-        case ['subscribe', '--plan', plan, *_] if 'storage' in a:
+        case ['subscription', 'plan', plan, *_] if 'storage' in a:
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
         case ['compact', *_] if 'storage' in a:
@@ -342,7 +340,7 @@ match args:
                   'https://accounts.google.com/o/oauth2/v2/auth?client_id=made-up\n', file=sys.stderr, flush=True)
             time.sleep(float(os.environ.get('OMACLOUD_FAKE_PAY_DELAY', '600')))
         elif 'omacloud' in rest:
-            print('Storage at Omacloud is free up to 1 GB. For more, `omacloud subscribe --plan 100gb` is 100 GB for '
+            print('Storage at Omacloud is free up to 1 GB. For more, `omacloud subscription plan 100gb` is 100 GB for '
                   '$3.99 a month.', file=sys.stderr, flush=True)
         # Setup takes a while: long enough to see what the app shows meanwhile.
         time.sleep(float(os.environ.get('OMACLOUD_FAKE_INIT_DELAY', '2.5')))
@@ -356,11 +354,11 @@ match args:
         secret('a join code')
         print('omacloud-join-' + 'mQ3xT7vK2pLs9dRw' * 6)
         sys.exit(0)
-    case ['web-link', '--keep']:
+    case ['web', 'link', '--keep']:
         secret('a web link')
         print('https://omacloud.computer/#link=b3f1c2d49a7e.' + 'Zk4nP8sV' * 8)
         sys.exit(0)
-    case ['web-code']:
+    case ['web', 'code']:
         secret('a web code')
         print('Paste it at https://omacloud.computer to open your files in a browser.', file=sys.stderr, flush=True)
         print('omacloud-web-' + 'pW7rN2kQ9vLm3xTz' * 4)
@@ -389,11 +387,11 @@ match args:
         data = {'seq': 1, 'here_only': '--here-only' in rest}
     case ['compact', *_]:
         data = {'dropped_versions': 12, 'keep_days': 0}
-    case ['subscribe', '--plan', plan, '--yes'] | ['subscribe', '--plan', plan, '--yearly', '--yes']:
+    case ['subscription', 'plan', plan, '--yes'] | ['subscription', 'plan', plan, '--yearly', '--yes']:
         data = {'plan': plan, 'changed': True}
-    case ['subscribe', '--plan', plan, '--yearly']:
+    case ['subscription', 'plan', plan, '--yearly']:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}&interval=year', 'plan': plan, 'interval': 'year'}
-    case ['subscribe', '--plan', plan]:
+    case ['subscription', 'plan', plan]:
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan, 'interval': 'month'}
     case ['subscription', 'manage']:
         data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}

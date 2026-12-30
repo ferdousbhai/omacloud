@@ -760,7 +760,7 @@ pub struct Engine {
 }
 
 /// A file that keeps its folder on this computer, left out as a subfolder
-/// left out with `omacloud folders exclude` is: what another sync keeps
+/// left out with `omacloud choose <subfolder> off` is: what another sync keeps
 /// (iCloud's Notes and Reminders, `~/iCloud Drive`) puts it in its folder
 /// while it does, and Omacloud takes the folder in, losing nothing, once it
 /// is gone. Only a folder of home or one directly in it is looked at.

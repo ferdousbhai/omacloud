@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Cut the CLI from 31 to 27 top-level commands so each change has one way: `sync pause`/`sync resume`, `web link`/`web code`, and `subscription plan <100gb|500gb>` replace `pause`/`resume`, `web-link`/`web-code`, and `subscribe --plan`. `choose <what> sync|off` replaces `settings on|off`, `folders add`, and the hidden `folders skip|unskip|exclude|include` and `settings skip|unskip`; choosing a folder of home not made yet makes it. Old forms get a `Try:` hint.
+
 ## 0.0.56 (2026-12-23)
 
 - Added settings-first `omacloud restore-machine` (`pull_settings_first`): restores Omarchy settings, themes, AI skills, Chromium/Wi-Fi merged config, and package lists before walking home folders, runs `pacman` right away (without a redundant second sync), and streams large home folders in the background via `omacloud.service`.

@@ -12,11 +12,11 @@ Static PWA served at `omacloud.computer` (`server/build-files.sh`). Fetches encr
 
 ## Access modes and providers
 
-- **Web link (`omacloud web-link` / Open on a Phone):** stripped from the URL fragment on load ([docs/design.md](../docs/design.md#in-a-browser)). Carries a member-endorsed 12h session key so the page can sign, seal (`upload.rs`), and drop uploads into `omacloud-inbox/`; a running computer daemon ingests them (`crates/omacloud-core/src/inbox.rs`, `crates/omacloud/src/uploads.rs`) and the page watches for the resulting snapshot.
-- **Web code (`omacloud web-code` or `omacloud export` password):** read-only.
+- **Web link (`omacloud web link` / Open on a Phone):** stripped from the URL fragment on load ([docs/design.md](../docs/design.md#in-a-browser)). Carries a member-endorsed 12h session key so the page can sign, seal (`upload.rs`), and drop uploads into `omacloud-inbox/`; a running computer daemon ingests them (`crates/omacloud-core/src/inbox.rs`, `crates/omacloud/src/uploads.rs`) and the page watches for the resulting snapshot.
+- **Web code (`omacloud web code` or `omacloud export` password):** read-only.
 - **S3 buckets:** require a CORS rule allowing `GET` (plus `PUT` for uploads) from the page's origin ([docs/providers.md](../docs/providers.md#reading-in-a-browser)).
 - **Dropbox:** uses Omacloud's secretless app key and Dropbox temp links; supports web links and uploads with no extra setup.
-- **Google Drive:** `web-code` read-only via `gdrive.js`. Built-in client refreshes tokens via `/google/token`; BYO clients carry their own secret. No web links or uploads.
+- **Google Drive:** `web code` read-only via `gdrive.js`. Built-in client refreshes tokens via `/google/token`; BYO clients carry their own secret. No web links or uploads.
 
 ## Local test
 

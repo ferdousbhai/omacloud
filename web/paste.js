@@ -1,6 +1,6 @@
 // What signs a person in, taken apart: where the bucket is, its key, and
 // the repository's key or password. Either the one-line code `omacloud
-// web-code` prints (the key), or what `omacloud export` prints for restic
+// web code` prints (the key), or what `omacloud export` prints for restic
 // (the password). A terminal wraps long lines, and copying from one can
 // break a line anywhere, in the middle of a name, a key or the address. So
 // nothing here counts on where the lines end.
@@ -111,7 +111,7 @@ function webCode(words) {
 	}
 }
 
-// What `omacloud web-link` put after the page's `#`: the seed, and the
+// What `omacloud web link` put after the page's `#`: the seed, and the
 // address in the person's bucket where the web code waits, sealed under
 // it, both in base64url. { seed, address }, or null if that isn't what's there.
 export function linked(hash) {

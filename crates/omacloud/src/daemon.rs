@@ -364,7 +364,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         }
         // how full storage at Omacloud is: asked hourly, every ten minutes while
         // adding, every five minutes while full, and every fifteen seconds right
-        // after `omacloud subscribe` so a new subscription takes effect right away
+        // after `omacloud subscription plan` so a new subscription takes effect right away
         let expecting_upgrade = expecting_upgrade(paths);
         let quota_every = if expecting_upgrade {
             Duration::from_secs(15)
@@ -909,7 +909,7 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
     }
 }
 
-/// True for 15 minutes after `omacloud subscribe` wrote `"upgrading"` for a
+/// True for 15 minutes after `omacloud subscription plan` wrote `"upgrading"` for a
 /// hosted account, so the daemon picks up the Stripe checkout right away.
 fn expecting_upgrade(paths: &Paths) -> bool {
     if !paths.hosted().exists() {
