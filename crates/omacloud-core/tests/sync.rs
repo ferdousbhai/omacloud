@@ -5013,14 +5013,20 @@ fn chmod_mode_only_changes_propagate_via_notice_and_rescan() -> Result<()> {
     b.sync()?;
     let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode_of(&db.join(&rel)), 0o644);
+    assert!(a.base_file_unchanged(&rel, &script_a, &fs::symlink_metadata(&script_a)?)?);
 
     // 1. Live watcher `notice()` path (`local_changes_from_cache`): chmod 0755 without altering mtime.
     let mtime_before = fs::metadata(&script_a)?.modified()?;
     fs::set_permissions(&script_a, fs::Permissions::from_mode(0o755))?;
     assert_eq!(fs::metadata(&script_a)?.modified()?, mtime_before);
+    assert!(
+        !a.base_file_unchanged(&rel, &script_a, &fs::symlink_metadata(&script_a)?)?,
+        "unsynced local chmod must not be treated as unchanged"
+    );
     a.notice([rel.clone()]);
     let st = a.sync()?;
     assert_eq!(st.pushed, 1, "notice chmod should push");
+    assert!(a.base_file_unchanged(&rel, &script_a, &fs::symlink_metadata(&script_a)?)?);
     b.sync()?;
     assert_eq!(mode_of(&db.join(&rel)), 0o755);
 

@@ -1536,7 +1536,11 @@ impl Engine {
             return Ok(false);
         };
         let mtime = meta.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
-        if !(base.is_file() && base.size == meta.len() && base.mtime == mtime) {
+        if !(base.is_file()
+            && base.size == meta.len()
+            && base.mtime == mtime
+            && base.mode.is_none_or(|bm| (bm & 0o777) == (meta.mode() & 0o777)))
+        {
             return Ok(false);
         }
         if !self.state.racy.contains(path) {

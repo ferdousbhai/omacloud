@@ -86,6 +86,65 @@ fn is_unquoted_path_safe(s: &str) -> bool {
             .all(|c| !c.is_whitespace() && !"'\"`;|&<>()=$*?[]\\#!~{}".contains(c))
 }
 
+/// Find the closing quote byte offset in `s`, honoring `\` escapes inside double quotes.
+fn find_closing_quote(s: &str, quote: char) -> Option<usize> {
+    if quote == '\'' {
+        return s.find('\'');
+    }
+    let mut chars = s.char_indices();
+    while let Some((idx, c)) = chars.next() {
+        if c == '\\' {
+            _ = chars.next();
+        } else if c == quote {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Push `s` into a double-quoted shell string, escaping `"`, `$`, `` ` ``, and `\`
+/// when converting from single quotes.
+fn push_double_quoted(out: &mut String, s: &str, escape_from_single: bool) {
+    if !escape_from_single {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        if matches!(c, '"' | '$' | '`' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+}
+
+/// Rewrite every token in `s` that starts with `prefix` to `$HOME/<rest>` for
+/// emission inside double quotes.
+fn normalize_double_quoted_inner(out: &mut String, s: &str, prefix: &str, escape_from_single: bool) {
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().expect("non-empty");
+        if !is_hook_delim(ch) {
+            if let Some(after_prefix) = rest.strip_prefix(prefix) {
+                let rel_end = after_prefix.find(is_hook_delim).unwrap_or(after_prefix.len());
+                out.push_str("$HOME/");
+                push_double_quoted(out, &after_prefix[..rel_end], escape_from_single);
+                i += prefix.len() + rel_end;
+            } else {
+                let word_end = rest.find(is_hook_delim).unwrap_or(rest.len());
+                push_double_quoted(out, &rest[..word_end], escape_from_single);
+                i += word_end;
+            }
+        } else {
+            if escape_from_single && matches!(ch, '"' | '$' | '`' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
 /// Rewrite leading `<home>/` prefixes in a travelling hook command to `~/`
 /// (or `"$HOME/..."` when a quoted path contains whitespace or shell metachars)
 /// so usernames never leak into synced JSON and hooks stay portable and
@@ -105,21 +164,16 @@ fn normalize_home_command(cmd: &str, home: &Path) -> String {
         if (ch == '\'' || ch == '"')
             && (i == 0 || cmd[..i].chars().next_back().is_some_and(is_hook_delim))
             && let Some(inner_and_after) = rest[1..].strip_prefix(&prefix)
-            && let Some(close) = inner_and_after.find(ch)
+            && let Some(close) = find_closing_quote(inner_and_after, ch)
         {
             let rel = &inner_and_after[..close];
             if is_unquoted_path_safe(rel) {
                 out.push_str("~/");
                 out.push_str(rel);
-            } else if ch == '"' || !rel.contains(['"', '$', '`', '\\']) {
-                out.push_str("\"$HOME/");
-                out.push_str(rel);
-                out.push('"');
             } else {
-                out.push(ch);
-                out.push_str("~/");
-                out.push_str(rel);
-                out.push(ch);
+                out.push_str("\"$HOME/");
+                normalize_double_quoted_inner(&mut out, rel, &prefix, ch == '\'');
+                out.push('"');
             }
             i += 1 + prefix.len() + close + 1;
             continue;
@@ -947,7 +1001,9 @@ trust_level = "trusted"
         fs::create_dir_all(bob.join(".claude/hooks"))?;
         fs::create_dir_all(bob.join(".gemini/config/hooks"))?;
         fs::write(alice.join(".claude/hooks/mine.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::write(alice.join(".claude/hooks/other.sh"), "#!/bin/sh\necho ok\n")?;
         fs::write(alice.join(".claude/hooks/my hook.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::write(alice.join(".claude/hooks/a$b.sh"), "#!/bin/sh\necho ok\n")?;
         fs::write(alice.join(".gemini/config/hooks/run.sh"), "#!/bin/sh\necho ok\n")?;
 
         let ah = alice.to_string_lossy().into_owned();
@@ -959,6 +1015,9 @@ trust_level = "trusted"
                         { "type": "command", "command": format!("bash '{ah}/.claude/hooks/mine.sh' quoted") },
                         { "type": "command", "command": format!("bash \"{ah}/.claude/hooks/mine.sh\" dquoted") },
                         { "type": "command", "command": format!("bash '{ah}/.claude/hooks/my hook.sh' space") },
+                        { "type": "command", "command": format!("bash '{ah}/.claude/hooks/a$b.sh' dollar") },
+                        { "type": "command", "command": format!("sh -c \"{ah}/.claude/hooks/mine.sh {ah}/.claude/hooks/other.sh\"") },
+                        { "type": "command", "command": format!("sh -c '{ah}/.claude/hooks/mine.sh {ah}/.claude/hooks/other.sh'") },
                         { "type": "command", "bash": format!("{ah}/.claude/hooks/mine.sh bashkey") },
                     ]
                 }]
@@ -995,6 +1054,9 @@ trust_level = "trusted"
                 "bash ~/.claude/hooks/mine.sh quoted",
                 "bash ~/.claude/hooks/mine.sh dquoted",
                 "bash \"$HOME/.claude/hooks/my hook.sh\" space",
+                "bash \"$HOME/.claude/hooks/a\\$b.sh\" dollar",
+                "sh -c \"$HOME/.claude/hooks/mine.sh $HOME/.claude/hooks/other.sh\"",
+                "sh -c \"$HOME/.claude/hooks/mine.sh $HOME/.claude/hooks/other.sh\"",
                 "~/.claude/hooks/mine.sh bashkey",
             ]
         );
