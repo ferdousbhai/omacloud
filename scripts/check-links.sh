@@ -19,6 +19,9 @@
 # Called by package() in both recipes on what the package installs, and by
 # bin/check on the debug builds; tested by scripts/tests/check-links.py.
 set -euo pipefail
+# Force English readelf output so non-English locales cannot bypass glibc checks.
+export LC_ALL=C
+unset LANGUAGE
 
 # Every program: glibc, the compiler's runtime, and libcurl (libcurl.so.4 keeps
 # a stable SONAME across OpenSSL 3->4 upgrades; never link libssl/libcrypto directly).

@@ -3,6 +3,7 @@
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -19,10 +20,18 @@ def check(failure=''):
         (root / 'bin').mkdir()
         (root / 'Cargo.toml').write_text('version = "1.2.3"\n')
         (root / 'CHANGELOG.md').write_text('## 1.2.3 (2026-10-08)\nTest release.\n')
-        (root / 'install.sh').write_text((ROOT / 'install.sh').read_text())
+        release_tag = 'v1.2.2' if failure in ('stale-release-tag', 'stale-release-tag-unchanged') else 'v1.2.3'
+        installer, replaced = re.subn(
+            r'^RELEASE_TAG=v[0-9.]+$',
+            f'RELEASE_TAG={release_tag}',
+            (ROOT / 'install.sh').read_text(),
+            flags=re.MULTILINE,
+        )
+        assert replaced == 1, 'install.sh has no RELEASE_TAG=v... line'
+        (root / 'install.sh').write_text(installer)
         # The README's install command names the release whose install.sh it checks: this one, or an earlier one
         # that published the same file ('pinned-same'); never one whose installer was another ('readme-pin').
-        pin = '1.2.3' if failure not in ('readme-pin', 'pinned-same') else '1.2.2'
+        pin = '1.2.3' if failure not in ('readme-pin', 'pinned-same', 'stale-release-tag-unchanged') else '1.2.2'
         (root / 'README.md').write_text(
             f'  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v{pin}/install.sh &&\n')
         script = root / 'scripts/release-ci.sh'
@@ -137,10 +146,13 @@ done
         if failure and failure not in ('flaky', 'pinned-same'):
             assert result.returncode != 0, result
             assert 'gh release create' not in calls, calls
-            if failure in ('ci', 'manifest', 'metadata', 'readme-pin'):
+            if failure in ('ci', 'manifest', 'metadata', 'readme-pin', 'stale-release-tag', 'stale-release-tag-unchanged'):
                 assert '--detach-sign' not in calls, calls
             if failure == 'readme-pin':
                 assert 'The README installs from v1.2.2' in result.stderr, result.stderr
+            if failure in ('stale-release-tag', 'stale-release-tag-unchanged'):
+                assert 'install.sh does not pin RELEASE_TAG=v1.2.3' in result.stderr, result.stderr
+                assert 'curl ' not in calls, calls
         else:
             assert result.returncode == 0, result.stderr
             assert 'gh release create v1.2.3' in calls
@@ -162,5 +174,5 @@ done
 
 
 for failure in ('', 'flaky', 'ci', 'manifest', 'metadata', 'signing', 'signature', 'database', 'main-moved', 'no-uid',
-                'readme-pin', 'pinned-same'):
+                'readme-pin', 'pinned-same', 'stale-release-tag', 'stale-release-tag-unchanged'):
     check(failure)

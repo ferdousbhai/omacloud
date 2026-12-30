@@ -45,8 +45,8 @@ cd server && npm ci && npm run check                         # Worker types + te
 
 ## Releases
 
-1. Commit `Release X.Y.Z` to `main`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, and rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`.
-2. If `install.sh` changed, update its pinned version and SHA-256 across all pages (`README.md`, `plugin/skills/omacloud/SKILL.md`, `web/index.html`, `server/src/pages.ts`). `bin/check-install-command` verifies tagged pins against that tag's `install.sh` and untagged pins against the working tree, and forbids piping downloads into a shell anywhere outside `vendor/`.
+1. Commit `Release X.Y.Z` to `main`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`, and bump `RELEASE_TAG=vX.Y.Z` in `install.sh` (and its version assertions in `scripts/tests/installer.py`).
+2. Update `install.sh`'s pinned version (`vX.Y.Z`) and SHA-256 across all pages (`README.md`, `plugin/skills/omacloud/SKILL.md`, `web/index.html`, `server/src/pages.ts`). `bin/check-install-command` verifies tagged pins against that tag's `install.sh` and untagged pins against the working tree, and forbids piping downloads into a shell anywhere outside `vendor/`; `scripts/release-ci.sh` and `scripts/verify-release.sh` both refuse a release whose `install.sh` does not pin `RELEASE_TAG=vX.Y.Z`.
 3. With the local GPG signing key imported (never leaves the host), run:
    ```sh
    scripts/release-ci.sh <version> [successful-ci-run-id]

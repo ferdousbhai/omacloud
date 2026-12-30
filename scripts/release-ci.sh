@@ -63,6 +63,8 @@ grep -qxF "version = \"$version\"" "$staging/Cargo.toml" \
   || { echo "The requested version does not match main." >&2; exit 1; }
 grep -q "^## ${version_re}\([ (]\|$\)" "$staging/CHANGELOG.md" \
   || { echo "The changelog does not contain $version." >&2; exit 1; }
+grep -qxF "RELEASE_TAG=v$version" "$staging/install.sh" \
+  || { echo "install.sh does not pin RELEASE_TAG=v$version; bump it (and the pinned SHA-256s) before releasing." >&2; exit 1; }
 # The README's install command names a release and the SHA-256 its install.sh must have (bin/check-install-command
 # holds that to the tree's file). The release it names is this one, or an earlier one that published this same file.
 pinned=$(sed -n 's|^  curl -fsSLo "\$f" https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh \&\&$|\1|p' "$staging/README.md" | sort -u)

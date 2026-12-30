@@ -43,9 +43,13 @@ for attempt in 1 2 3; do
     curl -fsSL "$RELEASE/install.sh" -o "$published"
     cmp -s "$installer" "$published"
     rm -f "$published"
-    # Pin both the installer and its repository assets to the triggering tag.
-    grep -q "^RELEASES=" "$installer"
-    sed -i "s|^RELEASES=.*|RELEASES=$RELEASE|" "$installer"
+    # The installer must pin this release itself; run it unmodified instead of rewriting RELEASES=.
+    if ! grep -qxF "RELEASE_TAG=v$EXPECTED_VERSION" "$installer"; then
+      echo "install.sh does not pin RELEASE_TAG=v$EXPECTED_VERSION." >&2
+      rm -f "$installer"
+      exit 2
+    fi
+    unset OMACLOUD_RELEASES
     bash "$installer"
     rm -f "$installer"
     trap - ERR
