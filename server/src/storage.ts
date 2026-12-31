@@ -19,6 +19,7 @@ interface BucketKey {
 const API = "https://api.cloudflare.com/client/v4";
 // what R2 calls a key that reads and writes the objects of the buckets it names
 const READ_WRITE = "Workers R2 Storage Bucket Item Write";
+const ABORT_MULTIPART_SECONDS = 7 * 24 * 3600;
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -47,13 +48,23 @@ export const endpoint = (b: Buckets) => `https://${b.account}.r2.cloudflarestora
 export async function makeBucket(b: Buckets, net: typeof fetch, name: string, origin: string): Promise<void> {
 	const made = await call(b, net, "making the bucket", "r2/buckets", "POST", { name });
 	if (!made.ok && made.status !== 409) throw Object.assign(new Error(made.words), { status: made.status });
-	// Omacloud in a browser reads the bucket from this site's page; also clear
-	// any lifecycle rule left from an ended subscription before reusing the bucket.
+	// Omacloud in a browser reads the bucket from this site's page; also replace
+	// any deletion rule left from an ended subscription with a 7-day abort rule
+	// for incomplete multipart uploads.
 	await Promise.all([
 		must(b, net, "letting the browser page read the bucket", `r2/buckets/${name}/cors`, "PUT", {
 			rules: [{ allowed: { origins: [origin], methods: ["GET", "HEAD", "PUT"], headers: ["*"] }, exposeHeaders: ["ETag"], maxAgeSeconds: 3600 }],
 		}),
-		must(b, net, "keeping what goes in the bucket", `r2/buckets/${name}/lifecycle`, "PUT", { rules: [] }),
+		must(b, net, "keeping what goes in the bucket", `r2/buckets/${name}/lifecycle`, "PUT", {
+			rules: [
+				{
+					id: "abort incomplete multipart uploads",
+					enabled: true,
+					conditions: { prefix: "" },
+					abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: ABORT_MULTIPART_SECONDS } },
+				},
+			],
+		}),
 	]);
 }
 

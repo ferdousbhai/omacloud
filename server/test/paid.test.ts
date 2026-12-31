@@ -283,6 +283,15 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.deepEqual(token.policies, [{ effect: "allow", permission_groups: [{ id: "group-rw" }], resources: { [`com.cloudflare.edge.r2.bucket.acct_default_${bucket}`]: "*" } }]);
 	const cors = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/cors`))?.body as string);
 	assert.deepEqual(cors.rules[0].allowed.origins, [site]);
+	const lifecycle = JSON.parse(asked.find((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`))?.body as string);
+	assert.deepEqual(lifecycle.rules, [
+		{
+			id: "abort incomplete multipart uploads",
+			enabled: true,
+			conditions: { prefix: "" },
+			abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 7 * 24 * 3600 } },
+		},
+	]);
 	// the key's id is kept, to take it back by; its secret isn't
 	assert.deepEqual(await p.store.storage(id), { subscriber: id, bucket, key: "key-1", previous: null, ended: 0, account: null, sealed: null, overdrawn: 0, record: null, rotated_at: clock.now });
 
@@ -682,7 +691,7 @@ test("a paid plan that ends holding more than 1 GB is deleted, and its account w
 	held.set(bucket, 1.5e9);
 	await fromStripe(p, "customer.subscription.deleted", { id: "sub_1", status: "canceled" });
 	assert.ok(asked.some((a) => a.url.endsWith("/tokens/key-1") && a.method === "DELETE"));
-	assert.ok(asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`) && JSON.parse(String(a.body)).rules.length === 1));
+	assert.ok(asked.some((a) => a.url.endsWith(`/r2/buckets/${bucket}/lifecycle`) && JSON.parse(String(a.body)).rules[0]?.deleteObjectsTransition?.condition?.type === "Age"));
 	assert.ok((await p.store.storage(id))?.ended);
 	// not free storage while it's being emptied: that would stop the emptying
 	const early = await ask(p, key);
