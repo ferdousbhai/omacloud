@@ -38,7 +38,7 @@
 {"do":"set","role":"switch","name":"This computer replaces it","checked":true}
 {"do":"click","role":"button","name":"Catch Up"}
 {"do":"wait","dialog":"Finish in a terminal"}
-{"do":"wait","role":"label","name":"omacloud restore-machine --from pier-desktop --yes --replacing","visible":true}
+{"do":"wait","role":"label","name":"omacloud restore --machine --from pier-desktop --yes --replacing","visible":true}
 {"do":"click","role":"button","name":"Copy"}
 {"do":"wait","dialog":null}
 {"do":"wait","toasts":["Copied"]}

@@ -73,7 +73,7 @@ if oc a init --no-settings --provider s3 --plan 100gb --device a 2>"$work/err"; 
 # free: setting up asks for no payment, and says how much is free and how to get more
 oc_tty a init --no-settings --provider omacloud --device a >"$work/init" 2>&1 || fail "setting up free storage failed: $(cat "$work/init")"
 grep -q "free up to 1 GB" "$work/init" || fail "how much is free isn't said: $(cat "$work/init")"
-grep -q "omacloud subscription plan 100gb" "$work/init" || fail "how to get more isn't said: $(cat "$work/init")"
+grep -q "omacloud plan 100gb" "$work/init" || fail "how to get more isn't said: $(cat "$work/init")"
 if grep -q "/subscribe/" "$work/init"; then fail "free storage sent to a payment page: $(cat "$work/init")"; fi
 grep -q "in bucket hosted" "$work/init" || fail "the account wasn't made in the site's bucket: $(cat "$work/init")"
 code=$(sed -n 's/^recovery code: //p' "$work/init")
@@ -85,7 +85,7 @@ data = json.load(sys.stdin)["data"]
 storage = data["storage"]
 assert storage == {"used": 0, "quota": 1000000000, "plan": "free"}, storage
 assert data["folders"]["synced"] == [], data["folders"]["synced"]' || fail "init didn't note initial free storage with folders off"
-oc a subscription | grep -q "free up to 1 GB" || fail "no subscription isn't said to be free storage: $(oc a subscription)"
+oc a plan | grep -q "free up to 1 GB" || fail "no subscription isn't said to be free storage: $(oc a plan)"
 oc a choose Documents sync >/dev/null || fail "adding Documents on free hosted storage failed"
 
 # its key at the site is left there sealed, for the recovery code
@@ -99,7 +99,7 @@ PY
 
 # had the site not taken it then, asking after the subscription leaves it
 rm "$work/site/recovery.json" "$work/a/config.d/recovery-left"
-oc a subscription >/dev/null 2>&1
+oc a plan >/dev/null 2>&1
 [ -s "$work/site/recovery.json" ] || fail "what the recovery code needs wasn't left again"
 
 mkdir -p "$A/docs"
@@ -107,7 +107,7 @@ echo "kept at omacloud" >"$A/docs/a.txt"
 oc a sync >/dev/null
 
 # a second computer joins with a code, which makes it the same account at the site
-join=$(oc_tty a join-code | grep '^omacloud-join-')
+join=$(oc_tty a devices join-code | grep '^omacloud-join-')
 fp=$(OMACLOUD_JOIN_CODE=$join oc b init --no-settings --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
 oc a devices approve "$fp" >/dev/null
 oc b sync >/dev/null
@@ -123,7 +123,7 @@ daemon=$!
 pids+=("$daemon")
 for _ in $(seq 100); do grep -q "the storage at Omacloud is full" "$work/b.log" && break; sleep 0.2; done
 grep -q "the storage at Omacloud is full (1.2 GB of 1 GB)" "$work/b.log" || fail "a full storage isn't said: $(cat "$work/b.log")"
-grep -q "omacloud subscription plan 100gb\` makes room" "$work/b.log" || fail "a full free storage doesn't name the plan that makes room: $(cat "$work/b.log")"
+grep -q "omacloud plan 100gb\` makes room" "$work/b.log" || fail "a full free storage doesn't name the plan that makes room: $(cat "$work/b.log")"
 at_home b "$OMACLOUD" --config "$work/b/config.toml" --json status | python3 -c '
 import json, sys
 storage = json.load(sys.stdin)["data"]["storage"]
@@ -155,26 +155,26 @@ oc a sync >/dev/null
 [ "$(cat "$A/docs/held.txt")" = "made while full" ] || fail "what waited for room never went"
 
 # more is a subscription: the address to pay at, and the computers move to it by themselves
-oc a subscription plan 100gb >"$work/sub"
+oc a plan 100gb >"$work/sub"
 grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=100gb$" "$work/sub" || fail "no address to subscribe at: $(cat "$work/sub")"
 grep -q "see the new plan within a minute" "$work/sub" || fail "a computer on free storage is sent to set up again: $(cat "$work/sub")"
-oc a subscription plan 500gb >"$work/sub500"
+oc a plan 500gb >"$work/sub500"
 grep -Eq "^ +$OMACLOUD_SITE/subscribe/[0-9a-f]{64}\?plan=500gb$" "$work/sub500" || fail "no address for 500gb: $(cat "$work/sub500")"
 if grep -q -- 'plan 500gb' "$work/sub500"; then fail "500gb checkout still suggested plan 500gb: $(cat "$work/sub500")"; fi
 touch "$work/site/paid"
-oc a subscription | grep -q "^Subscribed (100 GB plan" || fail "the subscription plan isn't shown: $(oc a subscription)"
+oc a plan | grep -q "^Subscribed (100 GB plan" || fail "the subscription plan isn't shown: $(oc a plan)"
 
 # ending the subscription is said to delete storage holding more than the free 1 GB, before the page that ends it
-oc a subscription manage | grep -q "more than the free 1 GB, that storage is deleted" || fail "ending a subscription with storage doesn't say what goes: $(oc a subscription manage)"
-oc a subscription manage | grep -q "omacloud export --to" || fail "ending a subscription with storage doesn't say how to keep the files"
-oc b subscription manage | grep -q "that storage is deleted" || fail "the second computer can't see to the subscription"
+oc a plan manage | grep -q "more than the free 1 GB, that storage is deleted" || fail "ending a subscription with storage doesn't say what goes: $(oc a plan manage)"
+oc a plan manage | grep -q "omacloud export --to" || fail "ending a subscription with storage doesn't say how to keep the files"
+oc b plan manage | grep -q "that storage is deleted" || fail "the second computer can't see to the subscription"
 
 # a bigger plan is a command away, and asks first
-if oc a subscription plan 500gb </dev/null >/dev/null 2>"$work/err"; then fail "the plan was changed without being asked"; fi
+if oc a plan 500gb </dev/null >/dev/null 2>"$work/err"; then fail "the plan was changed without being asked"; fi
 [ ! -e "$work/site/plan" ] || fail "the site was told to change the plan before anyone agreed"
-oc a subscription plan 500gb --yes | grep -q "now 500 GB of storage at \$9.99 a month" || fail "changing the plan isn't said"
+oc a plan 500gb --yes | grep -q "now 500 GB of storage at \$9.99 a month" || fail "changing the plan isn't said"
 [ "$(cat "$work/site/plan")" = 500gb ] || fail "the site wasn't told the new plan"
-oc a subscription plan 100gb | grep -q "on the 100 GB plan already" || fail "the plan one is on isn't said"
+oc a plan 100gb | grep -q "on the 100 GB plan already" || fail "the plan one is on isn't said"
 
 # the daemon left the storage's key with the site, sealed for the account's computers
 [ -s "$work/site/record" ] || fail "no computer left the storage's key with the site"
@@ -186,7 +186,7 @@ mv "$work/keys.left" "$work/keys"
 rm "$work/site/paid" "$work/site/record"
 touch "$work/site/taken"
 if oc a sync >/dev/null 2>"$work/err"; then fail "a computer synced with its key taken back"; fi
-grep -q "omacloud subscription plan 100gb" "$work/err" || fail "a key taken back doesn't say what gives one: $(cat "$work/err")"
+grep -q "omacloud plan 100gb" "$work/err" || fail "a key taken back doesn't say what gives one: $(cat "$work/err")"
 # subscribed: syncing gets a new key, left for the others, and a daemon takes that one and restarts into it
 touch "$work/site/paid"
 echo "key-three secret-three" >"$work/site/next-key"

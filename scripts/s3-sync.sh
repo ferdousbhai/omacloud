@@ -69,7 +69,7 @@ oc_tty a init --no-settings $(s3 "$S3_BUCKET") --device a >/dev/null
 [ "$(stat -c %a "$work/a.toml")" = 600 ] || { echo "config with the bucket's key is readable by others"; exit 1; }
 
 # a second computer joins with a code, and is approved by fingerprint
-join a b "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a b "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 A=$work/A/Documents B=$work/B/Documents C=$work/C/Documents
 
 mkdir -p "$A/docs"
@@ -144,7 +144,7 @@ OMACLOUD_RECOVERY_CODE=nonsense oc x init --no-settings $(s3 "$S3_BUCKET") --dev
 
 # rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new root in the same bucket
-join a r "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a r "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$A/docs/rotated.txt"
 oc a sync >/dev/null
@@ -172,7 +172,7 @@ oc lock sync >/dev/null
 echo "second bucket: ok"
 
 # a lost computer: removed, then the key changes, sealed to the rest
-join a c "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a c "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null

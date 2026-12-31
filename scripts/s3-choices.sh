@@ -47,7 +47,7 @@ until_ok() {
     "$@" 2>/dev/null && { echo "$what: ok"; return; }
     sleep 0.2
   done
-  echo "$what: not within a minute"; tail -n 8 "$work/a.log" "$work/b.log"; json b folders list || true; exit 1
+  echo "$what: not within a minute"; tail -n 8 "$work/a.log" "$work/b.log"; json b choose --folders || true; exit 1
 }
 has() { [ "$(cat "$1")" = "$2" ]; }
 count_in() { local n; n=$(grep -c "$1" "$2" 2>/dev/null) || true; printf '%s' "${n:-0}"; }
@@ -59,7 +59,7 @@ echo keep >"$work/ha/Documents/Notes/note"
 echo top >"$work/ha/Documents/top"
 oc_tty a init --no-settings --folders Pictures,Documents --provider s3 --endpoint "$endpoint" --region us-east-1 \
   --bucket one --access-key-id key-one --device a >/dev/null
-code=$(oc_tty a join-code | grep '^omacloud-join-')
+code=$(oc_tty a devices join-code | grep '^omacloud-join-')
 fp=$(OMACLOUD_JOIN_CODE=$code oc b init --no-settings --folders Pictures,Documents --device b 2>&1 | sed -n "s/^this device's fingerprint: //p")
 oc a devices approve "$fp" >/dev/null
 oc a sync >/dev/null
@@ -123,9 +123,9 @@ oc a choose Documents/Notes sync >/dev/null
 until_ok "a subfolder taken back syncs" has "$B/Documents/Notes/private" private
 
 # removed from the cloud: both keep their files, and stop syncing it
-oc a folders remove Documents --yes >/dev/null
+oc a choose Documents remove --yes >/dev/null
 removed_at() {
-  json "$1" folders list | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["data"]["removed_from_cloud"] != ["Documents"])'
+  json "$1" choose --folders | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["data"]["removed_from_cloud"] != ["Documents"])'
 }
 until_ok "the other computer hears of a removal" removed_at b
 has "$A/Documents/Notes/private" private
@@ -141,7 +141,7 @@ until_ok "other folders go on" has "$B/Pictures/still" "pictures still"
 oc a choose Documents sync >/dev/null
 until_ok "a removed folder comes back" has "$A/Documents/only-b" "only b"
 
-json a folders list | python3 -c '
+json a choose --folders | python3 -c '
 import json, sys
 d = json.load(sys.stdin)["data"]
 sizes = {f["name"]: f["size"] for f in d["synced"]}

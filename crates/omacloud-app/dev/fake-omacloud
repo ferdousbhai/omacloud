@@ -125,9 +125,6 @@ def change(a, call):
     match call:
         case ['choose', 'settings', word]:
             settings['on'] = word == 'sync'
-        case ['settings', 'resolve', *rest]:
-            path = rest[-1] if rest[:1] == ['--keep'] else (rest[0] if rest else '')
-            settings['held'] = [held for held in settings['held'] if not path.endswith(held)]
         case ['devices', 'approve', print_]:
             asked = [r for r in a['requests'] if r['fingerprint'] == print_]
             a['requests'] = [r for r in a['requests'] if r['fingerprint'] != print_]
@@ -136,6 +133,9 @@ def change(a, call):
             gone = [d for d in a['devices'] if d['fingerprint'] == print_]
             a['devices'] = [d for d in a['devices'] if d['fingerprint'] != print_]
             a['removed'] += [{'name': d['name'], 'fingerprint': print_} for d in gone]
+        case ['choose', '--yes', name, 'remove'] | ['choose', name, 'remove', *_]:
+            for kind in ('synced', 'skipped', 'others', 'more'):
+                folders[kind] = [f for f in folders[kind] if f['name'] != name]
         case ['choose', name, word]:
             if word == 'off':
                 a['noisy'] = [n for n in a.get('noisy', []) if n.get('on_disk') != name and n.get('path') != name]
@@ -166,15 +166,16 @@ def change(a, call):
                         h['parent_synced'] = h['name'].split('/', 1)[0] in synced_names
                         if not h['parent_synced']:
                             h['syncing'] = False
-        case ['folders', 'remove', name, *_]:
-            for kind in ('synced', 'skipped', 'others', 'more'):
-                folders[kind] = [f for f in folders[kind] if f['name'] != name]
         case ['conflicts', 'resolve', *rest]:
             a['file_conflicts'] = [
                 c for c in a.get('file_conflicts', [])
                 if c.get('conflict') not in rest and c.get('path') not in rest
             ]
-        case ['prefs', *rest]:
+            settings['held'] = [
+                held for held in settings['held']
+                if not any(r.endswith(held) for r in rest)
+            ]
+        case ['sync', 'prefs', *rest]:
             limits = a.setdefault('limits', {})
             i = 0
             while i < len(rest):
@@ -206,10 +207,10 @@ def change(a, call):
         case ['sync', 'resume']:
             a['paused'] = False
             a.pop('daemon_says', None)
-        case ['subscription', 'plan', plan, *_] if 'storage' in a and (STATE / 'state').read_text().strip() != 'audit-fixes':
+        case ['plan', plan, *_] if plan in ('100gb', '500gb') and 'storage' in a and (STATE / 'state').read_text().strip() != 'audit-fixes':
             # paid for at once, in a made-up world
             a['storage'] = {**a['storage'], 'plan': plan, 'quota': {'100gb': 100, '500gb': 500}[plan] * 1_000_000_000}
-        case ['compact', *_] if 'storage' in a:
+        case ['sync', 'compact', *_] if 'storage' in a:
             a['storage'] = {**a['storage'], 'used': min(a['storage']['used'], 280_000_000)}
 
 
@@ -365,7 +366,7 @@ match args:
                   'https://accounts.google.com/o/oauth2/v2/auth?client_id=made-up\n', file=sys.stderr, flush=True)
             time.sleep(float(os.environ.get('OMACLOUD_FAKE_PAY_DELAY', '600')))
         elif 'omacloud' in rest:
-            print('Storage at Omacloud is free up to 1 GB. For more, `omacloud subscription plan 100gb` is 100 GB for '
+            print('Storage at Omacloud is free up to 1 GB. For more, `omacloud plan 100gb` is 100 GB for '
                   '$3.99 a month.', file=sys.stderr, flush=True)
         # Setup takes a while: long enough to see what the app shows meanwhile.
         time.sleep(float(os.environ.get('OMACLOUD_FAKE_INIT_DELAY', '2.5')))
@@ -375,7 +376,7 @@ match args:
         else:
             print(f'created repository and account\n\nrecovery code: {RECOVERY_CODE}\n\nWrite it down.')
         sys.exit(0)
-    case ['join-code']:
+    case ['devices', 'join-code']:
         secret('a join code')
         print('omacloud-join-' + 'mQ3xT7vK2pLs9dRw' * 6)
         sys.exit(0)
@@ -394,6 +395,13 @@ match args:
         print(f'Approved Claude (claude.ai): {mode}, all synced folders.')
         print('Return to Claude. Revoke anytime at https://omacloud.computer/mcp/manage.')
         sys.exit(0)
+    case ['versions', '--deleted', *_]:
+        data = [
+            {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,
+             'deleted_at': '2026-12-10T15:30:00Z', 'size': 482133, 'version': 409},
+            {'relative': 'Pictures/harbour.jpg', 'path': f'{HOME}/Pictures/harbour.jpg', 'device': ME,
+             'deleted_at': '2026-12-11T09:12:00Z', 'size': 3204551, 'version': 411},
+        ]
     case ['versions', *rest]:
         target = rest[-1] if rest else ''
         if state_name == 'audit-fixes':
@@ -416,43 +424,13 @@ match args:
                 {'seq': 410, 'time': '2026-12-10T11:20:00Z', 'device': OTHER, 'size': 48200, 'deleted': False},
                 {'seq': 412, 'time': '2026-12-15T18:45:00Z', 'device': ME, 'size': 52400, 'deleted': False},
             ]
-    case ['restore', *rest] if state_name == 'audit-fixes':
-        deadline = time.time() + 1.5
-        while not (STATE / 'slow-versions-done').exists() and time.time() < deadline:
-            time.sleep(0.05)
-        dest = rest[rest.index('--to') + 1] if '--to' in rest and rest.index('--to') + 1 < len(rest) else ''
-        src = rest[-1] if rest else ''
-        if not dest.startswith(f'{HOME}/Documents/fast ') or src != f'{HOME}/Documents/fast.pdf':
-            fail('usage', f'expected home-resolved restore paths, got dest={dest} src={src}', '')
-        data = {'restored': dest}
-    case ['export', '--to', dest]:
-        secret('the repository password')
-        if state_name == 'audit-fixes' and not dest.startswith(f'{HOME}/'):
-            fail('usage', f'expected expanded tilde path under HOME, got: {dest}', '')
-        print(f"RESTIC_PASSWORD='made-up-password' restic -r {dest} restore latest --target <dir>")
-        sys.exit(0)
-    case ['prefs', *rest] if state_name == 'audit-fixes':
-        if '--bandwidth' in rest or '--battery' in rest:
-            fail('usage', f'unexpected unchanged prefs flags: {" ".join(rest)}', '')
-        data = {'updated': True}
-    case ['sign-out', *_]:
-        (STATE / 'state').write_text('new')
-        data = {'signed_out': True}
-    case ['bar', word] if state_name == 'prefs-fail':
-        if call_count('omacloud bar ') > 1:
-            fail('error', f'unexpected reverse bar call: {word}', '')
-        fail('unavailable', 'bar toggle failed', 'try again')
-    case ['skill', word] if state_name == 'prefs-fail':
-        if call_count('omacloud skill ') > 1:
-            fail('error', f'unexpected reverse skill call: {word}', '')
-        fail('unavailable', 'skill toggle failed', 'try again')
-    case ['restore-machine', *rest]:
+    case ['restore', '--machine', *rest]:
         if not JSON or sys.stdin.isatty() or sys.stdout.isatty():
-            fail('usage', 'restore-machine must run with --json and no terminal', 'do not use a PTY')
+            fail('usage', 'restore --machine must run with --json and no terminal', 'do not use a PTY')
         from_dev = rest[rest.index('--from') + 1] if '--from' in rest and rest.index('--from') + 1 < len(rest) else OTHER
         replacing = '--replacing' in rest
         if state_name == 'restore-machine':
-            n = call_count('omacloud restore-machine ')
+            n = call_count('omacloud restore --machine ')
             if n == 1:
                 time.sleep(30)
             elif n == 2:
@@ -506,31 +484,54 @@ match args:
                 'background_files': True,
                 'packages': {'from': from_dev, 'missing': [], 'missing_aur': [], 'installed': False},
             }
+    case ['restore', *rest] if state_name == 'audit-fixes':
+        deadline = time.time() + 1.5
+        while not (STATE / 'slow-versions-done').exists() and time.time() < deadline:
+            time.sleep(0.05)
+        dest = rest[rest.index('--to') + 1] if '--to' in rest and rest.index('--to') + 1 < len(rest) else ''
+        src = rest[-1] if rest else ''
+        if not dest.startswith(f'{HOME}/Documents/fast ') or src != f'{HOME}/Documents/fast.pdf':
+            fail('usage', f'expected home-resolved restore paths, got dest={dest} src={src}', '')
+        data = {'restored': dest}
+    case ['export', '--to', dest]:
+        secret('the repository password')
+        if state_name == 'audit-fixes' and not dest.startswith(f'{HOME}/'):
+            fail('usage', f'expected expanded tilde path under HOME, got: {dest}', '')
+        print(f"RESTIC_PASSWORD='made-up-password' restic -r {dest} restore latest --target <dir>")
+        sys.exit(0)
+    case ['sync', 'prefs', *rest] if state_name == 'audit-fixes':
+        if '--bandwidth' in rest or '--battery' in rest:
+            fail('usage', f'unexpected unchanged prefs flags: {" ".join(rest)}', '')
+        data = {'updated': True}
+    case ['devices', 'sign-out', *_]:
+        (STATE / 'state').write_text('new')
+        data = {'signed_out': True}
+    case ['bar', word] if state_name == 'prefs-fail':
+        if call_count('omacloud bar ') > 1:
+            fail('error', f'unexpected reverse bar call: {word}', '')
+        fail('unavailable', 'bar toggle failed', 'try again')
+    case ['skill', word] if state_name == 'prefs-fail':
+        if call_count('omacloud skill ') > 1:
+            fail('error', f'unexpected reverse skill call: {word}', '')
+        fail('unavailable', 'skill toggle failed', 'try again')
     case ['bucket', 'set-key', *rest]:
         data = {'seq': 1, 'here_only': '--here-only' in rest}
-    case ['compact', *_]:
+    case ['sync', 'compact', *_]:
         data = {'dropped_versions': 12, 'keep_days': 0}
-    case ['subscription', 'plan', plan, '--yes'] | ['subscription', 'plan', plan, '--yearly', '--yes']:
+    case ['plan', 'manage']:
+        if state_name == 'audit-fixes' and call_count('omacloud plan manage') == 1:
+            data = {'active': False, 'status': 'none'}
+        else:
+            data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
+    case ['plan', plan, '--yes'] | ['plan', plan, '--yearly', '--yes'] if plan in ('100gb', '500gb'):
         if state_name == 'audit-fixes':
             data = {'url': f'https://omacloud.computer/subscribe/fallback?plan={plan}', 'plan': plan, 'interval': 'month'}
         else:
             data = {'plan': plan, 'changed': True}
-    case ['subscription', 'plan', plan, '--yearly']:
+    case ['plan', plan, '--yearly'] if plan in ('100gb', '500gb'):
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}&interval=year', 'plan': plan, 'interval': 'year'}
-    case ['subscription', 'plan', plan]:
+    case ['plan', plan] if plan in ('100gb', '500gb'):
         data = {'url': f'https://omacloud.computer/subscribe/made-up?plan={plan}', 'plan': plan, 'interval': 'month'}
-    case ['subscription', 'manage']:
-        if state_name == 'audit-fixes' and call_count('omacloud subscription manage') == 1:
-            data = {'active': False, 'status': 'none'}
-        else:
-            data = {'url': 'https://billing.stripe.com/p/made-up', 'storage_ends_with_it': True}
-    case ['deleted', *_]:
-        data = [
-            {'relative': 'Documents/Taxes/2025.pdf', 'path': f'{HOME}/Documents/Taxes/2025.pdf', 'device': OTHER,
-             'deleted_at': '2026-12-10T15:30:00Z', 'size': 482133, 'version': 409},
-            {'relative': 'Pictures/harbour.jpg', 'path': f'{HOME}/Pictures/harbour.jpg', 'device': ME,
-             'deleted_at': '2026-12-11T09:12:00Z', 'size': 3204551, 'version': 411},
-        ]
     case ['secrets', 'restore', *rest] if os.environ.get('OMACLOUD_RECOVERY_CODE', '').startswith('WRONG'):
         fail('recovery_code_rejected', 'the recovery code did not open the bundle', 'check the recovery code and try again')
     case ['secrets', 'restore', *rest]:

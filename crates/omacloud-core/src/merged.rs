@@ -61,7 +61,7 @@ pub struct Merged {
     pub conflicts: Vec<String>,
 }
 
-/// One state shown for a settings group, as `omacloud settings` and the app
+/// One state shown for a settings group, as `omacloud status --scope settings` and the app
 /// list them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
@@ -153,7 +153,7 @@ pub trait Group: Send + Sync {
         Some(mirror) != applied
     }
 
-    /// What `omacloud settings` shows. `mirror` is the group's directory of
+    /// What `omacloud status --scope settings` shows. `mirror` is the group's directory of
     /// synced documents; `waiting` lists documents with changes held back,
     /// and why.
     fn status(&self, mirror: &Path, waiting: &[(String, String)]) -> Vec<Item>;

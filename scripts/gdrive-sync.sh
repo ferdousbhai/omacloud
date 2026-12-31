@@ -85,7 +85,7 @@ fi
 echo "init over loopback OAuth: ok"
 
 # 2. Second computer joins with a join code and syncs, including a >5 MiB file (resumable upload)
-join a b "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a b "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 A=$work/A/Documents B=$work/B/Documents C=$work/C/Documents
 mkdir -p "$A/docs"
 echo "over google drive" >"$A/docs/a.txt"
@@ -147,7 +147,7 @@ echo "web code, and web link refused: ok"
 
 # 6. Rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new folder in Google Drive
-join a r "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a r "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$A/docs/rotated.txt"
 oc a sync >/dev/null
@@ -168,7 +168,7 @@ fi
 
 # 8. Lost computer: revokes the Google OAuth grant immediately, cutting off the
 # stolen computer right away; remaining computer C re-authorizes with --here-only.
-join a c "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a c "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null

@@ -516,7 +516,7 @@ test("a network gets 3 new free accounts a day, and the site keeps only a keyed 
 	const refused = (await said(fourth)).error;
 	assert.equal(refused.code, "too_many");
 	assert.match(refused.message, /try again tomorrow/);
-	assert.match(refused.message, /omacloud subscription plan 100gb/);
+	assert.match(refused.message, /omacloud plan 100gb/);
 	// an account that has storage already asks again (set up anew from the recovery code) uncounted
 	clock.now += ROTATION_COOLDOWN;
 	assert.equal((await ask(p, keyOf(1))).status, 200);
@@ -622,7 +622,7 @@ test("the daily check takes back the keys of storage well over its plan's quota,
 	assert.equal(refused.status, 402);
 	const why = (await said(refused)).error;
 	assert.equal(why.code, "over_quota");
-	assert.match(why.message, /omacloud subscription plan 100gb/);
+	assert.match(why.message, /omacloud plan 100gb/);
 	const paidRefused = await ask(p, abusivePayer);
 	assert.equal(paidRefused.status, 402);
 	assert.equal((await said(paidRefused)).error.code, "over_quota");

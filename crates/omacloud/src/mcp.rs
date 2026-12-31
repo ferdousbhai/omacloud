@@ -2718,7 +2718,7 @@ fn call_tool(name: &str, args: &Value, state: &ServerState, read_only: bool) -> 
                 Ok(serde_json::to_string_pretty(&data)?)
             } else {
                 let days = args["days"].as_u64().unwrap_or(30).clamp(1, 365).to_string();
-                let data = state.run_self_json(&["deleted", "--days", &days])?;
+                let data = state.run_self_json(&["versions", "--deleted", "--days", &days])?;
                 Ok(serde_json::to_string_pretty(&data)?)
             }
         }

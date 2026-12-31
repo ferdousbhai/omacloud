@@ -230,10 +230,10 @@ impl Plan {
         // in the site's words: it knows whether one ended or never was
         Err(if status == 402 {
             let err = fail::setup("not_subscribed", message.clone());
-            if message.contains("omacloud subscription plan") {
+            if message.contains("omacloud plan") {
                 err.into()
             } else {
-                err.hint("`omacloud subscription plan 100gb` starts one").into()
+                err.hint("`omacloud plan 100gb` starts one").into()
             }
         } else if (400..500).contains(&status) {
             fail::usage(message).into()

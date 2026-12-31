@@ -38,9 +38,9 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MCP_SERVER_VERSION = "0.0.57";
 export const MCP_FREE_PREVIEW_CALLS = 20;
 const MCP_PLAN_REQUIRED =
-	"Hosted remote MCP requires an active Omacloud plan (100 GB + 24/7 remote MCP from $3.99/mo, 14-day free trial). Run `omacloud subscription plan 100gb` to start your trial, or run `omacloud mcp` locally for free.";
+	"Hosted remote MCP requires an active Omacloud plan (100 GB + 24/7 remote MCP from $3.99/mo, 14-day free trial). Run `omacloud plan 100gb` to start your trial, or run `omacloud mcp` locally for free.";
 const previewExhaustedMessage = (subscribeUrl?: string) =>
-	`You've used all ${MCP_FREE_PREVIEW_CALLS} free hosted remote MCP preview calls. Start a 14-day free trial (100 GB + unlimited 24/7 remote MCP, $3.99/mo or $39/yr) with \`omacloud subscription plan 100gb\`${subscribeUrl ? ` or ${subscribeUrl}` : ""}, or run \`omacloud mcp\` locally for free.`;
+	`You've used all ${MCP_FREE_PREVIEW_CALLS} free hosted remote MCP preview calls. Start a 14-day free trial (100 GB + unlimited 24/7 remote MCP, $3.99/mo or $39/yr) with \`omacloud plan 100gb\`${subscribeUrl ? ` or ${subscribeUrl}` : ""}, or run \`omacloud mcp\` locally for free.`;
 // Unambiguous 32-char alphabet (omits 0, 1, I, O) -> exact 5 bits per char, 40 bits for 8 chars.
 const PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
@@ -2466,7 +2466,7 @@ ${pairBox}
 					if (first?.type === "text" && typeof first.text === "string" && !result?.isError) {
 						const plural = remaining === 1 ? "call" : "calls";
 						const link = tokenAccess.subscribeUrl ? ` or ${tokenAccess.subscribeUrl}` : "";
-						first.text += `\n\n[Omacloud preview: ${remaining} free remote MCP ${plural} left. Start a 14-day free trial ($3.99/mo) with \`omacloud subscription plan 100gb\`${link}, or run \`omacloud mcp\` locally for free.]`;
+						first.text += `\n\n[Omacloud preview: ${remaining} free remote MCP ${plural} left. Start a 14-day free trial ($3.99/mo) with \`omacloud plan 100gb\`${link}, or run \`omacloud mcp\` locally for free.]`;
 					}
 				}
 				return reply;

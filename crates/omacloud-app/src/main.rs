@@ -3445,7 +3445,7 @@ fn upgrade(ui: &Rc<Ui>) {
             return;
         }
         let ui = ui2.clone();
-        let mut args = vec!["omacloud", "subscription", "plan", plan];
+        let mut args = vec!["omacloud", "plan", plan];
         if sw_weak.upgrade().is_some_and(|sw| sw.is_active()) {
             args.push("--yearly");
         }
@@ -3495,7 +3495,7 @@ fn upgrade_to_500gb(ui: &Rc<Ui>) {
         if id != "upgrade" {
             return;
         }
-        let mut args = vec!["omacloud", "subscription", "plan", "500gb"];
+        let mut args = vec!["omacloud", "plan", "500gb"];
         if sw_weak.upgrade().is_some_and(|sw| sw.is_active()) {
             args.push("--yearly");
         }
@@ -3524,7 +3524,7 @@ fn upgrade_to_500gb(ui: &Rc<Ui>) {
 /// deletes is said.
 fn manage(ui: &Rc<Ui>) {
     let ui2 = ui.clone();
-    cli_then(&["omacloud", "subscription", "manage"], Vec::new(), move |r| {
+    cli_then(&["omacloud", "plan", "manage"], Vec::new(), move |r| {
         let url = match r {
             Ok(data) => plan_checkout_url(&data).map(str::to_owned),
             Err(e) => return ui2.toast(&e.shown()),
@@ -3557,7 +3557,7 @@ fn manage(ui: &Rc<Ui>) {
     });
 }
 
-/// Format an ISO 8601 timestamp from `omacloud deleted` as a localized date.
+/// Format an ISO 8601 timestamp from `omacloud versions --deleted` as a localized date.
 fn deleted_when(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
@@ -3680,166 +3680,170 @@ fn show_deleted(ui: &Rc<Ui>) {
     let weak_dialog = dialog.downgrade();
     let focused_first = Rc::new(Cell::new(false));
     let search_weak = search.downgrade();
-    cli_then(&["omacloud", "deleted", "--limit", "0"], Vec::new(), move |r| {
-        let files = match r {
-            Ok(Value::Array(files)) => files,
-            Ok(_) => Vec::new(),
-            Err(e) => {
-                *note.borrow_mut() = Box::new(move || e.shown());
-                say();
+    cli_then(
+        &["omacloud", "versions", "--deleted", "--limit", "0"],
+        Vec::new(),
+        move |r| {
+            let files = match r {
+                Ok(Value::Array(files)) => files,
+                Ok(_) => Vec::new(),
+                Err(e) => {
+                    *note.borrow_mut() = Box::new(move || e.shown());
+                    say();
+                    return;
+                }
+            };
+            let words: fn() -> String = if files.is_empty() {
+                || tr("Nothing was deleted in the last 30 days.")
+            } else {
+                || tr("Put Back restores the last version where it was.")
+            };
+            *note.borrow_mut() = Box::new(words);
+            say();
+            if weak_dialog.upgrade().is_none() {
                 return;
             }
-        };
-        let words: fn() -> String = if files.is_empty() {
-            || tr("Nothing was deleted in the last 30 days.")
-        } else {
-            || tr("Put Back restores the last version where it was.")
-        };
-        *note.borrow_mut() = Box::new(words);
-        say();
-        if weak_dialog.upgrade().is_none() {
-            return;
-        }
-        let remaining = Rc::new(RefCell::new(VecDeque::from(files)));
-        let append_chunk = {
-            let (remaining, list_weak, ui, entries_weak, focused_first, search_weak) = (
-                remaining.clone(),
-                list_weak.clone(),
-                ui.clone(),
-                entries_weak.clone(),
-                focused_first.clone(),
-                search_weak.clone(),
-            );
-            move || -> bool {
-                let (Some(list), Some(entries)) = (list_weak.upgrade(), entries_weak.upgrade()) else {
-                    return false;
-                };
-                let put_label = tr("Put Back");
-                let mut rem = remaining.borrow_mut();
-                for _ in 0..CHUNK {
-                    let Some(f) = rem.pop_front() else {
+            let remaining = Rc::new(RefCell::new(VecDeque::from(files)));
+            let append_chunk = {
+                let (remaining, list_weak, ui, entries_weak, focused_first, search_weak) = (
+                    remaining.clone(),
+                    list_weak.clone(),
+                    ui.clone(),
+                    entries_weak.clone(),
+                    focused_first.clone(),
+                    search_weak.clone(),
+                );
+                move || -> bool {
+                    let (Some(list), Some(entries)) = (list_weak.upgrade(), entries_weak.upgrade()) else {
                         return false;
                     };
-                    let size = f["size"].as_u64().unwrap_or(0);
-                    let device = text(&f["device"]);
-                    let deleted_at = text(&f["deleted_at"]);
-                    let relative = text(&f["relative"]);
-                    let rw = row(&relative, &deleted_subtitle(&deleted_at, &device, size));
-                    let put = button(&put_label, Some("flat"));
-                    // weak refs to the row and `entries` avoid list/entries -> button -> entries cycles
-                    let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries_weak.clone());
-                    let (path, version) = (text(&f["path"]), f["version"].to_string());
-                    let busy = Rc::new(Cell::new(false));
-                    let (busy2, put_weak) = (busy.clone(), put.downgrade());
-                    put.connect_clicked(move |btn| {
-                        if busy2.replace(true) {
-                            return;
-                        }
-                        let run_restore = {
-                            let (ui, rw, busy, entries, put_weak, version, path) = (
-                                ui.clone(),
-                                rw2.clone(),
-                                busy2.clone(),
-                                entries2.clone(),
-                                put_weak.clone(),
-                                version.clone(),
-                                path.clone(),
-                            );
-                            move |dest: String, replace: bool| {
-                                if let Some(b) = put_weak.upgrade() {
-                                    b.set_label(&tr("Putting back…"));
-                                }
-                                let mut args = vec!["omacloud", "restore", "--at", &version, "--to", &dest];
-                                if replace {
-                                    args.push("--yes");
-                                }
-                                args.push("--");
-                                args.push(&path);
-                                cli_then(&args, Vec::new(), move |r| match r {
-                                    Ok(_) => {
-                                        if let Some(rw) = rw.upgrade() {
-                                            hand_on_focus(&rw);
-                                            if let Some(lb) = rw.parent().and_downcast::<gtk::ListBox>() {
-                                                lb.remove(&rw);
-                                                lb.set_visible(lb.first_child().is_some());
-                                            }
-                                            if let Some(entries) = entries.upgrade() {
-                                                entries.borrow_mut().retain(|e| e.row.widget != rw);
-                                            }
-                                        }
-                                        ui.toast(&tr("Put back"));
+                    let put_label = tr("Put Back");
+                    let mut rem = remaining.borrow_mut();
+                    for _ in 0..CHUNK {
+                        let Some(f) = rem.pop_front() else {
+                            return false;
+                        };
+                        let size = f["size"].as_u64().unwrap_or(0);
+                        let device = text(&f["device"]);
+                        let deleted_at = text(&f["deleted_at"]);
+                        let relative = text(&f["relative"]);
+                        let rw = row(&relative, &deleted_subtitle(&deleted_at, &device, size));
+                        let put = button(&put_label, Some("flat"));
+                        // weak refs to the row and `entries` avoid list/entries -> button -> entries cycles
+                        let (ui, rw2, entries2) = (ui.clone(), rw.widget.downgrade(), entries_weak.clone());
+                        let (path, version) = (text(&f["path"]), f["version"].to_string());
+                        let busy = Rc::new(Cell::new(false));
+                        let (busy2, put_weak) = (busy.clone(), put.downgrade());
+                        put.connect_clicked(move |btn| {
+                            if busy2.replace(true) {
+                                return;
+                            }
+                            let run_restore = {
+                                let (ui, rw, busy, entries, put_weak, version, path) = (
+                                    ui.clone(),
+                                    rw2.clone(),
+                                    busy2.clone(),
+                                    entries2.clone(),
+                                    put_weak.clone(),
+                                    version.clone(),
+                                    path.clone(),
+                                );
+                                move |dest: String, replace: bool| {
+                                    if let Some(b) = put_weak.upgrade() {
+                                        b.set_label(&tr("Putting back…"));
                                     }
-                                    Err(e) => {
-                                        busy.set(false);
-                                        if let Some(btn) = put_weak.upgrade() {
-                                            btn.set_label(&tr("Put Back"));
+                                    let mut args = vec!["omacloud", "restore", "--at", &version, "--to", &dest];
+                                    if replace {
+                                        args.push("--yes");
+                                    }
+                                    args.push("--");
+                                    args.push(&path);
+                                    cli_then(&args, Vec::new(), move |r| match r {
+                                        Ok(_) => {
+                                            if let Some(rw) = rw.upgrade() {
+                                                hand_on_focus(&rw);
+                                                if let Some(lb) = rw.parent().and_downcast::<gtk::ListBox>() {
+                                                    lb.remove(&rw);
+                                                    lb.set_visible(lb.first_child().is_some());
+                                                }
+                                                if let Some(entries) = entries.upgrade() {
+                                                    entries.borrow_mut().retain(|e| e.row.widget != rw);
+                                                }
+                                            }
+                                            ui.toast(&tr("Put back"));
                                         }
-                                        ui.toast(&e.shown());
+                                        Err(e) => {
+                                            busy.set(false);
+                                            if let Some(btn) = put_weak.upgrade() {
+                                                btn.set_label(&tr("Put Back"));
+                                            }
+                                            ui.toast(&e.shown());
+                                        }
+                                    });
+                                }
+                            };
+                            if std::path::Path::new(&path).exists() {
+                                let (path_copy, ui_c, busy_c) = (path.clone(), ui.clone(), busy2.clone());
+                                let run_restore = Rc::new(RefCell::new(Some(run_restore)));
+                                let dialog = Dialog::new(Some(""), Some(""));
+                                dialog.bind(|d| {
+                                    d.set_heading(&tr("A file already exists there"));
+                                    d.set_body(&tr("Restore as a copy beside it, or replace the existing file?"));
+                                });
+                                dialog.add_response("cancel", "");
+                                dialog.set_response_translated("cancel", "Cancel");
+                                dialog.add_response("copy", "");
+                                dialog.set_response_translated("copy", "Restore as Copy");
+                                dialog.set_response_appearance("copy", Appearance::Suggested);
+                                dialog.add_response("replace", "");
+                                dialog.set_response_translated("replace", "Replace");
+                                dialog.set_response_appearance("replace", Appearance::Destructive);
+                                dialog.set_close_response("cancel");
+                                dialog.connect_response(move |_, id| {
+                                    if let Some(run) = run_restore.borrow_mut().take() {
+                                        match id {
+                                            "copy" => run(copy_restore_path(&path_copy), false),
+                                            "replace" => run(path_copy.clone(), true),
+                                            _ => busy_c.set(false),
+                                        }
                                     }
                                 });
+                                dialog.present(&ui_c.window);
+                            } else {
+                                let _ = btn;
+                                run_restore(path.clone(), false);
                             }
-                        };
-                        if std::path::Path::new(&path).exists() {
-                            let (path_copy, ui_c, busy_c) = (path.clone(), ui.clone(), busy2.clone());
-                            let run_restore = Rc::new(RefCell::new(Some(run_restore)));
-                            let dialog = Dialog::new(Some(""), Some(""));
-                            dialog.bind(|d| {
-                                d.set_heading(&tr("A file already exists there"));
-                                d.set_body(&tr("Restore as a copy beside it, or replace the existing file?"));
-                            });
-                            dialog.add_response("cancel", "");
-                            dialog.set_response_translated("cancel", "Cancel");
-                            dialog.add_response("copy", "");
-                            dialog.set_response_translated("copy", "Restore as Copy");
-                            dialog.set_response_appearance("copy", Appearance::Suggested);
-                            dialog.add_response("replace", "");
-                            dialog.set_response_translated("replace", "Replace");
-                            dialog.set_response_appearance("replace", Appearance::Destructive);
-                            dialog.set_close_response("cancel");
-                            dialog.connect_response(move |_, id| {
-                                if let Some(run) = run_restore.borrow_mut().take() {
-                                    match id {
-                                        "copy" => run(copy_restore_path(&path_copy), false),
-                                        "replace" => run(path_copy.clone(), true),
-                                        _ => busy_c.set(false),
-                                    }
-                                }
-                            });
-                            dialog.present(&ui_c.window);
-                        } else {
-                            let _ = btn;
-                            run_restore(path.clone(), false);
+                        });
+                        rw.add_suffix(&put);
+                        list.add(&rw.widget);
+                        entries.borrow_mut().push(DeletedRow {
+                            row: rw,
+                            button: put.clone(),
+                            busy,
+                            relative,
+                            deleted_at,
+                            device,
+                            size,
+                        });
+                        // Keep keyboard flow straight on the first Put Back button when opening the dialog.
+                        if !focused_first.replace(true) && search_weak.upgrade().is_none_or(|s| s.text().is_empty()) {
+                            put.grab_focus();
                         }
-                    });
-                    rw.add_suffix(&put);
-                    list.add(&rw.widget);
-                    entries.borrow_mut().push(DeletedRow {
-                        row: rw,
-                        button: put.clone(),
-                        busy,
-                        relative,
-                        deleted_at,
-                        device,
-                        size,
-                    });
-                    // Keep keyboard flow straight on the first Put Back button when opening the dialog.
-                    if !focused_first.replace(true) && search_weak.upgrade().is_none_or(|s| s.text().is_empty()) {
-                        put.grab_focus();
                     }
+                    !rem.is_empty()
                 }
-                !rem.is_empty()
+            };
+            if append_chunk() {
+                glib::idle_add_local(move || {
+                    if weak_dialog.upgrade().is_none() || !append_chunk() {
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
             }
-        };
-        if append_chunk() {
-            glib::idle_add_local(move || {
-                if weak_dialog.upgrade().is_none() || !append_chunk() {
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
-                }
-            });
-        }
-    });
+        },
+    );
 }
 
 /// Before `row` goes, moves the keyboard from inside it to the button of the row after it (or before it), or else
@@ -4288,7 +4292,7 @@ fn what_syncs(ui: &Rc<Ui>, s: &Value, again: bool) -> Vec<Group> {
                             &[("remove", || tr("Remove From Cloud"), Appearance::Destructive)],
                             move |_| {
                                 ui4.act(
-                                    &["omacloud", "folders", "remove", "--yes", "--", &n2],
+                                    &["omacloud", "choose", "--yes", "--", &n2, "remove"],
                                     &tr("Removed from cloud"),
                                 );
                             },
@@ -4747,7 +4751,7 @@ fn show_join_code(ui: &Rc<Ui>) {
     }
     let ui2 = ui.clone();
     // it lets a computer into the account: printed only to a terminal
-    tty_then(&["omacloud", "join-code"], Vec::new(), move |r| {
+    tty_then(&["omacloud", "devices", "join-code"], Vec::new(), move |r| {
         ui2.busy.join_code.set(false);
         if !ui2.is_open() {
             return;
@@ -4888,7 +4892,7 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
                 let (ui, path) = (ui.clone(), path.clone());
                 b.connect_clicked(move |_| {
                     ui.act(
-                        &["omacloud", "settings", "resolve", "--keep", keep, "--yes", "--", &path],
+                        &["omacloud", "conflicts", "resolve", "--keep", keep, "--yes", "--", &path],
                         &tr("Resolved"),
                     );
                 });
@@ -4901,7 +4905,7 @@ fn settings(ui: &Rc<Ui>, s: &Value) -> gtk::ScrolledWindow {
     page
 }
 
-/// What a settings group's state reads as; the same as `omacloud settings`
+/// What a settings group's state reads as; the same as `omacloud status --scope settings`
 /// says. Only Chromium waits for an app to close. A state this doesn't know
 /// is shown as the CLI says it.
 fn state_label(group: &str, state: &str) -> String {
@@ -5895,7 +5899,7 @@ fn prefs_save_args(
     if !(bw_changed || bat_changed || notify_changed) {
         return None;
     }
-    let mut argv = vec!["omacloud".to_string(), "prefs".to_string()];
+    let mut argv = vec!["omacloud".to_string(), "sync".to_string(), "prefs".to_string()];
     if bw_changed {
         argv.push("--bandwidth".to_string());
         argv.push(if bw_value.is_empty() { "none" } else { bw_value }.to_string());
@@ -6047,7 +6051,7 @@ fn show_preferences(ui: &Rc<Ui>) {
     dialog.present(&ui.window);
 }
 
-/// New Machine Catch-Up dialog wrapping `omacloud restore-machine`.
+/// New Machine Catch-Up dialog wrapping `omacloud restore --machine`.
 fn show_restore_machine(ui: &Rc<Ui>) {
     let status = ui.status.borrow().as_ref().and_then(|r| r.as_ref().ok()).cloned();
     let Some(s) = status else {
@@ -6100,7 +6104,8 @@ fn show_restore_machine(ui: &Rc<Ui>) {
         };
         let mut argv = vec![
             "omacloud".to_string(),
-            "restore-machine".to_string(),
+            "restore".to_string(),
+            "--machine".to_string(),
             "--from".to_string(),
             name.clone(),
             "--yes".to_string(),
@@ -6200,7 +6205,7 @@ fn restore_machine_failure(err: &JsonFailure, from: &str, replacing: bool) -> Re
             lower.starts_with("sudo:") && !lower.contains("command not found")
         });
         if needs_sudo {
-            let mut cmd = format!("omacloud restore-machine --from {} --yes", shell_quote(from));
+            let mut cmd = format!("omacloud restore --machine --from {} --yes", shell_quote(from));
             if replacing {
                 cmd.push_str(" --replacing");
             }
@@ -6327,7 +6332,7 @@ fn show_update_key(ui: &Rc<Ui>) {
     }
 }
 
-/// Confirm and immediately compact cloud storage (`omacloud compact --keep-days 0 --yes`).
+/// Confirm and immediately compact cloud storage (`omacloud sync compact --keep-days 0 --yes`).
 fn confirm_compact(ui: &Rc<Ui>) {
     let ui2 = ui.clone();
     ui.confirm(
@@ -6341,7 +6346,7 @@ fn confirm_compact(ui: &Rc<Ui>) {
         &[("compact", || tr("Free Space Now"), Appearance::Suggested)],
         move |_| {
             ui2.act(
-                &["omacloud", "compact", "--keep-days", "0", "--yes"],
+                &["omacloud", "sync", "compact", "--keep-days", "0", "--yes"],
                 &tr("Cloud space freed"),
             );
         },
@@ -6360,7 +6365,7 @@ fn confirm_sign_out(ui: &Rc<Ui>) {
             )
         },
         &[("sign-out", || tr("Sign Out"), Appearance::Destructive)],
-        move |_| ui2.act(&["omacloud", "sign-out", "--yes"], &tr("Signed out")),
+        move |_| ui2.act(&["omacloud", "devices", "sign-out", "--yes"], &tr("Signed out")),
     );
 }
 
@@ -6651,11 +6656,11 @@ mod tests {
         let sudo_err = super::cli_json(&[bin_str.clone(), "sudo-fail".into()], &[], None).unwrap_err();
         assert_eq!(
             super::restore_machine_failure(&sudo_err, "pier-desktop", true),
-            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from pier-desktop --yes --replacing".into())
+            super::RestoreFailure::NeedsSudo("omacloud restore --machine --from pier-desktop --yes --replacing".into())
         );
         assert_eq!(
             super::restore_machine_failure(&sudo_err, "my laptop", false),
-            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from 'my laptop' --yes".into())
+            super::RestoreFailure::NeedsSudo("omacloud restore --machine --from 'my laptop' --yes".into())
         );
 
         let pacman_err = super::cli_json(&[bin_str.clone(), "pacman-fail".into()], &[], None).unwrap_err();
@@ -6674,7 +6679,7 @@ mod tests {
         );
         assert_eq!(
             super::restore_machine_failure(&sudo_err, "bob's pc", false),
-            super::RestoreFailure::NeedsSudo("omacloud restore-machine --from 'bob'\\''s pc' --yes".into())
+            super::RestoreFailure::NeedsSudo("omacloud restore --machine --from 'bob'\\''s pc' --yes".into())
         );
         let no_pacman = super::JsonFailure {
             failure: super::Failure {
@@ -6694,13 +6699,13 @@ mod tests {
                 code: "not_found".into(),
                 kind: "not_found".into(),
                 omacloud: true,
-                ..super::Failure::said("no package list from pier-desktop", "Try: omacloud packages list")
+                ..super::Failure::said("no package list from pier-desktop", "Try: omacloud restore --packages")
             },
             stderr: String::new(),
         };
         assert_eq!(
             super::restore_machine_failure(&not_found, "pier-desktop", false),
-            super::RestoreFailure::Toast("no package list from pier-desktop. Try: omacloud packages list".into())
+            super::RestoreFailure::Toast("no package list from pier-desktop. Try: omacloud restore --packages".into())
         );
 
         // Active cancellation stops the child promptly and clears `pid`.
@@ -6986,6 +6991,7 @@ mod tests {
             super::prefs_save_args(false, "10MiB", false, 15, true, false),
             Some(vec![
                 "omacloud".into(),
+                "sync".into(),
                 "prefs".into(),
                 "--notifications".into(),
                 "off".into(),
@@ -6996,6 +7002,7 @@ mod tests {
             super::prefs_save_args(true, "", true, 30, false, true),
             Some(vec![
                 "omacloud".into(),
+                "sync".into(),
                 "prefs".into(),
                 "--bandwidth".into(),
                 "none".into(),

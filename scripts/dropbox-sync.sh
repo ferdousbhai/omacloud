@@ -107,7 +107,7 @@ grep -q 'your Dropbox' "$work/status.txt" || { cut -c1-120 "$work/status.txt"; f
 echo "an account on Dropbox, which refused a second create-only write: ok"
 
 # a second computer, by join code
-join a b "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a b "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 mkdir -p "$A/docs"
 echo "over dropbox" >"$A/docs/a.txt"
 head -c 5000000 /dev/urandom >"$A/big.bin"
@@ -150,7 +150,7 @@ echo "300 small files: pushed in $((pushed - start))s, pulled in $((pulled - pus
 
 # rotation, as removing a computer with --rotate starts it, moves the
 # repository to a new folder
-join a r "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a r "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a devices revoke "$(fingerprint r)" --rotate --yes >/dev/null
 echo "after rotation" >"$A/docs/rotated.txt"
 oc a sync >/dev/null
@@ -170,7 +170,7 @@ fi
 
 # a computer lost: removed, then a new token, then the old one is revoked once
 # the others have switched. A copy of a config is all a thief would have
-join a c "$(oc_tty a join-code | grep '^omacloud-join-')"
+join a c "$(oc_tty a devices join-code | grep '^omacloud-join-')"
 oc a sync >/dev/null
 oc b sync >/dev/null
 oc c sync >/dev/null

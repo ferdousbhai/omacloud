@@ -99,7 +99,7 @@ export const subscribed = (env?: Pick<Env, "PUBLIC_URL">) =>
 		body: `<h1>You are subscribed</h1>
 <p>Go back to your computer. Your storage and 24/7 hosted remote MCP (<a href="/mcp">/mcp</a>) are ready.</p>
 <p>If your computers use storage at Omacloud already, they see the new plan within a minute.</p>
-<p>To see the status of your subscription or trial, run <code>omacloud subscription</code>.</p>`,
+<p>To see the status of your subscription or trial, run <code>omacloud plan</code>.</p>`,
 	});
 
 export const privacy = (env?: Pick<Env, "PUBLIC_URL">) => {
@@ -191,7 +191,7 @@ no subscription. One network can set up 3 free accounts a day. Once a day, Omacl
 account stores: if one stores more than three times its plan's space, its key is cancelled, and it gets no new one
 until a plan gives it room.</p>
 <h2>The subscription</h2>
-<p>SummonGhost, Inc. sells the subscription: 100&nbsp;GB for $3.99 a month ($39 a year), or 500&nbsp;GB for $9.99 a month ($99 a year), including unlimited 24/7 hosted remote MCP at <code>/mcp</code> (every account can try 20 hosted preview calls free first). First-time subscriptions start with a 14-day free trial (card required; cancel before day 14 in <code>omacloud subscription manage</code> to avoid being charged). Stripe charges you each month or year until you end the subscription. You can change the plan with <code>omacloud subscription plan</code>; Stripe then adjusts the price for the rest of the period. You can end the subscription at any time with <code>omacloud subscription manage</code>. It then continues to the end of the period that you paid for. Payments are not refunded.</p>
+<p>SummonGhost, Inc. sells the subscription: 100&nbsp;GB for $3.99 a month ($39 a year), or 500&nbsp;GB for $9.99 a month ($99 a year), including unlimited 24/7 hosted remote MCP at <code>/mcp</code> (every account can try 20 hosted preview calls free first). First-time subscriptions start with a 14-day free trial (card required; cancel before day 14 in <code>omacloud plan manage</code> to avoid being charged). Stripe charges you each month or year until you end the subscription. You can change the plan with <code>omacloud plan</code>; Stripe then adjusts the price for the rest of the period. You can end the subscription at any time with <code>omacloud plan manage</code>. It then continues to the end of the period that you paid for. Payments are not refunded.</p>
 <p>When the storage is full, your computers stop sending changes until there is space again.</p>
 <h2>When the subscription ends</h2>
 <p>If the storage holds 1&nbsp;GB or less, it stays, as free storage. <strong>If it holds more, the storage is
@@ -235,7 +235,7 @@ export const llms = (env: Env) => {
 		`# Omacloud
 
 > Omacloud (${site}) is the end-to-end encrypted iCloud alternative for Omarchy and Arch Linux: iCloud Drive-style folder sync,
-> 30-day Time Machine version history and Recently Deleted, Mac Migration Assistant-style machine restore (\`omacloud restore-machine\`),
+> 30-day Time Machine version history and Recently Deleted, Mac Migration Assistant-style machine restore (\`omacloud restore --machine\`),
 > and 24/7 remote MCP file access (works on one machine or many).
 > The folders that a person chooses stay backed up and in sync. Omarchy settings, dotfiles, AI agent instructions, skills and settings,
 > Chromium bookmarks and extensions, Wi-Fi networks, package lists, and SSH and GPG keys are included.
@@ -256,7 +256,7 @@ command line tool. Omacloud is open source (MIT), and free with the person's own
 \`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.57/install.sh && echo "82d5226c29a9b2116116fca1ff4bb06eec2e2bf673d324cee7604302764e42f9  $f" | sha256sum -c && bash "$f"'\`
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is correct. Where the package repository of Omarchy has
 Omacloud, \`omarchy pkg add omacloud\` installs it too. Then \`omacloud init --provider omacloud\` sets up on
-storage at Omacloud, free up to 1 GB (\`omacloud subscription plan 100gb\` opens the payment page for more), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a
+storage at Omacloud, free up to 1 GB (\`omacloud plan 100gb\` opens the payment page for more), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a
 subscription ends with more than 1 GB stored, its storage is deleted: \`omacloud export --to\` copies everything to storage of one's own first.
 
 ## Docs

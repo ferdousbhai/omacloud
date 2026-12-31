@@ -86,70 +86,64 @@ fn suggest_usage_hint(e: &clap::Error, prefix: &str) -> Option<String> {
         }
         ("devices", "ls" | "show" | "status") => "Try: omacloud devices list",
         ("devices", "accept" | "allow" | "trust") => "Try: omacloud devices approve <fingerprint>",
-        ("folders", "ls" | "show" | "status") => "Try: omacloud folders list",
-        ("folders", "delete" | "rm" | "drop") => {
-            "Try: omacloud folders remove <name> --yes  (confirm with owner first)"
+        ("devices", "invite" | "code" | "join" | "add") => "Try: omacloud devices join-code  (owner runs in terminal)",
+        ("devices", "logout" | "leave" | "disconnect") => {
+            "Try: omacloud devices sign-out --yes  (confirm with owner first)"
         }
         ("conflicts", "ls" | "show" | "status") => "Try: omacloud conflicts list",
-        ("packages", "ls" | "show" | "status") => "Try: omacloud packages list",
-        ("packages", "install" | "sync" | "apply") => "Try: omacloud packages restore --from <device>",
         ("secrets", "ls" | "show" | "status") => "Try: omacloud secrets list",
         ("secrets", "backup" | "push" | "export") => "Try: omacloud secrets save",
-        ("settings", "list" | "ls" | "show") => "Try: omacloud settings status",
-        ("settings", "on" | "enable") => "Try: omacloud choose settings sync",
-        ("settings", "off" | "disable") => "Try: omacloud choose settings off",
-        ("settings", "skip") => "Try: omacloud choose <group> off",
-        ("settings", "unskip") => "Try: omacloud choose <group> sync",
-        ("folders", "add" | "include" | "unskip") => "Try: omacloud choose <folder> sync",
-        ("folders", "skip" | "exclude") => "Try: omacloud choose <folder> off",
-        ("subscription", "start" | "change" | "upgrade" | "downgrade") => "Try: omacloud subscription plan 100gb",
+        ("plan", "start" | "change" | "upgrade" | "downgrade" | "subscribe" | "set") => {
+            "Try: omacloud plan 100gb  (or `omacloud plan --set 100gb`)"
+        }
         ("bucket", "rotate" | "rotate-key" | "key" | "rekey") => "Try: omacloud bucket set-key --help",
         ("mcp", "list" | "ls" | "clients") => "Try: omacloud mcp status",
         ("mcp", "delete" | "remove" | "rm") => "Try: omacloud mcp revoke <id>  (or `omacloud mcp revoke --all`)",
-        ("", "list" | "ls" | "files" | "dirs" | "directories") => {
-            "Try: omacloud folders list  (or `omacloud choose` / `omacloud status`)"
+        ("", "list" | "ls" | "files" | "dirs" | "directories" | "folder" | "folders") => {
+            "Try: omacloud choose --folders  (or `omacloud choose` / `omacloud status`)"
         }
         ("", "history" | "log" | "logs" | "revisions" | "snapshots") => {
-            "Try: omacloud versions <path>  (or `omacloud deleted` for deleted files)"
+            "Try: omacloud versions <path>  (or `omacloud versions --deleted` for deleted files)"
         }
-        ("", "trash" | "bin" | "deleted-files" | "undelete") => "Try: omacloud deleted",
+        ("", "trash" | "bin" | "deleted" | "deleted-files" | "undelete") => "Try: omacloud versions --deleted",
         ("", "recover" | "undo" | "revert" | "rollback") => "Try: omacloud restore <path> --at <N> --to /tmp/<file>.vN",
         ("", "pull" | "push" | "upload" | "download" | "refresh" | "run") => "Try: omacloud sync",
         ("", "doctor" | "info" | "check" | "health" | "diag" | "diagnose" | "state") => "Try: omacloud status",
         ("", "setup" | "login" | "signin" | "sign-in" | "connect" | "join" | "create") => "Try: omacloud init --help",
-        ("", "logout" | "disconnect" | "leave" | "reset" | "uninstall") => {
-            "Try: omacloud sign-out --yes  (confirm with owner first)"
+        ("", "join-code") => "Try: omacloud devices join-code  (owner runs in terminal)",
+        ("", "sign-out" | "signout" | "logout" | "disconnect" | "leave" | "reset" | "uninstall") => {
+            "Try: omacloud devices sign-out --yes  (confirm with owner first)"
         }
-        ("", "keys" | "credentials" | "ssh" | "gpg") => "Try: omacloud secrets list",
-        ("", "prune" | "clean" | "cleanup" | "gc" | "tidy" | "free") => {
-            "Try: omacloud compact --keep-days 0 --yes  (confirm with owner first)"
+        ("", "keys" | "credentials" | "ssh" | "gpg" | "secret") => "Try: omacloud secrets list",
+        ("", "compact" | "prune" | "clean" | "cleanup" | "gc" | "tidy" | "free") => {
+            "Try: omacloud sync compact --keep-days 0 --yes  (confirm with owner first)"
         }
         ("", "exclude" | "ignore" | "skip") => "Try: omacloud choose <path> off",
         ("", "include" | "unignore" | "unskip" | "add") => "Try: omacloud choose <path> sync",
         ("", "remove" | "delete" | "rm" | "revoke") => {
-            "Try: omacloud folders remove <name> --yes  (or `omacloud devices revoke <fp> --yes`)"
+            "Try: omacloud choose <folder> remove --yes  (or `omacloud devices revoke <fp> --yes`)"
         }
         ("", "show" | "read" | "get" | "inspect" | "view") => {
             "Try: omacloud status  (or `omacloud versions <path>` / `omacloud choose`)"
         }
-        ("", "config" | "configure" | "preferences" | "options") => {
-            "Try: omacloud prefs --help  (or `omacloud settings status`)"
+        ("", "prefs" | "config" | "configure" | "preferences" | "options") => {
+            "Edit ~/.config/omacloud/config.toml directly  (or Try: omacloud sync prefs --help)"
         }
         ("", "start" | "stop" | "restart" | "daemon" | "service") => {
             "Try: omacloud status  (or `omacloud sync pause` / `omacloud sync resume`)"
         }
         ("", "pause") => "Try: omacloud sync pause",
         ("", "resume" | "unpause") => "Try: omacloud sync resume",
-        ("", "subscribe" | "upgrade" | "plan" | "billing") => "Try: omacloud subscription plan 100gb",
-        ("", "conflict" | "resolve") => "Try: omacloud conflicts list  (or `omacloud settings status`)",
-        ("", "folder") => "Try: omacloud folders list",
+        ("", "subscription" | "subscribe" | "upgrade" | "billing") => "Try: omacloud plan 100gb  (or `omacloud plan`)",
+        ("", "conflict" | "resolve") => "Try: omacloud conflicts list  (or `omacloud status --scope settings`)",
         ("", "device" | "computers" | "machines" | "peers") => "Try: omacloud devices list",
-        ("", "package" | "pkg" | "pkgs") => "Try: omacloud packages list",
-        ("", "secret") => "Try: omacloud secrets list",
-        ("", "setting" | "dotfiles" | "dots") => "Try: omacloud settings status",
+        ("", "packages" | "package" | "pkg" | "pkgs") => "Try: omacloud restore --packages",
+        ("", "settings" | "setting" | "dotfiles" | "dots") => {
+            "Try: omacloud status --scope settings  (or `omacloud conflicts resolve`)"
+        }
         ("", "version") => "Try: omacloud versions <path>  (or `omacloud --version`)",
-        ("", "backup" | "migrate" | "catch-up" | "catchup") => {
-            "Try: omacloud restore-machine --from <device> --yes  (confirm with owner first)"
+        ("", "restore-machine" | "backup" | "migrate" | "catch-up" | "catchup") => {
+            "Try: omacloud restore --machine --from <device> --yes  (confirm with owner first)"
         }
         ("", "web-link") => "Try: omacloud web link  (owner runs in terminal)",
         ("", "web-code") => "Try: omacloud web code  (owner runs in terminal)",
@@ -172,22 +166,20 @@ fn mode() -> Mode {
 const AFTER_HELP: &str = "\
 Output: text on a terminal, a JSON envelope {\"ok\":true,\"data\",\"summary\"} when
 piped. --json forces the envelope, --styled text, --quiet prints only the data,
---ids-only one id per line (devices, versions, deleted, folders, packages,
-secrets),
+--ids-only one id per line (devices, versions, conflicts, secrets),
 --count the number of results; ids-only > count > quiet > json > styled. Only
 a result goes to stdout; a failure goes to stderr (below).
 
-Commands that print a secret (init when it creates an account, join-code,
-export, web code, web link, mcp init/pair/token) print only to a terminal, in text mode, with stdin
-a terminal too.
+Preferences (`keep_days`, `notifications`, `[limits] bandwidth`, `pause_on_battery_below`)
+live in ~/.config/omacloud/config.toml; the background daemon reloads edits automatically.
+
+Commands that print a secret (init when it creates an account, devices join-code,
+export, web code, web link, mcp approve/code/init/pair/token) print only to a terminal,
+in text mode, with stdin a terminal too.
 
 Exit codes: 0 ok, 1 failed. A failure goes to stderr, as error:/hint: lines
 or, piped or with --json, as {\"ok\":false,\"error\":{\"code\",\"kind\",\"message\",\"hint\"}}
-on one line; its kind is usage, setup, not_found, unavailable or error.
-`watch` (the daemon) exits 2 when this computer was
-removed, the account can't be verified or its storage is gone (sync stops until
-someone looks), and 75 after an upgrade, a change to settings sync or a new bucket key (the unit
-restarts it into that).";
+on one line; its kind is usage, setup, not_found, unavailable or error.";
 
 #[derive(Parser)]
 #[command(
@@ -213,7 +205,7 @@ enum Cmd {
     /// Set up this computer: make the account, or join one
     ///
     /// Make the account in storage at Omacloud (free up to 1 GB), Google Drive, Dropbox, a bucket or a
-    /// folder (`--provider ...`), or join one with the code from `omacloud join-code` in
+    /// folder (`--provider ...`), or join one with the code from `omacloud devices join-code` in
     /// OMACLOUD_JOIN_CODE (joining is then approved on a computer already in), or with the recovery code
     /// in OMACLOUD_RECOVERY_CODE and `--provider ...` as when it was made
     Init {
@@ -251,14 +243,8 @@ enum Cmd {
         #[arg(long)]
         device: Option<String>,
     },
-    /// Print the code another computer joins this account with
-    ///
-    /// The other computer runs `omacloud init` with it in OMACLOUD_JOIN_CODE
-    JoinCode,
     /// Open the Omacloud window, on one of its pages [default: overview]
-    ///
-    /// The window is a program of its own (/usr/lib/omacloud/omacloud-app, or OMACLOUD_APP), so this
-    /// command line never needs a display
+    #[command(hide = true)]
     Open {
         #[arg(value_enum)]
         page: Option<Page>,
@@ -272,27 +258,12 @@ enum Cmd {
         #[arg(long, value_enum)]
         scope: Option<StatusScope>,
     },
-    /// Sync once and exit, or pause or resume background syncing on this computer
+    /// Sync once, pause or resume background syncing, or compact cloud storage
     Sync {
         #[command(subcommand)]
         action: Option<SyncCmd>,
     },
-    /// Update sync preferences (bandwidth cap, battery pause threshold, notifications, version history)
-    Prefs {
-        /// Transfer speed cap (e.g. "5MiB", "20MiB") or "none" for unlimited
-        #[arg(long)]
-        bandwidth: Option<String>,
-        /// Pause on battery below this percentage (0 disables battery pause)
-        #[arg(long)]
-        battery: Option<u8>,
-        /// Desktop notifications ("on" or "off")
-        #[arg(long)]
-        notifications: Option<String>,
-        /// Days to keep earlier versions and deleted files (default 30; 0 keeps latest only)
-        #[arg(long)]
-        keep_days: Option<u32>,
-    },
-    /// List or resolve local file conflict copies (*.sync-conflict-*)
+    /// List or resolve local file (`*.sync-conflict-*`) and settings conflicts
     Conflicts {
         /// Max conflicts to show when listing (0 for all) [default: 20]
         #[arg(long)]
@@ -300,21 +271,7 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ConflictsCmd>,
     },
-    /// Stop syncing and remove this computer's Omacloud configuration (local files stay untouched)
-    SignOut {
-        /// Skip the confirmation prompt
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Which folders of home sync: Desktop, Documents and Pictures to start
-    Folders {
-        /// Max items per folder section when listing (0 for all) [default: 20]
-        #[arg(long)]
-        limit: Option<usize>,
-        #[command(subcommand)]
-        action: Option<FoldersCmd>,
-    },
-    /// Choose what syncs on this computer: a folder, a group of settings or a settings file
+    /// Choose what syncs on this computer (`sync|backup|off`), list `--folders`, or `remove` a folder
     ///
     /// With nothing given, show what syncs on every computer
     Choose {
@@ -322,15 +279,21 @@ enum Cmd {
         /// a group of settings (shell, agents, apps, theme, chromium, wifi),
         /// or a settings file (`~/.claude/CLAUDE.md`)
         what: Option<String>,
-        /// sync: the same on every computer; backup: backed up from this
-        /// computer only, not synced; off: neither synced nor backed up here
+        /// sync: shared across computers; backup: backed up from here only (settings files);
+        /// off: skipped here; remove: take a home folder out of the cloud (keeps local files)
         #[arg(value_enum)]
-        choice: Option<Choice>,
-        /// Max items to show when listing choices (0 for all) [default: 30]
+        choice: Option<ChooseAction>,
+        /// List this computer's home folders with disk sizes, held status, and cloud removals
+        #[arg(long, conflicts_with_all = ["what", "choice", "yes"])]
+        folders: bool,
+        /// Confirm removing a folder from the cloud (`choose <folder> remove --yes`)
+        #[arg(long)]
+        yes: bool,
+        /// Max items to show when listing choices or `--folders` (0 for all)
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// List, approve or remove the account's devices
+    /// List, `join-code`, `approve`, `revoke`, or `sign-out` devices
     Devices {
         /// Max devices per section when listing (0 for all) [default: 20]
         #[arg(long)]
@@ -338,88 +301,52 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DevicesCmd>,
     },
-    /// List the versions of a file, oldest first
+    /// List the versions of a file (oldest first), or `--deleted` files (newest first)
     Versions {
-        /// Path inside a folder that syncs
-        path: PathBuf,
-        /// Max versions to show (most recent, ordered oldest first; 0 for all)
+        /// Path inside a folder that syncs (omit with `--deleted`)
+        #[arg(conflicts_with = "deleted")]
+        path: Option<PathBuf>,
+        /// List files deleted lately and not made again, newest first
+        #[arg(long)]
+        deleted: bool,
+        /// With `--deleted`: how many days back to look [default: 30]
+        #[arg(long, requires = "deleted")]
+        days: Option<u32>,
+        /// Max items to show (0 for all)
         #[arg(long, default_value_t = DEFAULT_LIMIT)]
         limit: usize,
     },
-    /// List files deleted lately and not made again, newest first
-    Deleted {
-        /// How many days back to look
-        #[arg(long, default_value_t = 30)]
-        days: u32,
-        /// Max deleted files to show (0 for all)
-        #[arg(long, default_value_t = DEFAULT_LIMIT)]
-        limit: usize,
-    },
-    /// Write a file as it was at a given version
+    /// Restore a file version (`--at`), a full `--machine`, or `--packages` from another device
     Restore {
-        /// Path inside a folder that syncs
-        path: PathBuf,
+        /// Path inside a folder that syncs (for restoring a file version with `--at`)
+        #[arg(conflicts_with_all = ["machine", "packages"])]
+        path: Option<PathBuf>,
         /// Version (head number) from `omacloud versions`
-        #[arg(long)]
-        at: u64,
+        #[arg(long, conflicts_with_all = ["machine", "packages"])]
+        at: Option<u64>,
         /// Where to write it [default: <name>.v<at> in the current directory]
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["machine", "packages"])]
         to: Option<PathBuf>,
-        /// Replace the file there if there is one
+        /// Catch up this machine from `--from <device>` (settings, files, packages, daemon)
+        #[arg(long, conflicts_with = "packages")]
+        machine: bool,
+        /// List per-device package lists, or with `--from <device>` restore missing packages
+        #[arg(long, conflicts_with = "machine")]
+        packages: bool,
+        /// Source device for `--machine` or `--packages`
         #[arg(long)]
-        yes: bool,
-    },
-    /// Set up a fresh machine from another
-    ///
-    /// Settings on, everything synced, the other machine's packages, the daemon started. Run `init`
-    /// first
-    RestoreMachine {
-        /// The device to take packages from
-        #[arg(long)]
-        from: String,
-        /// This computer takes that one's place: bring the settings it backed
-        /// up only too (its monitors, a CLAUDE.md of its own, ...)
-        #[arg(long)]
+        from: Option<String>,
+        /// With `--machine`: also bring settings that device backed up only
+        #[arg(long, requires = "machine")]
         replacing: bool,
-        /// Confirm restoring settings/files, starting the daemon, and installing packages
+        /// With `--packages`: max devices or missing packages to show (0 for all) [default: 20]
+        #[arg(long, requires = "packages")]
+        limit: Option<usize>,
+        /// Confirm overwriting a file, installing packages, or catching up this machine
         #[arg(long)]
         yes: bool,
     },
-    /// Print everything needed to restore without omacloud
-    ///
-    /// With `--to`, first copy the repository somewhere of your own
-    Export {
-        /// Copy the repository to this path, then describe the copy
-        #[arg(long)]
-        to: Option<String>,
-    },
-    /// Open your files in a browser, at omacloud.computer: a link for five minutes, or a code
-    Web {
-        #[command(subcommand)]
-        action: WebCmd,
-    },
-    /// 100 GB ($3.99/mo or $39/yr) or 500 GB ($9.99/mo or $99/yr) + 24/7 hosted remote MCP (14-day free trial)
-    ///
-    /// With nothing given, where your subscription stands. Storage at Omacloud is free up to 1 GB. Paid
-    /// plans start with a 14-day free trial and include hosted remote MCP (`https://omacloud.computer/mcp`)
-    Subscription {
-        #[command(subcommand)]
-        action: Option<SubscriptionCmd>,
-    },
-    /// The key to your storage: change it, to cut off a lost or removed computer
-    Bucket {
-        #[command(subcommand)]
-        action: Option<BucketCmd>,
-    },
-    /// Package lists: what each device has installed, to restore elsewhere
-    Packages {
-        /// Max devices to show when listing (0 for all) [default: 20]
-        #[arg(long)]
-        limit: Option<usize>,
-        #[command(subcommand)]
-        action: Option<PackagesCmd>,
-    },
-    /// Secrets bundle: ssh and gpg keys and tokens, sealed so only the recovery code opens them
+    /// Secrets bundle: recovery-sealed SSH and GPG keys and tokens
     Secrets {
         /// Max devices to show when listing (0 for all) [default: 20]
         #[arg(long)]
@@ -427,44 +354,68 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<SecretsCmd>,
     },
-    /// Settings sync: the dots manifest's shared files, on this device
-    Settings {
+    /// Storage key rotation: check status or `set-key` to cut off a lost computer
+    Bucket {
         #[command(subcommand)]
-        action: Option<SettingsCmd>,
+        action: Option<BucketCmd>,
     },
-    /// Free cloud storage now by dropping older versions and pruning unused data
+    /// Open your files in a browser at omacloud.computer (`link`, `code`, or `--close`)
+    Web {
+        /// Close the web link that's open, if one is (shorthand for `web link --close`)
+        #[arg(long)]
+        close: bool,
+        #[command(subcommand)]
+        action: Option<WebCmd>,
+    },
+    /// Hosted storage (100 GB / 500 GB) + 24/7 remote MCP plan: status, subscribe, or `manage`
     ///
-    /// Keeps the latest version and every computer's current synced version.
-    Compact {
-        /// Keep versions from this many days (0 drops all older versions immediately)
-        #[arg(long, default_value_t = 0)]
-        keep_days: u32,
-        /// Don't ask; needed where nobody can be asked
+    /// Storage at Omacloud is free up to 1 GB. Paid plans (`100gb` $3.99/mo or $39/yr,
+    /// `500gb` $9.99/mo or $99/yr) start with a 14-day free trial and include hosted remote MCP
+    Plan {
+        /// `100gb`, `500gb`, or `manage` (omit to show current plan status)
+        #[arg(value_parser = ["100gb", "500gb", "manage"], conflicts_with_all = ["set", "manage_flag"])]
+        target: Option<String>,
+        /// Subscribe or move the subscription to `100gb` or `500gb`
+        #[arg(long, value_parser = ["100gb", "500gb"], conflicts_with = "manage_flag")]
+        set: Option<String>,
+        /// Open Stripe's billing/cancellation page
+        #[arg(long = "manage")]
+        manage_flag: bool,
+        /// Bill yearly ($39/yr for 100 GB, $99/yr for 500 GB)
+        #[arg(long)]
+        yearly: bool,
+        /// Move an active subscription to the plan without prompting
         #[arg(long)]
         yes: bool,
     },
     /// Show how sync stands in Omarchy's bar, or take it out
-    ///
-    /// A cloud; a click opens Omacloud
+    #[command(hide = true)]
     Bar {
         #[command(subcommand)]
         action: BarCmd,
     },
     /// Print the agent skill (SKILL.md) built into omacloud, or install it for your coding agents
+    #[command(hide = true)]
     Skill {
         #[command(subcommand)]
         action: Option<SkillCmd>,
     },
-    /// Tunnel your synced folders to Gemini, Claude, or ChatGPT over MCP (OAuth 2.1)
+    /// Connect AI apps (Gemini, Claude, ChatGPT, Codex) over hosted or local OAuth 2.1 MCP
     ///
-    /// Runs a local Streamable HTTP MCP server (default 127.0.0.1:7432) that you expose
-    /// through your own HTTPS tunnel (Tailscale Funnel or Cloudflare Tunnel). Encryption
-    /// keys and secrets never leave this computer.
+    /// Approve hosted remote MCP (`omacloud.computer/mcp`), or run a local Streamable HTTP MCP
+    /// server (default 127.0.0.1:7432) behind your own HTTPS tunnel.
     Mcp {
         #[command(subcommand)]
         action: McpCmd,
     },
+    /// Print everything needed to restore with plain restic (`--to` copies the repository first)
+    Export {
+        /// Copy the repository to this path, then describe the copy
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Keep the folders in sync until stopped (the background sync)
+    #[command(hide = true)]
     Watch {
         /// Seconds between checks for other devices' changes
         #[arg(long, default_value_t = 10)]
@@ -595,6 +546,30 @@ enum SyncCmd {
     Pause,
     /// Resume background syncing on this computer
     Resume,
+    /// Free cloud storage now by dropping older versions and pruning unused data
+    Compact {
+        /// Keep versions from this many days (0 drops all older versions immediately)
+        #[arg(long, default_value_t = 0)]
+        keep_days: u32,
+        /// Confirm compacting without prompting
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Update sync preferences in config.toml (models may also edit config.toml directly)
+    Prefs {
+        /// Transfer speed cap (e.g. "5MiB", "20MiB") or "none" for unlimited
+        #[arg(long)]
+        bandwidth: Option<String>,
+        /// Pause on battery below this percentage (0 disables battery pause)
+        #[arg(long)]
+        battery: Option<u8>,
+        /// Desktop notifications ("on" or "off")
+        #[arg(long)]
+        notifications: Option<String>,
+        /// Days to keep earlier versions and deleted files (default 30; 0 keeps latest only)
+        #[arg(long)]
+        keep_days: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -616,21 +591,8 @@ enum WebCmd {
     Code,
 }
 
-#[derive(Subcommand)]
 enum SubscriptionCmd {
-    /// Subscribe, or move the subscription to another plan
-    Plan {
-        /// `100gb` ($3.99/mo or $39/yr) or `500gb` ($9.99/mo or $99/yr)
-        #[arg(value_parser = ["100gb", "500gb"])]
-        plan: String,
-        /// Bill yearly ($39/yr for 100 GB, $99/yr for 500 GB)
-        #[arg(long)]
-        yearly: bool,
-        /// Move to the plan without asking
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Show Stripe's page for changing the card or ending the subscription
+    Plan { plan: String, yearly: bool, yes: bool },
     Manage,
 }
 
@@ -1027,26 +989,9 @@ fn clear_skill_opt_in(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Subcommand)]
 enum PackagesCmd {
-    /// Show the devices whose package lists are known
-    List {
-        /// Max devices to show (0 for all) [default: 20]
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// Install what another device has and this one doesn't
-    Restore {
-        /// The device to copy from
-        #[arg(long)]
-        from: String,
-        /// Max missing packages to show when previewing (0 for all; ignored with --yes)
-        #[arg(long, default_value_t = DEFAULT_LIMIT)]
-        limit: usize,
-        /// Run pacman (it still asks before installing); otherwise only show
-        #[arg(long)]
-        yes: bool,
-    },
+    List { limit: Option<usize> },
+    Restore { from: String, limit: usize, yes: bool },
 }
 
 #[derive(Subcommand)]
@@ -1073,31 +1018,10 @@ enum SecretsCmd {
     },
 }
 
-#[derive(Subcommand)]
-enum SettingsCmd {
-    /// Show whether settings sync is on, and anything waiting to be resolved
-    Status,
-    /// Settle a setting that changed here and on another device
-    Resolve {
-        /// The setting, like ~/.config/hypr/bindings.lua
-        path: PathBuf,
-        /// Which version to keep
-        #[arg(long, value_enum)]
-        keep: Keep,
-        /// Confirm resolving this conflict (required off-TTY)
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy)]
 enum Keep {
-    /// This device's version
     Local,
-    /// The other device's version
     Remote,
-    /// Each computer's: this one's is backed up only from here, and the
-    /// others' stays synced
     Each,
 }
 
@@ -1109,47 +1033,28 @@ enum BarCmd {
     Off,
 }
 
-#[derive(Subcommand)]
 enum FoldersCmd {
-    /// Show the folders syncing here, and the ones this device skips
-    List {
-        /// Max items per folder section (0 for all) [default: 20]
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    // `choose` makes these changes; they aren't commands of their own
-    #[command(skip)]
+    List { limit: Option<usize> },
     Add { name: String },
-    #[command(skip)]
     Skip { name: String },
-    #[command(skip)]
     Exclude { path: String },
-    #[command(skip)]
     Include { path: String },
-    /// Take a folder out of the cloud: no device deletes its files, each stops
-    /// syncing it, and its earlier versions go within 30 days. `choose <name>
-    /// sync` brings it back
-    Remove {
-        name: String,
-        /// Don't ask; needed where nobody can be asked
-        #[arg(long)]
-        yes: bool,
-    },
+    Remove { name: String, yes: bool },
 }
 
 #[derive(Subcommand)]
 enum ConflictsCmd {
-    /// List local file conflict copies
+    /// List local file conflict copies and held settings conflicts
     List {
         /// Max conflicts to show (0 for all) [default: 20]
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Resolve one file conflict copy
+    /// Resolve one `.sync-conflict-*` file or held settings conflict
     Resolve {
-        /// Path to the `.sync-conflict-*` file
+        /// Path to the `.sync-conflict-*` file or held setting (e.g. `~/.config/hypr/bindings.lua`)
         path: PathBuf,
-        /// Which version to keep: mine (discard conflict copy), theirs (replace original), or both (keep cleanly renamed)
+        /// Which version to keep: `mine`/`local` (this computer), `theirs`/`remote` (other computer), or `both`/`each`
         #[arg(long, value_enum)]
         keep: ConflictKeep,
         /// Confirm resolving this conflict (required off-TTY)
@@ -1160,9 +1065,18 @@ enum ConflictsCmd {
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ConflictKeep {
+    /// Keep this computer's version (discard conflict copy / keep local setting)
     Mine,
+    /// Keep the other computer's version (replace file / apply remote setting)
     Theirs,
+    /// Keep both files renamed, or keep each computer's setting separate
     Both,
+    /// Keep this computer's version (settings or file)
+    Local,
+    /// Keep the other computer's version (settings or file)
+    Remote,
+    /// Back up this computer's setting separately while others stay synced (or keep both files)
+    Each,
 }
 
 #[derive(Subcommand)]
@@ -1173,6 +1087,8 @@ enum DevicesCmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Print the code another computer joins this account with (TTY only)
+    JoinCode,
     /// Let a device join, after checking the fingerprint it shows
     Approve {
         /// Fingerprint (or its start) of the requesting device
@@ -1190,6 +1106,12 @@ enum DevicesCmd {
         #[arg(long)]
         lost: bool,
         /// Don't ask; needed where nobody can be asked
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop syncing and remove this computer's Omacloud configuration (local files stay untouched)
+    SignOut {
+        /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
     },
@@ -1333,7 +1255,7 @@ impl UserDirs {
             .unwrap_or(name);
         if name.is_empty() || name.contains('/') || name.starts_with('.') {
             return Err(fail::usage(format!("{name:?} isn't a folder directly in home"))
-                .hint("Try: omacloud folders list  (pass a folder directly in home, e.g. Music)")
+                .hint("Try: omacloud choose --folders  (pass a folder directly in home, e.g. Music)")
                 .into());
         }
         Ok(self
@@ -1513,7 +1435,7 @@ impl Paths {
     fn subscription(&self) -> PathBuf {
         self.data.join("subscription.key")
     }
-    /// There once `omacloud subscription plan` was run here: the key above alone
+    /// There once `omacloud plan` was run here: the key above alone
     /// doesn't say anyone asked the site for anything (web links made it,
     /// before passkeys went), and nobody who didn't has the site asked about
     /// them.
@@ -2172,7 +2094,7 @@ fn init_target(
         }
         let joined = JoinCode::parse(code).ok_or_else(|| {
             fail::setup("join_code_rejected", "that join code is damaged").hint(
-                "Copy the whole code again from `omacloud join-code` on an approved device, then Try: omacloud init",
+                "Copy the whole code again from `omacloud devices join-code` on an approved device, then Try: omacloud init",
             )
         })?;
         return Ok(InitTarget {
@@ -2225,12 +2147,8 @@ fn gigabytes(bytes: f64) -> String {
 /// What makes room in full storage at Omacloud on `plan`, as the site names it.
 fn more_room(plan: &str) -> &'static str {
     match plan {
-        "free" => {
-            "`omacloud subscription plan 100gb` makes room: 100 GB for $3.99 a month ($39 a year with `--yearly`)"
-        }
-        "100gb" => {
-            "`omacloud subscription plan 500gb` makes room: 500 GB for $9.99 a month ($99 a year with `--yearly`)"
-        }
+        "free" => "`omacloud plan 100gb` makes room: 100 GB for $3.99 a month ($39 a year with `--yearly`)",
+        "100gb" => "`omacloud plan 500gb` makes room: 500 GB for $9.99 a month ($99 a year with `--yearly`)",
         _ => "deleting files makes room once their versions are 30 days old",
     }
 }
@@ -2303,7 +2221,7 @@ fn hosted(
         if recovery.is_some() {
             return Err(
                 fail::setup("not_subscribed", "that account's subscription isn't paid for")
-                    .hint("`omacloud subscription plan 100gb` starts one again, or leave out --plan for the free 1 GB")
+                    .hint("`omacloud plan 100gb` starts one again, or leave out --plan for the free 1 GB")
                     .into(),
             );
         }
@@ -2347,7 +2265,7 @@ fn hosted(
     let made_quota = made["quota"].as_f64().unwrap_or(0.0).max(0.0) as u64;
     if made_plan == "free" {
         eprintln!(
-            "Storage at Omacloud is free up to {}. For more, `omacloud subscription plan 100gb` is 100 GB for $3.99 \
+            "Storage at Omacloud is free up to {}. For more, `omacloud plan 100gb` is 100 GB for $3.99 \
              a month.",
             gigabytes(made_quota as f64)
         );
@@ -2617,7 +2535,7 @@ fn init_with_starter(
              device when no other device is at hand, and recover the account; without\n\
              it and without a device, the data is gone.\n\n\
              repository password (for leaving omacloud, also in `omacloud export`): {}\n\n\
-             Other computers join with a code from `omacloud join-code`.",
+             Other computers join with a code from `omacloud devices join-code`.",
             place,
             config.root,
             created.recovery_code,
@@ -2884,7 +2802,7 @@ fn run_mcp(paths: &Paths, action: McpCmd) -> Out {
                 if status == 402 {
                     return Err(fail::setup("not_subscribed", msg)
                         .hint(
-                            "`omacloud subscription plan 100gb` starts a 14-day free trial (100 GB + hosted remote MCP \
+                            "`omacloud plan 100gb` starts a 14-day free trial (100 GB + hosted remote MCP \
                              for $3.99/mo), or `omacloud mcp init --enable` runs locally for free",
                         )
                         .into());
@@ -3352,7 +3270,7 @@ fn run(cli: Cli) -> Out {
             {
                 eprintln!(
                     "warning: omacloud.computer didn't take what the recovery code needs to reach this \
-                     storage ({e:#}); `omacloud subscription` tries again. Until then, keep this computer"
+                     storage ({e:#}); `omacloud plan` tries again. Until then, keep this computer"
                 );
             }
             done
@@ -3410,11 +3328,22 @@ fn run(cli: Cli) -> Out {
             }
             Ok(Response::new(json!({ "paused": false }), "sync resumed"))
         }
-        Cmd::Prefs {
-            bandwidth,
-            battery,
-            notifications,
+        Cmd::Sync {
+            action: Some(SyncCmd::Compact { keep_days, yes }),
+        } => run_compact(
+            &paths,
             keep_days,
+            yes,
+            &format!("omacloud sync compact --keep-days {keep_days} --yes"),
+        ),
+        Cmd::Sync {
+            action:
+                Some(SyncCmd::Prefs {
+                    bandwidth,
+                    battery,
+                    notifications,
+                    keep_days,
+                }),
         } => {
             let mut config = load(&paths)?;
             if let Some(bw) = bandwidth {
@@ -3424,7 +3353,7 @@ fn run(cli: Cli) -> Out {
                 } else {
                     if omacloud_core::throttle::parse_rate(bw).is_err() {
                         return Err(fail::usage(format!("`{bw}` isn't a valid bandwidth rate"))
-                            .hint("Try: omacloud prefs --bandwidth 5MiB  (or `--bandwidth none`)")
+                            .hint("Try: omacloud sync prefs --bandwidth 5MiB  (or `--bandwidth none`)")
                             .into());
                     }
                     config.limits.bandwidth = Some(bw.to_string());
@@ -3433,7 +3362,7 @@ fn run(cli: Cli) -> Out {
             if let Some(pct) = battery {
                 if pct > 100 {
                     return Err(fail::usage("battery threshold must be between 0 and 100")
-                        .hint("Try: omacloud prefs --battery 20  (0 disables battery pause)")
+                        .hint("Try: omacloud sync prefs --battery 20  (0 disables battery pause)")
                         .into());
                 }
                 config.limits.pause_on_battery_below = pct;
@@ -3444,7 +3373,7 @@ fn run(cli: Cli) -> Out {
                     "off" | "false" | "0" => config.notifications = false,
                     _ => {
                         return Err(fail::usage("notifications must be on or off")
-                            .hint("Try: omacloud prefs --notifications on  (or `off`)")
+                            .hint("Try: omacloud sync prefs --notifications on  (or `off`)")
                             .into());
                     }
                 }
@@ -3471,7 +3400,17 @@ fn run(cli: Cli) -> Out {
             match action.unwrap_or(ConflictsCmd::List { limit }) {
                 ConflictsCmd::List { limit: sub_limit } => {
                     let eff_limit = sub_limit.or(limit).unwrap_or(DEFAULT_LIMIT);
-                    let list = find_file_conflicts(&config.folder, &synced);
+                    let mut list = find_file_conflicts(&config.folder, &synced);
+                    let held_settings = if config.settings { e.held_settings() } else { Vec::new() };
+                    for rel in &held_settings {
+                        let shown = format!("~/{}", rel.display());
+                        list.push(json!({
+                            "kind": "setting",
+                            "conflict": shown,
+                            "setting": shown,
+                            "path": config.folder.join(rel),
+                        }));
+                    }
                     let total = list.len();
                     let shown = bounded_len(total, eff_limit);
                     let visible = list[..shown].to_vec();
@@ -3481,33 +3420,49 @@ fn run(cli: Cli) -> Out {
                         .collect();
                     let mut out = String::new();
                     for item in &visible {
-                        say!(
-                            out,
-                            "{}  (from {}, original: {})",
-                            item["conflict"].as_str().unwrap_or_default(),
-                            item["device"].as_str().unwrap_or_default(),
-                            item["original"].as_str().unwrap_or_default()
-                        );
+                        if item["kind"] == json!("setting") {
+                            say!(
+                                out,
+                                "{}  (settings conflict; inspect diff: omacloud status --scope settings)",
+                                item["conflict"].as_str().unwrap_or_default()
+                            );
+                        } else {
+                            say!(
+                                out,
+                                "{}  (from {}, original: {})",
+                                item["conflict"].as_str().unwrap_or_default(),
+                                item["device"].as_str().unwrap_or_default(),
+                                item["original"].as_str().unwrap_or_default()
+                            );
+                        }
                     }
+                    let noun = if held_settings.is_empty() {
+                        "file conflict"
+                    } else {
+                        "conflict"
+                    };
                     if shown < total {
-                        say!(
-                            out,
-                            "\nshowing {shown} of {total} file conflicts (pass --limit 0 for all)"
-                        );
+                        say!(out, "\nshowing {shown} of {total} {noun}s (pass --limit 0 for all)");
                     }
-                    if let Some(first) = visible.first().and_then(|v| v["conflict"].as_str()) {
+                    if let Some(first) = visible.first() {
+                        let target = first["conflict"].as_str().unwrap_or_default();
+                        let keeps = if first["kind"] == json!("setting") {
+                            "local|remote|each"
+                        } else {
+                            "mine|theirs|both"
+                        };
                         say!(
                             out,
-                            "\nresolve with: omacloud conflicts resolve {} --keep mine|theirs|both --yes",
-                            sh_quote(first)
+                            "\nresolve with: omacloud conflicts resolve {} --keep {keeps} --yes",
+                            sh_quote(target)
                         );
                     }
                     let summary = if total == 0 {
                         "No file conflicts (0).".to_string()
                     } else if shown < total {
-                        format!("showing {shown} of {total} file conflicts (pass --limit 0 for all)")
+                        format!("showing {shown} of {total} {noun}s (pass --limit 0 for all)")
                     } else {
-                        counted(total, "file conflict")
+                        counted(total, noun)
                     };
                     let human = if total == 0 {
                         "No file conflicts (0).".to_string()
@@ -3522,264 +3477,130 @@ fn run(cli: Cli) -> Out {
                             .hint("Try: omacloud conflicts list --limit 20")
                             .into());
                     }
-                    let abs = if path.is_absolute() {
+                    let abs = if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix("~/")) {
+                        home_dir()?.join(rest)
+                    } else if path.is_absolute() {
                         path.clone()
                     } else {
                         config.folder.join(&path)
                     };
-                    let Some((orig, device)) = parse_conflict_path(&abs) else {
-                        return Err(fail::usage("not a sync conflict file")
-                            .hint("Try: omacloud conflicts list")
-                            .into());
-                    };
-                    if !abs.exists() {
-                        return Err(fail::not_found("conflict file not found")
-                            .hint("Try: omacloud conflicts list")
-                            .into());
+                    if let Some((orig, device)) = parse_conflict_path(&abs) {
+                        if !abs.exists() {
+                            return Err(fail::not_found("conflict file not found")
+                                .hint("Try: omacloud conflicts list")
+                                .into());
+                        }
+                        let keep_word = match keep {
+                            ConflictKeep::Mine | ConflictKeep::Local => "mine",
+                            ConflictKeep::Theirs | ConflictKeep::Remote => "theirs",
+                            ConflictKeep::Both | ConflictKeep::Each => "both",
+                        };
+                        let retry = format!(
+                            "omacloud conflicts resolve {} --keep {keep_word} --yes",
+                            sh_quote(&path.display().to_string())
+                        );
+                        confirm_cmd(
+                            yes,
+                            &format!("resolving conflict {} (--keep {keep_word})", path.display()),
+                            &format!("Resolve conflict {} keeping {keep_word}?", path.display()),
+                            &retry,
+                        )?;
+                        match keep_word {
+                            "mine" => {
+                                fs::remove_file(&abs)?;
+                            }
+                            "theirs" => {
+                                fs::rename(&abs, &orig)?;
+                            }
+                            _ => {
+                                let renamed = clean_both_path(&orig, &device);
+                                fs::rename(&abs, &renamed)?;
+                            }
+                        }
+                        invalidate_status_cache(&paths);
+                        return Ok(Response::new(
+                            json!({ "resolved": abs, "kept": keep_word }),
+                            "conflict resolved",
+                        ));
                     }
-                    let keep_word = match keep {
-                        ConflictKeep::Mine => "mine",
-                        ConflictKeep::Theirs => "theirs",
-                        ConflictKeep::Both => "both",
-                    };
-                    let retry = format!(
-                        "omacloud conflicts resolve {} --keep {keep_word} --yes",
-                        sh_quote(&path.display().to_string())
-                    );
-                    confirm_cmd(
-                        yes,
-                        &format!("resolving conflict {} (--keep {keep_word})", path.display()),
-                        &format!("Resolve conflict {} keeping {keep_word}?", path.display()),
-                        &retry,
-                    )?;
-                    match keep {
-                        ConflictKeep::Mine => {
-                            fs::remove_file(&abs)?;
-                        }
-                        ConflictKeep::Theirs => {
-                            fs::rename(&abs, &orig)?;
-                        }
-                        ConflictKeep::Both => {
-                            let renamed = clean_both_path(&orig, &device);
-                            fs::rename(&abs, &renamed)?;
-                        }
+                    if config.settings
+                        && let Ok(rel) = under_home(&path)
+                        && e.held_settings().iter().any(|p| p == &rel)
+                    {
+                        drop(e);
+                        let setting_keep = match keep {
+                            ConflictKeep::Local | ConflictKeep::Mine => Keep::Local,
+                            ConflictKeep::Remote | ConflictKeep::Theirs => Keep::Remote,
+                            ConflictKeep::Each | ConflictKeep::Both => Keep::Each,
+                        };
+                        return settings_resolve(&paths, path, setting_keep, yes, "omacloud conflicts resolve");
                     }
-                    invalidate_status_cache(&paths);
-                    Ok(Response::new(
-                        json!({ "resolved": abs, "kept": keep_word }),
-                        "conflict resolved",
-                    ))
+                    Err(fail::usage("not a sync conflict file or held setting")
+                        .hint("Try: omacloud conflicts list  (or `omacloud status --scope settings`)")
+                        .into())
                 }
             }
-        }
-        Cmd::SignOut { yes } => {
-            confirm_cmd(
-                yes,
-                "signing out of Omacloud on this computer",
-                "Stop syncing and remove Omacloud's configuration on this computer? Your local files stay untouched.",
-                "omacloud sign-out --yes",
-            )?;
-            if paths.is_default() {
-                for unit in ["omacloud", "omacloud-mcp"] {
-                    _ = std::process::Command::new("systemctl")
-                        .args(["--user", "stop", unit])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                }
-            }
-            if paths.config.exists() {
-                fs::remove_file(&paths.config)?;
-            }
-            if paths.data.exists() {
-                _ = fs::remove_dir_all(&paths.data);
-            }
-            invalidate_status_cache(&paths);
-            Ok(Response::new(json!({ "signed_out": true }), "signed out"))
         }
         Cmd::Watch { .. } => unreachable!("handled before the other commands"),
         Cmd::Skill { .. } | Cmd::Open { .. } => unreachable!("handled before loading the config"),
         Cmd::Mcp { action } => run_mcp(&paths, action),
         Cmd::Status { scope } => status(&paths, scope),
         Cmd::Devices { limit, action } => devices(&paths, limit, action.unwrap_or(DevicesCmd::List { limit })),
-        Cmd::Subscription {
-            action:
+        Cmd::Plan {
+            target,
+            set,
+            manage_flag,
+            yearly,
+            yes,
+        } => {
+            let action = if manage_flag || target.as_deref() == Some("manage") {
+                if yearly || yes {
+                    return Err(
+                        fail::usage("--yearly and --yes only apply when setting `100gb` or `500gb`")
+                            .hint("Try: omacloud plan manage")
+                            .into(),
+                    );
+                }
+                Some(SubscriptionCmd::Manage)
+            } else if let Some(plan_name) = set.or(target) {
                 Some(SubscriptionCmd::Plan {
                     plan: plan_name,
                     yearly,
                     yes,
-                }),
-        } => {
-            let (name, size, monthly, yearly_price) = storage_plan(Some(&plan_name))?;
-            let (price, period) = plan_terms(monthly, yearly_price, yearly);
-            let plan = plan::Plan::make(&paths.subscription())?;
-            let standing = plan.status()?;
-            fs::write(paths.subscribing(), "")?;
-            let is_active = standing["active"] == json!(true);
-            // subscribed already: move to the plan or yearly interval named
-            if is_active {
-                if already_on_plan(&standing, name, yearly) {
-                    let mut data = json!({ "plan": name, "changed": false });
-                    if let Some(interval) = standing["interval"].as_str() {
-                        data["interval"] = json!(interval);
-                    }
-                    let human = if yearly {
-                        format!("You're on the {size} yearly plan already.")
-                    } else {
-                        format!("You're on the {size} plan already.")
-                    };
-                    return Ok(Response::new(data, "already on that plan").human(human));
-                }
-                let prompt = if yearly {
-                    format!(
-                        "Move your subscription to {size} of storage at {yearly_price} a year? Stripe charges or \
-                         credits the difference for the rest of this billing period."
-                    )
-                } else {
-                    format!(
-                        "Move your subscription to {size} of storage ({yearly_price}/yr if billed yearly, \
-                         {monthly}/mo if monthly)? Stripe charges or credits the difference for the rest of this \
-                         billing period."
-                    )
-                };
-                let retry = if yearly {
-                    format!("omacloud subscription plan {name} --yearly --yes")
-                } else {
-                    format!("omacloud subscription plan {name} --yes")
-                };
-                confirm_cmd(yes, "changing the subscription plan", &prompt, &retry)?;
-                let said = plan.change(name, yearly)?;
-                refresh_storage_standing(&paths);
-                if said["changed"] == json!(false) {
-                    let human = if yearly {
-                        format!("You're on the {size} yearly plan already.")
-                    } else {
-                        format!("You're on the {size} plan already.")
-                    };
-                    return Ok(Response::new(said, "already on that plan").human(human));
-                }
-                let actual_yearly = said["interval"].as_str() == Some("year") || yearly;
-                let (actual_price, actual_period) = plan_terms(monthly, yearly_price, actual_yearly);
-                return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
-                    "Your subscription is now {size} of storage at {actual_price} a {actual_period}."
-                )));
-            }
-            if paths.hosted().exists() {
-                _ = fs::write(paths.subscribing(), "upgrading");
-            }
-            let url = plan.subscribe_url_for(name, yearly);
-            // free storage at Omacloud grows to the plan by itself
-            let then = if paths.hosted().exists() {
-                "Your computers see the new plan within a minute, and hosted remote MCP (omacloud.computer/mcp) works right away."
+                })
             } else {
-                "Hosted remote MCP (omacloud.computer/mcp) works right away; run `omacloud init --provider omacloud` to use the hosted storage too."
+                if yearly || yes {
+                    return Err(fail::usage("--yearly and --yes require a plan (`100gb` or `500gb`)")
+                        .hint("Try: omacloud plan 100gb --yearly")
+                        .into());
+                }
+                None
             };
-            let other = if name == "500gb" {
-                "`omacloud subscription plan 100gb` is 100 GB for $3.99/mo ($39/yr with `--yearly`)."
-            } else {
-                "`omacloud subscription plan 500gb` is 500 GB for $9.99/mo ($99/yr with `--yearly`)."
-            };
-            Ok(Response::new(
-                json!({ "url": url, "plan": name, "interval": if yearly { "year" } else { "month" } }),
-                "open the address to subscribe",
-            )
-            .human(format!(
-                "Storage at Omacloud: {size} + 24/7 hosted remote MCP for {price} a {period}, paid through Stripe \
-                 (14-day free trial on a first subscription). It renews each {period} until you end it \
-                 (`omacloud subscription manage`). If it ends while the storage holds more than the free 1 GB, that \
-                 storage is deleted: `omacloud export --to` copies it to storage of your own first.\n\n     \
-                 {url}\n\n{then} {other}"
-            )))
+            run_subscription(&paths, action, "omacloud plan")
         }
-        Cmd::Subscription { action } => {
-            // nobody who never ran `subscription plan` has one, and the site isn't asked
-            let plan = plan::Plan::read(&paths.subscription()).filter(|_| paths.subscribing().exists());
-            let Some(plan) = plan else {
-                return Ok(
-                    Response::new(json!({ "active": false, "status": "none" }), "not subscribed").human(
-                        "No subscription. Your own storage needs none. `omacloud subscription plan 100gb` starts \
-                         storage at Omacloud.",
-                    ),
+        Cmd::Versions {
+            path,
+            deleted,
+            days,
+            limit,
+        } => {
+            if deleted {
+                return run_deleted(&paths, days.unwrap_or(30), limit);
+            }
+            let Some(path) = path else {
+                return Err(
+                    fail::usage("give `<path>` to list its versions, or `--deleted` to list deleted files")
+                        .hint("Try: omacloud versions <path>  (or `omacloud versions --deleted`)")
+                        .into(),
                 );
             };
-            match action {
-                Some(SubscriptionCmd::Plan { .. }) => unreachable!("handled above"),
-                Some(SubscriptionCmd::Manage) => {
-                    let url = plan.portal()?;
-                    // said before the page that ends it: what ends with it
-                    let stored = paths.hosted().exists() || plan.storage_paid() > 0;
-                    let warning = if stored {
-                        "Your files are kept in storage at Omacloud. If you end the subscription while it holds more \
-                         than the free 1 GB, that storage is deleted when your current billing period ends, and the \
-                         files in it can't be brought back. The files on your computers stay. To keep the versions \
-                         and deleted files too, copy everything to storage of your own first: `omacloud export \
-                         --to`.\n\n"
-                    } else {
-                        ""
-                    };
-                    Ok(Response::new(
-                        json!({ "url": url, "storage_ends_with_it": stored }),
-                        "open the address to manage it",
-                    )
-                    .human(format!(
-                        "{warning}Change the card or end the subscription here:\n\n     {url}"
-                    )))
-                }
-                None => {
-                    // what the recovery code needs, if the site didn't take
-                    // it when the account was made
-                    if paths.hosted().exists() && !paths.recovery_left().exists() {
-                        match leave_for_recovery(&paths, &plan) {
-                            Ok(()) => eprintln!(
-                                "omacloud.computer now has what your recovery code needs to reach your storage."
-                            ),
-                            Err(e) => eprintln!(
-                                "warning: omacloud.computer still hasn't what your recovery code needs to reach your \
-                                 storage ({e:#})"
-                            ),
-                        }
-                    }
-                    let said = plan.status()?;
-                    refresh_storage_standing(&paths);
-                    let human = if said["active"] == json!(true) {
-                        match said["plan"].as_str().and_then(|p| storage_plan(Some(p)).ok()) {
-                            Some((_, size, monthly, yearly_price)) => match said["interval"].as_str() {
-                                Some("year") => format!("Subscribed ({size} plan, {yearly_price}/year)."),
-                                Some("month") => format!("Subscribed ({size} plan, {monthly}/month)."),
-                                _ => format!("Subscribed ({size} plan)."),
-                            },
-                            None => "Subscribed.".to_string(),
-                        }
-                    } else if said["status"] == json!("none") && paths.hosted().exists() {
-                        "No subscription: storage at Omacloud is free up to 1 GB. `omacloud subscription plan \
-                         100gb` gets 100 GB for $3.99 a month."
-                            .to_string()
-                    } else if said["status"] == json!("none") {
-                        format!("Not paid for yet. Open {} to subscribe.", plan.subscribe_url())
-                    } else {
-                        format!(
-                            "The subscription has ended ({}). `omacloud subscription plan 100gb` starts it again.",
-                            text_of(&said["status"])
-                        )
-                    };
-                    let summary = if said["active"] == json!(true) {
-                        "subscribed"
-                    } else {
-                        "not subscribed"
-                    };
-                    Ok(Response::new(said, summary).human(human))
-                }
-            }
-        }
-        Cmd::Versions { path, limit } => {
             let config = load(&paths)?;
             let mut e = engine(&paths, &config)?;
             let rel = relative(&config, &mut e, &path)?;
             let versions = e.versions(&rel)?;
             if versions.is_empty() {
                 return Err(fail::not_found(format!("no versions of {}", rel.display()))
-                    .hint("Try: omacloud folders list  (or `omacloud deleted` if the file was deleted)")
+                    .hint("Try: omacloud choose  (or `omacloud versions --deleted` if the file was deleted)")
                     .into());
             }
             let total = versions.len();
@@ -3822,71 +3643,61 @@ fn run(cli: Cli) -> Out {
             };
             Ok(Response::new(data, summary).human(out.trim_end()).ids(ids).count(total))
         }
-        Cmd::Deleted { days, limit } => {
-            let config = load(&paths)?;
-            let now = omacloud_core::jiff::Timestamp::now();
-            let secs = i64::from(days).saturating_mul(86_400);
-            let since = omacloud_core::jiff::Timestamp::from_second(now.as_second().saturating_sub(secs).max(0))?;
-            let mut e = engine(&paths, &config)?;
-            e.load_folders()?;
-            let mut gone = e.deleted(since)?;
-            // only what syncs here: a folder skipped here has none to put back
-            gone.retain(|d| e.syncs(&d.path));
-            let total = gone.len();
-            let shown = bounded_len(total, limit);
-            let visible = &gone[..shown];
-            let mut out = String::new();
-            let mut data = Vec::new();
-            for d in visible {
-                let path = e.on_disk(&d.path);
-                say!(
-                    out,
-                    "{}  {:<12}  {}",
-                    local_time(d.time, "%Y-%m-%d %H:%M"),
-                    d.device,
-                    d.path.display()
-                );
-                data.push(json!({
-                    "path": path,
-                    "relative": d.path,
-                    "deleted_at": d.time.to_string(),
-                    "device": d.device,
-                    "seq": d.seq,
-                    "version": d.last,
-                    "size": d.size,
-                }));
+        Cmd::Restore {
+            path,
+            at,
+            to,
+            machine,
+            packages: pkgs,
+            from,
+            replacing,
+            limit,
+            yes,
+        } => {
+            if machine {
+                let Some(from) = from else {
+                    return Err(fail::usage("--machine requires `--from <device>`")
+                        .hint("Try: omacloud devices list  (then `omacloud restore --machine --from <device> --yes`)")
+                        .into());
+                };
+                return run_restore_machine(&paths, from, replacing, yes, "omacloud restore --machine");
             }
-            if shown < total {
-                say!(
-                    out,
-                    "\nshowing {shown} of {total} deleted files (pass --limit 0 for all, or --days N)"
-                );
+            if pkgs {
+                return match from {
+                    Some(dev) => packages(
+                        &paths,
+                        None,
+                        PackagesCmd::Restore {
+                            from: dev,
+                            limit: limit.unwrap_or(DEFAULT_LIMIT),
+                            yes,
+                        },
+                    ),
+                    None => {
+                        if yes {
+                            return Err(fail::usage("--yes goes with `--packages --from <device>`")
+                                .hint("Try: omacloud restore --packages --from <device> --yes")
+                                .into());
+                        }
+                        packages(&paths, None, PackagesCmd::List { limit })
+                    }
+                };
             }
-            if let Some(d) = visible.first() {
-                let path = e.on_disk(&d.path);
-                let quoted = sh_quote(&path.display().to_string());
-                say!(
-                    out,
-                    "\nput one back: omacloud restore {quoted} --at {} --to {quoted}",
-                    d.last
-                );
+            if from.is_some() {
+                return Err(fail::usage("--from goes with `--machine` or `--packages`")
+                    .hint(
+                        "Try: omacloud restore --machine --from <device> --yes  \
+                         (or `omacloud restore --packages --from <device>`)",
+                    )
+                    .into());
             }
-            let ids = visible.iter().map(|d| d.path.display().to_string()).collect();
-            let summary = if total == 0 {
-                format!("No deleted files in the last {days} days (0).")
-            } else if shown < total {
-                format!("showing {shown} of {total} deleted files in the last {days} days (pass --limit 0 for all)")
-            } else {
-                format!("{} deleted in the last {days} days", counted(total, "file"))
+            let (Some(path), Some(at)) = (path, at) else {
+                return Err(fail::usage(
+                    "give `<path> --at <version>` to restore a file, or `--machine --from <device>` / `--packages`",
+                )
+                .hint("Try: omacloud restore <path> --at <version>  (or `omacloud restore --help`)")
+                .into());
             };
-            let human = if total == 0 {
-                format!("No deleted files in the last {days} days (0).")
-            } else {
-                out.trim_end().to_string()
-            };
-            Ok(Response::new(data, summary).human(human).ids(ids).count(total))
-        }
-        Cmd::Restore { path, at, to, yes } => {
             let config = load(&paths)?;
             let mut e = engine(&paths, &config)?;
             let rel = relative(&config, &mut e, &path)?;
@@ -3925,187 +3736,19 @@ fn run(cli: Cli) -> Out {
                 format!("wrote {}", dest.display()),
             ))
         }
-        Cmd::Settings { action } => settings(&paths, action.unwrap_or(SettingsCmd::Status)),
         Cmd::Secrets { limit, action } => secrets(&paths, limit, action.unwrap_or(SecretsCmd::List { limit })),
-        Cmd::JoinCode => {
-            if !output::to_terminal(mode()) {
-                return Err(fail::terminal_required("a join code (it holds the key to your storage)").into());
-            }
-            let config = load(&paths)?;
-            if config.coordinator != BUCKET {
-                return Err(fail::unsupported(
-                    "this account keeps in step through a folder on a drive or NAS, not a bucket",
-                )
-                .hint("Try: omacloud init --provider folder --path <folder>  (on the other computer)")
-                .into());
-            }
-            let code = JoinCode {
-                repo: config.repo.clone(),
-                coordination_bucket: config.coordination_bucket.clone(),
-                account: config.root.clone(),
-                // storage at Omacloud: the new computer is the same subscriber
-                site_key: paths
-                    .hosted()
-                    .exists()
-                    .then(|| plan::Plan::read(&paths.subscription()).map(|plan| plan.key().to_string()))
-                    .flatten(),
-            }
-            .encode()?;
-            eprintln!(
-                "Pass it privately: it holds the key to your storage (it can't open your files). The new\n\
-                 computer runs `omacloud init` with it in OMACLOUD_JOIN_CODE (or Add This Computer\n\
-                 in the app), and then needs your approval (or your recovery code)."
-            );
-            Ok(Response::new(Value::Null, "join code").human(code))
-        }
-        Cmd::Folders { limit, action } => folders(&paths, limit, action.unwrap_or(FoldersCmd::List { limit })),
         Cmd::Bucket { action } => bucket(&paths, action.unwrap_or(BucketCmd::Status)),
-        Cmd::Packages { limit, action } => packages(&paths, limit, action.unwrap_or(PackagesCmd::List { limit })),
-        Cmd::Choose { what, choice, limit } => choose(&paths, what, choice, limit),
-        Cmd::RestoreMachine { from, replacing, yes } => {
-            let mut config = load(&paths)?;
-            if replacing && from == config.device {
-                return Err(fail::usage("a computer can't take its own place")
-                    .hint("Try: omacloud devices list  (then pass the replaced device with `--from <name>`)")
-                    .into());
+        Cmd::Choose {
+            what,
+            choice,
+            folders: list_folders,
+            yes,
+            limit,
+        } => {
+            if list_folders {
+                return folders(&paths, limit, FoldersCmd::List { limit });
             }
-            let mut retry = format!("omacloud restore-machine --from {}", sh_quote(&from));
-            if replacing {
-                retry.push_str(" --replacing");
-            }
-            retry.push_str(" --yes");
-            confirm_cmd(
-                yes,
-                &format!(
-                    "restoring this machine from {from} (enables settings sync, pulls files/settings, \
-                     starts daemon, and installs packages)"
-                ),
-                &format!(
-                    "Enable settings sync, pull files/settings from {from}, start background sync, \
-                     and restore packages?"
-                ),
-                &retry,
-            )?;
-            if !config.settings {
-                config.settings = true;
-                save(&paths, &config)?;
-            }
-            let mut e = engine(&paths, &config)?;
-            let settings_st = e.settings_status();
-            let mut out = settings_text(&settings_st);
-            record_packages(&paths, &config, &mut e, true);
-            _ = record_choices(&paths, &config, &mut e, Some(&settings_st.own));
-            let mut pulled = e.pull_settings_first()?;
-            say!(out, "settings and config: pulled {pulled}");
-            // only a computer taking another's place gets what it backed up only
-            let mut taken = Vec::new();
-            if replacing {
-                // files it backed up only that sync here become backed up
-                // only first, so none goes out as the synced version
-                let keep = e.files_to_back_up_for(&from)?;
-                if !keep.is_empty() {
-                    config
-                        .settings_files
-                        .extend(keep.into_iter().map(|p| (p, Choice::Backup)));
-                    save(&paths, &config)?;
-                    e = engine(&paths, &config)?;
-                }
-                taken = e.take_machine_files(&from)?;
-                say!(
-                    out,
-                    "{from}'s backed-up-only settings: {} file{} brought here",
-                    taken.len(),
-                    if taken.len() == 1 { "" } else { "s" }
-                );
-                for p in &taken {
-                    say!(out, "  ~/{}", p.display());
-                }
-            }
-            let packages = packages_from_disk(
-                &paths,
-                PackagesCmd::Restore {
-                    from: from.clone(),
-                    limit: DEFAULT_LIMIT,
-                    yes: true,
-                },
-            )?;
-            say!(out, "{}", packages.text());
-            // secrets only ever on request, with the recovery code
-            let has_secrets = e.secrets_devices().contains(&from);
-            if has_secrets {
-                say!(
-                    out,
-                    "{from} saved a secrets bundle (ssh and gpg keys, tokens). To put it here: \
-                     omacloud secrets restore --from {from}"
-                );
-            }
-            let started = start_unit();
-            if started {
-                say!(out, "files: syncing in background (systemd user unit omacloud)");
-            } else {
-                // No background unit: finish pulling home folders synchronously.
-                let st = e.sync()?;
-                pulled += st.pulled;
-                say!(out, "files: pulled {}", st.pulled);
-                say!(
-                    out,
-                    "to keep in sync, run `omacloud watch` (or install the package for its unit)"
-                );
-            }
-            let data = json!({
-                "from": from,
-                "pulled": pulled,
-                "replacing": replacing,
-                "backed_up_only": taken,
-                "packages": packages.data(),
-                "secrets_bundle": has_secrets,
-                "daemon_started": started,
-                "background_files": started,
-            });
-            let response = Response::new(data, format!("set up from {from}")).human(out.trim_end());
-            // everything but the daemon is done: the result, and that as a
-            // failure (exit 1, `unavailable` on stderr)
-            Ok(if started {
-                response
-            } else {
-                response.fell_short(
-                    CliError::new(
-                        "unavailable",
-                        Kind::Unavailable,
-                        "the systemd user unit omacloud did not start",
-                    )
-                    .hint("Try: systemctl --user status omacloud  (or run `omacloud watch`)"),
-                )
-            })
-        }
-        Cmd::Compact { keep_days, yes } => {
-            let prompt = if keep_days == 0 {
-                "Drop all earlier versions and Recently Deleted files to free cloud space now? Current synced files stay untouched."
-                    .to_string()
-            } else {
-                format!(
-                    "Drop versions and Recently Deleted files older than {keep_days} days to free cloud space now? Current synced files stay untouched."
-                )
-            };
-            confirm_cmd(
-                yes,
-                "compacting cloud storage",
-                &prompt,
-                &format!("omacloud compact --keep-days {keep_days} --yes"),
-            )?;
-            let config = load(&paths)?;
-            let mut e = engine(&paths, &config)?;
-            let dropped = e.compact(Duration::from_secs(u64::from(keep_days) * 86_400))?;
-            refresh_storage_standing(&paths);
-            let summary = if dropped == 0 {
-                "compacted storage (no older versions to drop)".to_string()
-            } else {
-                format!("compacted storage (dropped {})", counted(dropped, "older version"))
-            };
-            Ok(Response::new(
-                json!({ "dropped_versions": dropped, "keep_days": keep_days }),
-                summary,
-            ))
+            choose(&paths, what, choice, yes, limit)
         }
         Cmd::Bar { action } => {
             create_private_dir(&paths.data)?;
@@ -4125,7 +3768,24 @@ fn run(cli: Cli) -> Out {
                 }
             }
         }
-        Cmd::Web { action: WebCmd::Code } => {
+        Cmd::Web {
+            close: true,
+            action: Some(WebCmd::Code),
+        } => Err(fail::usage("--close only applies to web links")
+            .hint("Try: omacloud web --close")
+            .into()),
+        Cmd::Web {
+            close: false,
+            action: None,
+        } => Err(
+            fail::usage("choose `omacloud web link` (5-minute link/QR) or `omacloud web code`")
+                .hint("Try: omacloud web link  (or `omacloud web code` / `omacloud web --close`)")
+                .into(),
+        ),
+        Cmd::Web {
+            close: _,
+            action: Some(WebCmd::Code),
+        } => {
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("a web code (it opens your files)").into());
             }
@@ -4140,7 +3800,12 @@ fn run(cli: Cli) -> Out {
             Ok(Response::new(Value::Null, "web code").human(code))
         }
         Cmd::Web {
-            action: WebCmd::Link { close: true, .. },
+            close: true,
+            action: None | Some(WebCmd::Link { .. }),
+        }
+        | Cmd::Web {
+            close: false,
+            action: Some(WebCmd::Link { close: true, .. }),
         } => {
             let config = load(&paths)?;
             if !config.repo.supports_web_link() {
@@ -4150,7 +3815,8 @@ fn run(cli: Cli) -> Out {
             Ok(Response::new(Value::Null, "web link closed"))
         }
         Cmd::Web {
-            action: WebCmd::Link { keep, .. },
+            close: false,
+            action: Some(WebCmd::Link { keep, close: false }),
         } => {
             if !output::to_terminal(mode()) {
                 return Err(fail::terminal_required("a web link (it opens your files)").into());
@@ -4355,11 +4021,438 @@ fn request_list(requests: &[omacloud_core::JoinRequest]) -> Vec<Value> {
         .collect()
 }
 
+fn run_sign_out(paths: &Paths, yes: bool, retry_cmd: &str) -> Out {
+    confirm_cmd(
+        yes,
+        "signing out of Omacloud on this computer",
+        "Stop syncing and remove Omacloud's configuration on this computer? Your local files stay untouched.",
+        retry_cmd,
+    )?;
+    if paths.is_default() {
+        for unit in ["omacloud", "omacloud-mcp"] {
+            _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    if paths.config.exists() {
+        fs::remove_file(&paths.config)?;
+    }
+    if paths.data.exists() {
+        _ = fs::remove_dir_all(&paths.data);
+    }
+    invalidate_status_cache(paths);
+    Ok(Response::new(json!({ "signed_out": true }), "signed out"))
+}
+
+fn run_join_code(paths: &Paths) -> Out {
+    if !output::to_terminal(mode()) {
+        return Err(fail::terminal_required("a join code (it holds the key to your storage)").into());
+    }
+    let config = load(paths)?;
+    if config.coordinator != BUCKET {
+        return Err(
+            fail::unsupported("this account keeps in step through a folder on a drive or NAS, not a bucket")
+                .hint("Try: omacloud init --provider folder --path <folder>  (on the other computer)")
+                .into(),
+        );
+    }
+    let code = JoinCode {
+        repo: config.repo.clone(),
+        coordination_bucket: config.coordination_bucket.clone(),
+        account: config.root.clone(),
+        // storage at Omacloud: the new computer is the same subscriber
+        site_key: paths
+            .hosted()
+            .exists()
+            .then(|| plan::Plan::read(&paths.subscription()).map(|plan| plan.key().to_string()))
+            .flatten(),
+    }
+    .encode()?;
+    eprintln!(
+        "Pass it privately: it holds the key to your storage (it can't open your files). The new\n\
+         computer runs `omacloud init` with it in OMACLOUD_JOIN_CODE (or Add This Computer\n\
+         in the app), and then needs your approval (or your recovery code)."
+    );
+    Ok(Response::new(Value::Null, "join code").human(code))
+}
+
+fn run_deleted(paths: &Paths, days: u32, limit: usize) -> Out {
+    let config = load(paths)?;
+    let now = omacloud_core::jiff::Timestamp::now();
+    let secs = i64::from(days).saturating_mul(86_400);
+    let since = omacloud_core::jiff::Timestamp::from_second(now.as_second().saturating_sub(secs).max(0))?;
+    let mut e = engine(paths, &config)?;
+    e.load_folders()?;
+    let mut gone = e.deleted(since)?;
+    // only what syncs here: a folder skipped here has none to put back
+    gone.retain(|d| e.syncs(&d.path));
+    let total = gone.len();
+    let shown = bounded_len(total, limit);
+    let visible = &gone[..shown];
+    let mut out = String::new();
+    let mut data = Vec::new();
+    for d in visible {
+        let path = e.on_disk(&d.path);
+        say!(
+            out,
+            "{}  {:<12}  {}",
+            local_time(d.time, "%Y-%m-%d %H:%M"),
+            d.device,
+            d.path.display()
+        );
+        data.push(json!({
+            "path": path,
+            "relative": d.path,
+            "deleted_at": d.time.to_string(),
+            "device": d.device,
+            "seq": d.seq,
+            "version": d.last,
+            "size": d.size,
+        }));
+    }
+    if shown < total {
+        say!(
+            out,
+            "\nshowing {shown} of {total} deleted files (pass --limit 0 for all, or --days N)"
+        );
+    }
+    if let Some(d) = visible.first() {
+        let path = e.on_disk(&d.path);
+        let quoted = sh_quote(&path.display().to_string());
+        say!(
+            out,
+            "\nput one back: omacloud restore {quoted} --at {} --to {quoted}",
+            d.last
+        );
+    }
+    let ids = visible.iter().map(|d| d.path.display().to_string()).collect();
+    let summary = if total == 0 {
+        format!("No deleted files in the last {days} days (0).")
+    } else if shown < total {
+        format!("showing {shown} of {total} deleted files in the last {days} days (pass --limit 0 for all)")
+    } else {
+        format!("{} deleted in the last {days} days", counted(total, "file"))
+    };
+    let human = if total == 0 {
+        format!("No deleted files in the last {days} days (0).")
+    } else {
+        out.trim_end().to_string()
+    };
+    Ok(Response::new(data, summary).human(human).ids(ids).count(total))
+}
+
+fn run_compact(paths: &Paths, keep_days: u32, yes: bool, retry_cmd: &str) -> Out {
+    let prompt = if keep_days == 0 {
+        "Drop all earlier versions and Recently Deleted files to free cloud space now? Current synced files stay untouched."
+            .to_string()
+    } else {
+        format!(
+            "Drop versions and Recently Deleted files older than {keep_days} days to free cloud space now? Current synced files stay untouched."
+        )
+    };
+    confirm_cmd(yes, "compacting cloud storage", &prompt, retry_cmd)?;
+    let config = load(paths)?;
+    let mut e = engine(paths, &config)?;
+    let dropped = e.compact(Duration::from_secs(u64::from(keep_days) * 86_400))?;
+    refresh_storage_standing(paths);
+    let summary = if dropped == 0 {
+        "compacted storage (no older versions to drop)".to_string()
+    } else {
+        format!("compacted storage (dropped {})", counted(dropped, "older version"))
+    };
+    Ok(Response::new(
+        json!({ "dropped_versions": dropped, "keep_days": keep_days }),
+        summary,
+    ))
+}
+
+fn run_restore_machine(paths: &Paths, from: String, replacing: bool, yes: bool, cmd_prefix: &str) -> Out {
+    let mut config = load(paths)?;
+    if replacing && from == config.device {
+        return Err(fail::usage("a computer can't take its own place")
+            .hint("Try: omacloud devices list  (then pass the replaced device with `--from <name>`)")
+            .into());
+    }
+    let mut retry = format!("{cmd_prefix} --from {}", sh_quote(&from));
+    if replacing {
+        retry.push_str(" --replacing");
+    }
+    retry.push_str(" --yes");
+    confirm_cmd(
+        yes,
+        &format!(
+            "restoring this machine from {from} (enables settings sync, pulls files/settings, \
+             starts daemon, and installs packages)"
+        ),
+        &format!(
+            "Enable settings sync, pull files/settings from {from}, start background sync, \
+             and restore packages?"
+        ),
+        &retry,
+    )?;
+    if !config.settings {
+        config.settings = true;
+        save(paths, &config)?;
+    }
+    let mut e = engine(paths, &config)?;
+    let settings_st = e.settings_status();
+    let mut out = settings_text(&settings_st);
+    record_packages(paths, &config, &mut e, true);
+    _ = record_choices(paths, &config, &mut e, Some(&settings_st.own));
+    let mut pulled = e.pull_settings_first()?;
+    say!(out, "settings and config: pulled {pulled}");
+    // only a computer taking another's place gets what it backed up only
+    let mut taken = Vec::new();
+    if replacing {
+        let keep = e.files_to_back_up_for(&from)?;
+        if !keep.is_empty() {
+            config
+                .settings_files
+                .extend(keep.into_iter().map(|p| (p, Choice::Backup)));
+            save(paths, &config)?;
+            e = engine(paths, &config)?;
+        }
+        taken = e.take_machine_files(&from)?;
+        say!(
+            out,
+            "{from}'s backed-up-only settings: {} file{} brought here",
+            taken.len(),
+            if taken.len() == 1 { "" } else { "s" }
+        );
+        for p in &taken {
+            say!(out, "  ~/{}", p.display());
+        }
+    }
+    let packages = packages_from_disk(
+        paths,
+        PackagesCmd::Restore {
+            from: from.clone(),
+            limit: DEFAULT_LIMIT,
+            yes: true,
+        },
+    )?;
+    say!(out, "{}", packages.text());
+    let has_secrets = e.secrets_devices().contains(&from);
+    if has_secrets {
+        say!(
+            out,
+            "{from} saved a secrets bundle (ssh and gpg keys, tokens). To put it here: \
+             omacloud secrets restore --from {from}"
+        );
+    }
+    let started = start_unit();
+    if started {
+        say!(out, "files: syncing in background (systemd user unit omacloud)");
+    } else {
+        let st = e.sync()?;
+        pulled += st.pulled;
+        say!(out, "files: pulled {}", st.pulled);
+        say!(
+            out,
+            "to keep in sync, run `omacloud watch` (or install the package for its unit)"
+        );
+    }
+    let data = json!({
+        "from": from,
+        "pulled": pulled,
+        "replacing": replacing,
+        "backed_up_only": taken,
+        "packages": packages.data(),
+        "secrets_bundle": has_secrets,
+        "daemon_started": started,
+        "background_files": started,
+    });
+    let response = Response::new(data, format!("set up from {from}")).human(out.trim_end());
+    Ok(if started {
+        response
+    } else {
+        response.fell_short(
+            CliError::new(
+                "unavailable",
+                Kind::Unavailable,
+                "the systemd user unit omacloud did not start",
+            )
+            .hint("Try: systemctl --user status omacloud  (or run `omacloud watch`)"),
+        )
+    })
+}
+
+fn run_subscription(paths: &Paths, action: Option<SubscriptionCmd>, plan_cmd: &str) -> Out {
+    if let Some(SubscriptionCmd::Plan {
+        plan: plan_name,
+        yearly,
+        yes,
+    }) = action
+    {
+        let (name, size, monthly, yearly_price) = storage_plan(Some(&plan_name))?;
+        let (price, period) = plan_terms(monthly, yearly_price, yearly);
+        let plan = plan::Plan::make(&paths.subscription())?;
+        let standing = plan.status()?;
+        fs::write(paths.subscribing(), "")?;
+        let is_active = standing["active"] == json!(true);
+        if is_active {
+            if already_on_plan(&standing, name, yearly) {
+                let mut data = json!({ "plan": name, "changed": false });
+                if let Some(interval) = standing["interval"].as_str() {
+                    data["interval"] = json!(interval);
+                }
+                let human = if yearly {
+                    format!("You're on the {size} yearly plan already.")
+                } else {
+                    format!("You're on the {size} plan already.")
+                };
+                return Ok(Response::new(data, "already on that plan").human(human));
+            }
+            let prompt = if yearly {
+                format!(
+                    "Move your subscription to {size} of storage at {yearly_price} a year? Stripe charges or \
+                     credits the difference for the rest of this billing period."
+                )
+            } else {
+                format!(
+                    "Move your subscription to {size} of storage ({yearly_price}/yr if billed yearly, \
+                     {monthly}/mo if monthly)? Stripe charges or credits the difference for the rest of this \
+                     billing period."
+                )
+            };
+            let retry = if yearly {
+                format!("{plan_cmd} {name} --yearly --yes")
+            } else {
+                format!("{plan_cmd} {name} --yes")
+            };
+            confirm_cmd(yes, "changing the subscription plan", &prompt, &retry)?;
+            let said = plan.change(name, yearly)?;
+            refresh_storage_standing(paths);
+            if said["changed"] == json!(false) {
+                let human = if yearly {
+                    format!("You're on the {size} yearly plan already.")
+                } else {
+                    format!("You're on the {size} plan already.")
+                };
+                return Ok(Response::new(said, "already on that plan").human(human));
+            }
+            let actual_yearly = said["interval"].as_str() == Some("year") || yearly;
+            let (actual_price, actual_period) = plan_terms(monthly, yearly_price, actual_yearly);
+            return Ok(Response::new(said, format!("on the {size} plan")).human(format!(
+                "Your subscription is now {size} of storage at {actual_price} a {actual_period}."
+            )));
+        }
+        if paths.hosted().exists() {
+            _ = fs::write(paths.subscribing(), "upgrading");
+        }
+        let url = plan.subscribe_url_for(name, yearly);
+        let then = if paths.hosted().exists() {
+            "Your computers see the new plan within a minute, and hosted remote MCP (omacloud.computer/mcp) works right away."
+        } else {
+            "Hosted remote MCP (omacloud.computer/mcp) works right away; run `omacloud init --provider omacloud` to use the hosted storage too."
+        };
+        let other = if name == "500gb" {
+            "`omacloud plan 100gb` is 100 GB for $3.99/mo ($39/yr with `--yearly`)."
+        } else {
+            "`omacloud plan 500gb` is 500 GB for $9.99/mo ($99/yr with `--yearly`)."
+        };
+        return Ok(Response::new(
+            json!({ "url": url, "plan": name, "interval": if yearly { "year" } else { "month" } }),
+            "open the address to subscribe",
+        )
+        .human(format!(
+            "Storage at Omacloud: {size} + 24/7 hosted remote MCP for {price} a {period}, paid through Stripe \
+             (14-day free trial on a first subscription). It renews each {period} until you end it \
+             (`omacloud plan manage`). If it ends while the storage holds more than the free 1 GB, that \
+             storage is deleted: `omacloud export --to` copies it to storage of your own first.\n\n     \
+             {url}\n\n{then} {other}"
+        )));
+    }
+    let plan = plan::Plan::read(&paths.subscription()).filter(|_| paths.subscribing().exists());
+    let Some(plan) = plan else {
+        return Ok(
+            Response::new(json!({ "active": false, "status": "none" }), "not subscribed").human(
+                "No subscription. Your own storage needs none. `omacloud plan 100gb` starts \
+                 storage at Omacloud.",
+            ),
+        );
+    };
+    match action {
+        Some(SubscriptionCmd::Plan { .. }) => unreachable!("handled above"),
+        Some(SubscriptionCmd::Manage) => {
+            let url = plan.portal()?;
+            let stored = paths.hosted().exists() || plan.storage_paid() > 0;
+            let warning = if stored {
+                "Your files are kept in storage at Omacloud. If you end the subscription while it holds more \
+                 than the free 1 GB, that storage is deleted when your current billing period ends, and the \
+                 files in it can't be brought back. The files on your computers stay. To keep the versions \
+                 and deleted files too, copy everything to storage of your own first: `omacloud export \
+                 --to`.\n\n"
+            } else {
+                ""
+            };
+            Ok(Response::new(
+                json!({ "url": url, "storage_ends_with_it": stored }),
+                "open the address to manage it",
+            )
+            .human(format!(
+                "{warning}Change the card or end the subscription here:\n\n     {url}"
+            )))
+        }
+        None => {
+            if paths.hosted().exists() && !paths.recovery_left().exists() {
+                match leave_for_recovery(paths, &plan) {
+                    Ok(()) => {
+                        eprintln!("omacloud.computer now has what your recovery code needs to reach your storage.");
+                    }
+                    Err(e) => eprintln!(
+                        "warning: omacloud.computer still hasn't what your recovery code needs to reach your \
+                         storage ({e:#})"
+                    ),
+                }
+            }
+            let said = plan.status()?;
+            refresh_storage_standing(paths);
+            let human = if said["active"] == json!(true) {
+                match said["plan"].as_str().and_then(|p| storage_plan(Some(p)).ok()) {
+                    Some((_, size, monthly, yearly_price)) => match said["interval"].as_str() {
+                        Some("year") => format!("Subscribed ({size} plan, {yearly_price}/year)."),
+                        Some("month") => format!("Subscribed ({size} plan, {monthly}/month)."),
+                        _ => format!("Subscribed ({size} plan)."),
+                    },
+                    None => "Subscribed.".to_string(),
+                }
+            } else if said["status"] == json!("none") && paths.hosted().exists() {
+                "No subscription: storage at Omacloud is free up to 1 GB. `omacloud plan \
+                 100gb` gets 100 GB for $3.99 a month."
+                    .to_string()
+            } else if said["status"] == json!("none") {
+                format!("Not paid for yet. Open {} to subscribe.", plan.subscribe_url())
+            } else {
+                format!(
+                    "The subscription has ended ({}). `omacloud plan 100gb` starts it again.",
+                    text_of(&said["status"])
+                )
+            };
+            let summary = if said["active"] == json!(true) {
+                "subscribed"
+            } else {
+                "not subscribed"
+            };
+            Ok(Response::new(said, summary).human(human))
+        }
+    }
+}
+
 fn devices(paths: &Paths, top_limit: Option<usize>, action: DevicesCmd) -> Out {
     if top_limit.is_some() && !matches!(action, DevicesCmd::List { .. }) {
         return Err(fail::usage("--limit only applies to `omacloud devices list`")
             .hint("Try: omacloud devices list --limit 20")
             .into());
+    }
+    match action {
+        DevicesCmd::JoinCode => return run_join_code(paths),
+        DevicesCmd::SignOut { yes } => return run_sign_out(paths, yes, "omacloud devices sign-out --yes"),
+        _ => {}
     }
     let config = load(paths)?;
     let mut e = engine(paths, &config)?;
@@ -4477,6 +4570,7 @@ fn devices(paths: &Paths, top_limit: Option<usize>, action: DevicesCmd) -> Out {
                 .ids(ids)
                 .count(total_devices))
         }
+        DevicesCmd::JoinCode | DevicesCmd::SignOut { .. } => unreachable!("handled above"),
         DevicesCmd::Approve { fingerprint: fp } => {
             let requests = e.requests()?;
             let keys = requests.iter().map(|r| (r.device.clone(), r.name.clone())).collect();
@@ -4504,7 +4598,7 @@ fn devices(paths: &Paths, top_limit: Option<usize>, action: DevicesCmd) -> Out {
                 return Err(fail::usage("this is the device being removed")
                     .hint(
                         "Remove this computer from another device, or confirm with owner then \
-                         Try: omacloud sign-out --yes",
+                         Try: omacloud devices sign-out --yes",
                     )
                     .into());
             }
@@ -4568,7 +4662,7 @@ fn devices(paths: &Paths, top_limit: Option<usize>, action: DevicesCmd) -> Out {
                 say!(
                     out,
                     "{name}'s backed-up-only settings left the latest version; while versions are kept, \
-                     `omacloud restore-machine --from {name} --replacing` still brings them"
+                     `omacloud restore --machine --from {name} --replacing` still brings them"
                 );
             }
             if lost && (config.repo.is_dropbox() || config.repo.is_gdrive()) {
@@ -4729,11 +4823,9 @@ fn record_packages(paths: &Paths, config: &Config, e: &mut Engine, always: bool)
 
 fn packages(paths: &Paths, top_limit: Option<usize>, action: PackagesCmd) -> Out {
     if top_limit.is_some() && !matches!(action, PackagesCmd::List { .. }) {
-        return Err(
-            fail::usage("--limit only applies to `omacloud packages list` or `restore`")
-                .hint("Try: omacloud packages list --limit 20")
-                .into(),
-        );
+        return Err(fail::usage("--limit only applies to `omacloud restore --packages`")
+            .hint("Try: omacloud restore --packages --limit 20")
+            .into());
     }
     let config = load(paths)?;
     if !config.settings {
@@ -4760,13 +4852,13 @@ fn packages_from_disk(paths: &Paths, action: PackagesCmd) -> Out {
             (Some(std::path::Component::Normal(_)), None)
         ) {
             return Err(fail::usage(format!("{device:?} isn't a device name"))
-                .hint("Try: omacloud packages list")
+                .hint("Try: omacloud restore --packages")
                 .into());
         }
         let text = match fs::read_to_string(dir.join(format!("{device}.txt"))) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(fail::not_found(format!("no package list from {device}"))
-                    .hint("Try: omacloud packages list")
+                    .hint("Try: omacloud restore --packages")
                     .into());
             }
             other => other.with_context(|| format!("reading the package list from {device}"))?,
@@ -4929,7 +5021,7 @@ fn packages_from_disk(paths: &Paths, action: PackagesCmd) -> Out {
             } else if !missing.is_empty() {
                 say!(
                     out,
-                    "Nothing was installed. Confirm with the owner, then Try: omacloud packages restore --from {quoted_from} --yes"
+                    "Nothing was installed. Confirm with the owner, then Try: omacloud restore --packages --from {quoted_from} --yes"
                 );
             } else {
                 say!(out, "Nothing was installed (AUR packages must be installed manually).");
@@ -4940,12 +5032,12 @@ fn packages_from_disk(paths: &Paths, action: PackagesCmd) -> Out {
                 format!(
                     "{total_missing} packages and {total_aur} from the AUR missing here \
                      (showing {shown_missing} of {total_missing}; nothing was installed; \
-                     Try: omacloud packages restore --from {quoted_from} --yes)"
+                     Try: omacloud restore --packages --from {quoted_from} --yes)"
                 )
             } else {
                 format!(
                     "{total_missing} packages and {total_aur} from the AUR missing here \
-                     (nothing was installed; Try: omacloud packages restore --from {quoted_from} --yes)"
+                     (nothing was installed; Try: omacloud restore --packages --from {quoted_from} --yes)"
                 )
             };
             Ok(Response::new(data, summary)
@@ -4970,60 +5062,47 @@ fn home_dir() -> Result<PathBuf> {
 /// The groups of settings a computer can leave out.
 const SETTINGS_GROUPS: &[&str] = &["shell", "agents", "apps", "theme", "chromium", "wifi"];
 
-fn settings(paths: &Paths, action: SettingsCmd) -> Out {
+fn settings_resolve(paths: &Paths, path: PathBuf, keep: Keep, yes: bool, retry_prefix: &str) -> Out {
     let mut config = load(paths)?;
-    match action {
-        SettingsCmd::Status => {
-            let st = engine(paths, &config)?.settings_status();
-            let summary = match (st.on, &st.dormant) {
-                (false, _) => "settings sync is off".to_string(),
-                (true, Some(_)) => "settings sync stands down".to_string(),
-                (true, None) => format!("settings sync is on, {} waiting to be resolved", st.held.len()),
-            };
-            Ok(Response::new(settings_json(&st, &config), summary).human(settings_text(&st).trim_end()))
-        }
-        SettingsCmd::Resolve { path, keep, yes } => {
-            let rel = under_home(&path)?;
-            let rel = rel.as_path();
-            let mut e = engine(paths, &config)?;
-            if !e.held_settings().iter().any(|p| p.as_path() == rel) {
-                return Err(
-                    fail::not_found(format!("~/{} is not waiting to be resolved", rel.display()))
-                        .hint("Try: omacloud settings status")
-                        .into(),
-                );
-            }
-            let kept = match keep {
-                Keep::Local => "local",
-                Keep::Remote => "remote",
-                Keep::Each => "each",
-            };
-            let display_path = format!("~/{}", rel.display());
-            let shell_path = format!("~/{}", sh_quote(&rel.display().to_string()));
-            let retry = format!("omacloud settings resolve {shell_path} --keep {kept} --yes");
-            confirm_cmd(
-                yes,
-                &format!("resolving settings conflict for {display_path} (--keep {kept})"),
-                &format!(
-                    "Resolve settings conflict for {display_path} keeping {kept}? \
-                     (Inspect the diff first with `omacloud status --scope settings`.)"
-                ),
-                &retry,
-            )?;
-            // each computer's: this one's is backed up only from here
-            if matches!(keep, Keep::Each) && set_file_choice(&mut config, rel, Choice::Backup)? {
-                save(paths, &config)?;
-                e = engine(paths, &config)?;
-            }
-            e.resolve_setting(rel, matches!(keep, Keep::Remote))?;
-            e.sync()?;
-            invalidate_status_cache(paths);
-            Ok(Response::new(
-                json!({ "resolved": display_path, "kept": kept }),
-                format!("resolved {}", rel.display()),
-            ))
-        }
+    let rel = under_home(&path)?;
+    let rel = rel.as_path();
+    let mut e = engine(paths, &config)?;
+    if !e.held_settings().iter().any(|p| p.as_path() == rel) {
+        return Err(
+            fail::not_found(format!("~/{} is not waiting to be resolved", rel.display()))
+                .hint("Try: omacloud status --scope settings")
+                .into(),
+        );
     }
+    let kept = match keep {
+        Keep::Local => "local",
+        Keep::Remote => "remote",
+        Keep::Each => "each",
+    };
+    let display_path = format!("~/{}", rel.display());
+    let shell_path = format!("~/{}", sh_quote(&rel.display().to_string()));
+    let retry = format!("{retry_prefix} {shell_path} --keep {kept} --yes");
+    confirm_cmd(
+        yes,
+        &format!("resolving settings conflict for {display_path} (--keep {kept})"),
+        &format!(
+            "Resolve settings conflict for {display_path} keeping {kept}? \
+             (Inspect the diff first with `omacloud status --scope settings`.)"
+        ),
+        &retry,
+    )?;
+    // each computer's: this one's is backed up only from here
+    if matches!(keep, Keep::Each) && set_file_choice(&mut config, rel, Choice::Backup)? {
+        save(paths, &config)?;
+        e = engine(paths, &config)?;
+    }
+    e.resolve_setting(rel, matches!(keep, Keep::Remote))?;
+    e.sync()?;
+    invalidate_status_cache(paths);
+    Ok(Response::new(
+        json!({ "resolved": display_path, "kept": kept }),
+        format!("resolved {}", rel.display()),
+    ))
 }
 
 /// A settings file given on the command line, relative to home.
@@ -5171,25 +5250,48 @@ enum Chosen {
     File(PathBuf),
 }
 
+/// CLI action for `omacloud choose <what> <action>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum ChooseAction {
+    /// The same on every computer
+    Sync,
+    /// Backed up from this computer only, not synced (settings files)
+    Backup,
+    /// Neither synced nor backed up here
+    Off,
+    /// Take a home folder out of the cloud (keeps local files; requires `--yes` off-TTY)
+    Remove,
+}
+
 /// `omacloud choose`: what syncs on each computer, or a change to this one's.
-fn choose(paths: &Paths, what: Option<String>, choice: Option<Choice>, limit: Option<usize>) -> Out {
-    let (what, choice) = match (what, choice) {
+fn choose(paths: &Paths, what: Option<String>, action: Option<ChooseAction>, yes: bool, limit: Option<usize>) -> Out {
+    let (what, action) = match (what, action) {
         (None, _) => return choices(paths, limit.unwrap_or(CHOOSE_DEFAULT_LIMIT)),
         (Some(what), None) => {
-            return Err(fail::usage(format!("say what {what} should do: sync, backup or off"))
-                .hint(format!(
-                    "Try: omacloud choose {} sync  (or `backup` / `off`)",
-                    sh_quote(&what)
-                ))
-                .into());
+            return Err(
+                fail::usage(format!("say what {what} should do: sync, backup, off or remove"))
+                    .hint(format!(
+                        "Try: omacloud choose {} sync  (or `backup` / `off` / `remove --yes`)",
+                        sh_quote(&what)
+                    ))
+                    .into(),
+            );
         }
-        (Some(what), Some(choice)) => {
+        (Some(what), Some(action)) => {
             if limit.is_some() {
                 return Err(fail::usage("--limit only applies when listing with `omacloud choose`")
                     .hint("Try: omacloud choose --limit 30")
                     .into());
             }
-            (what, choice)
+            (what, action)
+        }
+    };
+    let choice = match action {
+        ChooseAction::Sync => Choice::Sync,
+        ChooseAction::Backup => Choice::Backup,
+        ChooseAction::Off => Choice::Off,
+        ChooseAction::Remove => {
+            return folders(paths, None, FoldersCmd::Remove { name: what, yes });
         }
     };
     let mut config = load(paths)?;
@@ -5554,18 +5656,6 @@ fn choice_table(paths: &Paths, config: &Config, e: &mut Engine, limit: usize) ->
     (data, out.trim_end().to_string(), total, shown)
 }
 
-fn settings_json(st: &omacloud_core::SettingsStatus, config: &Config) -> Value {
-    json!({
-        "on": st.on,
-        "skipped": config.settings_skip,
-        "dormant": st.dormant,
-        "held": st.held,
-        "own": st.own,
-        "groups": st.groups,
-        "source": settings_source(),
-    })
-}
-
 /// Where the list of settings to sync comes from.
 fn settings_source() -> &'static str {
     if std::env::var_os("OMARCHY_PATH")
@@ -5596,7 +5686,7 @@ fn settings_text(st: &omacloud_core::SettingsStatus) -> String {
         if shown < st.own.len() {
             say!(
                 out,
-                "    showing {shown} of {} backed-up-only files (use `omacloud settings status --json` for all)",
+                "    showing {shown} of {} backed-up-only files (use `omacloud status --scope settings --json` for all)",
                 st.own.len()
             );
         }
@@ -5609,7 +5699,7 @@ fn settings_text(st: &omacloud_core::SettingsStatus) -> String {
         say!(
             out,
             "  waiting: ~/{} changed here and on another device; inspect diff (`omacloud status --scope settings`), \
-             confirm with owner, then `omacloud settings resolve {shell_path} --keep local|remote|each --yes`",
+             confirm with owner, then `omacloud conflicts resolve {shell_path} --keep local|remote|each --yes`",
             p.display()
         );
     }
@@ -6472,7 +6562,7 @@ fn status(paths: &Paths, scope: Option<StatusScope>) -> Out {
             gigabytes(s["used"].as_f64().unwrap_or(0.0)),
             gigabytes(s["quota"].as_f64().unwrap_or(0.0)),
             match s["plan"].as_str() {
-                Some("free") | None => "free: `omacloud subscription plan 100gb` for 100 GB".to_string(),
+                Some("free") | None => "free: `omacloud plan 100gb` for 100 GB".to_string(),
                 Some(plan) => format!(
                     "the {} plan",
                     storage_plan(Some(plan)).map_or(plan, |(_, size, _, _)| size)
@@ -6687,8 +6777,8 @@ fn find_file_conflicts(home: &Path, synced: &[(String, PathBuf)]) -> Vec<Value> 
 
 fn folders(paths: &Paths, top_limit: Option<usize>, action: FoldersCmd) -> Out {
     if top_limit.is_some() && !matches!(action, FoldersCmd::List { .. }) {
-        return Err(fail::usage("--limit only applies to `omacloud folders list`")
-            .hint("Try: omacloud folders list --limit 20")
+        return Err(fail::usage("--limit only applies to `omacloud choose --folders`")
+            .hint("Try: omacloud choose --folders --limit 20")
             .into());
     }
     let mut config = load(paths)?;
@@ -6772,13 +6862,14 @@ fn folders(paths: &Paths, top_limit: Option<usize>, action: FoldersCmd) -> Out {
         }
         FoldersCmd::Remove { ref name, yes } => {
             let name = dirs.folder_name(&config.folder, name)?;
+            let retry = format!("omacloud choose {} remove --yes", sh_quote(&name));
             confirm_cmd(
                 yes,
                 &format!("taking folder {name} out of the cloud"),
                 &format!(
                     "take {name} out of the cloud? No computer deletes its files; each stops syncing it, and its earlier versions go within 30 days."
                 ),
-                &format!("omacloud folders remove {} --yes", sh_quote(&name)),
+                &retry,
             )?;
             removing = Some(name.clone());
             let ch = choice.add.remove(&name);

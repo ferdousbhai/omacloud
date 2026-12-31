@@ -379,9 +379,9 @@ fn usage_errors_follow_the_contract() {
     let h = Home::new();
     let e = machine_error(&h.run("a", &["no-such-command"]), "usage", "usage");
     assert_eq!(e["hint"], "Try: omacloud --help");
-    let e_rm = machine_error(&h.run("a", &["folders", "remove", "--json"]), "usage", "usage");
+    let e_rm = machine_error(&h.run("a", &["devices", "approve", "--json"]), "usage", "usage");
     assert!(
-        e_rm["hint"].as_str().unwrap().contains("omacloud folders remove"),
+        e_rm["hint"].as_str().unwrap().contains("omacloud devices approve"),
         "{e_rm}"
     );
     let e_rest = machine_error(&h.run("a", &["restore", "x", "--at", "many"]), "usage", "usage");
@@ -830,18 +830,21 @@ fn a_deleted_file_is_listed_and_put_back() {
     std::fs::remove_file(&file).unwrap();
     assert_eq!(code(&h.run("a", &["sync"])), 0);
 
-    let v = json(&h.run("a", &["deleted"]));
+    let v = json(&h.run("a", &["versions", "--deleted"]));
     assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
     assert_eq!(v["data"][0]["relative"], "Documents/gone.txt");
     assert_eq!(v["data"][0]["path"], file.to_string_lossy().as_ref());
-    assert_eq!(stdout(&h.run("a", &["deleted", "--ids-only"])), "Documents/gone.txt\n");
+    assert_eq!(
+        stdout(&h.run("a", &["versions", "--deleted", "--ids-only"])),
+        "Documents/gone.txt\n"
+    );
     let path = file.to_string_lossy().into_owned();
     let at = v["data"][0]["version"].to_string();
     let back = json(&h.run("a", &["restore", &path, "--at", &at, "--to", &path]));
     assert_eq!(back["ok"], true, "{back}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
     assert_eq!(code(&h.run("a", &["sync"])), 0);
-    assert_eq!(json(&h.run("a", &["deleted", "--count"])), 0);
+    assert_eq!(json(&h.run("a", &["versions", "--deleted", "--count"])), 0);
 }
 
 /// With home's folders and settings synced, a folder another computer
@@ -881,7 +884,7 @@ fn versions_find_a_folder_another_computer_added() {
     std::fs::create_dir_all(cat.parent().unwrap()).unwrap();
     std::fs::write(&cat, "meow").unwrap();
     // any other folder of home is offered, and added by its path too
-    let list = json(&h.run("a", &["folders", "list"]));
+    let list = json(&h.run("a", &["choose", "--folders"]));
     let more = |list: &Value| -> Vec<String> {
         list["data"]["more"]
             .as_array()
@@ -893,7 +896,7 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(more(&list), ["Notes"], "{list}");
     let notes = format!("{}/", h.path("A/Notes").display());
     json(&h.run("a", &["choose", &notes, "sync"]));
-    let list = json(&h.run("a", &["folders", "list"]));
+    let list = json(&h.run("a", &["choose", "--folders"]));
     assert!(more(&list).is_empty(), "{list}");
     assert!(
         list["data"]["synced"]
@@ -926,21 +929,21 @@ fn versions_find_a_folder_another_computer_added() {
     assert_eq!(pictures["path"], h.path("B/Bilder").to_string_lossy().as_ref());
     // added by its name here, it's the account's Pictures
     json(&h.run("b", &["choose", "Bilder", "sync"]));
-    let ids = stdout(&h.run("b", &["folders", "list", "--ids-only"]));
+    let ids = stdout(&h.run("b", &["choose", "--folders", "--ids-only"]));
     assert!(ids.lines().any(|l| l == "Pictures"), "{ids}");
     assert!(!ids.lines().any(|l| l == "Bilder"), "{ids}");
 
     // a subfolder, by the account's name for its folder, with sizes to choose by
     std::fs::create_dir_all(h.path("B/Bilder/trip")).unwrap();
     json(&h.run("b", &["choose", "Bilder/trip", "off"]));
-    let list = json(&h.run("b", &["folders", "list"]));
+    let list = json(&h.run("b", &["choose", "--folders"]));
     assert_eq!(list["data"]["excluded"][0]["path"], "Pictures/trip", "{list}");
     // taken back even where it isn't on disk to look at
     std::fs::remove_dir(h.path("B/Bilder/trip")).unwrap();
     json(&h.run("b", &["choose", "Pictures/trip", "sync"]));
-    let list = json(&h.run("b", &["folders", "list"]));
+    let list = json(&h.run("b", &["choose", "--folders"]));
     assert_eq!(list["data"]["excluded"], serde_json::json!([]), "{list}");
-    let list = json(&h.run("b", &["folders", "list"]));
+    let list = json(&h.run("b", &["choose", "--folders"]));
     assert!(list["data"]["synced"][0]["size"].is_u64(), "{list}");
     // a look pushes nothing, not even a file waiting to go: that's for the next sync
     let folder = list["data"]["synced"]
@@ -953,13 +956,13 @@ fn versions_find_a_folder_another_computer_added() {
     std::fs::write(folder.join("new.txt"), "waiting\n").unwrap();
     let history = || std::fs::read_dir(h.path("repo/snapshots")).unwrap().count();
     let before = history();
-    json(&h.run("b", &["folders", "list"]));
+    json(&h.run("b", &["choose", "--folders"]));
     assert_eq!(history(), before);
     std::fs::remove_file(folder.join("new.txt")).unwrap();
 
     // removing asks first, which a script can't answer
-    assert_ne!(code(&h.run("b", &["folders", "remove", "Pictures"])), 0);
-    let list = json(&h.run("b", &["folders", "remove", "Pictures", "--yes"]));
+    assert_ne!(code(&h.run("b", &["choose", "Pictures", "remove"])), 0);
+    let list = json(&h.run("b", &["choose", "Pictures", "remove", "--yes"]));
     assert_eq!(
         list["data"]["removed_from_cloud"],
         serde_json::json!(["Pictures"]),
@@ -969,11 +972,11 @@ fn versions_find_a_folder_another_computer_added() {
 
     // groups of settings
     json(&h.run("b", &["choose", "agents", "off"]));
-    let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["skipped"], serde_json::json!(["agents"]), "{s}");
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
+    assert_eq!(s["data"]["settings"]["skipped"], serde_json::json!(["agents"]), "{s}");
     json(&h.run("b", &["choose", "agents", "sync"]));
-    let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["skipped"], serde_json::json!([]), "{s}");
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
+    assert_eq!(s["data"]["settings"]["skipped"], serde_json::json!([]), "{s}");
 
     // choosing, one thing at a time
     let claude = h.path("B/.claude/keybindings.json");
@@ -982,8 +985,12 @@ fn versions_find_a_folder_another_computer_added() {
     let claude = claude.to_string_lossy();
     let s = json(&h.run("b", &["choose", &claude, "backup"]));
     assert_eq!(s["data"]["choice"], "backup", "{s}");
-    let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["own"], serde_json::json!([".claude/keybindings.json"]), "{s}");
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
+    assert_eq!(
+        s["data"]["settings"]["own"],
+        serde_json::json!([".claude/keybindings.json"]),
+        "{s}"
+    );
     let monitors = h.path("B/.config/hypr/monitors.lua");
     let monitors = monitors.to_string_lossy();
     // about the computer: backed up or off, never synced
@@ -992,9 +999,9 @@ fn versions_find_a_folder_another_computer_added() {
     let instructions = h.path("B/.claude/CLAUDE.md");
     std::fs::write(&instructions, "on this computer, use its own tools\n").unwrap();
     let instructions = instructions.to_string_lossy();
-    let s = json(&h.run("b", &["settings", "status"]));
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
     assert!(
-        s["data"]["own"]
+        s["data"]["settings"]["own"]
             .as_array()
             .unwrap()
             .contains(&serde_json::json!(".claude/CLAUDE.md")),
@@ -1004,8 +1011,12 @@ fn versions_find_a_folder_another_computer_added() {
         json(&h.run("b", &["choose", &instructions, "sync"]))["data"]["choice"],
         "sync"
     );
-    let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["own"], serde_json::json!([".claude/keybindings.json"]), "{s}");
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
+    assert_eq!(
+        s["data"]["settings"]["own"],
+        serde_json::json!([".claude/keybindings.json"]),
+        "{s}"
+    );
     assert_eq!(
         json(&h.run("b", &["choose", &instructions, "backup"]))["data"]["choice"],
         "backup"
@@ -1093,8 +1104,12 @@ fn versions_find_a_folder_another_computer_added() {
         "sync"
     );
     // the instructions stay this computer's own, unasked
-    let s = json(&h.run("b", &["settings", "status"]));
-    assert_eq!(s["data"]["own"], serde_json::json!([".claude/CLAUDE.md"]), "{s}");
+    let s = json(&h.run("b", &["status", "--scope", "settings"]));
+    assert_eq!(
+        s["data"]["settings"]["own"],
+        serde_json::json!([".claude/CLAUDE.md"]),
+        "{s}"
+    );
 }
 
 #[test]
@@ -1135,7 +1150,7 @@ fn a_computer_set_up_on_storage_thats_gone_is_told_and_set_up_again() {
         ),
     )
     .unwrap();
-    for command in ["sync", "folders"] {
+    for command in ["sync", "choose"] {
         let e = machine_error(&h.run("a", &[command]), "whole_folder", "usage");
         assert!(e["hint"].as_str().unwrap().contains("omacloud init"), "{e}");
     }
@@ -1352,7 +1367,7 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
     let run_in = |args: &[&str]| h.run("a", args);
 
     // both held folders are listed under `held` and off by default
-    let list = json(&run_in(&["folders", "list"]));
+    let list = json(&run_in(&["choose", "--folders"]));
     let held = list["data"]["held"].as_array().unwrap();
     assert_eq!(held.len(), 2, "{list}");
     assert_eq!(held[0]["name"], "Documents/Notes");
@@ -1385,7 +1400,7 @@ fn held_folders_stay_off_by_default_and_can_opt_in_per_computer() {
     // turning them back off returns them to held-off without populating skip/exclude
     assert_eq!(code(&run_in(&["choose", "Documents/Notes", "off"])), 0);
     assert_eq!(code(&run_in(&["choose", "iCloud Drive", "off"])), 0);
-    let list2 = json(&run_in(&["folders", "list"]));
+    let list2 = json(&run_in(&["choose", "--folders"]));
     assert_eq!(list2["data"]["held"][0]["syncing"], false, "{list2}");
     assert_eq!(list2["data"]["held"][1]["syncing"], false, "{list2}");
     assert!(
@@ -1616,7 +1631,7 @@ fn prefs_keep_days_persists_and_surfaces_in_status() {
     let status = json(&h.run("a", &["status"]))["data"].clone();
     assert_eq!(status["limits"]["keep_days"], 30);
 
-    let prefs = json(&h.run("a", &["prefs", "--keep-days", "7"]))["data"].clone();
+    let prefs = json(&h.run("a", &["sync", "prefs", "--keep-days", "7"]))["data"].clone();
     assert_eq!(prefs["keep_days"], 7);
     let toml = std::fs::read_to_string(h.path("a.toml")).unwrap();
     assert!(toml.contains("keep_days = 7"), "{toml}");
@@ -1625,7 +1640,7 @@ fn prefs_keep_days_persists_and_surfaces_in_status() {
     assert_eq!(status["limits"]["keep_days"], 7);
 
     // Resetting back to default (30) removes the explicit override cleanly.
-    let prefs = json(&h.run("a", &["prefs", "--keep-days", "30"]))["data"].clone();
+    let prefs = json(&h.run("a", &["sync", "prefs", "--keep-days", "30"]))["data"].clone();
     assert_eq!(prefs["keep_days"], 30);
     let toml = std::fs::read_to_string(h.path("a.toml")).unwrap();
     assert!(!toml.contains("keep_days"), "{toml}");
@@ -1637,44 +1652,31 @@ fn self_healing_usage_hints_and_ansi_free_non_tty_errors() {
 
     // Common guessed subcommands map directly to runnable `Try: omacloud ...` hints.
     for (args, expected_hint) in [
-        (&["list"][..], "Try: omacloud folders list"),
+        (&["list"][..], "Try: omacloud choose --folders"),
         (&["history"][..], "Try: omacloud versions <path>"),
-        (&["trash"][..], "Try: omacloud deleted"),
+        (&["trash"][..], "Try: omacloud versions --deleted"),
+        (&["deleted"][..], "Try: omacloud versions --deleted"),
         (&["doctor"][..], "Try: omacloud status"),
         (&["devices", "remove", "abcd"][..], "Try: omacloud devices revoke"),
-        (&["folders", "ls"][..], "Try: omacloud folders list"),
-        (&["settings", "list"][..], "Try: omacloud settings status"),
+        (&["folders"][..], "Try: omacloud choose --folders"),
+        (&["settings"][..], "Try: omacloud status --scope settings"),
+        (&["join-code"][..], "Try: omacloud devices join-code"),
+        (&["sign-out"][..], "Try: omacloud devices sign-out --yes"),
+        (&["compact"][..], "Try: omacloud sync compact --keep-days 0 --yes"),
+        (&["packages"][..], "Try: omacloud restore --packages"),
+        (&["restore-machine"][..], "Try: omacloud restore --machine"),
+        (&["subscription"][..], "Try: omacloud plan 100gb"),
+        (&["prefs"][..], "config.toml"),
         (&["pause"][..], "Try: omacloud sync pause"),
         (&["resume"][..], "Try: omacloud sync resume"),
         (&["web-link"][..], "Try: omacloud web link"),
         (&["web-code"][..], "Try: omacloud web code"),
-        (&["subscribe"][..], "Try: omacloud subscription plan 100gb"),
-        (&["settings", "on"][..], "Try: omacloud choose settings sync"),
-        (&["settings", "off"][..], "Try: omacloud choose settings off"),
-        (&["settings", "skip", "shell"][..], "Try: omacloud choose <group> off"),
-        (
-            &["settings", "unskip", "shell"][..],
-            "Try: omacloud choose <group> sync",
-        ),
-        (&["folders", "add", "Music"][..], "Try: omacloud choose <folder> sync"),
-        (
-            &["folders", "skip", "Documents"][..],
-            "Try: omacloud choose <folder> off",
-        ),
-        (
-            &["folders", "unskip", "Documents"][..],
-            "Try: omacloud choose <folder> sync",
-        ),
-        (
-            &["folders", "exclude", "Documents/Notes"][..],
-            "Try: omacloud choose <folder> off",
-        ),
-        (
-            &["folders", "include", "Documents/Notes"][..],
-            "Try: omacloud choose <folder> sync",
-        ),
+        (&["subscribe"][..], "Try: omacloud plan 100gb"),
         (&["statu"][..], "Try: omacloud status"),
-        (&["deleted", "--day", "5"][..], "Try: omacloud deleted --days"),
+        (
+            &["versions", "--deleted", "--day", "5"][..],
+            "Try: omacloud versions --days",
+        ),
         (&["open", "nowhere"][..], "Try: omacloud open --help"),
     ] {
         let e = machine_error(&h.run("a", args), "usage", "usage");
@@ -1689,7 +1691,7 @@ fn self_healing_usage_hints_and_ansi_free_non_tty_errors() {
     let err = stderr(&styled);
     assert!(!err.contains('\x1b'), "unexpected ANSI escape in {err:?}");
     assert!(err.starts_with("error: "), "{err}");
-    assert!(err.contains("\nhint: Try: omacloud folders list"), "{err}");
+    assert!(err.contains("\nhint: Try: omacloud choose --folders"), "{err}");
 
     // `--help` piped is ANSI-free as well.
     let help = h.run("a", &["--help"]);
@@ -1702,9 +1704,9 @@ fn destructive_commands_refuse_without_yes_saying_nothing_changed() {
     let h = Home::new();
     h.create();
 
-    // `compact` refuses without --yes and names the exact retry command.
+    // `sync compact` refuses without --yes and names the exact retry command.
     let e = machine_error(
-        &h.run("a", &["compact", "--keep-days", "7"]),
+        &h.run("a", &["sync", "compact", "--keep-days", "7"]),
         "confirmation_required",
         "usage",
     );
@@ -1713,22 +1715,25 @@ fn destructive_commands_refuse_without_yes_saying_nothing_changed() {
         e["hint"]
             .as_str()
             .unwrap()
-            .contains("Try: omacloud compact --keep-days 7 --yes"),
+            .contains("Try: omacloud sync compact --keep-days 7 --yes"),
         "{e}"
     );
 
-    // `sign-out` refuses without --yes and leaves config untouched.
-    let e = machine_error(&h.run("a", &["sign-out"]), "confirmation_required", "usage");
+    // `devices sign-out` refuses without --yes and leaves config untouched.
+    let e = machine_error(&h.run("a", &["devices", "sign-out"]), "confirmation_required", "usage");
     assert!(e["message"].as_str().unwrap().contains("nothing was changed"), "{e}");
     assert!(
-        e["hint"].as_str().unwrap().contains("Try: omacloud sign-out --yes"),
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud devices sign-out --yes"),
         "{e}"
     );
     assert!(h.path("a.toml").is_file(), "config must stay untouched");
 
-    // `folders remove` refuses without --yes.
+    // `choose <folder> remove` refuses without --yes.
     let e = machine_error(
-        &h.run("a", &["folders", "remove", "Documents"]),
+        &h.run("a", &["choose", "Documents", "remove"]),
         "confirmation_required",
         "usage",
     );
@@ -1737,13 +1742,13 @@ fn destructive_commands_refuse_without_yes_saying_nothing_changed() {
         e["hint"]
             .as_str()
             .unwrap()
-            .contains("Try: omacloud folders remove Documents --yes"),
+            .contains("Try: omacloud choose Documents remove --yes"),
         "{e}"
     );
 
-    // `restore-machine` refuses without --yes BEFORE enabling settings or mutating config.
+    // `restore --machine` refuses without --yes BEFORE enabling settings or mutating config.
     let e = machine_error(
-        &h.run("a", &["restore-machine", "--from", "oldpc", "--replacing"]),
+        &h.run("a", &["restore", "--machine", "--from", "oldpc", "--replacing"]),
         "confirmation_required",
         "usage",
     );
@@ -1752,13 +1757,13 @@ fn destructive_commands_refuse_without_yes_saying_nothing_changed() {
         e["hint"]
             .as_str()
             .unwrap()
-            .contains("Try: omacloud restore-machine --from oldpc --replacing --yes"),
+            .contains("Try: omacloud restore --machine --from oldpc --replacing --yes"),
         "{e}"
     );
-    let st = json(&h.run("a", &["settings", "status"]));
+    let st = json(&h.run("a", &["status", "--scope", "settings"]));
     assert_eq!(
-        st["data"]["on"], false,
-        "settings must stay off after refused restore-machine"
+        st["data"]["settings"]["on"], false,
+        "settings must stay off after refused restore --machine"
     );
 
     // `restore` overwrite refuses without --yes, says nothing was changed, and gives both /tmp copy and --yes hints.
@@ -1784,7 +1789,7 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
     h.create();
 
     // Explicit empty states: never silent empty stdout in --styled, and `[]` in --quiet.
-    let empty_deleted_styled = h.run("a", &["deleted", "--styled"]);
+    let empty_deleted_styled = h.run("a", &["versions", "--deleted", "--styled"]);
     assert_eq!(code(&empty_deleted_styled), 0);
     assert!(
         stdout(&empty_deleted_styled).contains("No deleted files in the last 30 days (0)."),
@@ -1792,7 +1797,10 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
         stdout(&empty_deleted_styled)
     );
     assert!(!stdout(&empty_deleted_styled).contains('\x1b'));
-    assert_eq!(json(&h.run("a", &["deleted", "--quiet"])), serde_json::json!([]));
+    assert_eq!(
+        json(&h.run("a", &["versions", "--deleted", "--quiet"])),
+        serde_json::json!([])
+    );
 
     let empty_conflicts_styled = h.run("a", &["conflicts", "list", "--styled"]);
     assert_eq!(code(&empty_conflicts_styled), 0);
@@ -1837,15 +1845,18 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
     }
     assert_eq!(code(&h.run("a", &["sync"])), 0);
 
-    let del_lim = json(&h.run("a", &["deleted", "--limit", "2"]));
+    let del_lim = json(&h.run("a", &["versions", "--deleted", "--limit", "2"]));
     assert_eq!(del_lim["data"].as_array().unwrap().len(), 2, "{del_lim}");
     assert!(
         del_lim["summary"].as_str().unwrap().contains("showing 2 of 3"),
         "{del_lim}"
     );
-    assert_eq!(json(&h.run("a", &["deleted", "--limit", "2", "--count"])), 3);
     assert_eq!(
-        json(&h.run("a", &["deleted", "--limit", "0"]))["data"]
+        json(&h.run("a", &["versions", "--deleted", "--limit", "2", "--count"])),
+        3
+    );
+    assert_eq!(
+        json(&h.run("a", &["versions", "--deleted", "--limit", "0"]))["data"]
             .as_array()
             .unwrap()
             .len(),
@@ -1887,11 +1898,11 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
         "{ch_lim}"
     );
 
-    // `folders list --limit 2` bounds both `synced` and `more` and mentions both in summary.
+    // `choose --folders --limit 2` bounds both `synced` and `more` and mentions both in summary.
     for i in 1..=4 {
         std::fs::create_dir_all(h.path(&format!("A/Extra{i}"))).unwrap();
     }
-    let fl_lim = json(&h.run("a", &["folders", "list", "--limit", "2"]));
+    let fl_lim = json(&h.run("a", &["choose", "--folders", "--limit", "2"]));
     assert_eq!(fl_lim["data"]["synced"].as_array().unwrap().len(), 2, "{fl_lim}");
     assert_eq!(fl_lim["data"]["more"].as_array().unwrap().len(), 2, "{fl_lim}");
     assert_eq!(fl_lim["data"]["truncated"], true, "{fl_lim}");
@@ -1944,7 +1955,7 @@ fn bounded_limits_truncation_footers_and_explicit_empty_states() {
     );
     let (out3, code3) = on_tty(init_empty);
     assert_eq!(code3, 0, "{out3}");
-    let fl_empty = h3.run("a", &["folders", "list", "--styled"]);
+    let fl_empty = h3.run("a", &["choose", "--folders", "--styled"]);
     assert_eq!(code(&fl_empty), 0, "{}", stderr(&fl_empty));
     assert!(
         stdout(&fl_empty).contains("No folders syncing here (0)."),
@@ -1988,9 +1999,9 @@ fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
     std::fs::write(&b_cfg, "bind = from-b\n").unwrap();
     assert_eq!(code(&h.run("b", &["sync"])), 0);
 
-    let st = json(&h.run("b", &["settings", "status"]));
+    let st = json(&h.run("b", &["status", "--scope", "settings"]));
     assert!(
-        st["data"]["held"]
+        st["data"]["settings"]["held"]
             .as_array()
             .unwrap()
             .iter()
@@ -1998,11 +2009,11 @@ fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
         "expected held conflict: {st}"
     );
 
-    // Without --yes, `settings resolve` refuses, says nothing was changed, and leaves held conflict intact.
+    // Without --yes, `conflicts resolve` refuses on a held setting, says nothing was changed, and leaves it intact.
     let e = machine_error(
         &h.run(
             "b",
-            &["settings", "resolve", b_cfg.to_str().unwrap(), "--keep", "local"],
+            &["conflicts", "resolve", b_cfg.to_str().unwrap(), "--keep", "local"],
         ),
         "confirmation_required",
         "usage",
@@ -2012,7 +2023,7 @@ fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
         e["hint"]
             .as_str()
             .unwrap()
-            .contains("Try: omacloud settings resolve ~/.config/hypr/bindings.lua --keep local --yes"),
+            .contains("Try: omacloud conflicts resolve ~/.config/hypr/bindings.lua --keep local --yes"),
         "{e}"
     );
     assert_eq!(std::fs::read_to_string(&b_cfg).unwrap(), "bind = from-b\n");
@@ -2021,7 +2032,7 @@ fn settings_resolve_requires_yes_off_tty_and_succeeds_with_yes() {
     let ok = json(&h.run(
         "b",
         &[
-            "settings",
+            "conflicts",
             "resolve",
             "~/.config/hypr/bindings.lua",
             "--keep",
@@ -2143,7 +2154,7 @@ fn interactive_restore_machine_installs_packages_after_confirmation() {
     assert_eq!(code(&join_b), 0, "{}", stderr(&join_b));
 
     let (mut master, slave) = pty();
-    let mut cmd = h.cmd("b", &["restore-machine", "--from", "a"]);
+    let mut cmd = h.cmd("b", &["restore", "--machine", "--from", "a"]);
     cmd.env("PATH", &path_env)
         .env("FAKE_PACMAN_EMPTY", "1")
         .env("OMACLOUD_NO_NOTIFY", "1")
@@ -2283,7 +2294,7 @@ fn subscription_plan_propagates_status_errors_and_checks_yearly_interval() {
     // 1. Server 500 on GET /api/subscription must fail instead of falling back to a new checkout URL.
     let (site_err, t_err) = spawn_mock("500 Internal Server Error", r#"{"error":{"message":"site down"}}"#, 1);
     let fail_out = h
-        .cmd("a", &["subscription", "plan", "100gb"])
+        .cmd("a", &["plan", "100gb"])
         .env("OMACLOUD_SITE", &site_err)
         .output()
         .unwrap();
@@ -2297,7 +2308,7 @@ fn subscription_plan_propagates_status_errors_and_checks_yearly_interval() {
         1,
     );
     let yr_out = h
-        .cmd("a", &["subscription", "plan", "100gb", "--yearly"])
+        .cmd("a", &["plan", "100gb", "--yearly"])
         .env("OMACLOUD_SITE", &site_yr)
         .output()
         .unwrap();
@@ -2315,10 +2326,129 @@ fn subscription_plan_propagates_status_errors_and_checks_yearly_interval() {
         1,
     );
     let mo_out = h
-        .cmd("a", &["subscription", "plan", "100gb", "--yearly"])
+        .cmd("a", &["plan", "100gb", "--yearly"])
         .env("OMACLOUD_SITE", &site_mo)
         .output()
         .unwrap();
     t_mo.join().unwrap();
     _ = machine_error(&mo_out, "confirmation_required", "usage");
+
+    // 4. Consolidated `omacloud plan` verb supports status, positional `100gb`, and `--set 100gb`.
+    let st_plan = json(&h.run("a", &["plan"]));
+    // `subscription.key` + `subscribing` were created above; verify `omacloud plan --set 100gb --yearly` works.
+    let (site_set, t_set) = spawn_mock(
+        "200 OK",
+        r#"{"active":true,"status":"active","plan":"100gb","interval":"year","storage":100000000000}"#,
+        1,
+    );
+    let set_out = h
+        .cmd("a", &["plan", "--set", "100gb", "--yearly"])
+        .env("OMACLOUD_SITE", &site_set)
+        .output()
+        .unwrap();
+    t_set.join().unwrap();
+    assert_eq!(code(&set_out), 0, "{st_plan}: {}", stderr(&set_out));
+    assert_eq!(json(&set_out)["data"]["changed"], false);
+}
+
+#[test]
+fn visible_help_surface_is_consolidated_and_new_verbs_work() {
+    let h = Home::new();
+    let help = stdout(&h.run("a", &["--help"]));
+    let commands_block = help
+        .split("\nCommands:\n")
+        .nth(1)
+        .and_then(|s| s.split("\n\nOptions:\n").next())
+        .expect("Commands section in --help");
+    let listed: Vec<&str> = commands_block
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            "init",
+            "status",
+            "sync",
+            "conflicts",
+            "choose",
+            "devices",
+            "versions",
+            "restore",
+            "secrets",
+            "bucket",
+            "web",
+            "plan",
+            "mcp",
+            "export",
+            "help",
+        ],
+        "unexpected visible commands in --help:\n{commands_block}"
+    );
+
+    h.create();
+    // `devices join-code` guards TTY identically to hidden `join-code`.
+    _ = machine_error(&h.run("a", &["devices", "join-code"]), "terminal_required", "usage");
+
+    // `versions --deleted` mirrors `deleted`.
+    let file = h.path("A/Documents/temp.txt");
+    std::fs::write(&file, "bye\n").unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    let del = json(&h.run("a", &["versions", "--deleted"]));
+    assert_eq!(del["data"].as_array().unwrap().len(), 1, "{del}");
+
+    // `sync compact` compacts storage after `--yes` confirmation.
+    let e_comp = machine_error(&h.run("a", &["sync", "compact"]), "confirmation_required", "usage");
+    assert!(
+        e_comp["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud sync compact --keep-days 0 --yes"),
+        "{e_comp}"
+    );
+    assert_eq!(code(&h.run("a", &["sync", "compact", "--yes"])), 0);
+
+    // `choose <folder> remove` asks confirmation then removes folder from cloud.
+    let e_rem = machine_error(
+        &h.run("a", &["choose", "Documents", "remove"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(
+        e_rem["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud choose Documents remove --yes"),
+        "{e_rem}"
+    );
+    let rem_ok = json(&h.run("a", &["choose", "Documents", "remove", "--yes"]));
+    assert_eq!(rem_ok["data"]["removed_from_cloud"], serde_json::json!(["Documents"]));
+
+    // `restore --machine` requires `--from` and `--yes`.
+    let e_mach = machine_error(
+        &h.run("a", &["restore", "--machine", "--from", "oldpc"]),
+        "confirmation_required",
+        "usage",
+    );
+    assert!(
+        e_mach["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud restore --machine --from oldpc --yes"),
+        "{e_mach}"
+    );
+
+    // `devices sign-out` asks confirmation then removes config cleanly.
+    let e_so = machine_error(&h.run("a", &["devices", "sign-out"]), "confirmation_required", "usage");
+    assert!(
+        e_so["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Try: omacloud devices sign-out --yes"),
+        "{e_so}"
+    );
+    assert_eq!(code(&h.run("a", &["devices", "sign-out", "--yes"])), 0);
+    assert!(!h.path("a.toml").exists());
 }

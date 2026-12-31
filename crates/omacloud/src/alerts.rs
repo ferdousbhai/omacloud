@@ -922,7 +922,7 @@ fn refused_words(kind: &str) -> &'static str {
         }
         "omacloud" => {
             "Omacloud's storage turned this device away (usually when free 1 GB storage is well over quota, or a key \
-             was rotated). Open Omacloud or run omacloud subscription plan 100gb if needed; otherwise this computer \
+             was rotated). Open Omacloud or run omacloud plan 100gb if needed; otherwise this computer \
              reconnects by itself within minutes."
         }
         _ => {
@@ -1055,7 +1055,7 @@ mod tests {
     fn a_refused_key_is_told_in_the_words_for_its_storage() {
         let hosted = super::refused_words("omacloud");
         assert!(
-            hosted.contains("omacloud subscription plan 100gb") && hosted.contains("by itself"),
+            hosted.contains("omacloud plan 100gb") && hosted.contains("by itself"),
             "{hosted}"
         );
         assert!(!hosted.contains("set-key"), "{hosted}");

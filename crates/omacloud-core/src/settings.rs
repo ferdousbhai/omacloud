@@ -598,7 +598,7 @@ fn additions() -> &'static str {
     BUNDLED.find(ADDITIONS).map_or("", |i| &BUNDLED[i..])
 }
 
-/// Which group a shared setting belongs to, as `omacloud settings` and the
+/// Which group a shared setting belongs to, as `omacloud status --scope settings` and the
 /// app list them: the shell and its dotfiles, AI agents, or the desktop and
 /// apps.
 #[must_use]

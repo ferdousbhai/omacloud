@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Cut the CLI to 14 top-level commands. `plan` replaces `subscription`, `conflicts` replaces `settings resolve`, `devices join-code|sign-out` replace the top-level forms, `choose --folders` and `choose <folder> remove` replace `folders`, `versions --deleted` replaces `deleted`, and `restore --machine|--packages` replace `restore-machine` and `packages`. Old forms fail with a `Try:` hint.
+- A synced folder that is a Git repository without a remote keeps large and binary files out of its history: ignore rules in `.git/info/exclude`, a `pre-commit` hook (`GIT_ALLOW_LARGE=1` overrides it; a hook of your own is never replaced) and tighter `git gc` settings. A checkout with a remote keeps its own rules.
+- Git history with a file over 1 MiB is not copied to `.git-bundles/`; the log names the file.
+- `.git-bundles/` holds branches, tags and `HEAD`, no longer other computers' remote refs.
+
 ## 0.0.57 (2026-12-30)
 
 - Hardened core engine (`omacloud-core`): Dropbox `presign_read` temporary links and UTF-8 `strip_root` boundary safety; keep-alive retries restricted to idempotent requests (never retrying `POST`/`PATCH` or conditional `If-None-Match` `PUT`); POSIX mode (`chmod`) change detection across rescan, cache diff, `changed_since`, and `base_file_unchanged`; single-folder and machine-own `held_diff` resolution; cross-username `$HOME`/`~/` normalization in travelling agent hooks; batched pre-generated Google Drive IDs with `409 Conflict` dedup and multi-duplicate removal; private `0700`/`0600` SSH/GPG restore backups; and control-character / empty-`to` checks on v2 inbox actions.

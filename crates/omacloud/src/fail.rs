@@ -147,7 +147,7 @@ pub fn classify(e: &anyhow::Error) -> CliError {
         Some(Membership::Revoked) => {
             return setup("removed", message).hint(
                 "Local files stay untouched. To re-join, confirm with owner then \
-                 Try: omacloud sign-out --yes && omacloud init --help",
+                 Try: omacloud devices sign-out --yes && omacloud init --help",
             );
         }
         None => {}
@@ -171,7 +171,7 @@ pub fn classify(e: &anyhow::Error) -> CliError {
         );
     }
     if e.downcast_ref::<NoCloudFolder>().is_some() {
-        return not_found(message).hint("Try: omacloud folders list");
+        return not_found(message).hint("Try: omacloud choose  (or `omacloud status`)");
     }
     if e.downcast_ref::<NoCreateOnly>().is_some() {
         return unsupported(message).hint(

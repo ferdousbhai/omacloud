@@ -250,7 +250,7 @@ pub const SECRETS: &str = ".omacloud/secrets";
 /// Where each computer says what syncs on it, one `<device key>.json` each.
 pub const CHOICES: &str = ".omacloud/choices";
 
-/// Settings sync on this device, as `omacloud settings` shows it.
+/// Settings sync on this device, as `omacloud status --scope settings` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsStatus {
     pub on: bool,
@@ -1041,7 +1041,7 @@ impl Engine {
         Ok(Some((record.seq, self.coord.key_acks(record.seq)?)))
     }
 
-    /// Change which folders sync here (after `omacloud folders` edited the
+    /// Change which folders sync here (after `omacloud choose` edited the
     /// config); takes effect on the next sync.
     pub fn set_folders(
         &mut self,
@@ -2403,7 +2403,7 @@ impl Engine {
             || self.ignores.is_ignored(path, is_dir)
     }
 
-    /// Record this device's package list (see `omacloud packages`), if it
+    /// Record this device's package list (see `omacloud restore --packages`), if it
     /// changed. It syncs with the next sync.
     ///
     /// # Errors
@@ -3329,7 +3329,7 @@ impl Engine {
     /// choices, and sealed secrets from the latest head without walking or
     /// downloading user home folders, and without advancing `state.base`.
     ///
-    /// Used by `omacloud restore-machine` so desktop config and packages restore
+    /// Used by `omacloud restore --machine` so desktop config and packages restore
     /// in seconds while the background daemon streams large home folders after.
     ///
     /// # Errors
@@ -5225,7 +5225,7 @@ impl Engine {
                 } else {
                     stats.conflicts += 1;
                     warn!(
-                        "{} changed here and on another device; kept this version, the other waits for `omacloud settings resolve`",
+                        "{} changed here and on another device; kept this version, the other waits for `omacloud conflicts resolve`",
                         path.display()
                     );
                     self.park(&path, &theirs)?;
@@ -5842,7 +5842,7 @@ impl Engine {
             if is_setting(path) {
                 // no copies among settings: hold the other version instead
                 warn!(
-                    "{} changed here during a pull; kept this version, the other waits for `omacloud settings resolve`",
+                    "{} changed here during a pull; kept this version, the other waits for `omacloud conflicts resolve`",
                     path.display()
                 );
                 if node.is_file() {
