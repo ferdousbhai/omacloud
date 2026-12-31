@@ -45,6 +45,8 @@ impl Home {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
+            // a machine without a time zone logs a warning over the one line of an error
+            .env("TZ", "UTC")
             .env_remove("OMACLOUD_CONFIG")
             .env_remove("OMACLOUD_RECOVERY_CODE")
             .env_remove("OMACLOUD_JOIN_CODE")
