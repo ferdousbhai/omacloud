@@ -15,6 +15,7 @@ pub(crate) mod curl;
 pub mod devices;
 pub mod epoch;
 pub mod gdrive;
+pub mod git_bundles;
 pub mod head;
 pub mod http;
 pub mod ignore;

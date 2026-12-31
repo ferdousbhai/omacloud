@@ -34,7 +34,7 @@ Piped stdout: `{"ok":true,"data":...,"summary":"..."}` (exit 0). Error: exit 1, 
 
 - **Stuck sync:** check `status` in order: `set_up: false` -> `daemon: false` (`systemctl --user status omacloud`) -> `offline: true` -> `daemon_says.text` (battery <20%, full, awaiting approval, refused key) -> `synced_at` -> `requests` -> `settings.held` / `file_conflicts`; then run `omacloud sync` (`not_approved` -> `devices approve`) and `journalctl --user -u omacloud -n 50`.
 - **Noisy (`status.noisy`):** >10 pushes/hr throttles to 1/30m (clears after 1 quiet hr). Check `lsof`; ask owner before `choose '<path>' off`.
-- **Exclusions:** keep scratch/re-rendered large binaries (`*.blend1`, raw video/renders) and git repos out of synced folders via `name.nosync` (stays local), `choose '<path>' off`, or `~/.omacloudignore`; write-once archives dedup for free.
+- **Exclusions & Git:** live `.git/` directories stay per-computer automatically while `.git-bundles/<device>.bundle` replicates commit history E2EE across devices and `restore-machine`; keep scratch/re-rendered large binaries (`*.blend1`, raw video/renders) out via `name.nosync` (stays local), `choose '<path>' off`, or `~/.omacloudignore`.
 
 ## Install (only if missing & requested)
 

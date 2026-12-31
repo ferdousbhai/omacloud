@@ -22,6 +22,8 @@ pub(crate) const FOLDER_FILE: &str = ".omacloudignore";
 /// computer.
 const DEFAULTS: &[&str] = &[
     "*.nosync",
+    // Live git internals stay per-computer; commit history replicates via `.git-bundles/<device>.bundle`.
+    ".git",
     // iCloud for Omarchy's Notes sync engine keeps per-computer state in the vault.
     ".icloud-notes/",
     ".~omacloud-*",
@@ -130,6 +132,12 @@ mod tests {
         yes(".nosync", false);
         yes("Documents/Notes/.nosync", false);
         no("nosync.md", false);
+        // live .git internals stay local while .git-bundles/*.bundle syncs
+        yes(".git", true);
+        yes("Work/.git", true);
+        yes("Work/.git/index", false);
+        no("Work/.git-bundles/alarm.bundle", false);
+        no("Work/.gitignore", false);
         // iCloud Notes' local engine state stays on this computer when the vault syncs
         yes("Documents/Notes/.icloud-notes", true);
         yes("Documents/Notes/.icloud-notes/state.json", false);

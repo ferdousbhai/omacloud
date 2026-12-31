@@ -5089,3 +5089,71 @@ fn held_diff_works_in_single_folder_mode_and_for_machine_own_conflicts() -> Resu
     assert!(own_diff.contains("+ monitor old"), "{own_diff}");
     Ok(())
 }
+
+#[test]
+fn git_history_replicates_via_bundles_without_syncing_dot_git() -> Result<()> {
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@localhost")
+            .env("GIT_COMMITTER_NAME", "Owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@localhost")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let w = World::new(&["a", "b"])?;
+    let (da, db) = (w.dir("a"), w.dir("b"));
+    fs::create_dir_all(&da)?;
+    fs::create_dir_all(&db)?;
+
+    run_git(&da, &["init", "--quiet", "--template=", "--initial-branch=main"]);
+    write(&da, "THESIS.md", "Long convexity.\n");
+    run_git(&da, &["add", "THESIS.md"]);
+    run_git(&da, &["commit", "--quiet", "-m", "Record initial convexity thesis"]);
+
+    let (mut a, mut b) = (w.engine("a")?, w.engine("b")?);
+    a.sync()?;
+    // `.git/` itself never enters cloud history; `.git-bundles/a.bundle` does.
+    assert!(a.versions(Path::new(".git/HEAD"))?.is_empty());
+    assert_eq!(a.versions(Path::new(".git-bundles/a.bundle"))?.len(), 1);
+
+    // Fresh device B gets both the working tree and the commit history with a clean git status.
+    b.sync()?;
+    assert_eq!(fs::read_to_string(db.join("THESIS.md"))?, "Long convexity.\n");
+    assert_eq!(
+        run_git(&db, &["log", "-1", "--format=%s"]),
+        "Record initial convexity thesis"
+    );
+    assert_eq!(run_git(&db, &["status", "--porcelain"]), "");
+
+    // Device B commits an update; notice(.git/refs/heads/main) + sync fast-forwards Device A.
+    write(&db, "THESIS.md", "Long convexity + tail hedge.\n");
+    run_git(&db, &["add", "THESIS.md"]);
+    run_git(&db, &["commit", "--quiet", "-m", "Add tail hedge rule"]);
+    assert!(b.notice([db.join(".git/refs/heads/main"), db.join("THESIS.md")]));
+    b.sync()?;
+
+    a.sync()?;
+    assert_eq!(
+        fs::read_to_string(da.join("THESIS.md"))?,
+        "Long convexity + tail hedge.\n"
+    );
+    assert_eq!(
+        run_git(&da, &["log", "--format=%s"]),
+        "Add tail hedge rule\nRecord initial convexity thesis"
+    );
+    assert_eq!(run_git(&da, &["status", "--porcelain"]), "");
+    Ok(())
+}

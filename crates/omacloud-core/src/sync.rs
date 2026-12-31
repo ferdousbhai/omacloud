@@ -2811,6 +2811,129 @@ impl Engine {
         }
     }
 
+    fn own_bundle_stem(&self) -> String {
+        let own_key = self.device_key();
+        let dup = self
+            .state
+            .devices
+            .members()
+            .valid
+            .iter()
+            .any(|(k, name)| k != &own_key && name == &self.device);
+        crate::git_bundles::bundle_stem(&self.device, &own_key, dup)
+    }
+
+    fn refresh_ignores_and_held(&mut self) {
+        let ig_stamp = file_stamp(&self.folder.join(crate::ignore::FOLDER_FILE));
+        if self.ignores_stamp != Some(ig_stamp)
+            && let Ok(ig) = Ignores::load(&self.folder, &self.ignore_rules)
+        {
+            self.ignores = ig;
+            self.ignores_stamp = Some(ig_stamp);
+        }
+        self.held = self.find_held();
+    }
+
+    fn git_bundle_roots(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut out = Vec::new();
+        let push_children = |acct_parent: &Path, disk_parent: &Path, out: &mut Vec<(PathBuf, PathBuf)>| {
+            let Ok(entries) = fs::read_dir(disk_parent) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let rel = if acct_parent.as_os_str().is_empty() {
+                    PathBuf::from(&name)
+                } else {
+                    acct_parent.join(&name)
+                };
+                if !self.excluded(&rel, true) {
+                    out.push((rel, disk_parent.join(&name)));
+                }
+            }
+        };
+
+        if self.folders.is_none() {
+            out.push((PathBuf::new(), self.folder.clone()));
+            push_children(Path::new(""), &self.folder, &mut out);
+        } else {
+            for top in &self.synced {
+                let rel_top = Path::new(top);
+                if !self.excluded(rel_top, true) {
+                    let disk_top = self.on_disk(rel_top);
+                    out.push((rel_top.to_path_buf(), disk_top.clone()));
+                    push_children(rel_top, &disk_top, &mut out);
+                } else if self.held.contains(top) {
+                    let disk_top = self.on_disk(rel_top);
+                    push_children(rel_top, &disk_top, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn capture_git_repo_at(&mut self, acct_rel: &Path) -> bool {
+        self.refresh_ignores_and_held();
+        let stem = self.own_bundle_stem();
+        let disk = if acct_rel.as_os_str().is_empty() {
+            self.folder.clone()
+        } else {
+            self.on_disk(acct_rel)
+        };
+        match crate::git_bundles::capture_repo(&disk, &stem) {
+            Ok(Some(bundle_disk)) => {
+                if let Ok(rel_disk) = bundle_disk.strip_prefix(&self.folder)
+                    && let Some(acct_bundle) = self.synced_path(rel_disk)
+                {
+                    _ = self.pending.insert(acct_bundle);
+                    return true;
+                }
+                false
+            }
+            Ok(None) => false,
+            Err(e) => {
+                warn!("capturing git bundle in {}: {e:#}", disk.display());
+                false
+            }
+        }
+    }
+
+    fn capture_git_bundles(&mut self) {
+        self.refresh_ignores_and_held();
+        let stem = self.own_bundle_stem();
+        for (_, disk) in self.git_bundle_roots() {
+            match crate::git_bundles::capture_repo(&disk, &stem) {
+                Ok(Some(bundle_disk)) => {
+                    if let Ok(rel_disk) = bundle_disk.strip_prefix(&self.folder)
+                        && let Some(acct_bundle) = self.synced_path(rel_disk)
+                    {
+                        _ = self.pending.insert(acct_bundle);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("capturing git bundle in {}: {e:#}", disk.display()),
+            }
+        }
+    }
+
+    fn apply_git_bundles(&mut self) {
+        self.refresh_ignores_and_held();
+        let stem = self.own_bundle_stem();
+        for (_, disk) in self.git_bundle_roots() {
+            if let Err(e) = crate::git_bundles::apply_repo(&disk, &stem) {
+                warn!("applying git bundles in {}: {e:#}", disk.display());
+            }
+        }
+    }
+
     fn apply_doc(&mut self, s: &SettingsSetup, g: &dyn Group, doc: &str) -> Result<Applied> {
         let rel = Path::new(g.name()).join(doc);
         let (mirror_path, applied_path) = (s.merged.join("synced").join(&rel), s.merged.join("applied").join(&rel));
@@ -3152,6 +3275,14 @@ impl Engine {
             } else {
                 p
             };
+            if let Some(repo_rel) = crate::git_bundles::git_ref_repo_parent(&rel) {
+                let allowed = (repo_rel.as_os_str().is_empty() && self.folders.is_none())
+                    || (!repo_rel.as_os_str().is_empty() && !self.excluded(&repo_rel, true));
+                if allowed && self.capture_git_repo_at(&repo_rel) {
+                    relevant = true;
+                }
+                continue;
+            }
             if rel.as_os_str().is_empty() || rel.is_absolute() || self.excluded(&rel, false) {
                 continue;
             }
@@ -3344,8 +3475,10 @@ impl Engine {
             })
             .unwrap_or_default();
         self.capture_merged();
+        self.capture_git_bundles();
         let (stats, incomplete) = self.sync_rounds()?;
         self.apply_merged();
+        self.apply_git_bundles();
         self.tell_synced();
         if incomplete {
             bail!(SyncIncomplete { stats });
