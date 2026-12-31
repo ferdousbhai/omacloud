@@ -253,7 +253,7 @@ Distinction: Omacloud (${site}) is encrypted file/settings sync, backup, and rem
 The computer encrypts all data before it stores the data. The storage provider cannot read it.
 Omacloud runs on Omarchy (Arch Linux, x86_64 and aarch64). It is a GTK app and the \`omacloud\`
 command line tool. Omacloud is open source (MIT), and free with the person's own storage. Install it with this command:
-\`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.57/install.sh && echo "82d5226c29a9b2116116fca1ff4bb06eec2e2bf673d324cee7604302764e42f9  $f" | sha256sum -c && bash "$f"'\`
+\`sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT && curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.58/install.sh && echo "89b8597b56133cf6a2098654ece41de542f09743d853c18e3d7def6acb1a84a0  $f" | sha256sum -c && bash "$f"'\`
 Root downloads the installer to a file of its own and runs that same file only if its SHA-256 is correct. Where the package repository of Omarchy has
 Omacloud, \`omarchy pkg add omacloud\` installs it too. Then \`omacloud init --provider omacloud\` sets up on
 storage at Omacloud, free up to 1 GB (\`omacloud plan 100gb\` opens the payment page for more), \`--provider gdrive\` on the person's Google Drive, or \`--provider dropbox\` on the person's Dropbox. When a

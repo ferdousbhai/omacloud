@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.58 (2026-12-31)
 
 - Cut the CLI to 14 top-level commands. `plan` replaces `subscription`, `conflicts` replaces `settings resolve`, `devices join-code|sign-out` replace the top-level forms, `choose --folders` and `choose <folder> remove` replace `folders`, `versions --deleted` replaces `deleted`, and `restore --machine|--packages` replace `restore-machine` and `packages`. Old forms fail with a `Try:` hint.
 - A synced folder that is a Git repository without a remote keeps large and binary files out of its history: ignore rules in `.git/info/exclude`, a `pre-commit` hook (`GIT_ALLOW_LARGE=1` overrides it; a hook of your own is never replaced) and tighter `git gc` settings. A checkout with a remote keeps its own rules.
