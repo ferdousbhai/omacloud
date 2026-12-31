@@ -29,6 +29,48 @@ pub const BUNDLES_DIR: &str = ".git-bundles";
 const BUNDLED_HEAD_STAMP: &str = "omacloud-bundled-head";
 const GC_CONFIGURED_STAMP: &str = "omacloud-gc-configured";
 const IMPORTED_DIR: &str = "omacloud-imported";
+
+/// The two halves of a repository's history sync, each with its last problem
+/// kept in `.git/` for `status`.
+#[derive(Clone, Copy)]
+pub enum Step {
+    Capture,
+    Apply,
+}
+
+impl Step {
+    const fn file(self) -> &'static str {
+        match self {
+            Self::Capture => "omacloud-capture-problem",
+            Self::Apply => "omacloud-apply-problem",
+        }
+    }
+}
+
+/// Keep what stopped `step` in the repository for [`problems`], or forget it
+/// once it went through.
+pub fn note_problem(repo_root: &Path, step: Step, problem: Option<&anyhow::Error>) {
+    let file = repo_root.join(".git").join(step.file());
+    let noted = match problem {
+        Some(e) => fs::write(&file, format!("{e:#}\n")),
+        None => fs::remove_file(&file),
+    };
+    if let Err(e) = noted
+        && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+    {
+        warn!("noting in {}: {e}", file.display());
+    }
+}
+
+/// What stopped the last captures and imports of this repository's history.
+#[must_use]
+pub fn problems(repo_root: &Path) -> Vec<String> {
+    [Step::Capture, Step::Apply]
+        .iter()
+        .filter_map(|step| fs::read_to_string(repo_root.join(".git").join(step.file())).ok())
+        .map(|text| text.trim().to_string())
+        .collect()
+}
 const MERGE_IDENT: (&str, &str) = ("Omacloud", "omacloud@localhost");
 const MAX_BUNDLE_BLOB_BYTES: u64 = 1_048_576;
 
@@ -108,6 +150,20 @@ fn run_git(repo_root: &Path, args: &[&OsStr]) -> Result<Option<Output>> {
         }
         Err(e) => Err(e).context("spawning git"),
     }
+}
+
+/// [`run_git`], where a command git refuses is an error.
+fn git_done(repo_root: &Path, args: &[&OsStr]) -> Result<()> {
+    if let Some(out) = run_git(repo_root, args)?
+        && !out.status.success()
+    {
+        bail!(
+            "git {}: {}",
+            args[0].to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 const BINARY_EXCLUDE_MARKER: &str = "# omacloud-binary-excludes";
@@ -599,11 +655,11 @@ pub fn apply_repo(repo_root: &Path, own_stem: &str) -> Result<bool> {
             .filter(|s| !s.is_empty())
         };
         if let Some(branch_ref) = target_branch {
-            _ = run_git(
+            git_done(
                 repo_root,
                 &[OsStr::new("symbolic-ref"), OsStr::new("HEAD"), OsStr::new(&branch_ref)],
             )?;
-            _ = run_git(repo_root, &[OsStr::new("read-tree"), OsStr::new("HEAD")])?;
+            git_done(repo_root, &[OsStr::new("read-tree"), OsStr::new("HEAD")])?;
         }
         changed = true;
     } else if !fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir()) {
@@ -615,6 +671,7 @@ pub fn apply_repo(repo_root: &Path, own_stem: &str) -> Result<bool> {
     let imported_dir = git_dir.join(IMPORTED_DIR);
     _ = fs::create_dir_all(&imported_dir);
 
+    let mut problems = Vec::new();
     for (stem, bundle_path, _) in &bundles {
         if stem == own_stem && !changed {
             continue;
@@ -626,67 +683,16 @@ pub fn apply_repo(repo_root: &Path, own_stem: &str) -> Result<bool> {
         if fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) {
             continue;
         }
-        let refspec = format!("+refs/heads/*:refs/remotes/omacloud/{stem}/*");
-        let fetch_args = [
-            OsStr::new("fetch"),
-            OsStr::new("--quiet"),
-            OsStr::new("--no-tags"),
-            bundle_path.as_os_str(),
-            OsStr::new(&refspec),
-        ];
-        let Some(fetch_out) = run_git(repo_root, &fetch_args)? else {
-            return Ok(changed);
-        };
-        if !fetch_out.status.success() {
-            warn!(
-                "fetching git bundle {}: {}",
-                bundle_path.display(),
-                String::from_utf8_lossy(&fetch_out.stderr).trim()
-            );
-            continue;
-        }
-
-        let head_info = resolve_head_fast(repo_root, &git_dir)?;
-        let branch = head_info
-            .as_ref()
-            .and_then(|(b, _)| b.clone())
-            .unwrap_or_else(|| "main".to_string());
-        let peer_ref = format!("refs/remotes/omacloud/{stem}/{branch}");
-        if let Some(peer_oid) = resolve_ref(repo_root, &peer_ref)? {
-            match head_info.as_ref().map(|(_, oid)| oid.as_str()) {
-                None => {
-                    let local_ref = format!("refs/heads/{branch}");
-                    _ = run_git(
-                        repo_root,
-                        &[OsStr::new("update-ref"), OsStr::new(&local_ref), OsStr::new(&peer_oid)],
-                    )?;
-                    _ = run_git(repo_root, &[OsStr::new("read-tree"), OsStr::new("HEAD")])?;
-                    changed = true;
-                }
-                Some(local_oid) if local_oid == peer_oid => {}
-                Some(local_oid) => {
-                    if is_ancestor(repo_root, &peer_oid, local_oid)? {
-                        // Already contains peer's history.
-                    } else if is_ancestor(repo_root, local_oid, &peer_oid)? {
-                        // Pure fast-forward: update branch ref and index without touching working tree.
-                        _ = run_git(
-                            repo_root,
-                            &[OsStr::new("update-ref"), OsStr::new("HEAD"), OsStr::new(&peer_oid)],
-                        )?;
-                        _ = run_git(repo_root, &[OsStr::new("read-tree"), OsStr::new("HEAD")])?;
-                        changed = true;
-                    } else if let Some(merged_oid) = try_in_memory_merge(repo_root, local_oid, &peer_oid, stem)? {
-                        _ = run_git(
-                            repo_root,
-                            &[OsStr::new("update-ref"), OsStr::new("HEAD"), OsStr::new(&merged_oid)],
-                        )?;
-                        _ = run_git(repo_root, &[OsStr::new("read-tree"), OsStr::new("HEAD")])?;
-                        changed = true;
-                    }
-                }
+        match import_bundle(repo_root, &git_dir, bundle_path, stem) {
+            // no git here
+            Ok(None) => return Ok(changed),
+            Ok(Some(moved)) => {
+                changed |= moved;
+                _ = fs::write(&stamp_file, stamp);
             }
+            // not stamped: tried again at the next sync
+            Err(e) => problems.push(format!("{e:#}")),
         }
-        _ = fs::write(&stamp_file, stamp);
     }
 
     if changed
@@ -695,13 +701,70 @@ pub fn apply_repo(repo_root: &Path, own_stem: &str) -> Result<bool> {
     {
         _ = fs::write(git_dir.join(BUNDLED_HEAD_STAMP), format!("{head_oid}\n"));
     }
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
     Ok(changed)
+}
+
+/// Fetch one bundle and bring the current branch up to it. Whether the branch
+/// moved, `None` without git; history that can't be joined is an error.
+fn import_bundle(repo_root: &Path, git_dir: &Path, bundle_path: &Path, stem: &str) -> Result<Option<bool>> {
+    let refspec = format!("+refs/heads/*:refs/remotes/omacloud/{stem}/*");
+    let fetch_args = [
+        OsStr::new("fetch"),
+        OsStr::new("--quiet"),
+        OsStr::new("--no-tags"),
+        bundle_path.as_os_str(),
+        OsStr::new(&refspec),
+    ];
+    let Some(fetch_out) = run_git(repo_root, &fetch_args)? else {
+        return Ok(None);
+    };
+    if !fetch_out.status.success() {
+        bail!(
+            "fetching git bundle {}: {}",
+            bundle_path.display(),
+            String::from_utf8_lossy(&fetch_out.stderr).trim()
+        );
+    }
+
+    let head_info = resolve_head_fast(repo_root, git_dir)?;
+    let branch = head_info
+        .as_ref()
+        .and_then(|(b, _)| b.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let peer_ref = format!("refs/remotes/omacloud/{stem}/{branch}");
+    let Some(peer_oid) = resolve_ref(repo_root, &peer_ref)? else {
+        return Ok(Some(false));
+    };
+    let (target, oid) = match head_info.as_ref().map(|(_, oid)| oid.as_str()) {
+        None => (format!("refs/heads/{branch}"), peer_oid),
+        // Already contains peer's history.
+        Some(local) if local == peer_oid || is_ancestor(repo_root, &peer_oid, local)? => return Ok(Some(false)),
+        Some(local) if is_ancestor(repo_root, local, &peer_oid)? => ("HEAD".to_string(), peer_oid),
+        Some(local) => {
+            let Some(merged) = try_in_memory_merge(repo_root, local, &peer_oid, stem)? else {
+                bail!("commits from {stem} conflict with this computer's: merge {peer_ref} by hand");
+            };
+            ("HEAD".to_string(), merged)
+        }
+    };
+    // The index first: refused (another git holds it), the branch hasn't
+    // moved and the next try does both. The working tree is left alone.
+    git_done(repo_root, &[OsStr::new("read-tree"), OsStr::new(&oid)])?;
+    git_done(
+        repo_root,
+        &[OsStr::new("update-ref"), OsStr::new(&target), OsStr::new(&oid)],
+    )?;
+    Ok(Some(true))
 }
 
 fn stem_matches_own(bundles: &[(String, PathBuf, u128)], own_stem: &str) -> bool {
     bundles.iter().any(|(s, _, _)| s == own_stem)
 }
 
+/// A commit joining both histories, `None` when they change the same lines.
 fn try_in_memory_merge(repo_root: &Path, local_oid: &str, peer_oid: &str, peer_stem: &str) -> Result<Option<String>> {
     let mt_args = [
         OsStr::new("merge-tree"),
@@ -712,12 +775,12 @@ fn try_in_memory_merge(repo_root: &Path, local_oid: &str, peer_oid: &str, peer_s
     let Some(mt_out) = run_git(repo_root, &mt_args)? else {
         return Ok(None);
     };
-    if !mt_out.status.success() {
-        debug!(
-            "concurrent git commits in {} conflict at content level; keeping remote ref refs/remotes/omacloud/{peer_stem}/*",
-            repo_root.display()
-        );
+    // 1 is a conflict, anything above it git failing
+    if mt_out.status.code() == Some(1) {
         return Ok(None);
+    }
+    if !mt_out.status.success() {
+        bail!("git merge-tree: {}", String::from_utf8_lossy(&mt_out.stderr).trim());
     }
     let tree_oid = String::from_utf8_lossy(&mt_out.stdout)
         .lines()
@@ -726,7 +789,7 @@ fn try_in_memory_merge(repo_root: &Path, local_oid: &str, peer_oid: &str, peer_s
         .trim()
         .to_string();
     if !is_hex_oid(&tree_oid) {
-        return Ok(None);
+        bail!("git merge-tree named no tree: {tree_oid}");
     }
     let msg = format!("Merge synced history from {peer_stem}");
     let mut cmd = git_cmd(repo_root);
@@ -737,7 +800,7 @@ fn try_in_memory_merge(repo_root: &Path, local_oid: &str, peer_oid: &str, peer_s
         .args(["commit-tree", &tree_oid, "-p", local_oid, "-p", peer_oid, "-m", &msg]);
     let out = cmd.output().context("running git commit-tree")?;
     if !out.status.success() {
-        return Ok(None);
+        bail!("git commit-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let commit_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     Ok(is_hex_oid(&commit_oid).then_some(commit_oid))
@@ -842,6 +905,62 @@ mod tests {
         let st_a = git_cmd(&dev_a).args(["status", "--porcelain"]).output()?;
         assert_eq!(String::from_utf8_lossy(&st_a.stdout).trim(), "");
         let _ = bundle_a2;
+        Ok(())
+    }
+
+    /// History that can't be joined, or that git refuses to move, is said and
+    /// tried again at each sync until it goes through.
+    #[test]
+    fn an_import_that_fails_is_said_and_tried_again() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(b.join(BUNDLES_DIR))?;
+        let send = |bundle: PathBuf| fs::copy(bundle, b.join(BUNDLES_DIR).join("alarm.bundle"));
+        let import = || {
+            let applied = apply_repo(&b, "thinkpad");
+            note_problem(&b, Step::Apply, applied.as_ref().err());
+            applied
+        };
+        git_commit_file(&a, "n.md", "one\n", "One");
+        _ = send(capture_repo(&a, "alarm")?.expect("bundle"))?;
+        assert!(import()?);
+
+        // another git holds the index: nothing moves, and the next try does it
+        git_commit_file(&a, "n.md", "two\n", "Two");
+        _ = send(capture_repo(&a, "alarm")?.expect("bundle"))?;
+        fs::write(b.join(".git/index.lock"), "")?;
+        assert!(import().is_err());
+        assert_eq!(log_subjects(&b), ["One"]);
+        assert!(problems(&b)[0].contains("index.lock"), "{:?}", problems(&b));
+        fs::remove_file(b.join(".git/index.lock"))?;
+        assert!(import()?);
+        assert_eq!(log_subjects(&b), ["Two", "One"]);
+        assert!(problems(&b).is_empty());
+
+        // the same line changed on both: said until someone merges it
+        git_commit_file(&a, "n.md", "from a\n", "A's");
+        git_commit_file(&b, "n.md", "from b\n", "B's");
+        _ = send(capture_repo(&a, "alarm")?.expect("bundle"))?;
+        for _ in 0..2 {
+            assert!(import().is_err());
+            assert!(problems(&b)[0].contains("conflict"), "{:?}", problems(&b));
+        }
+        let merge = git_cmd(&b)
+            .args(["-c", "user.name=T", "-c", "user.email=t@localhost"])
+            .args([
+                "merge",
+                "--quiet",
+                "-s",
+                "ours",
+                "-m",
+                "Merged",
+                "refs/remotes/omacloud/alarm/main",
+            ])
+            .output()?;
+        assert!(merge.status.success(), "{}", String::from_utf8_lossy(&merge.stderr));
+        assert!(!import()?);
+        assert!(problems(&b).is_empty());
         Ok(())
     }
 

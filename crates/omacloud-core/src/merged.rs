@@ -171,11 +171,21 @@ impl fmt::Debug for dyn Group {
     }
 }
 
-/// A document's file under `dir`, `None` if it's missing or isn't JSON
-/// (a damaged copy is captured or synced again).
-#[must_use]
-pub fn read(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+/// A document's file, `None` if it's missing.
+///
+/// # Errors
+///
+/// When it can't be read or isn't JSON: taken for missing, it would be
+/// written over, and what it held from other computers lost.
+pub fn read(path: &Path) -> Result<Option<Value>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("{} is damaged", path.display()))
 }
 
 /// Write a document readable by this user alone, the way an editor saves.

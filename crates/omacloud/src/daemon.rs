@@ -274,31 +274,30 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
         let now = config_mtime();
         if now != config_seen {
             config_seen = now;
-            if let Ok(c) = load(paths) {
-                if c.settings != config.settings
-                    || c.settings_skip != config.settings_skip
-                    || c.settings_files != config.settings_files
-                    || c.repo != config.repo
-                    || c.limits != config.limits
-                    || c.notifications != config.notifications
-                    || c.keep_days != config.keep_days
-                    || c.device != config.device
-                    || c.folder != config.folder
-                    || c.coordinator != config.coordinator
-                    || c.coordination_bucket != config.coordination_bucket
-                {
-                    info!("config changed; restarting into it");
-                    bar.keep();
-                    return Ok(Ended::Upgraded);
-                }
-                if c.folders != current_folders {
-                    current_folders = c.folders.clone();
-                    info!("folder choice changed");
-                    let choice = c.folders;
-                    engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
-                    folders_changed = true;
-                    status_cache_dirty = true;
-                }
+            let c = load(paths).context("reading the edited config")?;
+            if c.settings != config.settings
+                || c.settings_skip != config.settings_skip
+                || c.settings_files != config.settings_files
+                || c.repo != config.repo
+                || c.limits != config.limits
+                || c.notifications != config.notifications
+                || c.keep_days != config.keep_days
+                || c.device != config.device
+                || c.folder != config.folder
+                || c.coordinator != config.coordinator
+                || c.coordination_bucket != config.coordination_bucket
+            {
+                info!("config changed; restarting into it");
+                bar.keep();
+                return Ok(Ended::Upgraded);
+            }
+            if c.folders != current_folders {
+                current_folders = c.folders.clone();
+                info!("folder choice changed");
+                let choice = c.folders;
+                engine.set_folders(choice.add, choice.skip, choice.exclude, choice.include_held);
+                folders_changed = true;
+                status_cache_dirty = true;
             }
         }
         // user ignore rules edited: reload without restarting
@@ -308,9 +307,10 @@ pub(super) fn watch(paths: &Paths, config: &Config, poll: Duration) -> Result<En
             let rules = match fs::read_to_string(paths.ignore()) {
                 Ok(text) => text.lines().map(str::to_string).collect(),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                // no rules would sync what they leave out: stop, as a start would
                 Err(err) => {
-                    warn!("reading ignore rules: {err}");
-                    Vec::new()
+                    bar.say_sticky(bar::Standing::Attention, "stopped: can't read the ignore rules");
+                    return Err(err).context("reading ignore rules");
                 }
             };
             info!("ignore rules changed");

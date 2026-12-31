@@ -541,6 +541,8 @@ fn parse_s3_error(resp: &HttpResponse) -> StorageError {
         _ => format!("S3 answered status: {}", resp.status),
     };
     let (kind, temporary) = match resp.status {
+        // the bucket itself: as "not found" it would pass for an empty one
+        404 if code.as_deref() == Some("NoSuchBucket") => (StorageErrorKind::Unexpected, false),
         404 => (StorageErrorKind::NotFound, false),
         412 => (StorageErrorKind::AlreadyExists, false),
         409 => {
@@ -671,6 +673,21 @@ mod tests {
             url.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
             "unexpected presigned URL: {url}"
         );
+    }
+
+    #[test]
+    fn a_missing_bucket_is_not_an_empty_one() {
+        let answer = |code: &str| {
+            parse_s3_error(&HttpResponse {
+                status: 404,
+                headers: Default::default(),
+                body: format!("<Error><Code>{code}</Code><Message>gone</Message></Error>").into(),
+            })
+        };
+        let gone = answer("NoSuchBucket");
+        assert_eq!(gone.kind, StorageErrorKind::Unexpected);
+        assert!(gone.message.contains("NoSuchBucket"), "{}", gone.message);
+        assert_eq!(answer("NoSuchKey").kind, StorageErrorKind::NotFound);
     }
 
     #[test]

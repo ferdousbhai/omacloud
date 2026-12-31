@@ -46,6 +46,7 @@ use crate::{
     base_cache::{BaseTreeCache, CachedNode, walk_cached_dir},
     devices::{Action, DeviceChain, JoinRequest, public_hex, random_secret},
     epoch::{EpochChain, EpochError, EpochRecord, EpochSecret, Grant},
+    git_bundles::Step,
     head::{Coordinator, Head, HeadTracker, write_atomic, write_private},
     ignore::{Ignores, TEMP_PREFIX},
     merged::{self, Concern, Group, Item, PREFIX as MERGED},
@@ -106,7 +107,9 @@ fn waits(s: &SettingsSetup, g: &dyn Group, doc: &str, mirror: &Value, applied: O
     if !g.pending(doc, mirror, applied) {
         return false;
     }
-    let tried = merged::read(&s.merged.join("tried").join(g.name()).join(doc));
+    let tried = merged::read(&s.merged.join("tried").join(g.name()).join(doc))
+        .ok()
+        .flatten();
     tried.is_none_or(|t| t.get("mirror") != Some(mirror) || t.get("applied") != Some(applied.unwrap_or(&Value::Null)))
 }
 
@@ -117,7 +120,7 @@ fn settled(dir: &Path) -> Vec<Settled> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| merged::read(&e.path()))
+        .filter_map(|e| merged::read(&e.path()).ok().flatten())
         .filter_map(|v| serde_json::from_value::<Vec<Settled>>(v).ok())
         .flatten()
         .filter(|c| now.saturating_sub(c.at) < 7 * 86_400)
@@ -2644,11 +2647,19 @@ impl Engine {
             let mut waiting = Vec::new();
             for doc in g.docs() {
                 let rel = Path::new(g.name()).join(&doc);
-                let Some(mirror) = merged::read(&s.merged.join("synced").join(&rel)) else {
-                    continue;
+                let copies = merged::read(&s.merged.join("synced").join(&rel))
+                    .and_then(|mirror| Ok((mirror, merged::read(&s.merged.join("applied").join(&rel))?)));
+                let (mirror, applied) = match copies {
+                    Ok((Some(mirror), applied)) => (mirror, applied),
+                    Ok((None, _)) => continue,
+                    Err(e) => {
+                        failed.push((rel.to_string_lossy().into_owned(), format!("{e:#}")));
+                        continue;
+                    }
                 };
-                let applied = merged::read(&s.merged.join("applied").join(&rel));
                 let failure = merged::read(&s.merged.join("failed").join(&rel))
+                    .ok()
+                    .flatten()
                     .filter(|f| f.get("mirror") == Some(&mirror))
                     .and_then(|f| f.get("error").and_then(Value::as_str).map(str::to_string));
                 if let Some(error) = failure {
@@ -2657,6 +2668,8 @@ impl Engine {
                     let why = g.busy(&doc).unwrap_or_else(|| "next sync".into());
                     waiting.push((doc, why));
                 } else if let Some(refused) = merged::read(&s.merged.join("tried").join(&rel))
+                    .ok()
+                    .flatten()
                     .and_then(|t| t.get("refused").and_then(Value::as_str).map(str::to_string))
                     .filter(|_| g.pending(&doc, &mirror, applied.as_ref()))
                 {
@@ -2671,7 +2684,7 @@ impl Engine {
                 i.state = "failed".into();
                 let what = doc.rsplit('/').next().unwrap_or(doc).trim_end_matches(".json");
                 i.detail
-                    .push_str(&format!("; {what} couldn't be written: {error} (trying again)"));
+                    .push_str(&format!("; {what} couldn't sync: {error} (trying again)"));
             }
         }
         // edits made on two computers that a merge settled lately, on any
@@ -2740,8 +2753,9 @@ impl Engine {
                     warn!("reading {} {doc}: {e:#}", g.name());
                 }
                 let rel = Path::new(g.name()).join(&doc);
-                let mirror = merged::read(&s.merged.join("synced").join(&rel));
-                let applied = merged::read(&s.merged.join("applied").join(&rel));
+                // one that can't be read was said just above
+                let mirror = merged::read(&s.merged.join("synced").join(&rel)).ok().flatten();
+                let applied = merged::read(&s.merged.join("applied").join(&rel)).ok().flatten();
                 if mirror.is_some_and(|m| waits(&s, g.as_ref(), &doc, &m, applied.as_ref())) && g.busy(&doc).is_none() {
                     self.merged_dirty = true;
                 }
@@ -2754,14 +2768,14 @@ impl Engine {
     fn capture_doc(&mut self, s: &SettingsSetup, g: &dyn Group, doc: &str) -> Result<Option<Value>> {
         let rel = Path::new(g.name()).join(doc);
         let (mirror_path, applied_path) = (s.merged.join("synced").join(&rel), s.merged.join("applied").join(&rel));
-        let applied = merged::read(&applied_path);
+        let applied = merged::read(&applied_path)?;
         let Some(now) = g.capture(doc, applied.as_ref())? else {
             return Ok(None);
         };
         if applied.as_ref() == Some(&now) {
             return Ok(Some(now));
         }
-        let mirror = merged::read(&mirror_path);
+        let mirror = merged::read(&mirror_path)?;
         let next = match &mirror {
             None => now.clone(),
             Some(m) => {
@@ -2888,7 +2902,9 @@ impl Engine {
         } else {
             self.on_disk(acct_rel)
         };
-        match crate::git_bundles::capture_repo(&disk, &stem) {
+        let captured = crate::git_bundles::capture_repo(&disk, &stem);
+        crate::git_bundles::note_problem(&disk, Step::Capture, captured.as_ref().err());
+        match captured {
             Ok(Some(bundle_disk)) => {
                 if let Ok(rel_disk) = bundle_disk.strip_prefix(&self.folder)
                     && let Some(acct_bundle) = self.synced_path(rel_disk)
@@ -2910,7 +2926,9 @@ impl Engine {
         self.refresh_ignores_and_held();
         let stem = self.own_bundle_stem();
         for (_, disk) in self.git_bundle_roots() {
-            match crate::git_bundles::capture_repo(&disk, &stem) {
+            let captured = crate::git_bundles::capture_repo(&disk, &stem);
+            crate::git_bundles::note_problem(&disk, Step::Capture, captured.as_ref().err());
+            match captured {
                 Ok(Some(bundle_disk)) => {
                     if let Ok(rel_disk) = bundle_disk.strip_prefix(&self.folder)
                         && let Some(acct_bundle) = self.synced_path(rel_disk)
@@ -2924,11 +2942,27 @@ impl Engine {
         }
     }
 
+    /// The synced repositories whose Git history the last sync could not
+    /// carry, each with why.
+    pub fn git_problems(&mut self) -> Vec<(PathBuf, String)> {
+        self.refresh_ignores_and_held();
+        let roots = self.git_bundle_roots();
+        roots
+            .into_iter()
+            .flat_map(|(_, disk)| {
+                let problems = crate::git_bundles::problems(&disk);
+                problems.into_iter().map(move |p| (disk.clone(), p))
+            })
+            .collect()
+    }
+
     fn apply_git_bundles(&mut self) {
         self.refresh_ignores_and_held();
         let stem = self.own_bundle_stem();
         for (_, disk) in self.git_bundle_roots() {
-            if let Err(e) = crate::git_bundles::apply_repo(&disk, &stem) {
+            let applied = crate::git_bundles::apply_repo(&disk, &stem);
+            crate::git_bundles::note_problem(&disk, Step::Apply, applied.as_ref().err());
+            if let Err(e) = applied {
                 warn!("applying git bundles in {}: {e:#}", disk.display());
             }
         }
@@ -2937,7 +2971,7 @@ impl Engine {
     fn apply_doc(&mut self, s: &SettingsSetup, g: &dyn Group, doc: &str) -> Result<Applied> {
         let rel = Path::new(g.name()).join(doc);
         let (mirror_path, applied_path) = (s.merged.join("synced").join(&rel), s.merged.join("applied").join(&rel));
-        let initial_mirror = merged::read(&mirror_path);
+        let initial_mirror = merged::read(&mirror_path)?;
         // a part held back (a network in use) is tried again when the app
         // is due a look, or at once when something newer came
         if let Some(held) = self.held_docs.get(&rel)
@@ -2946,10 +2980,10 @@ impl Engine {
         {
             return Ok(Applied::Nothing);
         }
-        let initial_applied = merged::read(&applied_path);
+        let initial_applied = merged::read(&applied_path)?;
         // a write that failed waits longer each time, while nothing changes
         let failed_path = s.merged.join("failed").join(&rel);
-        if let Some(f) = merged::read(&failed_path)
+        if let Ok(Some(f)) = merged::read(&failed_path)
             && f.get("mirror") == initial_mirror.as_ref()
             && f.get("applied") == Some(initial_applied.as_ref().unwrap_or(&Value::Null))
             && f.get("next").and_then(Value::as_u64).is_some_and(|n| unix_now() < n)
@@ -2970,7 +3004,7 @@ impl Engine {
             debug!("{} {doc}: not readable now; changes wait", g.name());
             return Ok(Applied::Nothing);
         }
-        let (mirror, applied) = (merged::read(&mirror_path), merged::read(&applied_path));
+        let (mirror, applied) = (merged::read(&mirror_path)?, merged::read(&applied_path)?);
         let Some(mirror) = mirror.filter(|m| waits(Some(m), applied.as_ref())) else {
             return Ok(Applied::Nothing);
         };
@@ -2989,7 +3023,10 @@ impl Engine {
         }
         match &result {
             Err(e) if e.downcast_ref::<merged::Refused>().is_none() => {
-                let before = merged::read(&failed_path).filter(|f| f.get("mirror") == Some(&mirror));
+                let before = merged::read(&failed_path)
+                    .ok()
+                    .flatten()
+                    .filter(|f| f.get("mirror") == Some(&mirror));
                 let attempts = before
                     .and_then(|f| f.get("attempts").and_then(Value::as_u64))
                     .unwrap_or(0)
@@ -3069,9 +3106,18 @@ impl Engine {
         let name = Path::new(CONFLICTS).join(format!("{}.json", self.device));
         let path = s.merged.join("synced").join(&name);
         let now = unix_now();
-        let mut record: Vec<Settled> = merged::read(&path)
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let kept = merged::read(&path).and_then(|v| {
+            Ok(v.map(serde_json::from_value::<Vec<Settled>>)
+                .transpose()?
+                .unwrap_or_default())
+        });
+        let mut record = match kept {
+            Ok(record) => record,
+            Err(e) => {
+                warn!("this computer's record of merge conflicts is left as it is: {e:#}");
+                return;
+            }
+        };
         record.retain(|c| now.saturating_sub(c.at) < crate::VERSIONS_KEPT.as_secs());
         record.extend(lines.iter().map(|l| Settled {
             at: now,
@@ -3537,10 +3583,8 @@ impl Engine {
         // Reload state whenever another process wrote state_path since our last read/save,
         // even if the lock wasn't contended when we arrived.
         let disk_stamp = file_stamp(path);
-        if disk_stamp.is_some()
-            && disk_stamp != self.state_stamp
-            && let Ok(bytes) = fs::read(path)
-        {
+        if disk_stamp.is_some() && disk_stamp != self.state_stamp {
+            let bytes = fs::read(path).context("reading sync state")?;
             let state: State = serde_json::from_slice(&bytes).context("reading sync state")?;
             anyhow::ensure!(
                 state.devices.root == self.state.devices.root,

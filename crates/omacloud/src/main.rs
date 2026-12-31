@@ -6490,6 +6490,7 @@ fn status(paths: &Paths, scope: Option<StatusScope>) -> Out {
     if !offline || e.has_cached_folders() {
         _ = e.load_folders();
     }
+    let git_problems = e.git_problems();
     let st = e.state();
     let repo = e.repository().map_or_else(|_| config.repo.clone(), |r| r.0);
     let bucket_name = repo.options.get("bucket");
@@ -6608,6 +6609,9 @@ fn status(paths: &Paths, scope: Option<StatusScope>) -> Out {
             counted(file_conflicts.len(), "file conflict")
         );
     }
+    for (folder, why) in &git_problems {
+        say!(out, "git      {}: history not synced: {why}", folder.display());
+    }
     // only while the daemon runs: it alone holds them back
     let noisy = read_noisy_files(paths, daemon);
     let shown_noisy = noisy.len().min(10);
@@ -6661,6 +6665,10 @@ fn status(paths: &Paths, scope: Option<StatusScope>) -> Out {
         "folder": config.folder,
         "folders": folders,
         "file_conflicts": file_conflicts,
+        "git_problems": git_problems
+            .iter()
+            .map(|(folder, why)| json!({ "folder": folder, "problem": why }))
+            .collect::<Vec<_>>(),
         "repo": build_repo_json(&repo),
         // storage at Omacloud: `used` and `quota` in bytes, and the `plan`, as the daemon last heard
         "storage": standing,

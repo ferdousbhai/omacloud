@@ -428,7 +428,7 @@ impl Group for Wifi {
                     let in_use = if waiting.is_empty() {
                         false
                     } else {
-                        let doc = merged::read(&mirror.join("networks.json"));
+                        let doc = merged::read(&mirror.join("networks.json")).ok().flatten();
                         let active = self.nm.active();
                         saved.iter().any(|s| {
                             active.contains(&s.uuid)

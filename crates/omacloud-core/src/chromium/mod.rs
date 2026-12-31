@@ -699,7 +699,7 @@ impl Group for Chromium {
                     _ => "extensions",
                 })
                 .collect();
-            let ext = merged::read(&mirror.join(&name).join("extensions.json"));
+            let ext = merged::read(&mirror.join(&name).join("extensions.json")).ok().flatten();
             let names = ext.as_ref().and_then(Value::as_object);
             let missing = ext.as_ref().map(|m| self.missing(&profile, m)).unwrap_or_default();
             let (queued, by_hand): (Vec<String>, Vec<String>) = missing

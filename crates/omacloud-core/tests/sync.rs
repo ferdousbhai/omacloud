@@ -1896,6 +1896,30 @@ fn alone_reloads_state_written_by_another_engine_without_contention() -> Result<
     Ok(())
 }
 
+/// State another process wrote and this one can't read stops the sync: going
+/// on with the old would save it over the newer.
+#[test]
+fn state_that_cannot_be_read_again_stops_the_sync() -> Result<()> {
+    let w = World::new(&["a"])?;
+    let state = w.tmp.path().join("state-a.json");
+    fs::create_dir_all(w.dir("a"))?;
+    let mut daemon = Engine::new(w.setup("a", w.dir("a"), Some(state.clone())), w.coord.clone())?;
+    fs::write(w.dir("a").join("one.txt"), "one")?;
+    daemon.sync()?;
+    let kept = w.tmp.path().join("kept.json");
+    fs::rename(&state, &kept)?;
+    // reading a directory fails for any user, root too
+    fs::create_dir(&state)?;
+    fs::write(w.dir("a").join("two.txt"), "two")?;
+    daemon.notice(["two.txt".into()]);
+    let e = daemon.sync().unwrap_err();
+    assert!(format!("{e:#}").contains("reading sync state"), "{e:#}");
+    fs::remove_dir(&state)?;
+    fs::rename(&kept, &state)?;
+    assert_eq!(daemon.sync()?.pushed, 1);
+    Ok(())
+}
+
 impl World {
     /// A device syncing chosen folders of its home (`<device>-home`).
     fn engine_home(&self, device: &str, add: &[&str], skip: &[&str]) -> Result<Engine> {
@@ -3466,6 +3490,37 @@ fn a_held_forget_outlives_a_refusal_beside_it() -> Result<()> {
     b.sync()?;
     assert_eq!(nb.ssids(), ["Home"]);
     assert_eq!(nb.psk("Home").as_deref(), Some("new"));
+    Ok(())
+}
+
+/// A damaged copy of a document isn't a missing one: it is said, and neither
+/// written over nor pushed over what other computers have.
+#[test]
+fn a_damaged_copy_of_a_document_is_said_and_left_alone() -> Result<()> {
+    let w = World::new(&["a", "b"])?;
+    let (pa, pb) = (FlakyApp::default(), FlakyApp::default());
+    *pa.state.lock().unwrap() = serde_json::json!({"v": 1});
+    *pb.state.lock().unwrap() = serde_json::json!({"v": 1});
+    let mut a = w.engine_with_group("a", Arc::new(pa.clone()))?;
+    let mut b = w.engine_with_group("b", Arc::new(pb.clone()))?;
+    a.sync()?;
+    b.sync()?;
+    for copy in ["synced", "applied"] {
+        let file = w.tmp.path().join("b-merged").join(copy).join("flaky/doc.json");
+        let whole = fs::read(&file)?;
+        fs::write(&file, "{\"v\":")?;
+        *pb.state.lock().unwrap() = serde_json::json!({"v": copy});
+        b.look_at_apps();
+        _ = b.sync();
+        assert_eq!(fs::read_to_string(&file)?, "{\"v\":", "{copy}");
+        let groups = b.settings_status().groups;
+        let flaky = groups.iter().find(|g| g.group == "flaky").unwrap();
+        assert_eq!(flaky.state, "failed", "{copy}");
+        assert!(flaky.detail.contains("is damaged"), "{}", flaky.detail);
+        a.sync()?;
+        assert_ne!(*pa.state.lock().unwrap(), serde_json::json!({"v": copy}), "{copy}");
+        fs::write(&file, whole)?;
+    }
     Ok(())
 }
 

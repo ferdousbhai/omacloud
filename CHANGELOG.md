@@ -6,6 +6,11 @@
 - A synced folder that is a Git repository without a remote keeps large and binary files out of its history: ignore rules in `.git/info/exclude`, a `pre-commit` hook (`GIT_ALLOW_LARGE=1` overrides it; a hook of your own is never replaced) and tighter `git gc` settings. A checkout with a remote keeps its own rules.
 - Git history with a file over 1 MiB is not copied to `.git-bundles/`; the log names the file.
 - `.git-bundles/` holds branches, tags and `HEAD`, no longer other computers' remote refs.
+- Failures that were passed over in silence now stop or show:
+  - The daemon stops, and systemd starts it again, when the edited ignore rules or config can't be read. It used to go on as if nothing were ignored, or with the old config.
+  - A damaged copy of a synced settings document is left alone and shown in `omacloud status`. It used to be written over, which could undo other computers' changes.
+  - `omacloud status` says when a folder's Git history could not be copied or joined (a file over 1 MiB, commits that conflict, a locked index), and the import is tried again at each sync.
+  - Sync stops when the state another `omacloud` process wrote can't be read, and when the bucket is gone, which used to read as nothing new.
 
 ## 0.0.57 (2026-12-30)
 

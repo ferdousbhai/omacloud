@@ -25,7 +25,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 /// Where settings live in the synced tree.
 pub const PREFIX: &str = ".omacloud/settings";
@@ -193,14 +193,15 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// If Omarchy's manifest exists but doesn't parse.
+    /// If Omarchy's manifest exists but can't be read or doesn't parse.
     pub fn load() -> Result<Self> {
         let omarchy = std::env::var_os("OMARCHY_PATH")
             .map_or_else(|| PathBuf::from("/usr/share/omarchy"), PathBuf::from)
             .join("default/dots/manifest");
         match fs::read_to_string(&omarchy) {
             Ok(text) => Self::parse(&format!("{text}\n{}", additions())),
-            Err(_) => Self::parse(BUNDLED),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::parse(BUNDLED),
+            Err(e) => Err(e).with_context(|| format!("reading {}", omarchy.display())),
         }
     }
 

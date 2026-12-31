@@ -781,6 +781,88 @@ fn watch_exits_2_once_this_computer_is_removed() {
     assert!(log.contains("refusing to sync"), "{log}");
 }
 
+/// Git history that isn't copied is said in `status`, and no longer once it is.
+#[test]
+fn status_says_which_git_history_is_not_synced() {
+    let h = Home::new();
+    h.create();
+    let repo = h.path("A/Documents");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=T", "-c", "user.email=t@localhost"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(repo.join("big.txt"), "x".repeat(1_200_000)).unwrap();
+    git(&["add", "big.txt"]);
+    git(&["commit", "--quiet", "--no-verify", "-m", "Big"]);
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    let problems = || json(&h.run("a", &["status"]))["data"]["git_problems"].clone();
+    let said = problems();
+    assert!(said[0]["problem"].as_str().unwrap().contains("big.txt"), "{said}");
+    assert!(stdout(&h.run("a", &["status", "--styled"])).contains("history not synced"));
+
+    std::fs::write(repo.join("big.txt"), "small\n").unwrap();
+    git(&["add", "big.txt"]);
+    git(&["commit", "--quiet", "--no-verify", "--amend", "-m", "Small"]);
+    assert_eq!(code(&h.run("a", &["sync"])), 0);
+    assert_eq!(problems(), serde_json::json!([]));
+}
+
+/// Ignore rules that can't be read are not "ignore nothing": the daemon stops
+/// before what they leave out goes up.
+#[test]
+fn watch_stops_when_the_ignore_rules_cannot_be_read() {
+    let h = Home::new();
+    h.create();
+    std::fs::write(h.path("a.ignore"), "secret.txt\n").unwrap();
+    let mut watch = h
+        .cmd("a", &["watch", "--poll", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    std::fs::write(h.path("A/Documents/secret.txt"), "mine\n").unwrap();
+    while !h.path("a.d/status-cache.json").is_file() {
+        assert!(std::time::Instant::now() < deadline, "the daemon never synced");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // not UTF-8
+    std::fs::write(h.path("a.ignore"), b"secret.txt\n\xff\n").unwrap();
+    let status = loop {
+        if let Some(status) = watch.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            watch.kill().unwrap();
+            panic!("watch kept running without its ignore rules");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let mut log = String::new();
+    watch.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+    // not 2 or 75: systemd starts it again, and it syncs once they can be read
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains("reading ignore rules"), "{log}");
+    std::fs::write(h.path("a.ignore"), "secret.txt\n").unwrap();
+    machine_error(
+        &h.run("a", &["versions", &h.path("A/Documents/secret.txt").to_string_lossy()]),
+        "not_found",
+        "not_found",
+    );
+}
+
 /// Ctrl-C, or systemd stopping the unit, ends the daemon at once and
 /// cleanly: the thread waiting for it is woken by the signal, not a timer.
 #[test]
