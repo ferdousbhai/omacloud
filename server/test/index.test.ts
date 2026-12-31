@@ -296,3 +296,26 @@ test("the daily check of free storage runs once a day, on the site's database", 
 	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_codes")), ran.join("\n"));
 	assert.ok(ran.some((q) => q.startsWith("DELETE FROM mcp_pairings")), ran.join("\n"));
 });
+
+test("static assets bypass the Worker with _headers and 404-page while dynamic routes, / and /demo.mp4 run the Worker first", async () => {
+	const { default: config } = await import("../cloudflare.config.ts");
+	const assetsCfg = (config as unknown as { worker: { assets?: { notFoundHandling?: string; runWorkerFirst?: boolean | string[] } } }).worker.assets;
+	assert.equal(assetsCfg?.notFoundHandling, "404-page");
+	assert.ok(Array.isArray(assetsCfg?.runWorkerFirst), "runWorkerFirst must be an explicit route list");
+	const routes = new Set(assetsCfg.runWorkerFirst);
+	for (const dynamic of ["/", "/demo.mp4", "/api/*", "/subscribe/*", "/mcp", "/mcp/*", "/oauth/*", "/.well-known/*", "/google/token", "/health", "/privacy", "/terms"]) {
+		assert.ok(routes.has(dynamic), `missing dynamic route ${dynamic}`);
+	}
+	for (const staticPath of ["/assets/*", "/omacloud_web.wasm", "/og-card.png", "/overview.png", "/manifest.json"]) {
+		assert.ok(!routes.has(staticPath), `static asset ${staticPath} must not invoke Worker`);
+	}
+	const headersFile = readFileSync(new URL("../static/_headers", import.meta.url).pathname, "utf8");
+	assert.match(headersFile, /\/\*\n\s+X-Content-Type-Options: nosniff/);
+	assert.match(headersFile, /\/assets\/\*\n\s+Cache-Control: public, max-age=31536000, immutable/);
+	assert.match(headersFile, /\/omacloud_web\.wasm\n\s+Cache-Control: public, max-age=31536000, immutable/);
+	for (const p of ["/og-card.png", "/overview.png", "/manifest.json"]) {
+		assert.ok(headersFile.includes(`${p}\n  Cache-Control: public, max-age=3600, stale-while-revalidate=86400`), p);
+	}
+	const notFoundPage = readFileSync(new URL("../static/404.html", import.meta.url).pathname, "utf8");
+	assert.match(notFoundPage, /Not found/);
+});

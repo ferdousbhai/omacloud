@@ -1,0 +1,17 @@
+/*
+  X-Content-Type-Options: nosniff
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/omacloud_web.wasm
+  Cache-Control: public, max-age=31536000, immutable
+
+/og-card.png
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
+
+/overview.png
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
+
+/manifest.json
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400

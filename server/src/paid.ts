@@ -643,58 +643,12 @@ export async function paid(p: Paid, req: Request): Promise<Response | null> {
 	return refuse(404, "not_found", "nothing is here");
 }
 
-// Track D1 schema creation once per Worker isolate (plain boolean, never a
-// cross-request Promise) so warm API requests skip DDL round-trips.
-let schemaReady = false;
-
-// The store in D1. Its tables are made by the first request that needs them.
+// The store in D1. Schema is managed by migrations/ (applied via `cf d1 migrations apply`).
 export function d1Store(db: D1Database): Store {
-	let ready: Promise<unknown> | undefined;
-	const made = () => {
-		if (schemaReady) return Promise.resolve();
-		return (ready ??= db
-			.batch([
-				db.prepare("CREATE TABLE IF NOT EXISTS subscribers (id TEXT PRIMARY KEY, customer TEXT NOT NULL, subscription TEXT NOT NULL, status TEXT NOT NULL, until INTEGER NOT NULL, plan TEXT)"),
-				db.prepare("CREATE INDEX IF NOT EXISTS subscribers_subscription ON subscribers (subscription)"),
-				db.prepare(
-					"CREATE TABLE IF NOT EXISTS storage (subscriber TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL, previous TEXT, ended INTEGER NOT NULL, account TEXT, sealed TEXT, overdrawn INTEGER NOT NULL DEFAULT 0, record TEXT, rotated_at INTEGER NOT NULL DEFAULT 0)",
-				),
-				db.prepare("CREATE INDEX IF NOT EXISTS storage_account ON storage (account)"),
-				db.prepare("CREATE INDEX IF NOT EXISTS storage_bucket ON storage (bucket)"),
-				db.prepare("CREATE INDEX IF NOT EXISTS storage_ended ON storage (ended) WHERE ended > 0"),
-				// the free buckets each network was given lately, under its keyed hash
-				db.prepare("CREATE TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)"),
-				db.prepare("CREATE INDEX IF NOT EXISTS free_given_address ON free_given (address, at)"),
-			])
-			.then(() =>
-				// added after the tables were: one that has them already says so
-				Promise.all(
-					[
-						"ALTER TABLE subscribers ADD COLUMN plan TEXT",
-						"ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0",
-						"ALTER TABLE storage ADD COLUMN record TEXT",
-						"ALTER TABLE storage ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0",
-					].map((sql) =>
-						db
-							.prepare(sql)
-							.run()
-							.catch(() => undefined),
-					),
-				),
-			)
-			.then(() => {
-				schemaReady = true;
-			})
-			.catch((err) => {
-				ready = undefined;
-				throw err;
-			}));
-	};
-	const one = async <T>(sql: string, ...args: unknown[]) => (await made(), await db.prepare(sql).bind(...args).first<T>());
-	const all = async <T>(sql: string, ...args: unknown[]) => (await made(), (await db.prepare(sql).bind(...args).all<T>()).results);
-	const run = async (sql: string, ...args: unknown[]) => void (await made(), await db.prepare(sql).bind(...args).run());
+	const one = async <T>(sql: string, ...args: unknown[]) => db.prepare(sql).bind(...args).first<T>();
+	const all = async <T>(sql: string, ...args: unknown[]) => (await db.prepare(sql).bind(...args).all<T>()).results;
+	const run = async (sql: string, ...args: unknown[]) => void (await db.prepare(sql).bind(...args).run());
 	const runChanges = async (sql: string, ...args: unknown[]) => {
-		await made();
 		const res = await db.prepare(sql).bind(...args).run();
 		return res.meta?.changes ?? 0;
 	};

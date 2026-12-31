@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { type Paid, ROTATION_COOLDOWN, type Storage, type Store, type Subscriber, d1Store, daily, network, paid } from "../src/paid.ts";
@@ -361,15 +363,14 @@ test("a plan with storage gets a bucket of its own and its key, once, until the 
 	assert.equal(await p.store.storage(id), null);
 });
 
-test("d1Store initializes schema once across requests, and no longer makes the passkeys table", async () => {
+test("d1Store issues zero runtime DDL, and migrations/0001_init.sql is idempotent with free_given_at index", async () => {
 	let batches = 0;
 	const queries: string[] = [];
-	const made: string[] = [];
-	const altered: string[] = [];
+	const ddl: string[] = [];
 	const db = {
 		batch: async (stmts: { sql: string }[]) => {
 			batches++;
-			made.push(...stmts.map((s) => s.sql));
+			ddl.push(...stmts.map((s) => s.sql));
 			return stmts.map(() => ({ success: true }));
 		},
 		prepare: (sql: string) => ({
@@ -389,7 +390,7 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 				},
 			}),
 			run: async () => {
-				altered.push(sql);
+				ddl.push(sql);
 				return { success: true };
 			},
 		}),
@@ -397,16 +398,9 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 
 	assert.equal(await d1Store(db).subscriber("sub-1"), null);
 	assert.equal(await d1Store(db).subscriber("sub-1"), null);
-	assert.equal(batches, 1);
+	assert.equal(batches, 0);
+	assert.equal(ddl.length, 0);
 	assert.ok(queries.some((q) => q.includes("FROM subscribers")));
-	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS subscribers")));
-	assert.ok(!made.some((q) => q.includes("passkeys")));
-	// the free buckets each network was given, and the mark of storage whose keys the daily check took back, also on
-	// a database made before them
-	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS free_given (address TEXT NOT NULL, at INTEGER NOT NULL)")));
-	assert.ok(made.some((q) => q.includes("TABLE IF NOT EXISTS storage") && q.includes("overdrawn INTEGER NOT NULL DEFAULT 0")));
-	assert.ok(altered.includes("ALTER TABLE storage ADD COLUMN overdrawn INTEGER NOT NULL DEFAULT 0"));
-	assert.ok(altered.includes("ALTER TABLE storage ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0"));
 	assert.equal(await d1Store(db).freeGiven("hash", 0), 0);
 	assert.ok(queries.some((q) => q.includes("FROM free_given")));
 	// Verify atomic reservation + CAS SQL statements
@@ -418,6 +412,28 @@ test("d1Store initializes schema once across requests, and no longer makes the p
 	assert.ok(queries.some((q) => q.includes("INSERT OR IGNORE INTO storage")));
 	await d1Store(db).rotateStorage!("s", { key: "k1", ended: 0, overdrawn: 0 }, { subscriber: "s", bucket: "b", key: "k2", previous: "k1", ended: 0, rotated_at: 100 });
 	assert.ok(queries.some((q) => q.includes("UPDATE storage SET key = ?") && q.includes("WHERE subscriber = ? AND key = ? AND ended = ? AND overdrawn = ?")));
+
+	// Verify migrations/0001_init.sql applies cleanly twice (idempotent on existing prod DBs),
+	// defines all expected tables/indexes without passkeys, and indexes free_given(at).
+	const migrationSql = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url).pathname, "utf8");
+	const sqlite = new DatabaseSync(":memory:");
+	try {
+		sqlite.exec(migrationSql);
+		sqlite.exec(migrationSql);
+		const tables = new Set(
+			(sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name),
+		);
+		for (const t of ["subscribers", "storage", "free_given", "mcp_clients", "mcp_codes", "mcp_tokens", "mcp_pairings", "mcp_preview_usage"]) {
+			assert.ok(tables.has(t), `missing table ${t}`);
+		}
+		assert.ok(!tables.has("passkeys"));
+		const plan = (sql: string, ...args: (string | number)[]) =>
+			(sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as { detail: string }[]).map((r) => r.detail).join("\n");
+		assert.match(plan("SELECT COUNT(*) FROM free_given WHERE at > ?", 100), /free_given_at/);
+		assert.match(plan("DELETE FROM free_given WHERE at <= ?", 100), /free_given_at/);
+	} finally {
+		sqlite.close();
+	}
 });
 
 test("stale webhook for an old subscription does not cancel a newer active subscription", async () => {

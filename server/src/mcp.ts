@@ -245,112 +245,13 @@ async function checkTokenMcpAccess(
 	return { allowed: false, paid: false, subscribeUrl, reason: previewExhaustedMessage(subscribeUrl) };
 }
 
-// Per-isolate schema initialization guard.
-const INITIALIZED_DBS = new WeakSet<D1Database>();
-
+// The MCP store in D1. Schema is managed by migrations/ (applied via `cf d1 migrations apply`).
 export function d1McpStore(db: D1Database): McpStore {
-	let ready: Promise<void> | null = null;
-	const init = () => {
-		if (INITIALIZED_DBS.has(db)) return Promise.resolve();
-		ready ??= db
-			.batch([
-				db.prepare(
-					`CREATE TABLE IF NOT EXISTS mcp_clients (
-						client_id TEXT PRIMARY KEY,
-						client_name TEXT NOT NULL,
-						redirect_uris TEXT NOT NULL,
-						token_endpoint_auth_method TEXT NOT NULL,
-						client_secret_hash TEXT,
-						created_at INTEGER NOT NULL
-					)`,
-				),
-				db.prepare(
-					`CREATE TABLE IF NOT EXISTS mcp_codes (
-						id TEXT PRIMARY KEY,
-						code_hash TEXT NOT NULL,
-						client_id TEXT NOT NULL,
-						client_name TEXT NOT NULL,
-						redirect_uri TEXT NOT NULL,
-						code_challenge TEXT NOT NULL,
-						scope TEXT NOT NULL,
-						account_hash TEXT NOT NULL,
-						server_half TEXT NOT NULL,
-						folders TEXT NOT NULL,
-						read_only INTEGER NOT NULL,
-						expires_at INTEGER NOT NULL
-					)`,
-				),
-				db.prepare("CREATE INDEX IF NOT EXISTS mcp_codes_expires ON mcp_codes (expires_at)"),
-				db.prepare(
-					`CREATE TABLE IF NOT EXISTS mcp_tokens (
-						id TEXT PRIMARY KEY,
-						account_hash TEXT NOT NULL,
-						client_id TEXT NOT NULL,
-						client_name TEXT NOT NULL,
-						server_half TEXT NOT NULL,
-						access_hash TEXT NOT NULL,
-						refresh_hash TEXT,
-						folders TEXT NOT NULL,
-						read_only INTEGER NOT NULL,
-						access_expires_at INTEGER NOT NULL,
-						refresh_expires_at INTEGER NOT NULL,
-						created_at INTEGER NOT NULL,
-						last_used_at INTEGER NOT NULL,
-						revoked INTEGER NOT NULL DEFAULT 0
-					)`,
-				),
-				db.prepare("CREATE INDEX IF NOT EXISTS mcp_tokens_account ON mcp_tokens (account_hash, revoked)"),
-				db.prepare(
-					`CREATE TABLE IF NOT EXISTS mcp_pairings (
-						id TEXT PRIMARY KEY,
-						poll_token_hash TEXT NOT NULL,
-						purpose TEXT NOT NULL,
-						client_id TEXT NOT NULL,
-						client_name TEXT NOT NULL,
-						redirect_uri TEXT NOT NULL,
-						code_challenge TEXT NOT NULL,
-						state TEXT NOT NULL,
-						scope TEXT NOT NULL,
-						folders TEXT NOT NULL,
-						read_only INTEGER NOT NULL,
-						status TEXT NOT NULL,
-						public_key TEXT,
-						wrapped_result TEXT,
-						expires_at INTEGER NOT NULL
-					)`,
-				),
-				db.prepare("CREATE INDEX IF NOT EXISTS mcp_pairings_expires ON mcp_pairings (expires_at)"),
-				db.prepare(
-					`CREATE TABLE IF NOT EXISTS mcp_preview_usage (
-						account_hash TEXT PRIMARY KEY,
-						calls INTEGER NOT NULL DEFAULT 0,
-						updated_at INTEGER NOT NULL
-					)`,
-				),
-			])
-			.then(() =>
-				db
-					.prepare("ALTER TABLE mcp_pairings ADD COLUMN public_key TEXT")
-					.run()
-					.catch(() => undefined),
-			)
-			.then(() => {
-				INITIALIZED_DBS.add(db);
-			})
-			.catch((e) => {
-				ready = null;
-				throw e;
-			});
-		return ready;
-	};
-
 	return {
 		async getClient(clientId) {
-			await init();
 			return (await db.prepare("SELECT * FROM mcp_clients WHERE client_id = ?").bind(clientId).first<McpClientRow>()) ?? null;
 		},
 		async putClient(row) {
-			await init();
 			await db
 				.prepare(
 					`INSERT OR REPLACE INTO mcp_clients
@@ -361,7 +262,6 @@ export function d1McpStore(db: D1Database): McpStore {
 				.run();
 		},
 		async putCode(row, now = Math.floor(Date.now() / 1000)) {
-			await init();
 			await db.batch([
 				db.prepare("DELETE FROM mcp_codes WHERE expires_at < ?").bind(now),
 				db
@@ -387,11 +287,9 @@ export function d1McpStore(db: D1Database): McpStore {
 			]);
 		},
 		async takeCode(id) {
-			await init();
 			return (await db.prepare("DELETE FROM mcp_codes WHERE id = ? RETURNING *").bind(id).first<McpCodeRow>()) ?? null;
 		},
 		async putToken(row) {
-			await init();
 			await db
 				.prepare(
 					`INSERT INTO mcp_tokens
@@ -417,15 +315,12 @@ export function d1McpStore(db: D1Database): McpStore {
 				.run();
 		},
 		async getToken(id) {
-			await init();
 			return (await db.prepare("SELECT * FROM mcp_tokens WHERE id = ?").bind(id).first<McpTokenRow>()) ?? null;
 		},
 		async touchToken(id, now) {
-			await init();
 			await db.prepare("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ? AND revoked = 0").bind(now, id).run();
 		},
 		async revokeToken(id) {
-			await init();
 			const res = await db
 				.prepare("UPDATE mcp_tokens SET revoked = 1, server_half = '' WHERE id = ? AND revoked = 0")
 				.bind(id)
@@ -433,7 +328,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return (res.meta?.changes ?? 0) > 0;
 		},
 		async listTokensByAccount(accountHash) {
-			await init();
 			const { results } = await db
 				.prepare("SELECT * FROM mcp_tokens WHERE account_hash = ? AND revoked = 0 ORDER BY created_at DESC LIMIT 50")
 				.bind(accountHash)
@@ -441,7 +335,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return results ?? [];
 		},
 		async revokeAllByAccount(accountHash) {
-			await init();
 			const res = await db
 				.prepare("UPDATE mcp_tokens SET revoked = 1, server_half = '' WHERE account_hash = ? AND revoked = 0")
 				.bind(accountHash)
@@ -449,7 +342,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return res.meta?.changes ?? 0;
 		},
 		async putPairing(row, now) {
-			await init();
 			await db.batch([
 				db.prepare("DELETE FROM mcp_pairings WHERE expires_at < ?").bind(now),
 				db
@@ -478,11 +370,9 @@ export function d1McpStore(db: D1Database): McpStore {
 			]);
 		},
 		async getPairing(id) {
-			await init();
 			return (await db.prepare("SELECT * FROM mcp_pairings WHERE id = ?").bind(id).first<McpPairingRow>()) ?? null;
 		},
 		async setPairingPublicKey(id, publicKey) {
-			await init();
 			const res = await db
 				.prepare("UPDATE mcp_pairings SET public_key = ? WHERE id = ? AND status = 'pending' AND public_key IS NULL")
 				.bind(publicKey, id)
@@ -490,7 +380,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return (res.meta?.changes ?? 0) > 0;
 		},
 		async updatePairingPrefs(id, folders, readOnly) {
-			await init();
 			const res = await db
 				.prepare("UPDATE mcp_pairings SET folders = ?, read_only = ? WHERE id = ? AND status = 'pending'")
 				.bind(folders, readOnly, id)
@@ -498,7 +387,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return (res.meta?.changes ?? 0) > 0;
 		},
 		async completePairing(id, wrappedResult) {
-			await init();
 			const res = await db
 				.prepare("UPDATE mcp_pairings SET status = 'ready', wrapped_result = ? WHERE id = ? AND status = 'pending' AND public_key IS NOT NULL")
 				.bind(wrappedResult, id)
@@ -506,7 +394,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return (res.meta?.changes ?? 0) > 0;
 		},
 		async takeReadyPairing(id) {
-			await init();
 			return (
 				(await db
 					.prepare("DELETE FROM mcp_pairings WHERE id = ? AND status = 'ready' RETURNING *")
@@ -515,14 +402,12 @@ export function d1McpStore(db: D1Database): McpStore {
 			);
 		},
 		async pruneExpired(now) {
-			await init();
 			await db.batch([
 				db.prepare("DELETE FROM mcp_codes WHERE expires_at < ?").bind(now),
 				db.prepare("DELETE FROM mcp_pairings WHERE expires_at < ?").bind(now),
 			]);
 		},
 		async getPreviewCalls(accountHash) {
-			await init();
 			const row = await db
 				.prepare("SELECT calls FROM mcp_preview_usage WHERE account_hash = ?")
 				.bind(accountHash)
@@ -530,7 +415,6 @@ export function d1McpStore(db: D1Database): McpStore {
 			return row?.calls ?? 0;
 		},
 		async consumePreviewCall(accountHash, limit, now) {
-			await init();
 			if (limit <= 0) {
 				const used = await this.getPreviewCalls(accountHash);
 				return { allowed: false, used };

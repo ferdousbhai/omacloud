@@ -100,6 +100,8 @@ copyFileSync(path.resolve(webDir, "manifest.json"), path.join(outDir, "manifest.
 copyFileSync(path.resolve(serverDir, "../docs/overview.png"), path.join(outDir, "overview.png"));
 copyFileSync(path.resolve(serverDir, "../docs/og-card.png"), path.join(outDir, "og-card.png"));
 copyFileSync(path.resolve(serverDir, "../docs/demo.mp4"), path.join(outDir, "demo.mp4"));
+copyFileSync(path.resolve(serverDir, "static/_headers"), path.join(outDir, "_headers"));
+copyFileSync(path.resolve(serverDir, "static/404.html"), path.join(outDir, "404.html"));
 
 const htmlPath = path.join(outDir, "index.html");
 let html = readFileSync(htmlPath, "utf8");
@@ -129,6 +131,6 @@ html = html
 html = html.replace(/\0KEEP(\d+)\0/g, (_, i) => kept[Number(i)]);
 
 writeFileSync(htmlPath, `${html}\n`);
-// for vite.config.ts, which bakes it into the Worker's policy for the page
-// (the page's only one); the Worker serves only the page and what it loads
-writeFileSync(path.resolve(serverDir, "public/style-hash.txt"), styleHash);
+// for vite.config.ts, which bakes it into the Worker's policy for /;
+// kept under .generated/ so it is never uploaded as a public static asset
+writeFileSync(path.resolve(serverDir, ".generated/style-hash.txt"), styleHash);

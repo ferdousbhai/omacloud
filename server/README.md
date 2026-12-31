@@ -13,7 +13,7 @@ Observability/logging is off and no cookies are set. BYO-storage users never con
 
 Accounts are keyed in D1 solely by the hash of a client-generated key (no email/name). Provisions one R2 bucket and one bucket-scoped key handed out once: 1 GB free (`FREE_BYTES`, requires `ADDRESS_KEY`; capped at 3 free accounts/day per HMAC-hashed IP or IPv6 `/64`, forgotten after 24h) or paid plans (`PLANS` in `src/paid.ts`, `STRIPE_PRODUCT` in `cloudflare.config.ts`; requires `CLOUDFLARE_ACCOUNT` + `CLOUDFLARE_STORAGE_TOKEN`). Stores bucket name, key ID, client-sealed bucket key record (for recovery), recovery-code-sealed account key, and Stripe IDs. Ended subscriptions holding > 1 GB have their buckets deleted; <= 1 GB stay free.
 
-Daily cron (`daily` in `src/paid.ts`): expires IP hashes, revokes keys on free buckets > 3x quota, and deletes emptied ended buckets (inspect via `cf workers tail`). D1 tables/columns auto-migrate on first request (`d1Store`). Without required secrets/DB, `/api/` and `/subscribe/` return 404 while static routes continue working.
+Daily cron (`daily` in `src/paid.ts`): expires IP hashes, revokes keys on free buckets > 3x quota, and deletes emptied ended buckets (inspect via `cf workers tail`). D1 schema lives in `migrations/` (apply via `cf d1 migrations apply <id> --dir ./migrations`). Without required secrets/DB, `/api/` and `/subscribe/` return 404 while static routes continue working.
 
 ## Secrets (`./set-secret.sh NAME`)
 

@@ -1902,7 +1902,7 @@ test("HIGH-6: putCode and d1McpStore.pruneExpired prune expired mcp_codes and mc
 	assert.equal(codes.size, 0, "pruneExpired clears expired mcp_codes");
 	assert.equal(pairings.size, 0, "pruneExpired clears expired mcp_pairings");
 
-	// Verify d1McpStore issues DDL migration for public_key and DELETE FROM mcp_codes/mcp_pairings in putCode & pruneExpired.
+	// Verify d1McpStore issues zero runtime DDL (schema lives in migrations/) and prunes expired rows in putCode & pruneExpired.
 	const executed: string[] = [];
 	const mockDb = {
 		batch: async (stmts: Array<{ sql: string }>) => {
@@ -1944,7 +1944,7 @@ test("HIGH-6: putCode and d1McpStore.pruneExpired prune expired mcp_codes and mc
 		},
 		now,
 	);
-	assert.ok(executed.some((s) => s.includes("ALTER TABLE mcp_pairings ADD COLUMN public_key TEXT")));
+	assert.ok(!executed.some((s) => /\b(CREATE|ALTER)\s+TABLE\b/i.test(s)), executed.join("\n"));
 	assert.ok(executed.some((s) => s.includes("DELETE FROM mcp_codes WHERE expires_at < ?")));
 	executed.length = 0;
 	await d1.pruneExpired(now);

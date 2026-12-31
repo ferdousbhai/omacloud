@@ -1,18 +1,32 @@
 name: ci
 
 # A push to main runs the checks its changes reach (bin/check --changed, against the push before it; what that
-# can't tell is everything), and the summary says which were left out. Everything runs each night, on any other
+# can't tell is everything), and the summary says which were left out. Everything runs each week, on any other
 # push, and when the workflow is started by hand: a release (scripts/release-ci.sh) starts it itself and takes no
 # other run, and then it also tests on a native ARM runner and builds the packages.
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'LICENSE'
+      - 'preview.png'
+      - 'docs/*.png'
+      - 'docs/*.mp4'
+      - '.claude-plugin/**'
+      - '.agents/**'
+      - '.claude/**'
+      - '.git-blame-ignore-revs'
   workflow_dispatch:
   schedule:
-    - cron: "17 4 * * *"
+    - cron: "17 4 * * 0"
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || github.event_name == 'workflow_dispatch' && format('-dispatch-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   check:
@@ -55,7 +69,7 @@ jobs:
       # rescues cold misses when dependencies or Arch's rustc bump.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: deps-opt2-lld
+          key: deps-opt2-lld-nodebug
           save-if: ${{ steps.scope.outputs.full == 'true' }}
       # The checks run as an ordinary user, as the app does: the container's root ignores file permissions, which the
       # tests of files that can't be deleted rely on. The checkout, and the target the cache restored, become its own.
@@ -84,6 +98,7 @@ jobs:
           su tester -c "bin/check $CHANGED"
         env:
           CF_SEND_TELEMETRY: "false"
+          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
           CHANGED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('--changed {0}', github.event.before) || '' }}
 
@@ -104,13 +119,15 @@ jobs:
           secret-access-key: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: deps-opt2-lld
+          key: deps-opt2-lld-nodebug
       - run: sudo apt-get -o Acquire::Languages=none update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libcurl4-openssl-dev lld
       - run: cargo test --locked --workspace
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       - run: cargo build --locked --workspace --bin omacloud --bin omacloud-app
         env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
 
   packages:

@@ -14,9 +14,36 @@ export default defineConfig({
 		domains: ["omacloud.computer", "www.omacloud.computer"],
 		// the daily check of free storage (`daily` in src/paid.ts)
 		triggers: [triggers.scheduled({ schedule: "17 4 * * *" })],
-		// the browser page (public, put there by build-files.sh). The
-		// Worker answers first, so the page gets its headers like any other.
-		assets: { runWorkerFirst: true },
+		// Static assets (/assets/*, /omacloud_web.wasm, /og-card.png, /overview.png, /manifest.json)
+		// and unknown paths (404.html) are served directly from Cloudflare Assets with public/_headers,
+		// without invoking the Worker. Only dynamic routes, /demo.mp4 (Safari 206 Range), and / (CSP hash)
+		// run the Worker first.
+		assets: {
+			notFoundHandling: "404-page",
+			runWorkerFirst: [
+				"/",
+				"/index.html",
+				"/demo.mp4",
+				"/api/*",
+				"/subscribe/*",
+				"/mcp",
+				"/mcp/*",
+				"/oauth/*",
+				"/.well-known/*",
+				"/google/token",
+				"/files",
+				"/files/",
+				"/privacy",
+				"/terms",
+				"/subscribed",
+				"/llms.txt",
+				"/health",
+				"/robots.txt",
+				"/sitemap.xml",
+				"/logo.svg",
+				"/install.sh",
+			],
+		},
 		env: {
 			PUBLIC_URL: bindings.text("https://omacloud.computer"),
 			ASSETS: bindings.assets(),

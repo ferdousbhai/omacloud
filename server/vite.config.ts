@@ -7,7 +7,7 @@ import { defineConfig } from "vite";
 // so the Worker bakes it into the page's policy at build time with zero runtime I/O.
 let styleHash = "";
 try {
-	const raw = readFileSync(path.resolve(import.meta.dirname, "public/style-hash.txt"), "utf8").trim();
+	const raw = readFileSync(path.resolve(import.meta.dirname, ".generated/style-hash.txt"), "utf8").trim();
 	if (/^sha256-[A-Za-z0-9+/]+=*$/.test(raw)) styleHash = raw;
 } catch {}
 

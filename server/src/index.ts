@@ -57,9 +57,11 @@ async function serveVideo(req: Request, env: Env): Promise<Response> {
 	return new Response(new Uint8Array(bytes, start, end - start + 1), { status: 206, headers });
 }
 
-// Omacloud in a browser: a page of static files that reads a person's storage from
-// their browser. Nothing of theirs comes here unless they ask (paid.ts: a
-// subscription): the Worker only hands out the page, under a policy that lets it load this site's own code and nothing else.
+// Omacloud in a browser: / runs through the Worker so index.html gets its
+// build-time SHA-256 style CSP and Cache-Control: no-cache. Static assets
+// (/assets/*, /omacloud_web.wasm, /og-card.png, /overview.png, /manifest.json)
+// are served directly by Cloudflare Assets via public/_headers, with this
+// fallback preserving identical headers when invoked directly in tests.
 async function files(req: Request, env: Env, url: URL): Promise<Response> {
 	const response = await env.ASSETS.fetch(req);
 	if (!response.headers.get("content-type")?.includes("text/html")) {
