@@ -1044,8 +1044,27 @@ fn write_busy(mut stream: TcpStream) {
     _ = stream.write_all(&buf);
 }
 
+/// Once a package upgrade has replaced this binary, exit between requests with
+/// the status the unit restarts on, into the new version.
+fn exit_when_upgraded(active: Arc<AtomicUsize>) -> Result<()> {
+    let Some(exe) = crate::daemon::Exe::running() else {
+        return Ok(());
+    };
+    std::thread::Builder::new().spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if exe.replaced() && active.load(Ordering::Acquire) == 0 {
+                info!("omacloud was upgraded; restarting into the new version");
+                std::process::exit(crate::daemon::UPGRADED);
+            }
+        }
+    })?;
+    Ok(())
+}
+
 fn run_listener(listener: TcpListener, state: Arc<ServerState>) -> Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
+    exit_when_upgraded(active.clone())?;
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,

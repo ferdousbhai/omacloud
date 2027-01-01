@@ -1166,13 +1166,13 @@ impl<W: Watcher> Watches<W> {
 }
 
 /// The binary this process runs, to notice a package upgrade replacing it.
-struct Exe {
+pub(super) struct Exe {
     path: PathBuf,
     id: (u64, u64),
 }
 
 impl Exe {
-    fn running() -> Option<Self> {
+    pub(super) fn running() -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         let path = fs::read_link("/proc/self/exe").ok()?;
         // the running file itself, even once unlinked
@@ -1185,7 +1185,7 @@ impl Exe {
 
     /// Whether another file is at the binary's path now: an upgrade. Only
     /// removed is not replaced; there'd be nothing to restart into.
-    fn replaced(&self) -> bool {
+    pub(super) fn replaced(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) != self.id)
     }

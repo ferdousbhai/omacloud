@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The MCP server restarts into the new version after an update, as sync already did.
+
 ## 0.0.58 (2026-12-31)
 
 - Cut the CLI to 14 top-level commands. `plan` replaces `subscription`, `conflicts` replaces `settings resolve`, `devices join-code|sign-out` replace the top-level forms, `choose --folders` and `choose <folder> remove` replace `folders`, `versions --deleted` replaces `deleted`, and `restore --machine|--packages` replace `restore-machine` and `packages`. Old forms fail with a `Try:` hint.

@@ -48,4 +48,4 @@ App crate needs `gtk4` (`libgtk-4-dev`). `cargo build -p omacloud` builds the CL
 - **A scratch `HOME` does not isolate Wi-Fi sync:** NetworkManager reads real system profiles, so enabling settings sync on real storage uploads this host's Wi-Fi keys. Keep settings off on real test storage.
 - **Coordination CAS:** log appends must remain create-only (`DirCoordinator`: hard link; `BucketCoordinator`: `If-None-Match: *` / Dropbox add mode; `GdriveCoordinator`: pre-generated Drive file IDs). Status writes (`synced/`, `key-acks/`) must never update `changed`, or peers trigger sync storms.
 - **Shell hygiene:** kill test processes with `pkill -x` or PID (never `pkill -f`); guard deletions with `rm -rf "${dir:?}"/...`.
-- Deploy or release only when asked; follow [CONTRIBUTING.md](CONTRIBUTING.md#releases) (`scripts/release-ci.sh <version>`). Builds are reproducible from 0.0.4.
+- Deploy or release only when asked; follow [CONTRIBUTING.md](CONTRIBUTING.md#releases) (`bin/release <version>`). Builds are reproducible from 0.0.4.

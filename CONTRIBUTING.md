@@ -45,12 +45,13 @@ cd server && npm ci && npm run check                         # Worker types + te
 
 ## Releases
 
-1. Commit `Release X.Y.Z` to `main`: bump `version` in `Cargo.toml`, run `cargo update --workspace` for `Cargo.lock`, rename `## Unreleased` to `## X.Y.Z (date)` in `CHANGELOG.md`, and bump `RELEASE_TAG=vX.Y.Z` in `install.sh` (and its version assertions in `scripts/tests/installer.py`).
-2. Update `install.sh`'s pinned version (`vX.Y.Z`) and SHA-256 across all pages (`README.md`, `plugin/skills/omacloud/SKILL.md`, `web/index.html`, `server/src/pages.ts`). `bin/check-install-command` verifies tagged pins against that tag's `install.sh` and untagged pins against the working tree, and forbids piping downloads into a shell anywhere outside `vendor/`; `scripts/release-ci.sh` and `scripts/verify-release.sh` both refuse a release whose `install.sh` does not pin `RELEASE_TAG=vX.Y.Z`.
-3. With the local GPG signing key imported (never leaves the host), run:
+1. Write what changed under `## Unreleased` in `CHANGELOG.md`, and commit.
+2. With the local GPG signing key imported (never leaves the host), run:
    ```sh
-   scripts/release-ci.sh <version> [successful-ci-run-id]
+   bin/release <version>
    ```
+   Bumps every version and the install commands' version and SHA-256 (`bin/check-install-command` verifies them), commits `Release X.Y.Z`, pushes (the hook runs `bin/check`), then runs `scripts/release-ci.sh <version> [successful-ci-run-id]`. If it stops, run it again.
+
    Requires `gh`, `curl`, `unzip`, `gpg`, `repo-add`, `bsdtar`, `python3`. Dispatches full `workflow_dispatch` CI on `main`, downloads native `x86_64`/`aarch64` packages, verifies provenance, signs packages and repo DBs, publishes the GitHub release, triggers `.github/workflows/release-verification.yml` (confirmed post-install defects delete the release/tag; infra/installer failures keep them), and runs `scripts/omarchy-pkgs.sh <version>` (updates `omacom/omarchy-pkgs#778` while open, or opens a PR only when the recipe changes beyond `pkgver`/`sha256sums`; supports `--dry-run`). Do not push to `main` while releasing.
 
 ### Local package build and verification

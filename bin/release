@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Release one version: bump it everywhere, push (bin/check runs before the push), then build, sign and publish with
+# scripts/release-ci.sh. Write what changed under "## Unreleased" in CHANGELOG.md first. Run it again with the same
+# version to finish a release that stopped.
+# Usage: bin/release <major.minor.patch>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=${1:?usage: bin/release <major.minor.patch>}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version.' >&2; exit 1; }
+[[ $(git branch --show-current) == main ]] || { echo 'Release from main.' >&2; exit 1; }
+[[ -z $(git status --porcelain) ]] || { echo 'Commit your changes first.' >&2; exit 1; }
+git fetch -q origin main --tags
+git merge-base --is-ancestor origin/main HEAD || { echo 'Pull origin/main first.' >&2; exit 1; }
+! git rev-parse -q --verify "refs/tags/v$version" >/dev/null || { echo "v$version is already released." >&2; exit 1; }
+if ! grep -qxF "version = \"$version\"" Cargo.toml; then
+  grep -qx '## Unreleased' CHANGELOG.md || { echo 'Write what changed under "## Unreleased" in CHANGELOG.md first.' >&2; exit 1; }
+  old=$(sed -n 's/^RELEASE_TAG=v//p' install.sh)
+  old_sum=$(git show "v$old:install.sh" | sha256sum | cut -d' ' -f1)
+  sed -i "s/^## Unreleased\$/## $version ($(date +%F))/" CHANGELOG.md
+  sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+  cargo update --workspace --offline
+  sed -i "s/^const MCP_SERVER_VERSION = .*/const MCP_SERVER_VERSION = \"$version\";/" server/src/mcp.ts
+  sed -i "s/^RELEASE_TAG=.*/RELEASE_TAG=v$version/" install.sh
+  sum=$(sha256sum install.sh | cut -d' ' -f1)
+  # Every page that gives the install command, and the installer's own test.
+  mapfile -t pages < <(git grep -lF -e "releases/download/v$old" -- ':!CHANGELOG.md' ':!vendor' ':!install.sh')
+  sed -i -e "s|releases/download/v${old//./\\.}|releases/download/v$version|g" -e "s/$old_sum/$sum/g" "${pages[@]}"
+  bin/check-install-command || { git checkout -q -- .; exit 1; }
+  git commit -qam "Release $version"
+fi
+git push -q origin main
+exec scripts/release-ci.sh "$version"
