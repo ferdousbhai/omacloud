@@ -282,7 +282,7 @@ export interface ResolveDeps {
  */
 export async function resolveUserCredential(rawInput: string, deps: ResolveDeps): Promise<VaultCreds> {
 	const raw = rawInput.trim();
-	if (!raw) throw new RefusedError("Paste your recovery code, web link, or web code.");
+	if (!raw) throw new RefusedError("Paste an MCP code, web code, web link, or recovery code.");
 	if (raw.length > 65_536) throw new RefusedError("Input is too large.");
 
 	// 1. Web link (`https://.../#link=<seed>.<addr>` or `#link=<seed>.<addr>`)
@@ -402,7 +402,7 @@ export async function resolveUserCredential(rawInput: string, deps: ResolveDeps)
 	// 3. `omacloud-web-...` code or `omacloud export` restic snippet
 	const parsed = pasted(raw);
 	if (!parsed) {
-		throw new RefusedError("Paste a 28-character recovery code, `omacloud web link`, `omacloud web code`, or `omacloud mcp code`.");
+		throw new RefusedError("Paste `omacloud mcp code`, `omacloud web code`, `omacloud web link`, or a 28-character recovery code.");
 	}
 	return validateRemoteCreds(serializeAccount(parsed), deps.allowLoopback);
 }

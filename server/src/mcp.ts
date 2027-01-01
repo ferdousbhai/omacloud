@@ -1923,8 +1923,9 @@ ${pairBox}
 </details>
 <details id="fallback-details"${openFallback ? " open" : ""}>
 <summary>No computer nearby? Paste a code instead</summary>
-<label for="cred">Recovery code, web code, or web link</label>
-<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="XXXX-XXXX-... or omacloud-web-..."></textarea>
+<label for="cred">MCP code, web code, or web link</label>
+<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="omacloud-web-... (from omacloud mcp code)"></textarea>
+<p class="hint">Generate a separate MCP code with <code>omacloud mcp code</code>. Hosted accounts can also paste a 28-character recovery code (read-only).</p>
 <div class="actions"><button type="submit" name="decision" value="allow" class="primary">Approve</button></div>
 </details>
 <div class="footer-bar">
@@ -2208,8 +2209,9 @@ ${pairBox}
 <input type="hidden" name="action" value="list">
 <details id="fallback-details"${openFallback ? " open" : ""}>
 <summary>No computer nearby? Paste a code instead</summary>
-<label for="cred">Recovery code, web code, or web link</label>
-<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="XXXX-XXXX-... or omacloud-web-..."></textarea>
+<label for="cred">MCP code, web code, or web link</label>
+<textarea id="cred" name="credential" rows="3" required spellcheck="false" placeholder="omacloud-web-... (from omacloud mcp code)"></textarea>
+<p class="hint">Use <code>omacloud mcp code</code> first; hosted accounts can also paste a 28-character recovery code.</p>
 <div class="actions"><button type="submit" class="primary">Show connected apps</button></div>
 </details>
 </form>

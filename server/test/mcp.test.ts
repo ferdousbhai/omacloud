@@ -437,6 +437,11 @@ test("OAuth 2.1 split-key flow keeps zero vault secrets in D1 and executes remot
 		const getConsent = await handleMcp(deps, new Request(authUrl));
 		assert.equal(getConsent?.status, 200);
 		const html = await getConsent!.text();
+		assert.ok(html.includes("MCP code, web code, or web link"), "fallback label recommends MCP code first");
+		assert.ok(
+			html.indexOf("omacloud mcp code") < html.indexOf("28-character recovery code"),
+			"consent page recommends separate MCP code ahead of recovery code",
+		);
 		const csrf = html.match(/name="csrf" value="([^"]+)"/)?.[1];
 		assert.ok(csrf, "consent page includes CSRF token");
 
