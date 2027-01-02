@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.59 (2027-01-02)
 
 - The MCP server restarts into the new version after an update, as sync already did.
 - The hosted remote MCP connect and manage screens now recommend `omacloud mcp code` ahead of your 28-character recovery code.

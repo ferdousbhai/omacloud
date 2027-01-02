@@ -43,8 +43,8 @@ Check `command -v omacloud`. Uses `[omarchy]` when available else adds Omacloud'
 
 ```bash
 sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
-  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.58/install.sh &&
-  echo "89b8597b56133cf6a2098654ece41de542f09743d853c18e3d7def6acb1a84a0  $f" | sha256sum -c && bash "$f"'
+  curl -fsSLo "$f" https://github.com/ferdousbhai/omacloud/releases/download/v0.0.59/install.sh &&
+  echo "e91ca3d3d06418fc1a4fc6245244747b992e424e35222f72b3041d7082acf40e  $f" | sha256sum -c && bash "$f"'
 ```
 
 ## Setup, Lost Devices, & MCP (only when requested)
