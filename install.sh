@@ -322,27 +322,29 @@ if (( used_own_repo && ! pin_release )) && [[ -z ${OMACLOUD_RELEASES:-} && $RELE
   write_signed_repo_conf "$REPO" "$UPDATES_RELEASES"
 fi
 
-skill_note='Optional coding-agent skill: omacloud skill install'
+user="${SUDO_USER:-${USER:-$(id -un)}}"
+home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
+as_user=()
+if (( EUID == 0 )) && [[ -n $home ]]; then
+  uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
+  [[ -z $uid || $uid == 0 ]] || as_user=(runuser -u "$user" --)
+fi
+skill_note=''
 if (( with_skill )); then
-  user="${SUDO_USER:-${USER:-$(id -un)}}"
-  home="$(getent passwd -- "$user" | cut -d: -f6)" || home=''
-  as_user=()
-  if (( EUID == 0 )) && [[ -n $home ]]; then
-    uid="$(id -u -- "$user" 2>/dev/null)" || uid=''
-    [[ -z $uid || $uid == 0 ]] || as_user=(runuser -u "$user" --)
-  fi
   if [[ -n $home ]] && "${as_user[@]}" env HOME="$home" PATH="$PATH:/usr/bin" omacloud skill install >/dev/null 2>&1; then
     skill_note='Coding agents have the omacloud skill (take it out with: omacloud skill remove)'
   else
     skill_note='The agent skill was not installed. To see why: omacloud skill install'
   fi
+elif [[ -z $home ]] || ! "${as_user[@]}" test -f "$home/.agents/skills/omacloud/SKILL.md" 2>/dev/null; then
+  skill_note='Optional coding-agent skill: omacloud skill install'
 fi
 
-cat <<EOT
+cat <<'EOT'
 
 Done. Open Omacloud from the app launcher (Super+Space) to set it up. Your
 own Google Drive or Dropbox costs nothing more; in a terminal that's:
 omacloud init --provider gdrive
-$skill_note
-Updates arrive with the rest of the system through omarchy update.
 EOT
+[[ -z $skill_note ]] || printf '%s\n' "$skill_note"
+echo 'Updates arrive with the rest of the system through omarchy update.'

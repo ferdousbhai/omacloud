@@ -382,6 +382,18 @@ def test_release_pin_and_opt_in_skill():
         assert 'Optional coding-agent skill: omacloud skill install' in result.stdout
         assert list(tmp.iterdir()) == []
 
+    # Existing coding-agent skill skips the optional skill install hint.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        _, _, _, home, _, log, tmp, script, env = make_env(root, earlier_repo=None)
+        (home / '.agents/skills/omacloud').mkdir(parents=True)
+        (home / '.agents/skills/omacloud/SKILL.md').write_text('# omacloud skill\n')
+        result = subprocess.run(['bash', str(script), '--pin-release'], env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert 'Optional coding-agent skill' not in result.stdout
+        assert 'Updates arrive with the rest of the system through omarchy update.' in result.stdout
+        assert list(tmp.iterdir()) == []
+
     # --with-skill installs the coding-agent skill for the user.
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
